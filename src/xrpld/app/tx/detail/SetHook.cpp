@@ -42,7 +42,6 @@
 #include <functional>
 #include <optional>
 #include <ostream>
-#include <stack>
 #include <stdio.h>
 #include <string>
 #include <tuple>

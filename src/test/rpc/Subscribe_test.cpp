@@ -30,6 +30,7 @@
 #include <xrpl/resource/Fees.h>
 #include <xrpl/resource/ResourceManager.h>
 #include <xrpl/resource/Tuning.h>
+
 #include <algorithm>
 #include <tuple>
 
