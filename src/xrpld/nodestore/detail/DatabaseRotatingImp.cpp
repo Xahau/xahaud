@@ -18,7 +18,6 @@
 //==============================================================================
 
 #include <xrpld/nodestore/detail/DatabaseRotatingImp.h>
-#include <xrpl/protocol/HashPrefix.h>
 
 #include <shared_mutex>
 
