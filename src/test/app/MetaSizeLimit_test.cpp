@@ -26,8 +26,10 @@
 #include <test/jtx.h>
 #include <test/jtx/WSClient.h>
 #include <test/jtx/hook.h>
+
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/tx/apply.h>
+
 #include <xrpl/hook/Enum.h>
 #include <xrpl/hook/Misc.h>
 #include <xrpl/protocol/LedgerFormats.h>
@@ -35,6 +37,7 @@
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
+
 #include <map>
 
 namespace ripple {
