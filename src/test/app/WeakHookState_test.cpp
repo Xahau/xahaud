@@ -19,7 +19,9 @@
 
 #include <test/jtx.h>
 #include <test/jtx/hook.h>
+
 #include <xrpld/app/tx/apply.h>
+
 #include <xrpl/hook/Enum.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>

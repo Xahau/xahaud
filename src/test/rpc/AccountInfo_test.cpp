@@ -21,6 +21,7 @@
 #include <test/jtx/WSClient.h>
 #include <test/jtx/hook.h>
 #include <test/rpc/GRPCTestClientBase.h>
+
 #include <xrpl/hook/Misc.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/InnerObjectFormats.h>

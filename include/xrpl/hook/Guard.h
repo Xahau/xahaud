@@ -1,6 +1,7 @@
 #ifndef HOOK_GUARD_INCLUDED
 #define HOOK_GUARD_INCLUDED 1
 #include "Enum.h"
+
 #include <functional>
 #include <iostream>
 #include <limits>

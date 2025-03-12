@@ -20,8 +20,10 @@
 #include <test/jtx.h>
 #include <test/jtx/Import_json.h>
 #include <test/jtx/hook.h>
+
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/tx/detail/SetHook.h>
+
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/hook/Enum.h>
 #include <xrpl/hook/Guard.h>
@@ -30,6 +32,7 @@
 #include <xrpl/protocol/STParsedJSON.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/jss.h>
+
 #include <unordered_map>
 
 namespace ripple {

@@ -22,9 +22,12 @@
 
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
+
 #include <xrpld/app/hook/applyHook.h>
+
 #include <xrpl/basics/strHex.h>
 #include <xrpl/json/json_value.h>
+
 #include <cstdint>
 #include <map>
 #include <optional>
