@@ -33,9 +33,8 @@
 #include <xrpl/protocol/Serializer.h>
 
 #include <cstddef>
-#include <utility>
-
 #include <exception>
+#include <utility>
 namespace ripple {
 
 STBase*
