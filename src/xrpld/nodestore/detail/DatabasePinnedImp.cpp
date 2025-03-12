@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <xrpld/nodestore/detail/DatabasePinnedImp.h>
+
 #include <atomic>
 #include <iostream>
 
