@@ -95,7 +95,7 @@ increase(FeeLevel64 level, std::uint32_t increasePercent)
 void
 TxQ::debugTxInject(STTx const& txn)
 {
-    const std::lock_guard<std::mutex> _(debugTxInjectMutex);
+    std::lock_guard<std::mutex> const _(debugTxInjectMutex);
     debugTxInjectQueue.push_back(txn);
 }
 
@@ -344,7 +344,7 @@ TxQ::TxQAccount::TxQAccount(std::shared_ptr<STTx const> const& txn)
 {
 }
 
-TxQ::TxQAccount::TxQAccount(const AccountID& account_) : account(account_)
+TxQ::TxQAccount::TxQAccount(AccountID const& account_) : account(account_)
 {
 }
 
@@ -1634,11 +1634,11 @@ TxQ::accept(Application& app, OpenView& view)
             }
             else
             {
-                JLOG(j_.debug())
-                    << "Queued transaction " << candidateIter->txID
-                    << " failed with " << transToken(txnResult)
-                    << ". Leave in queue." << " Applied: " << didApply
-                    << ". Flags: " << candidateIter->flags;
+                JLOG(j_.debug()) << "Queued transaction " << candidateIter->txID
+                                 << " failed with " << transToken(txnResult)
+                                 << ". Leave in queue."
+                                 << " Applied: " << didApply
+                                 << ". Flags: " << candidateIter->flags;
                 if (account.retryPenalty && candidateIter->retriesRemaining > 2)
                     candidateIter->retriesRemaining = 1;
                 else
@@ -1976,7 +1976,7 @@ TxQ::tryDirectApply(
     auto const account = (*tx)[sfAccount];
     auto const sleAccount = view.read(keylet::account(account));
 
-    const bool isFirstImport = !sleAccount &&
+    bool const isFirstImport = !sleAccount &&
         view.rules().enabled(featureImport) && tx->getTxnType() == ttIMPORT;
 
     // A manifest txn is pinned to sfSequence 0 (Transactor::checkSeqProxy), so
@@ -1986,10 +1986,10 @@ TxQ::tryDirectApply(
     // escalation, since requiredFeeLevel is not consulted for them.
     // SetManifest::preclaim limits them to one per master key per ledger
     // instead, plus a revocation.
-    const bool isManifest = view.rules().enabled(featureOnChainManifests) &&
+    bool const isManifest = view.rules().enabled(featureOnChainManifests) &&
         tx->getTxnType() == ttMANIFEST_SET;
 
-    const bool bypassQueue = isFirstImport || isManifest;
+    bool const bypassQueue = isFirstImport || isManifest;
 
     // Don't attempt to direct apply if the account is not in the ledger.
     if (!sleAccount && !isFirstImport)

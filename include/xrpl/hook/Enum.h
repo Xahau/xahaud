@@ -23,7 +23,7 @@ namespace hook_api {
 struct Rules
 {
     constexpr bool
-    enabled(const uint256& feature) const
+    enabled(uint256 const& feature) const
     {
         return true;
     }
@@ -393,12 +393,12 @@ enum class ExitType : uint8_t {
     ACCEPT = 3,
 };
 
-const uint16_t max_state_modifications = 256;
-const uint8_t max_slots = 255;
-const uint8_t max_nonce = 255;
-const uint16_t max_rng_draws = 256;  // featureRNG, per Hook execution
-const uint8_t max_emit = 255;
-const uint8_t max_params = 16;
+uint16_t const max_state_modifications = 256;
+uint8_t const max_slots = 255;
+uint8_t const max_nonce = 255;
+uint16_t const max_rng_draws = 256;  // featureRNG, per Hook execution
+uint8_t const max_emit = 255;
+uint8_t const max_params = 16;
 
 // The limits below are enforced when a hook is set, and
 // max_guard_iterations is additionally enforced each time _g is called.
@@ -406,25 +406,25 @@ const uint8_t max_params = 16;
 // A hook whose worst case execution is 0xFFFF instructions or more is refused,
 // and the worst case is never less than the largest loop bound, so no valid
 // hook has a loop guard above this.
-const uint32_t max_guard_iterations = 0xFFFFU;
+uint32_t const max_guard_iterations = 0xFFFFU;
 // The most 64 KiB pages of linear memory a hook may declare. memory.grow is
 // not available to hooks, so this is also the most a hook can ever have.
-const uint32_t max_memory_pages = 64;
+uint32_t const max_memory_pages = 64;
 // The most table elements a hook may declare, across all of its tables.
 // call_indirect is not available to hooks, so tables are of no use to them,
 // but some toolchains emit a small one regardless.
-const uint32_t max_table_elements = 1024;
+uint32_t const max_table_elements = 1024;
 // The most local variables a single function of a hook may declare. The VM
 // allocates every declared local each time the function is entered, at no
 // cost to the hook. This is enforced when a hook is set and again before a
 // hook is executed.
-const uint32_t max_function_locals = 4096;
+uint32_t const max_function_locals = 4096;
 // The most instructions the VM will run in one execution of a hook. The guard
 // checker refuses any hook whose worst case reaches 0xFFFF instructions, so a
 // hook it checked correctly stops far short of this. It is here so that a
 // hook which got past the checker some other way is still ended.
-const uint64_t max_execution_instructions = 0x100000ULL;
-const double fee_base_multiplier = 1.1f;
+uint64_t const max_execution_instructions = 0x100000ULL;
+double const fee_base_multiplier = 1.1f;
 
 using APIWhitelist = std::map<std::string, std::vector<uint8_t>>;
 

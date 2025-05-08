@@ -264,7 +264,7 @@ struct WasmBlkInf
 // compute worst case execution time
 inline uint64_t
 compute_wce(
-    const WasmBlkInf* blk,
+    WasmBlkInf const* blk,
     int level,
     int max_level,
     bool* recursion_limit_reached)
@@ -1418,7 +1418,7 @@ validateGuards(
                 }
 
                 if (std::string_view(
-                        (const char*)(wasm.data() + i),
+                        (char const*)(wasm.data() + i),
                         static_cast<std::size_t>(mod_length)) != "env")
                 {
                     GUARDLOG(hook::log::IMPORT_MODULE_ENV)
@@ -1446,7 +1446,7 @@ validateGuards(
                 }
 
                 std::string import_name{
-                    (const char*)(wasm.data() + i),
+                    (char const*)(wasm.data() + i),
                     static_cast<std::size_t>(name_length)};
 
                 i += static_cast<std::size_t>(name_length);
