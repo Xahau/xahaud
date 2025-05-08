@@ -22,7 +22,7 @@ namespace hook_api {
 struct Rules
 {
     constexpr bool
-    enabled(const uint256& feature) const
+    enabled(uint256 const& feature) const
     {
         return true;
     }
@@ -402,12 +402,12 @@ enum class ExitType : uint8_t {
     ACCEPT = 3,
 };
 
-const uint16_t max_state_modifications = 256;
-const uint8_t max_slots = 255;
-const uint8_t max_nonce = 255;
-const uint16_t max_rng_draws = 256;  // featureRNG, per Hook execution
-const uint8_t max_emit = 255;
-const uint8_t max_params = 16;
+uint16_t const max_state_modifications = 256;
+uint8_t const max_slots = 255;
+uint8_t const max_nonce = 255;
+uint16_t const max_rng_draws = 256;  // featureRNG, per Hook execution
+uint8_t const max_emit = 255;
+uint8_t const max_params = 16;
 
 // The limits below are enforced when a hook is set, and
 // max_guard_iterations is additionally enforced each time _g is called.
@@ -415,15 +415,15 @@ const uint8_t max_params = 16;
 // A hook whose worst case execution is 0xFFFF instructions or more is refused,
 // and the worst case is never less than the largest loop bound, so no valid
 // hook has a loop guard above this.
-const uint32_t max_guard_iterations = 0xFFFFU;
+uint32_t const max_guard_iterations = 0xFFFFU;
 // The most 64 KiB pages of linear memory a hook may declare. memory.grow is
 // not available to hooks, so this is also the most a hook can ever have.
-const uint32_t max_memory_pages = 64;
+uint32_t const max_memory_pages = 64;
 // The most table elements a hook may declare, across all of its tables.
 // call_indirect is not available to hooks, so tables are of no use to them,
 // but some toolchains emit a small one regardless.
-const uint32_t max_table_elements = 1024;
-const double fee_base_multiplier = 1.1f;
+uint32_t const max_table_elements = 1024;
+double const fee_base_multiplier = 1.1f;
 
 using APIWhitelist = std::map<std::string, std::vector<uint8_t>>;
 
