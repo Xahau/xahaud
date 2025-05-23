@@ -645,13 +645,15 @@ class RNG_test : public beast::unit_test::suite
                 return node.getFieldU16(sfLedgerEntryType) == ltRANDOM;
             };
 
-            auto const provisional =
-                avi.generateProvisionalMeta(view, tx, env.journal);
+            auto const provisional = avi.generateProvisionalMeta(
+                view, tx, std::nullopt, env.journal);
             for (auto const& node : provisional.getNodes())
                 BEAST_EXPECT(!isRandom(node));
 
             auto const finalMeta =
-                avi.apply(view, tx, tesSUCCESS, false, env.journal).metadata;
+                avi.apply(
+                       view, tx, tesSUCCESS, std::nullopt, false, env.journal)
+                    .metadata;
             if (BEAST_EXPECT(finalMeta))
             {
                 bool found = false;
