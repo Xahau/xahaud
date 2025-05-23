@@ -960,8 +960,23 @@ Import::preflight(PreflightContext const& ctx)
 NotTEC
 Import::checkCurrentSigner(PreclaimContext const& ctx)
 {
-    return ctx.tx.getSigningPubKey().empty() ? checkMultiSign(ctx)
-                                             : checkSingleSign(ctx);
+    auto const pkSigner = ctx.tx.getSigningPubKey();
+    auto const idAccount = ctx.tx[~sfDelegate].value_or(ctx.tx[sfAccount]);
+
+    if (pkSigner.empty())
+    {
+        STArray const& txSigners(ctx.tx.getFieldArray(sfSigners));
+        return checkMultiSign(ctx.view, idAccount, txSigners, ctx.flags, ctx.j);
+    }
+
+    auto const idSigner = calcAccountID(PublicKey(makeSlice(pkSigner)));
+    auto const sleAccount = ctx.view.read(keylet::account(idAccount));
+
+    if (!sleAccount)
+        return terNO_ACCOUNT;
+
+    return checkSingleSign(
+        idSigner, idAccount, sleAccount, ctx.view.rules(), ctx.j);
 }
 
 TER

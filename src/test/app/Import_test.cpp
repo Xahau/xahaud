@@ -7118,6 +7118,47 @@ class Import_test : public beast::unit_test::suite
     }
 
     void
+    testDelegate(FeatureBitset features)
+    {
+        testcase("import with a delegate");
+
+        using namespace test::jtx;
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        Account const dave{"dave"};
+
+        Env env{*this, network::makeNetworkVLConfig(21337, keys), features};
+        env(noop(Account("masterpassphrase")), fee(10'000'000'000));
+        env.fund(XRP(1000), alice, bob, carol);
+        env.close();
+        env.memoize(dave);
+
+        XRPAmount const required = env.current()->fees().base * 10;
+        auto const tx = import::import(
+            alice, import::loadXpop(ImportTCAccountSet::w_regular_key));
+
+        // Import is not delegatable, so no permission for it can exist
+        env(tx,
+            delegate::as(carol),
+            sig(bob),
+            fee(required),
+            ter(tecNO_PERMISSION));
+
+        // above the required fee the signer is checked against the keys of the
+        // delegate, which pays the fee and need not exist
+        env(tx,
+            delegate::as(dave),
+            sig(bob),
+            fee(required + XRPAmount{1}),
+            ter(terNO_ACCOUNT));
+        env.close();
+
+        BEAST_EXPECT(!env.le(alice)->isFieldPresent(sfImportSequence));
+    }
+
+    void
     testGetVLWindow(FeatureBitset features)
     {
         testcase("import utils - getVLWindow");
@@ -7716,6 +7757,7 @@ public:
         testImportSigner(features - fixImportSigner);
         testImportFee(features);
         testImportFee(features - fixImportSigner);
+        testDelegate(features | featurePermissionDelegation);
         testGetVLWindow(features);
         testVLWindowClock(features);
         testInnerResult(features);
