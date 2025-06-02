@@ -7919,7 +7919,10 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
                                     Mode mode,
                                     std::optional<Account> const& unauthorized,
                                     bool hasLine) {
-            Env env{*this, localFeatures - fixNFTokenAcceptAuth};
+            Env env{
+                *this,
+                localFeatures - fixNFTokenAcceptAuth -
+                    fixEnforceNFTokenTrustlineV2};
             env.fund(XRP(10000), gw, minter, seller, buyer, broker);
             env.close();
             env(fset(gw, asfRequireAuth));
@@ -8055,7 +8058,8 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
         // Without fixNonFungibleTokensV1_2 gw can't buy with its own IOU.
         Env env{
             *this,
-            (features | fixNonFungibleTokensV1_2) - fixNFTokenAcceptAuth};
+            (features | fixNonFungibleTokensV1_2) - fixNFTokenAcceptAuth -
+                fixEnforceNFTokenTrustlineV2};
         env.fund(XRP(10000), gw, alice, becky, carol);
         env.close();
         env(fset(gw, asfRequireAuth));
