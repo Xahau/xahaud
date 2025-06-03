@@ -7144,7 +7144,7 @@ class Import_test : public beast::unit_test::suite
             delegate::as(carol),
             sig(bob),
             fee(required),
-            ter(tecNO_PERMISSION));
+            ter(tecNO_DELEGATE_PERMISSION));
 
         // above the required fee the signer is checked against the keys of the
         // delegate, which pays the fee and need not exist
