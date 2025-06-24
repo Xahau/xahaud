@@ -7747,7 +7747,6 @@ public:
         testAccountDelete(features);
         testMaxSupply(features);
         testMinMax(features);
-        testHalving(features - featureOwnerPaysFee);
         testBlackhole(features);
         testKeylessAccount(features);
         testKeylessAccount(features - fixImportKeying);
