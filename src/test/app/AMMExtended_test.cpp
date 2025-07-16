@@ -1471,8 +1471,7 @@ private:
     testOffers()
     {
         using namespace jtx;
-        FeatureBitset const all{
-            supported_amendments() | featureAMM | featureAMMClawback};
+        FeatureBitset const all{testable_amendments()};
         testRmFundedOffer(all);
         testEnforceNoRipple(all);
         testFillModes(all);
@@ -2677,11 +2676,8 @@ private:
         testcase("limitQuality");
         using namespace jtx;
 
-        auto const features =
-            supported_amendments() | featureAMM | featureAMMClawback;
-
         {
-            Env env(*this, features);
+            Env env(*this);
 
             fund(env, gw, {alice, bob, carol}, XRP(10'000), {USD(2'000)});
 
@@ -2707,13 +2703,11 @@ private:
 
         using namespace jtx;
 
-        auto const features =
-            supported_amendments() | featureAMM | featureAMMClawback;
-
         for (auto const withFix : {true, false})
         {
-            auto const feats =
-                withFix ? features : features - FeatureBitset{fix1781};
+            auto const feats = withFix
+                ? testable_amendments()
+                : testable_amendments() - FeatureBitset{fix1781};
 
             // Payment path starting with XRP
             Env env(*this, feats);
@@ -2741,7 +2735,7 @@ private:
         }
         {
             // Payment path ending with XRP
-            Env env(*this, features);
+            Env env(*this);
             // Note, if alice doesn't have default ripple, then pay fails
             // with tecPATH_DRY.
             fund(
@@ -2765,7 +2759,7 @@ private:
             // Payment where loop is formed in the middle of the path, not
             // on an endpoint
             auto const JPY = gw["JPY"];
-            Env env(*this, features);
+            Env env(*this);
             // Note, if alice doesn't have default ripple, then pay fails
             // with tecPATH_DRY.
             fund(
@@ -2997,10 +2991,7 @@ private:
 
         using namespace jtx;
 
-        auto const features =
-            supported_amendments() | featureAMM | featureAMMClawback;
-
-        Env env(*this, features);
+        Env env(*this);
 
         fund(env, gw, {alice, bob, carol}, XRP(10'000));
         env.trust(USD(1'000), alice, bob, carol);
@@ -3664,8 +3655,7 @@ private:
     testFlow()
     {
         using namespace jtx;
-        FeatureBitset const all{
-            supported_amendments() | featureAMM | featureAMMClawback};
+        FeatureBitset const all{testable_amendments()};
 
         testFalseDry(all);
         testBookStep(all);
@@ -3678,8 +3668,7 @@ private:
     testCrossingLimits()
     {
         using namespace jtx;
-        FeatureBitset const all{
-            supported_amendments() | featureAMM | featureAMMClawback};
+        FeatureBitset const all{testable_amendments()};
         testStepLimit(all);
     }
 
@@ -3687,16 +3676,14 @@ private:
     testDeliverMin()
     {
         using namespace jtx;
-        FeatureBitset const all{
-            supported_amendments() | featureAMM | featureAMMClawback};
+        FeatureBitset const all{testable_amendments()};
         test_convert_all_of_an_asset(all);
     }
 
     void
     testDepositAuth()
     {
-        auto const supported{
-            jtx::supported_amendments() | featureAMM | featureAMMClawback};
+        auto const supported{jtx::testable_amendments()};
         testPayment(supported - featureDepositPreauth);
         testPayment(supported);
         testPayIOU();
@@ -3706,8 +3693,7 @@ private:
     testFreeze()
     {
         using namespace test::jtx;
-        auto const sa =
-            supported_amendments() | featureAMM | featureAMMClawback;
+        auto const sa = testable_amendments();
         testRippleState(sa);
         testGlobalFreeze(sa);
         testOffersWhenFrozen(sa);
@@ -3717,8 +3703,7 @@ private:
     testMultisign()
     {
         using namespace jtx;
-        auto const all =
-            supported_amendments() | featureAMM | featureAMMClawback;
+        auto const all = testable_amendments();
 
         testTxMultisign(
             all - featureMultiSignReserve - featureExpandedSignerList);
@@ -3730,8 +3715,7 @@ private:
     testPayStrand()
     {
         using namespace jtx;
-        auto const all =
-            supported_amendments() | featureAMM | featureAMMClawback;
+        auto const all = testable_amendments();
 
         testToStrand(all);
         testRIPD1373(all);
