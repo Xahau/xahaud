@@ -363,7 +363,7 @@ class MetaSizeLimit_test : public beast::unit_test::suite
     {
         testcase("A: fresh account, 6 x CREATE + 4 x INSTALL");
         using namespace jtx;
-        Env env{*this, supported_amendments()};
+        Env env{*this, testable_amendments()};
         Account const alice{"alice"}, bob{"bob"};
         env.fund(XRP(100000), alice, bob);
         env.close();
@@ -390,7 +390,7 @@ class MetaSizeLimit_test : public beast::unit_test::suite
     {
         testcase(install ? "B': 10 x INSTALL" : "B: 6 CREATE + 4 INSTALL");
         using namespace jtx;
-        Env env{*this, supported_amendments()};
+        Env env{*this, testable_amendments()};
         Account const alice{"alice"}, bob{"bob"}, carol{"carol"};
         holdTen(env, alice, bob);
         env.fund(XRP(100000), carol);
@@ -538,7 +538,7 @@ class MetaSizeLimit_test : public beast::unit_test::suite
     {
         testcase("oversize strong hook");
         using namespace jtx;
-        Env env{*this, supported_amendments()};
+        Env env{*this, testable_amendments()};
         Account const alice{"alice"}, bob{"bob"};
         env.fund(XRP(1000000), alice, bob);
         env.close();
@@ -734,7 +734,7 @@ public:
         for (bool const install : {false, true})
             testOversize(install);
         testStrongOversize();
-        auto const sa = jtx::supported_amendments();
+        auto const sa = jtx::testable_amendments();
         for (auto const& features : {sa - fixOversizeFeeClaim, sa})
         {
             testCronOversize(features);

@@ -543,7 +543,7 @@ private:
 
         {
             // deleting the account deletes the oracles
-            Env env(*this, supported_amendments() | featureDeletableAccounts);
+            Env env(*this, testable_amendments() | featureDeletableAccounts);
             auto const baseFee =
                 static_cast<int>(env.current()->fees().base.drops());
 
@@ -823,7 +823,7 @@ private:
         testcase("Amendment");
         using namespace jtx;
 
-        auto const features = supported_amendments() - featurePriceOracle;
+        auto const features = testable_amendments() - featurePriceOracle;
         Account const owner("owner");
         Env env(*this, features);
         auto const baseFee =
@@ -846,7 +846,7 @@ public:
     run() override
     {
         using namespace jtx;
-        auto const all = supported_amendments();
+        auto const all = testable_amendments();
         testInvalidSet();
         testInvalidDelete();
         testCreate();

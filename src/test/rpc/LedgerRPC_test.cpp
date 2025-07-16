@@ -500,9 +500,8 @@ public:
         Env env(
             *this,
             std::move(cfg),
-            (supported_amendments() | featureDeletableAccounts) -
-                featureXahauGenesis - fixProvisionalDoubleThreading -
-                fixHookAPI20251128);
+            testable_amendments() - featureXahauGenesis -
+                fixProvisionalDoubleThreading - fixHookAPI20251128);
 
         Json::Value jv;
         jv[jss::ledger_index] = "current";

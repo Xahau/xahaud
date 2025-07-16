@@ -392,7 +392,7 @@ public:
     run() override
     {
         using namespace test::jtx;
-        auto const features = supported_amendments();
+        auto const features = testable_amendments();
         EB_REQUIRE(!emit_tx_wasm.empty());
         testDue(features);
         testExpired(features);

@@ -790,7 +790,7 @@ public:
 
         // test claim rewards - no opt out
         auto const currentLedger = env.current()->seq();
-        auto const currentTime = getCurrentTime(env, supported_amendments());
+        auto const currentTime = getCurrentTime(env, testable_amendments());
 
         auto tx = reward::claim(alice);
         env(tx, reward::issuer(Account::master), fee(XRP(1)), ter(tesSUCCESS));
@@ -815,8 +815,7 @@ public:
 
             // opt in
             auto const currentLedger = env.current()->seq();
-            auto const currentTime =
-                getCurrentTime(env, supported_amendments());
+            auto const currentTime = getCurrentTime(env, testable_amendments());
 
             auto tx = reward::claim(bob);
             env(tx,
@@ -1253,7 +1252,7 @@ public:
     run() override
     {
         using namespace test::jtx;
-        auto const sa = supported_amendments();
+        auto const sa = testable_amendments();
         testWithFeats(sa);
     }
 };

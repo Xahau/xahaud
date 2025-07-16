@@ -5650,7 +5650,7 @@ class Import_test : public beast::unit_test::suite
             test::jtx::Env env{
                 *this,
                 network::makeNetworkVLConfig(21337, keys),
-                supported_amendments() | featureDeletableAccounts};
+                testable_amendments() | featureDeletableAccounts};
 
             auto const feeDrops = env.current()->fees().base;
 
@@ -7712,7 +7712,7 @@ public:
     run() override
     {
         using namespace test::jtx;
-        FeatureBitset const all{supported_amendments()};
+        FeatureBitset const all{testable_amendments()};
         testWithFeats(all - featureZeroB2M);
         testWithFeats(all);
     }

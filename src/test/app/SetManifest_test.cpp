@@ -1425,7 +1425,7 @@ public:
     run() override
     {
         using namespace test::jtx;
-        auto const sa = supported_amendments();
+        auto const sa = testable_amendments();
         testSubmission(sa);
         testUpdate(sa);
         testRevocation(sa);
