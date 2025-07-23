@@ -133,8 +133,9 @@ struct PseudoTx_test : public beast::unit_test::suite
         auto verdict = [&](STTx const& stx) {
             env.app().getOPs().submitTransaction(
                 std::make_shared<STTx const>(stx));
-            return router.getFlags(stx.getTransactionID()) &
-                (SF_PRIVATE1 | SF_PRIVATE3);
+            return ripple::any(
+                router.getFlags(stx.getTransactionID()) &
+                (HashRouterFlags::PRIVATE1 | HashRouterFlags::PRIVATE3));
         };
 
         BEAST_EXPECT(!verdict(STTx(ttENTROPY, [&](auto& obj) {
@@ -157,8 +158,8 @@ struct PseudoTx_test : public beast::unit_test::suite
         // marks it (SF_SIGGOOD), so it would get past the signature check and
         // fail the local checks instead.
         auto const mine = cron(2);
-        router.setFlags(mine.getTransactionID(), SF_PRIVATE2);
-        router.setFlags(mine.getTransactionID(), SF_EMITTED);
+        router.setFlags(mine.getTransactionID(), HashRouterFlags::PRIVATE2);
+        router.setFlags(mine.getTransactionID(), HashRouterFlags::EMITTED);
         BEAST_EXPECT(!verdict(mine));
 
         // Upstream pseudo-transactions keep their rippled behaviour.
@@ -201,9 +202,9 @@ struct PseudoTx_test : public beast::unit_test::suite
                 });
                 env.app().getOPs().submitTransaction(
                     std::make_shared<STTx const>(stx));
-                sigBad =
+                sigBad = ripple::any(
                     env.app().getHashRouter().getFlags(stx.getTransactionID()) &
-                    SF_PRIVATE1;
+                    HashRouterFlags::PRIVATE1);
 
                 // processTransaction has the same bar: it returns before it
                 // gives the transaction a verdict.
