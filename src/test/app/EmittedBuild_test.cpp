@@ -181,7 +181,9 @@ class EmittedBuild_test : public beast::unit_test::suite
         auto const id = tx->getTransactionID();
 
         // B never saw it
-        EB_REQUIRE(!(envB.app().getHashRouter().getFlags(id) & SF_EMITTED));
+        EB_REQUIRE(!ripple::any(
+            envB.app().getHashRouter().getFlags(id) &
+            HashRouterFlags::EMITTED));
 
         std::set<TxID> failed;
         auto const built = build(envB, parent, {tx}, failed);
@@ -194,7 +196,9 @@ class EmittedBuild_test : public beast::unit_test::suite
 
         // B now holds SF_EMITTED for it and the directory entry is gone:
         // building on top with the same txn must not apply it again
-        BEAST_EXPECT(envB.app().getHashRouter().getFlags(id) & SF_EMITTED);
+        BEAST_EXPECT(ripple::any(
+            envB.app().getHashRouter().getFlags(id) &
+            HashRouterFlags::EMITTED));
         std::set<TxID> failed2;
         auto const next = build(envB, built, {tx}, failed2);
         EB_REQUIRE(next);
@@ -276,8 +280,11 @@ class EmittedBuild_test : public beast::unit_test::suite
         BEAST_EXPECT(!built->txExists(forgedID));
         // the build flagged the directory entry, and only it
         auto& router = envB.app().getHashRouter();
-        BEAST_EXPECT(router.getFlags(orig->getTransactionID()) & SF_EMITTED);
-        BEAST_EXPECT(!(router.getFlags(forgedID) & SF_EMITTED));
+        BEAST_EXPECT(ripple::any(
+            router.getFlags(orig->getTransactionID()) &
+            HashRouterFlags::EMITTED));
+        BEAST_EXPECT(
+            !ripple::any(router.getFlags(forgedID) & HashRouterFlags::EMITTED));
         // the real entry is untouched
         BEAST_EXPECT(
             built->exists(keylet::emittedTxn(orig->getTransactionID())));
