@@ -965,7 +965,7 @@ Import::checkCurrentSigner(PreclaimContext const& ctx)
     auto const idAccount = ctx.tx[~sfDelegate].value_or(ctx.tx[sfAccount]);
 
     if (pkSigner.empty())
-        return checkMultiSign(ctx, idAccount, ctx.tx);
+        return checkMultiSign(ctx.view, ctx.flags, idAccount, ctx.tx, ctx.j);
 
     auto const idSigner = calcAccountID(PublicKey(makeSlice(pkSigner)));
     auto const sleAccount = ctx.view.read(keylet::account(idAccount));
@@ -973,7 +973,7 @@ Import::checkCurrentSigner(PreclaimContext const& ctx)
     if (!sleAccount)
         return terNO_ACCOUNT;
 
-    return checkSingleSign(ctx, idSigner, idAccount, sleAccount);
+    return checkSingleSign(ctx.view, idSigner, idAccount, sleAccount, ctx.j);
 }
 
 TER
