@@ -583,8 +583,10 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
         case ttENTROPY: {
             break;
         }
+        // LCOV_EXCL_START
         default: {
             UNREACHABLE("Unknown transaction type");
+            // LCOV_EXCL_STOP
         }
     }
 
