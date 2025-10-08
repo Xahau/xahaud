@@ -485,8 +485,10 @@ AMMDeposit::applyGuts(Sandbox& sb)
                 j_);
             !isTesSuccess(ter))
         {
+            // LCOV_EXCL_START
             UNREACHABLE("ripple::AMMDeposit::applyGuts : AMM precision loss");
-            return {ter, false};  // LCOV_EXCL_LINE
+            return {ter, false};
+            // LCOV_EXCL_STOP
         }
         ammSle->setFieldAmount(sfLPTokenBalance, newLPTokenBalance);
         // LP depositing into AMM empty state gets the auction slot
