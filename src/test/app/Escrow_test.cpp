@@ -4510,7 +4510,7 @@ struct Escrow_test : public beast::unit_test::suite
                 escrow::cancel_time(env.now() + 1000s));
             env.close();
 
-            auto const chan = channel(alice, carol, env.seq(alice));
+            auto const chan = paychan::channel(alice, carol, env.seq(alice));
             env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
             env.close();
             env(paychan::claim(carol, chan), txflags(tfClose));
@@ -4541,7 +4541,7 @@ struct Escrow_test : public beast::unit_test::suite
                 escrow::cancel_time(cancelAfter));
             env.close();
 
-            auto const chan = channel(alice, carol, env.seq(alice));
+            auto const chan = paychan::channel(alice, carol, env.seq(alice));
             env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
             env.close();
             env(paychan::claim(carol, chan), txflags(tfClose));
@@ -4571,7 +4571,7 @@ struct Escrow_test : public beast::unit_test::suite
             env.close();
             BEAST_EXPECT(hasLock(env));
 
-            auto const chan = channel(alice, carol, env.seq(alice));
+            auto const chan = paychan::channel(alice, carol, env.seq(alice));
             env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
             env.close();
             env(paychan::claim(carol, chan), txflags(tfClose));
@@ -4599,7 +4599,7 @@ struct Escrow_test : public beast::unit_test::suite
                 escrow::cancel_time(env.now() + 1000s));
             env.close();
 
-            auto const chan = channel(alice, carol, env.seq(alice));
+            auto const chan = paychan::channel(alice, carol, env.seq(alice));
             env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
             env.close();
             // The channel's remainder of 96.99999999999994 is exact, but the
@@ -4643,7 +4643,7 @@ struct Escrow_test : public beast::unit_test::suite
                 escrow::cancel_time(env.now() + 1000s));
             env.close();
 
-            auto const chan = channel(alice, carol, env.seq(alice));
+            auto const chan = paychan::channel(alice, carol, env.seq(alice));
             env(paychan::create(alice, carol, initial, 100s, alice.pk()));
             env.close();
             env(paychan::fund(alice, chan, USD(100)));
