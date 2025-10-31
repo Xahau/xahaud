@@ -1283,8 +1283,9 @@ OverlayImpl::relay(
         }
         catch (std::exception const&)
         {
-            // Unreadable: do not relay it.
-            relay = false;
+            // Could not construct STTx, not relaying
+            JLOG(journal_.debug()) << "Could not construct STTx: " << hash;
+            return;
         }
     }
 
