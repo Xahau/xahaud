@@ -85,10 +85,7 @@ include(target_link_modules)
 
 # Level 01
 add_module(xrpl beast)
-target_link_libraries(xrpl.libxrpl.beast PUBLIC
-  xrpl.imports.main
-  xrpl.libpb
-)
+target_link_libraries(xrpl.libxrpl.beast PUBLIC xrpl.imports.main)
 # Enhanced logging strips this prefix from __FILE__. Define it for the one
 # file that uses it, so the other compile commands do not depend on where the
 # source tree is checked out.
