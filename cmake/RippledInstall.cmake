@@ -16,6 +16,7 @@ install (
     xrpl.libxrpl.beast
     xrpl.libxrpl.hook
     xrpl.libxrpl.crypto
+    xrpl.libxrpl.git
     xrpl.libxrpl.json
     xrpl.libxrpl.protocol
     xrpl.libxrpl.resource

@@ -30,6 +30,7 @@
 #include <xrpl/basics/contract.h>
 #include <xrpl/beast/clock/basic_seconds_clock.h>
 #include <xrpl/beast/core/CurrentThreadName.h>
+#include <xrpl/git/Git.h>
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/BuildInfo.h>
 #include <xrpl/resource/Fees.h>
@@ -530,12 +531,10 @@ run(int argc, char** argv)
     {
         std::cout << "xahaud version " << BuildInfo::getVersionString()
                   << std::endl;
-#ifdef GIT_COMMIT_HASH
-        std::cout << "Git commit hash: " << GIT_COMMIT_HASH << std::endl;
-#endif
-#ifdef GIT_BRANCH
-        std::cout << "Git build branch: " << GIT_BRANCH << std::endl;
-#endif
+        std::cout << "Git commit hash: " << ripple::git::getCommitHash()
+                  << std::endl;
+        std::cout << "Git build branch: " << ripple::git::getBuildBranch()
+                  << std::endl;
         return 0;
     }
 

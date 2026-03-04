@@ -90,6 +90,14 @@ target_link_libraries(xrpl.libxrpl.beast PUBLIC
   xrpl.libpb
 )
 
+include(GitInfo)
+add_module(xrpl git)
+target_compile_definitions(xrpl.libxrpl.git PRIVATE
+  GIT_COMMIT_HASH="${GIT_COMMIT_HASH}"
+  GIT_BUILD_BRANCH="${GIT_BUILD_BRANCH}"
+)
+target_link_libraries(xrpl.libxrpl.git PUBLIC xrpl.imports.main)
+
 # Level 02
 add_module(xrpl basics)
 target_link_libraries(xrpl.libxrpl.basics PUBLIC xrpl.libxrpl.beast)
@@ -143,6 +151,7 @@ target_link_modules(xrpl PUBLIC
   basics
   beast
   crypto
+  git
   hook
   json
   protocol

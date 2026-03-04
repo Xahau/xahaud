@@ -132,13 +132,13 @@ static constexpr std::uint64_t implementationVersionIdentifierMask =
     0xFFFF'0000'0000'0000LLU;
 
 std::uint64_t
-encodeSoftwareVersion(char const* versionStr)
+encodeSoftwareVersion(std::string_view versionStr)
 {
     std::uint64_t c = implementationVersionIdentifier;
 
     beast::SemanticVersion v;
 
-    if (v.parse(std::string(versionStr)))
+    if (v.parse(versionStr))
     {
         // substract year, unless this cases a wrap around
         {
@@ -222,7 +222,7 @@ encodeSoftwareVersion(char const* versionStr)
         return static_cast<uint16_t>(buildNum);  // Explicitly cast to uint16_t
     };
 
-    c |= extractBuildNumber(versionStr).value_or(0);
+    c |= extractBuildNumber(std::string(versionStr)).value_or(0);
 
     return c;
 }
