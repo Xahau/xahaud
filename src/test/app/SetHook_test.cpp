@@ -1296,8 +1296,6 @@ public:
         auto const bob = Account{"bob"};
         env.fund(XRP(10000000), bob);
 
-        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
-
         std::string hook =
             "0061736D01000000012A0660057F7F7F7F7F017E60027F7F017E60027F7F017F60"
             "047F7F7F7F017E60037F7F7E017E60017F017E02520603656E7605747261636500"
@@ -1328,18 +1326,21 @@ public:
             HSFEE);
         env.close();
 
+        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
+        auto const preOwnerCount = (*env.le(alice))[sfOwnerCount];
+
         env(invoke::invoke(alice),
             M("test simple"),
             fee(XRP(1)),
-            ter(tesSUCCESS));
+            ter(hasFix ? TER{tesSUCCESS} : TER{tecHOOK_REJECTED}));
         env.close();
 
         BEAST_EXPECT(
-            (*env.le(alice))[sfHookStateCount] == hasFix ? preHookCount + 200
-                                                         : preHookCount + 64);
+            (*env.le(alice))[sfHookStateCount] ==
+            (hasFix ? preHookCount + 201 : preHookCount));
         BEAST_EXPECT(
-            (*env.le(alice))[sfOwnerCount] == hasFix ? preHookCount + 202
-                                                     : preHookCount + 66);
+            (*env.le(alice))[sfOwnerCount] ==
+            (hasFix ? preOwnerCount + 201 : preOwnerCount));
     }
 
     void

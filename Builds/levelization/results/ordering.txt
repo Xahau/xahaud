@@ -21,6 +21,7 @@ test.app > xrpld.core
 test.app > xrpld.ledger
 test.app > xrpld.nodestore
 test.app > xrpld.overlay
+test.app > xrpld.peerfinder
 test.app > xrpld.rpc
 test.app > xrpld.shamap
 test.app > xrpl.hook

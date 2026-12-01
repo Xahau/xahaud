@@ -560,6 +560,13 @@ HookAPI::emit(Slice const& txBlob) const
         return Unexpected(EMISSION_FAILURE);
     }
 
+    if (!roundTripsSerialization(*stpTrans))
+    {
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: Emitted txn does not round-trip its serialization.";
+        return Unexpected(EMISSION_FAILURE);
+    }
+
     if (isPseudoTx(*stpTrans))
     {
         JLOG(s) << "HookEmit[" << HC_ACC()
@@ -701,8 +708,7 @@ HookAPI::emit(Slice const& txBlob) const
     {
         JLOG(s) << "HookEmit[" << HC_ACC()
                 << "]: sfEmitGeneration provided in EmitDetails "
-                << "not correct (" << gen << ") "
-                << "should be " << gen_proper;
+                << "not correct (" << gen << ") " << "should be " << gen_proper;
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -711,8 +717,8 @@ HookAPI::emit(Slice const& txBlob) const
     {
         JLOG(s) << "HookEmit[" << HC_ACC()
                 << "]: sfEmitBurden provided in EmitDetails "
-                << "was not correct (" << bur << ") "
-                << "should be " << bur_proper;
+                << "was not correct (" << bur << ") " << "should be "
+                << bur_proper;
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -847,11 +853,16 @@ HookAPI::etxn_burden() const
         return Unexpected(PREREQUISITE_NOT_MET);
 
     uint64_t last_burden = static_cast<uint64_t>(otxn_burden());
-    uint64_t burden =
-        last_burden * static_cast<uint64_t>(hookCtx.expected_etxn_count);
-    if (burden < last_burden)
+    uint64_t const count = static_cast<uint64_t>(hookCtx.expected_etxn_count);
+
+    // Comparing the product with one of its factors does not detect every
+    // overflow. Divide instead, and keep the result within the 63 bits
+    // otxn_burden reports, so that a burden reads the same wherever it is
+    // used.
+    uint64_t const maxBurden = (1ULL << 63) - 1;
+    if (count == 0 || last_burden > maxBurden / count)
         return Unexpected(FEE_TOO_LARGE);
-    return burden;
+    return last_burden * count;
 }
 
 Expected<uint64_t, HookReturnCode>
@@ -3269,7 +3280,18 @@ HookAPI::get_stobject_length(
     }
     else if (type == STI_AMOUNT) /* AMOUNT */
     {
-        length = (*upto >> 6 == 1) ? 8 : 48;
+        // The top bit marks an issued currency amount (48 bytes). With it
+        // clear the amount is native (8 bytes) whatever its sign, unless the
+        // MPT bit is set (1 byte of flags, 8 of value, 24 of issuance id).
+        // Testing for "positive and native" alone sized a negative native
+        // amount, and any MPT amount, as 48 bytes.
+        uint8_t const lead = *upto;
+        if (lead & 0x80U)
+            length = 48;
+        else if (lead & 0x20U)
+            length = 33;
+        else
+            length = 8;
         if (upto >= end)
             return Unexpected(pe_unexpected_end);
     }

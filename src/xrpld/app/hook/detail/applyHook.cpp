@@ -1341,14 +1341,20 @@ DEFINE_HOOK_FUNCTION(
         (aread_len && NOT_IN_BOUNDS(aread_ptr, aread_len, memory_length)))
         return OUT_OF_BOUNDS;
 
-    auto const sleAccount = view.peek(hookCtx.result.accountKeylet);
-    if (!sleAccount && view.rules().enabled(featureExtendedHookState))
-        // should return hook_api::hook_return_code
-        return static_cast<hook_api::hook_return_code>(tefINTERNAL);
-
-    uint16_t const hookStateScale = sleAccount->isFieldPresent(sfHookStateScale)
-        ? sleAccount->getFieldU16(sfHookStateScale)
-        : 1;
+    // The size limit that applies is that of the account the state is
+    // written to, which is what the ledger enforces when the write is
+    // committed. Checking the executing hook's account instead let a write
+    // through that was then refused at commit, after the hook had been told
+    // it succeeded, and refused writes the target would take.
+    uint16_t hookStateScale = 1;
+    {
+        AccountID const target = aread_len == 20
+            ? AccountID::fromVoid(memory + aread_ptr)
+            : hookCtx.result.account;
+        if (auto const sleTarget = view.read(keylet::account(target));
+            sleTarget && sleTarget->isFieldPresent(sfHookStateScale))
+            hookStateScale = sleTarget->getFieldU16(sfHookStateScale);
+    }
 
     uint32_t maxSize = hook::maxHookStateDataSize(hookStateScale);
     if (read_len > maxSize)
@@ -3446,6 +3452,25 @@ DEFINE_HOOK_FUNCTION(int32_t, _g, uint32_t id, uint32_t maxitr)
 {
     HOOK_SETUP();  // populates memory_ctx, memory, memory_length, applyCtx,
                    // hookCtx on current stack
+
+    // A ceiling on guards that does not depend on the bounds a hook passes
+    // in. The guard checker refuses any hook whose worst case execution
+    // reaches max_guard_iterations instructions, and each call to _g accounts
+    // for at least one of those instructions, so a hook the checker passed
+    // correctly cannot reach either limit below. One that does was set while
+    // the checker misread a negative loop bound as a small positive one, and
+    // is ended here as for any other guard violation.
+    if (maxitr > hook_api::max_guard_iterations)
+        maxitr = hook_api::max_guard_iterations;
+
+    if (++hookCtx.guard_calls > hook_api::max_guard_iterations)
+    {
+        JLOG(j.trace()) << "HookInfo[" << HC_ACC() << "]: Guard violation. "
+                        << "Too many guard calls: " << hookCtx.guard_calls;
+        hookCtx.result.exitType = hook_api::ExitType::ROLLBACK;
+        hookCtx.result.exitCode = (int64_t)GUARD_VIOLATION;
+        return RC_ROLLBACK;
+    }
 
     if (hookCtx.guard_map.find(id) == hookCtx.guard_map.end())
         hookCtx.guard_map[id] = 1;

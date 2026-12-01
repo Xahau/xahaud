@@ -1137,8 +1137,20 @@ NetworkOPsImp::submitTransaction(std::shared_ptr<STTx const> const& iTrans)
         return;
     }
 
-    // this is an asynchronous interface
-    auto const trans = sterilize(*iTrans);
+    // this is an asynchronous interface. iTrans can come from tx-set node
+    // data we did not vet, and sterilize() throws if its serialization
+    // does not read back; an exception escaping this job aborts the server.
+    std::shared_ptr<STTx const> trans;
+    try
+    {
+        trans = sterilize(*iTrans);
+    }
+    catch (std::exception const& ex)
+    {
+        JLOG(m_journal.warn())
+            << "Submitted transaction unreadable: " << ex.what();
+        return;
+    }
 
     auto const txid = trans->getTransactionID();
     auto const flags = app_.getHashRouter().getFlags(txid);
@@ -1648,11 +1660,20 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 auto const txNext = m_ledgerMaster.popAcctTransaction(txCur);
                 if (txNext)
                 {
-                    std::string reason;
-                    auto const trans = sterilize(*txNext);
-                    auto t = std::make_shared<Transaction>(trans, reason, app_);
-                    submit_held.emplace_back(t, false, false, FailHard::no);
-                    t->setApplying();
+                    try
+                    {
+                        std::string reason;
+                        auto const trans = sterilize(*txNext);
+                        auto t =
+                            std::make_shared<Transaction>(trans, reason, app_);
+                        submit_held.emplace_back(t, false, false, FailHard::no);
+                        t->setApplying();
+                    }
+                    catch (std::exception const& ex)
+                    {
+                        JLOG(m_journal.warn())
+                            << "Held transaction unreadable: " << ex.what();
+                    }
                 }
             }
             else if (e.result == tefPAST_SEQ)

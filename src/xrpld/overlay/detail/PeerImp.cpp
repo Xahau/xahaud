@@ -2988,37 +2988,37 @@ PeerImp::checkTransaction(
             return;
         }
 
-        if (checkSignature)
-        {
-            // Check the signature before handing off to the job queue.
-            if (auto [valid, validReason] = checkValidity(
-                    app_.getHashRouter(),
-                    *stx,
-                    app_.getLedgerMaster().getValidatedRules(),
-                    app_.config());
-                valid != Validity::Valid)
-            {
-                if (!validReason.empty())
-                {
-                    JLOG(p_journal_.trace())
-                        << "Exception checking transaction: " << validReason;
-                }
-
-                if (valid == Validity::Refused)
-                    return;
-
-                // Probably not necessary to set SF_BAD, but doesn't hurt.
-                app_.getHashRouter().setFlags(stx->getTransactionID(), SF_BAD);
-                charge(
-                    Resource::feeInvalidSignature,
-                    "check transaction signature failure");
-                return;
-            }
-        }
-        else
-        {
+        // A cluster peer vouches for the signature, not for the local checks.
+        if (!checkSignature)
             forceValidity(
-                app_.getHashRouter(), stx->getTransactionID(), Validity::Valid);
+                app_.getHashRouter(),
+                stx->getTransactionID(),
+                Validity::SigGoodOnly);
+
+        // Check the signature (if needed) and the local checks before
+        // handing off to the job queue.
+        if (auto [valid, validReason] = checkValidity(
+                app_.getHashRouter(),
+                *stx,
+                app_.getLedgerMaster().getValidatedRules(),
+                app_.config());
+            valid != Validity::Valid)
+        {
+            if (!validReason.empty())
+            {
+                JLOG(p_journal_.trace())
+                    << "Exception checking transaction: " << validReason;
+            }
+
+            if (valid == Validity::Refused)
+                return;
+
+            // Probably not necessary to set SF_BAD, but doesn't hurt.
+            app_.getHashRouter().setFlags(stx->getTransactionID(), SF_BAD);
+            charge(
+                Resource::feeInvalidSignature,
+                "check transaction signature failure");
+            return;
         }
 
         std::string reason;
