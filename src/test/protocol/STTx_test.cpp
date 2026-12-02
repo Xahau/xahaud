@@ -51,6 +51,7 @@ public:
     void
     run() override
     {
+        testSubledgerMintParses();
         testMalformedSerializedForm();
 
         testcase("secp256k1 signatures");
@@ -61,6 +62,93 @@ public:
 
         testcase("STObject constructor errors");
         testObjectCtorErrors();
+    }
+
+    // The shape acceptLedger parses for an emit_atomic whose inner hook
+    // emits an Export of a memo'd NFTokenMint. MemoData is depth 11.
+    void
+    testSubledgerMintParses()
+    {
+        testcase("Subledger export of a memo'd mint parses");
+
+        Blob const memoType = {
+            'u',
+            'r',
+            'i',
+            '-',
+            'h',
+            'u',
+            'b',
+            '/',
+            'p',
+            'a',
+            'r',
+            'e',
+            'n',
+            't'};
+        Blob const memoData = {'p', 'a', 'r', 'e', 'n', 't'};
+        STObject memo{sfMemo};
+        memo.setFieldVL(sfMemoType, memoType);
+        memo.setFieldVL(sfMemoData, memoData);
+        STArray memos{sfMemos};
+        memos.push_back(std::move(memo));
+
+        // The export merge names this object sfExportedTxn. This branch has
+        // no export fields. sfPreviousFields is an untyped object, so the
+        // MemoData under it is the same depth.
+        STObject mint{sfPreviousFields};
+        mint.set(std::move(memos));
+
+        STObject emitted{sfEmittedTxn};
+        emitted.set(std::move(mint));
+
+        STObject fields{sfNewFields};
+        fields.set(std::move(emitted));
+
+        uint256 const index{7u};
+        STObject created{sfCreatedNode};
+        created.setFieldH256(sfLedgerIndex, index);
+        created.setFieldU16(sfLedgerEntryType, 0x45);
+        created.set(std::move(fields));
+
+        STArray affected{sfAffectedNodes};
+        affected.push_back(std::move(created));
+
+        STObject innerMeta{sfTransactionMetaData};
+        innerMeta.setFieldU8(sfTransactionResult, 0);
+        innerMeta.setFieldU32(sfTransactionIndex, 0);
+        innerMeta.set(std::move(affected));
+
+        STObject invoke{sfEmittedTxn};
+        invoke.setFieldU16(sfTransactionType, ttINVOKE);
+
+        STObject subTxn{sfSubledgerTransaction};
+        subTxn.setFieldH256(sfEmittedTxnID, index);
+        subTxn.set(std::move(invoke));
+        subTxn.set(std::move(innerMeta));
+
+        STArray subledger{sfSubledger};
+        subledger.push_back(std::move(subTxn));
+
+        STObject meta{sfMetadata};
+        meta.setFieldU8(sfTransactionResult, 0);
+        meta.setFieldU32(sfTransactionIndex, 0);
+        meta.set(STArray{sfAffectedNodes});
+        meta.set(std::move(subledger));
+
+        Serializer const raw{meta.getSerializer()};
+        SerialIter sit{raw.slice()};
+        STObject parsed{sit, sfMetadata};
+
+        auto const& got = parsed.peekFieldArray(sfSubledger)[0]
+                              .peekFieldObject(sfTransactionMetaData)
+                              .peekFieldArray(sfAffectedNodes)[0]
+                              .peekFieldObject(sfNewFields)
+                              .peekFieldObject(sfEmittedTxn)
+                              .peekFieldObject(sfPreviousFields)
+                              .peekFieldArray(sfMemos)[0]
+                              .getFieldVL(sfMemoData);
+        BEAST_EXPECT(got == memoData);
     }
 
     void
@@ -1396,14 +1484,15 @@ public:
                 {sfTransactionHash, soeOPTIONAL},
             };
 
-            // Make an STObject that nests objects ten levels deep.  There's
-            // a minimum transaction size we must meet, so include a hash256.
+            // Make an STObject that nests objects to the depth limit.
+            // There's a minimum transaction size we must meet, so include
+            // a hash256.
             uint256 const hash{42u};
             auto inner =
                 std::make_unique<STObject>(recurse, sfTransactionMetaData);
             inner->setFieldH256(sfTransactionHash, hash);
 
-            for (int i = 1; i < 10; ++i)
+            for (int i = 1; i < maxSerializedDepth; ++i)
             {
                 auto outer =
                     std::make_unique<STObject>(recurse, sfTransactionMetaData);
@@ -1412,8 +1501,8 @@ public:
                 inner = std::move(outer);
             }
             {
-                // A ten-deep nested STObject should throw an exception that
-                // there is no sfTransactionType field.
+                // At the depth limit the scalar fields still parse. The
+                // object is not a transaction, so TransactionType is missing.
                 Serializer const tenDeep{inner->getSerializer()};
                 SerialIter tenSit{tenDeep.slice()};
                 try
@@ -1461,14 +1550,14 @@ public:
                 {sfTemplate, soeOPTIONAL},
             };
 
-            // Make an STObject that nests ten levels deep alternating objects
-            // and arrays.  Include a hash256 to meet the minimum transaction
-            // size.
+            // Alternate objects and arrays up to the depth limit. Each
+            // wrap adds an object and an array. Include a hash256 to meet
+            // the minimum transaction size.
             uint256 const hash{42u};
             STObject inner = {recurse, sfTransactionMetaData};
             inner.setFieldH256(sfTransactionHash, hash);
 
-            for (int i = 1; i < 5; ++i)
+            for (int i = 1; i < 8; ++i)
             {
                 STObject outer{recurse, sfTransactionMetaData};
                 outer.setFieldH256(sfTransactionHash, hash);
@@ -1477,8 +1566,8 @@ public:
                 inner = std::move(outer);
             }
             {
-                // A nine-deep nested STObject/STArray should throw an
-                // exception that there is no sfTransactionType field.
+                // 15 deep is still inside the limit, so the missing
+                // TransactionType is what fails construction.
                 Serializer const nineDeep{inner.getSerializer()};
                 SerialIter nineSit{nineDeep.slice()};
                 try

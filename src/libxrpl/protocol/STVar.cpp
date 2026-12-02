@@ -114,7 +114,7 @@ STVar::STVar(nonPresentObject_t, SField const& name)
 
 STVar::STVar(SerialIter& sit, SField const& name, int depth)
 {
-    if (depth > 10)
+    if (depth > maxSerializedDepth)
         Throw<std::runtime_error>("Maximum nesting depth of STVar exceeded");
     constructST(name.fieldType, depth, sit, name);
 }
