@@ -56,7 +56,7 @@ STObject::STObject(SerialIter& sit, SField const& name, int depth) noexcept(
     false)
     : STBase(name), mType(nullptr)
 {
-    if (depth > 10)
+    if (depth > maxSerializedDepth)
         Throw<std::runtime_error>("Maximum nesting depth of STObject exceeded");
     set(sit, depth);
 }

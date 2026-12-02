@@ -31,6 +31,15 @@
 #include <utility>
 
 namespace ripple {
+
+// Nested object and array fields past this depth are rejected.
+// Subledger metadata stores an inner transaction's metadata, and that
+// metadata can hold an emitted Export whose ExportedTxn is an NFTokenMint
+// with a Memo. Parsed from the outer metadata, that MemoData is depth 11.
+// 16 covers that shape with room for a few more containers. Deeper input
+// is still rejected.
+inline constexpr int maxSerializedDepth = 16;
+
 namespace detail {
 
 struct defaultObject_t

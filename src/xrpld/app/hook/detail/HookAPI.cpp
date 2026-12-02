@@ -6,6 +6,7 @@
 #include <xrpld/app/tx/detail/Import.h>
 #include <xrpld/ledger/ApplyViewImpl.h>
 #include <xrpl/protocol/STParsedJSON.h>
+#include <xrpl/protocol/detail/STVar.h>
 #include <algorithm>
 #include <limits>
 
@@ -753,8 +754,8 @@ HookAPI::emit(Slice const& txBlob, bool atomic) const
     {
         JLOG(j.trace()) << "HookEmit[" << HC_ACC()
                         << "]: sfEmitGeneration provided in EmitDetails "
-                        << "not correct (" << gen << ") "
-                        << "should be " << gen_proper;
+                        << "not correct (" << gen << ") " << "should be "
+                        << gen_proper;
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -763,8 +764,8 @@ HookAPI::emit(Slice const& txBlob, bool atomic) const
     {
         JLOG(j.trace()) << "HookEmit[" << HC_ACC()
                         << "]: sfEmitBurden provided in EmitDetails "
-                        << "was not correct (" << bur << ") "
-                        << "should be " << bur_proper;
+                        << "was not correct (" << bur << ") " << "should be "
+                        << bur_proper;
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -3361,7 +3362,7 @@ HookAPI::get_stobject_length(
     const
 {
     using enum HookAPI::STOParseErrorCode;
-    if (recursion_depth > 10)
+    if (recursion_depth > maxSerializedDepth)
         return Unexpected(pe_excessive_nesting);
 
     uint16_t max_sti_type = rules.enabled(featureHookAPISerializedType240)
