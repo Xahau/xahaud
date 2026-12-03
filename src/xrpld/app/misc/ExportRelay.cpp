@@ -712,7 +712,7 @@ private:
                 return;
             std::size_t bare = 0;
             for (auto const& e : ledgers_)
-                if (e.second.vals.empty())
+                if (e.second.vals.size() == 0)
                     ++bare;
             if (bare >= retain_ ||
                 (cfg_.maxLedgers && ledgers_.size() >= cfg_.maxLedgers))
