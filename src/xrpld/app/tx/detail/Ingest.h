@@ -64,14 +64,14 @@ namespace ripple {
     one. In place of a signature the proof itself is checked wherever a
     signature would be (checkValidity).
 
-    One sample a minute. A proof is free and up to maxBlob long, so a
+    One sample per spacing. A proof is free and up to maxBlob long, so a
     network's record is taken at most once per `spacing` of this network's
     own clock, the parent close time in the header of the ledger a proof is
     applied to (tefALREADY sooner), and only from a ledger strictly newer
     than the one recorded (tefPAST_SEQ otherwise): the record only moves
     forward.
 
-    The fullest proof is the sample. Of the proofs offered for one minute,
+    The fullest proof is the sample. Of the proofs offered in one spacing,
     the one that counts the most leaves is the one to keep: a count is a
     lower bound that cannot be inflated, so that is the proof that leaves
     the least out, and of several ledgers the one that most transactions
@@ -111,8 +111,10 @@ public:
     static constexpr std::size_t maxBlob = 512 * 1024;
 
     /** The least time between two records of one network, in seconds of
-        this network's parent close time */
-    static constexpr std::uint32_t spacing = 60;
+        this network's parent close time. A few seconds: long enough that
+        a proof is not offered for every ledger, short enough that the
+        proven ledger an export is dated from is not a minute stale. */
+    static constexpr std::uint32_t spacing = 12;
 
     using Nodes = std::map<uint256, std::shared_ptr<SHAMapTreeNode>>;
 
