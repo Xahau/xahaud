@@ -172,6 +172,28 @@ public:
         return *mRandomData;
     }
 
+    /** Replace metadata that is too large to be stored in a ledger (see
+        maxVLLength) with a tombstone: the affected nodes and the hook
+        executions and emissions are dropped, and `hash` (of the full
+        serialized metadata, HashPrefix::txMetaTombstone) is recorded in
+        sfDigest. The result, index, delivered amount and RNG state are kept.
+    */
+    void
+    tombstone(uint256 const& hash)
+    {
+        mNodes.clear();
+        mHookExecutions.reset();
+        mHookEmissions.reset();
+        mTombstone = hash;
+    }
+
+    /** The hash of the full metadata, if this is a tombstone. */
+    std::optional<uint256> const&
+    getTombstone() const
+    {
+        return mTombstone;
+    }
+
     STAmount
     getDeliveredAmount() const
     {
@@ -197,6 +219,7 @@ private:
     std::optional<STArray> mHookExecutions;
     std::optional<STArray> mHookEmissions;
     std::optional<uint256> mRandomData;
+    std::optional<uint256> mTombstone;
 
     STArray mNodes;
 };

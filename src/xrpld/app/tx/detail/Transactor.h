@@ -291,7 +291,8 @@ protected:
         TER result,
         bool hooksEnabled,
         std::map<AccountID, std::set<uint256>>& aawMap,
-        std::vector<std::pair<AccountID, bool>>& tsh);
+        std::vector<std::pair<AccountID, bool>>& tsh,
+        bool oversizeRetry = false);
 
     ///////////////////////////////////////////////////
 

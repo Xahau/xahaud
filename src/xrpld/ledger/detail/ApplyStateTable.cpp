@@ -22,6 +22,9 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/st.h>
 
 namespace ripple {
@@ -315,6 +318,12 @@ ApplyStateTable::apply(
     // Build metadata and insert
     auto const sTx = std::make_shared<Serializer>();
     tx.add(*sTx);
+    // A transaction this large cannot be stored in a ledger. Nothing has been
+    // written to `to` yet; the caller ends it as tefEXCEPTION.
+    if (sTx->getDataLength() > maxVLLength)
+        Throw<std::runtime_error>(
+            "transaction " + to_string(tx.getTransactionID()) + " is " +
+            std::to_string(sTx->getDataLength()) + " bytes");
     std::shared_ptr<Serializer> sMeta;
     std::optional<TxMeta> metadata;
     if (!to.open() || isDryRun)
@@ -337,6 +346,23 @@ ApplyStateTable::apply(
 
         sMeta = std::make_shared<Serializer>();
         meta.addRaw(*sMeta, ter, to.txCount());
+
+        // Last resort, not amendment gated: metadata this large cannot be
+        // stored in a ledger (Ledger::rawTxInsert would throw). The
+        // transaction is applied in full and its metadata is replaced by a
+        // tombstone holding a hash of the full metadata.
+        // Transactor::finishApply catches the size earlier, so this is only
+        // reached by what slips past it.
+        if (sMeta->getDataLength() > maxVLLength)
+        {
+            JLOG(j.warn()) << "metadata of " << tx.getTransactionID() << " is "
+                           << sMeta->getDataLength()
+                           << " bytes, replaced by a tombstone";
+            meta.tombstone(
+                sha512Half(HashPrefix::txMetaTombstone, sMeta->slice()));
+            sMeta = std::make_shared<Serializer>();
+            meta.addRaw(*sMeta, ter, to.txCount());
+        }
 
         // VFALCO For diagnostics do we want to show
         //        metadata even when the base view is open?

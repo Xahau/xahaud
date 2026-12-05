@@ -96,6 +96,9 @@ enum class HashPrefix : std::uint32_t {
 
     /** Credentials signature */
     credential = detail::make_hash_prefix('C', 'R', 'D'),
+
+    /** Metadata replaced by a tombstone (see TxMeta::tombstone) */
+    txMetaTombstone = detail::make_hash_prefix('T', 'M', 'T'),
 };
 
 template <class Hasher>

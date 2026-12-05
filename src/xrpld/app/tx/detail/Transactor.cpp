@@ -2372,7 +2372,8 @@ Transactor::finishApply(
     TER result,
     bool hooksEnabled,
     std::map<AccountID, std::set<uint256>>& aawMap,
-    std::vector<std::pair<AccountID, bool>>& tsh)
+    std::vector<std::pair<AccountID, bool>>& tsh,
+    bool oversizeRetry)
 {
     bool applied = isTesSuccess(result);
 
@@ -2701,10 +2702,17 @@ Transactor::finishApply(
         }
     }
 
+    // Re-entered because the transaction's metadata is too large to store
+    // (see below): the hooks already ran in the discarded view and are not run
+    // again, but an emitted transaction still has to leave the emission
+    // directory.
+    if (applied && hooksEnabled && oversizeRetry)
+        hook::removeEmissionEntry(ctx_);
+
     // Post-application (Weak TSH/AAW) Hooks are executed here.
     // These TSH do not have the ability to rollback.
     // The callback, if any, is also executed here.
-    if (applied && hooksEnabled)
+    if (applied && hooksEnabled && !oversizeRetry)
     {
         // weakly executed hooks have access to a provisional TxMeta
         // for this tx application.
@@ -2778,6 +2786,55 @@ Transactor::finishApply(
         // that charges a negative fee.
         if (fee < beast::zero)
             Throw<std::logic_error>("fee charged is negative!");
+
+        // Metadata larger than maxVLLength cannot be stored in a ledger.
+        // Catch it here, before apply(): claim the fee alone by re-entering
+        // once as tecOVERSIZE, which resets the view first. Not amendment
+        // gated: before this check no ledger holding such a transaction could
+        // be built at all (Ledger::rawTxInsert throws), so it cannot change
+        // the result of any existing ledger. The size is measured on
+        // provisional metadata, which lacks the RNG object and sfRandomData;
+        // whatever slips past this check, or is still too large after
+        // re-entering, is replaced by a tombstone in ApplyStateTable::apply.
+        // An open view builds no metadata.
+        if (!oversizeRetry && (!view().open() || (ctx_.flags() & tapDRY_RUN)))
+        {
+            TxMeta meta = ctx_.generateProvisionalMeta();
+            meta.setResult(result, 0);
+            Serializer s;
+            meta.getAsObject().add(s);
+            if (s.getDataLength() > maxVLLength)
+            {
+                JLOG(j_.warn()) << "metadata is " << s.getDataLength()
+                                << " bytes, reapplying";
+
+                if (isPseudoTx(ctx_.tx))
+                {
+                    // A pseudo-transaction has no account to charge a fee, so
+                    // reset() (which needs one) cannot be used. Leaving it
+                    // unapplied would regenerate it every ledger. All of its
+                    // hooks run post-application (ttCRON: the Owner as weak
+                    // TSH; ttEMIT_FAILURE: the callback), so redo only its
+                    // own effect and run no hooks at all: for ttEMIT_FAILURE
+                    // that means the failure callback is not delivered. The
+                    // hook metadata is carried over like reset() does.
+                    ApplyViewImpl& avi =
+                        dynamic_cast<ApplyViewImpl&>(ctx_.view());
+                    std::vector<STObject> executions;
+                    std::vector<STObject> emissions;
+                    avi.copyHookMetaData(executions, emissions);
+                    discardView();
+                    dynamic_cast<ApplyViewImpl&>(ctx_.view())
+                        .setHookMetaData(
+                            std::move(executions), std::move(emissions));
+                    return finishApply(
+                        apply(), hooksEnabled, aawMap, tsh, true);
+                }
+
+                return finishApply(
+                    tecOVERSIZE, hooksEnabled, aawMap, tsh, true);
+            }
+        }
 
         // Charge whatever fee they specified. The fee has already been
         // deducted from the balance of the account that issued the
