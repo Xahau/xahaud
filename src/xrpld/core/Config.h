@@ -329,6 +329,13 @@ public:
     // to relay to out of total active peers
     std::size_t TX_RELAY_PERCENTAGE = 25;
 
+    // Serve generic TMGetObjectByHash queries as before the request size
+    // limit and differential pricing: on the peer's strand, with no cap and
+    // for a flat fee. Also stops charges made off the strand, for any
+    // message, from disconnecting the peer, as before. Escape hatch in case
+    // the new handling misbehaves.
+    bool LEGACY_GET_OBJECT_BY_HASH = false;
+
     // These override the command line client settings
     std::optional<beast::IP::Endpoint> rpc_ip;
 
