@@ -52,9 +52,6 @@ TxMeta::TxMeta(
 
     if (obj.isFieldPresent(sfRandomData))
         setRandomData(obj.getFieldH256(sfRandomData));
-
-    if (obj.isFieldPresent(sfDigest))
-        mTombstone = obj.getFieldH256(sfDigest);
 }
 
 TxMeta::TxMeta(uint256 const& txid, std::uint32_t ledger, STObject const& obj)
@@ -84,9 +81,6 @@ TxMeta::TxMeta(uint256 const& txid, std::uint32_t ledger, STObject const& obj)
 
     if (obj.isFieldPresent(sfRandomData))
         setRandomData(obj.getFieldH256(sfRandomData));
-
-    if (obj.isFieldPresent(sfDigest))
-        mTombstone = obj.getFieldH256(sfDigest);
 }
 
 TxMeta::TxMeta(uint256 const& txid, std::uint32_t ledger, Blob const& vec)
@@ -259,9 +253,6 @@ TxMeta::getAsObject() const
 
     if (hasRandomData())
         metaData.setFieldH256(sfRandomData, getRandomData());
-
-    if (mTombstone)
-        metaData.setFieldH256(sfDigest, *mTombstone);
 
     return metaData;
 }

@@ -44,14 +44,6 @@ std::size_t constexpr txMinSizeBytes = 10;
 /** Largest legal byte size of a transaction. */
 std::size_t constexpr txMaxSizeBytes = megabytes(1);
 
-/** Largest length a variable-length (VL) blob can encode.
-
-    A transaction and its metadata are each stored as one VL in a leaf of the
-    transaction tree, so neither may be larger than this (see
-    `Serializer::addEncoded`).
-*/
-std::size_t constexpr maxVLLength = 918744;
-
 /** The maximum number of unfunded offers to delete at once */
 std::size_t constexpr unfundedOfferRemoveLimit = 1000;
 
