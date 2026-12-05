@@ -35,6 +35,7 @@
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/misc/ValidatorKeys.h>
 #include <xrpld/app/misc/ValidatorList.h>
+#include <xrpld/app/tx/detail/Export.h>
 #include <xrpld/consensus/LedgerTiming.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/predicates.h>
@@ -193,6 +194,18 @@ RCLConsensus::Adaptor::share(RCLCxPeerPos const& peerPos)
 void
 RCLConsensus::Adaptor::share(RCLCxTx const& tx)
 {
+    // Export signatures can only be checked against the ledger, so peers
+    // would take them for badly signed transactions. They need no relay:
+    // peers have them from the proposed set (see Export.h).
+    try
+    {
+        if (STTx(SerialIter{tx.tx_->slice()}).getTxnType() == ttEXPORT_SIGN)
+            return;
+    }
+    catch (std::exception const&)
+    {
+    }
+
     // If we didn't relay this transaction recently, relay it to all peers
     if (app_.getHashRouter().shouldRelay(tx.id()))
     {
@@ -395,6 +408,64 @@ RCLConsensus::Adaptor::onClose(
                 app_.validators().getTrustedMasterKeys(),
                 app_.getValidations(),
                 initialSet);
+        }
+
+        // Standalone: register our own export key at once. Normally the UNL
+        // reports it a flag interval after we nominate it (NegativeUNLVote),
+        // which a standalone node reaches only after 512+ ledgers of paced
+        // closes (validation sign times advance 1s per ledger and stale-ahead
+        // validations are dropped), too slow for a hook developer. Change
+        // refuses pseudo-transactions against an open ledger, so this belongs
+        // in the initial set. The validator account is not created here: fund
+        // it (a Payment) and the key follows. Initial registration only;
+        // rotation takes the usual flag ledger path.
+        if (app_.config().standalone() && validatorKeys_.keys &&
+            prevLedger->rules().enabled(featureExport) &&
+            prevLedger->rules().enabled(featureXahauGenesis))
+        {
+            auto const& master = validatorKeys_.keys->masterPublicKey;
+            auto const seq = prevLedger->info().seq + 1;
+
+            auto addReport = [&](STTx const& tx) {
+                Serializer s;
+                tx.add(s);
+                initialSet->addItem(
+                    SHAMapNodeType::tnTRANSACTION_NM,
+                    make_shamapitem(tx.getTransactionID(), s.slice()));
+            };
+
+            bool active = false;
+            if (auto const unl = prevLedger->read(keylet::UNLReport());
+                unl && unl->isFieldPresent(sfActiveValidators))
+            {
+                for (auto const& av : unl->getFieldArray(sfActiveValidators))
+                    if (makeSlice(av.getFieldVL(sfPublicKey)) == master.slice())
+                        active = true;
+            }
+
+            if (!active)
+            {
+                addReport(STTx(ttUNL_REPORT, [&](auto& obj) {
+                    obj.peekFieldObject(sfActiveValidator)
+                        .setFieldVL(sfPublicKey, master);
+                    obj.setFieldU32(sfLedgerSequence, seq);
+                }));
+            }
+            else if (auto const acc = prevLedger->read(
+                         keylet::account(calcAccountID(master)));
+                     acc && !acc->isFieldPresent(sfExportKeys))
+            {
+                if (auto const n = app_.getExportKeys().nominate(*prevLedger))
+                {
+                    addReport(STTx(ttUNL_REPORT, [&](auto& obj) {
+                        auto& r = obj.peekFieldObject(sfExportKeyReport);
+                        r.setFieldVL(sfPublicKey, master);
+                        r.setFieldVL(sfExportKey, n->first.slice());
+                        r.setFieldVL(sfExportKeyProof, n->second);
+                        obj.setFieldU32(sfLedgerSequence, seq);
+                    }));
+                }
+            }
         }
 
         // featureRNG: our entropy contribution goes into our own initial
@@ -1003,6 +1074,19 @@ RCLConsensus::Adaptor::validate(
                 auto const fee = std::max(ft.getLocalFee(), ft.getClusterFee());
                 if (fee > ft.getLoadBase())
                     v.setFieldU32(sfLoadFee, fee);
+            }
+
+            // Nominate our export key on flag ledgers, which the next flag
+            // ledger's UNL report window covers (see NegativeUNLVote).
+            if (ledger.ledger_->isFlagLedger() &&
+                ledger.ledger_->rules().enabled(featureExport))
+            {
+                if (auto const n =
+                        app_.getExportKeys().nominate(*ledger.ledger_))
+                {
+                    v.setFieldVL(sfExportKey, n->first.slice());
+                    v.setFieldVL(sfExportKeyProof, n->second);
+                }
             }
 
             // If the next ledger is a flag ledger, suggest fee changes and
