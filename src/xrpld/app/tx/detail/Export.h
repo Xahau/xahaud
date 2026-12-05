@@ -183,9 +183,10 @@ public:
     /** xport_prepare() gives an export that sets no LastLedgerSequence one
         this many ledgers past the ledger last proven for its network
         (ltEXPORT_FEE.sfLedgerSequence, kept current by ttINGEST), if any
-        has been: long enough for the signing window, the relay and an
-        ingest_every of lag in that record. */
-    static constexpr std::uint32_t expiry = 256;
+        has been. It covers the signing window, one ingest of lag and the
+        32 ledgers the relay keeps. Longer than that only hides a relay
+        that fell behind. */
+    static constexpr std::uint32_t expiry = 64;
 
     /** An export with a LastLedgerSequence is declared failed once a ledger
         this many past it has been proven for its network and its result

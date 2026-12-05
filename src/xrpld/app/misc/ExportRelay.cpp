@@ -44,31 +44,40 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <thread>
 
 /*  [export_relay], and [export_relay_<name>] per further network. Each line
-    "host [port [node key]]" is a peer of that network; the node public key
-    pins it (peer TLS is self-signed, so without it anyone on the path could
-    stand in). Options: network_id= (default 0, the XRPL), vl_url=,
-    ingest_every= (seconds, default and least 60, 0 for never), max_ledgers=
+    "host [port [node key]]" is one follower of that network; a second line
+    is a second follower, and the ledger keeps the newer completed proof
+    (an older ttINGEST is tefPAST_SEQ). The node public key pins a peer
+    (peer TLS is self-signed, so without it anyone on the path could stand
+    in). Options: network_id= (default 0, the XRPL), vl_url=, ingest_every=
+    (seconds, default and least Ingest::spacing, 0 for never), max_ledgers=
     and max_ledger_bytes= (default: no limit). A relay carries only exports
     for its network and imports only what that network's lists prove.
 
     Inbound. The UNL is the newest validator list signed by a key trusted for
     this network ([import_vl_keys] or UNLReport ImportVLKeys), from the peer
-    or vl_url. When a ledger has validations from 80% of it, its header and
-    whole transaction tree are fetched (which transactions used a shadow
-    ticket cannot be known in advance) and every transaction returning an
-    export, or recording an exporter's activity, is imported. And once the
-    ledger proven for the network (ltEXPORT_FEE) has stood for ingest_every
-    seconds of this network's clock (never less than Ingest::spacing, which
-    is as often as the ledger takes one), the next complete ledger is also
-    sent as a ttINGEST (see Ingest.h): it needs no account and costs
-    nothing, so every relay does, and since they go by the record, not by
-    what each last sent, any number of relays add one entry per
-    ingest_every seconds between them.
+    or vl_url. The list at vl_url is fetched on a side thread; only the
+    session thread applies it, so a slow HTTPS GET cannot stop the peer
+    read. When a ledger has validations from 80% of the UNL, its header and
+    whole transaction tree are fetched. Which transactions used a shadow
+    ticket cannot be known in advance, and a partial tree is not a proof:
+    rippled refuses a query depth above 3 and has no account filter, so the
+    walk still fetches every node. On connect the closed ledger and the 31
+    headers before it are asked for. A header is kept when its hash matches
+    the reply, and that hint never moves the highest validated sequence.
+    The tree is fetched only once that hash has quorum validations. And
+    once the ledger proven for the network (ltEXPORT_FEE) has stood for
+    ingest_every seconds of this network's clock (never less than
+    Ingest::spacing, which is as often as the ledger takes one), the next
+    complete ledger is also sent as a ttINGEST (see Ingest.h): it needs no
+    account and costs nothing, so every relay does, and since they go by
+    the record, not by what each last sent, any number of relays add one
+    entry per ingest_every seconds between them.
 
     Outbound. On each validated ledger, exports at quorum are sent to the
     peer, and resent while the ledger still waits for them (the shadow
@@ -77,13 +86,17 @@
 
     Trust and bounds. The peer is trusted for nothing: validations are
     checked against the UNL, headers against their hash, the tree against
-    the header's root. Ledgers are kept for 32 sequences below the highest
-    validated, tree nodes are taken only in answer to a request and dropped
-    once a ledger is done with, and no frame may exceed 64 MiB. Beyond that
-    nothing is capped unless max_ledgers= (the oldest goes first) or
-    max_ledger_bytes= (a ledger over it is skipped) says so. The fetching is
-    a steady draw on the peer: point a relay at a hub you run, not at a
-    public server.
+    the header's root. Completed ledgers are kept for 32 sequences below
+    the highest validated. One that is still fetching is kept until 64, so
+    a burst of validations cannot drop it mid-download, and then it is
+    dropped too. A walk that is still short of the root after 16 rounds is
+    started once more while the ledger is inside those 32, then given up;
+    what it has is not relayed and not ingested. Tree nodes are taken only
+    in answer to a request and dropped once a ledger is done with, and no
+    frame may exceed 64 MiB. Beyond that nothing is capped unless
+    max_ledgers= (the oldest goes first) or max_ledger_bytes= (a ledger
+    over it is skipped) says so. The fetching is a steady draw on the peer:
+    point a relay at a hub you run, not at a public server.
 */
 
 namespace ripple {
@@ -194,7 +207,7 @@ class Peer
         LedgerIndex seq = 0;
         Json::Value vals{Json::objectValue};  // nodepub -> validation hex
         int state = 0;  // 0 validating, 1 fetching, 2 done
-        int pending = 0, rounds = 0;
+        int pending = 0, rounds = 0, restarts = 0;
         std::optional<LedgerInfo> info;
         std::map<uint256, std::shared_ptr<SHAMapTreeNode>> nodes;
         std::uint64_t bytes = 0;  // of nodes, as received
@@ -216,7 +229,28 @@ class Peer
     std::optional<PublicKey> vlKey_;  // the UNL's publisher (master key)
     LedgerIndex xahau_ = 0;  // the last validated ledger whose exports went
     std::uint64_t ingested_ = 0;  // parent close time at the last ttINGEST
+    // touched only by the validator-list thread
     std::chrono::steady_clock::time_point nextVL_{};
+
+    // raw validator lists fetched off the read loop; onVL stays on the session
+    struct VL
+    {
+        std::string manifest, blob, signature;
+        std::uint32_t version = 0;
+    };
+    std::mutex vlMu_;
+    std::deque<VL> vlQueue_;
+
+    // the peer's closed ledger, as a hint only. Never copied into highest_.
+    std::optional<LedgerIndex> backfillTip_;
+    std::set<LedgerIndex> headerAsked_;
+
+    // completed ledgers drop this far behind the highest validated sequence;
+    // one still fetching is kept twice that, then dropped too
+    static constexpr LedgerIndex retain_ = 32;
+    static constexpr LedgerIndex fetchRetain_ = retain_ * 2;
+    static constexpr std::uint64_t cookieClosed_ = 1;
+    static constexpr std::uint64_t cookieHeader_ = 2;
 
 public:
     Peer(
@@ -236,6 +270,11 @@ public:
     void
     run()
     {
+        // The list fetch blocks for up to 30s. It must not share the thread
+        // that reads the peer, or a stall there erases ledgers still in flight.
+        std::thread vl;
+        if (!cfg_.vlURL.empty())
+            vl = std::thread([this] { vlLoop(); });
         while (!cfg_.stop)
         {
             try
@@ -249,6 +288,8 @@ public:
             for (int i = 0; i < 50 && !cfg_.stop; ++i)
                 std::this_thread::sleep_for(200ms);
         }
+        if (vl.joinable())
+            vl.join();
     }
 
 private:
@@ -294,11 +335,16 @@ private:
                 request(h, protocol::liTX_NODE, {SHAMapNodeID{}});
             }
 
+        // A reconnect has no memory of the peer's tip. The closed ledger
+        // and the headers behind it are hints: highest_ moves only from
+        // validations, and a tree is fetched only at quorum.
+        backfillTip_.reset();
+        headerAsked_.clear();
+        requestClosed();
+
         while (!cfg_.stop)
         {
-            if (!cfg_.vlURL.empty() &&
-                std::chrono::steady_clock::now() >= nextVL_)
-                fetchVL();
+            drainVL();
             exports();
 
             // frames: 4 byte size (uncompressed: top 6 bits clear), 2 byte type
@@ -368,6 +414,7 @@ private:
         }
     }
 
+    // Validator-list thread only. onVL runs on the session thread.
     void
     fetchVL()
     {
@@ -404,7 +451,7 @@ private:
                 if (!m[jss::manifest].isString() ||
                     !v[jss::version].isIntegral())
                     continue;
-                onVL(
+                enqueueVL(
                     m[jss::manifest].asString(),
                     b[jss::blob].asString(),
                     b[jss::signature].asString(),
@@ -485,6 +532,48 @@ private:
     }
 
     void
+    enqueueVL(
+        std::string manifest,
+        std::string blob,
+        std::string signature,
+        std::uint32_t version)
+    {
+        std::lock_guard<std::mutex> lock(vlMu_);
+        // the session thread drains this; a stuck read must not grow it
+        if (vlQueue_.size() >= 8)
+            vlQueue_.pop_front();
+        vlQueue_.push_back(
+            VL{std::move(manifest),
+               std::move(blob),
+               std::move(signature),
+               version});
+    }
+
+    void
+    drainVL()
+    {
+        std::deque<VL> got;
+        {
+            std::lock_guard<std::mutex> lock(vlMu_);
+            got.swap(vlQueue_);
+        }
+        for (auto const& b : got)
+            onVL(b.manifest, b.blob, b.signature, b.version);
+    }
+
+    void
+    vlLoop()
+    {
+        while (!cfg_.stop)
+        {
+            if (std::chrono::steady_clock::now() >= nextVL_)
+                fetchVL();
+            for (int i = 0; i < 10 && !cfg_.stop; ++i)
+                std::this_thread::sleep_for(200ms);
+        }
+    }
+
+    void
     request(
         uint256 const& h,
         protocol::TMLedgerInfoType type,
@@ -496,8 +585,144 @@ private:
         for (auto const& id : ids)
             m.add_nodeids(id.getRawString());
         if (type == protocol::liTX_NODE)
-            m.set_querydepth(3), ++ledgers_[h].pending;
+        {
+            // rippled rejects a query depth above 3. A subset of the tree
+            // cannot be proven, so the walk still asks for every missing node.
+            m.set_querydepth(3);
+            ++ledgers_[h].pending;
+        }
         send_(m, protocol::mtGET_LEDGER);
+    }
+
+    void
+    requestClosed()
+    {
+        protocol::TMGetLedger m;
+        m.set_itype(protocol::liBASE);
+        m.set_ltype(protocol::ltCLOSED);
+        m.set_requestcookie(cookieClosed_);
+        send_(m, protocol::mtGET_LEDGER);
+    }
+
+    void
+    requestHeader(LedgerIndex seq)
+    {
+        headerAsked_.insert(seq);
+        protocol::TMGetLedger m;
+        m.set_itype(protocol::liBASE);
+        m.set_ledgerseq(seq);
+        m.set_requestcookie(cookieHeader_);
+        send_(m, protocol::mtGET_LEDGER);
+    }
+
+    // quorum_ is 0 until a list is applied. An empty validation set must
+    // not satisfy it, or a header the peer sent would be fetched.
+    void
+    startFetch(uint256 const& h, Ledger& l)
+    {
+        if (l.state != 0 || quorum_ == 0 || l.vals.size() < quorum_)
+            return;
+        l.state = 1;
+        if (!l.info)
+            request(h, protocol::liBASE);
+        request(h, protocol::liTX_NODE, {SHAMapNodeID{}});
+    }
+
+    void
+    advance(uint256 const& h, Ledger& l)
+    {
+        if (!l.info || l.pending > 0 || l.state != 1)
+            return;
+        std::vector<SHAMapNodeID> missing;
+        std::vector<SHAMapLeafNode const*> leaves;
+        walk(l, l.info->txHash, {}, missing, leaves);
+        if (missing.empty())
+        {
+            l.state = 2;
+            for (auto const* leaf : leaves)
+                relay(l, *leaf);
+            ingest(h, l);
+        }
+        else if (++l.rounds < 16)
+            request(h, protocol::liTX_NODE, missing);
+        else if (l.restarts < 1 && l.seq + retain_ >= highest_)
+        {
+            // Still inside the retain window. One new walk from the root.
+            // A partial tree is not imported and not ingested.
+            ++l.restarts;
+            l.rounds = 0;
+            l.nodes.clear();
+            l.pending = 0;
+            l.bytes = 0;
+            request(h, protocol::liTX_NODE, {SHAMapNodeID{}});
+        }
+        else
+        {
+            JLOG(j_.warn()) << host_ << ": ledger " << l.seq
+                            << " still incomplete, giving up";
+            l.state = 2;
+        }
+        // the tree is only needed to be walked once
+        if (l.state == 2)
+            l.nodes.clear();
+    }
+
+    void
+    onBase(protocol::TMLedgerData const& m)
+    {
+        if (m.ledgerhash().size() != 32 || m.nodes_size() < 1)
+            return;
+        LedgerInfo info;
+        try
+        {
+            info = deserializeHeader(makeSlice(m.nodes(0).nodedata()));
+        }
+        catch (std::exception const&)
+        {
+            return;
+        }
+        auto const h = uint256::fromVoid(m.ledgerhash().data());
+        if (calculateLedgerHash(info) != h || m.ledgerseq() != info.seq)
+            return;
+
+        auto const cookie = m.has_requestcookie() ? m.requestcookie() : 0;
+        // Do this before the done-ledger return: a reconnect can already
+        // hold the closed ledger, and the headers behind it are still due.
+        if (cookie == cookieClosed_ && !backfillTip_)
+        {
+            backfillTip_ = info.seq;
+            JLOG(j_.info())
+                << host_ << ": header backfill through ledger " << info.seq;
+            auto const span = retain_ - 1;
+            auto const first = info.seq > span ? info.seq - span : 1;
+            for (LedgerIndex s = first; s < info.seq; ++s)
+                requestHeader(s);
+        }
+
+        auto it = ledgers_.find(h);
+        if (it != ledgers_.end() && it->second.state == 2)
+            return;
+        if (it == ledgers_.end())
+        {
+            // The peer is trusted for nothing. A header is kept only when
+            // we asked for that sequence, and it does not move highest_.
+            if (cookie != cookieClosed_ && cookie != cookieHeader_)
+                return;
+            if (cookie == cookieHeader_ && !headerAsked_.count(info.seq))
+                return;
+            std::size_t bare = 0;
+            for (auto const& e : ledgers_)
+                if (e.second.vals.size() == 0)
+                    ++bare;
+            if (bare >= retain_ ||
+                (cfg_.maxLedgers && ledgers_.size() >= cfg_.maxLedgers))
+                return;
+            it = ledgers_.emplace(h, Ledger{}).first;
+            it->second.seq = info.seq;
+        }
+        it->second.info = info;
+        startFetch(h, it->second);
+        advance(h, it->second);
     }
 
     void
@@ -520,15 +745,22 @@ private:
         // Ledgers are kept relative to the highest seq validated, so a
         // replay of old validations (in any order) opens nothing new, and
         // never more than maxLedgers at once: the oldest goes first.
+        // One still fetching survives an extra window, so this burst cannot
+        // erase a tree that is already downloading. highest_ moves only
+        // from a validation, never from a peer's closed-ledger hint.
         auto const seq = (*v)[~sfLedgerSequence].value_or(0);
-        if (seq + 32 < highest_)
+        if (seq + fetchRetain_ < highest_)
             return;
         highest_ = std::max(highest_, seq);
         std::erase_if(ledgers_, [this](auto const& e) {
-            return e.second.seq + 32 < highest_;
+            auto const keep = e.second.state == 1 ? fetchRetain_ : retain_;
+            return e.second.seq + keep < highest_;
         });
 
         auto const h = v->getLedgerHash();
+        // A completed ledger already dropped stays dropped.
+        if (seq + retain_ < highest_ && !ledgers_.count(h))
+            return;
         if (cfg_.maxLedgers && !ledgers_.count(h) &&
             ledgers_.size() >= cfg_.maxLedgers)
         {
@@ -542,17 +774,21 @@ private:
         l.seq = seq;
         l.vals[toBase58(TokenType::NodePublic, v->getSignerPublic())] =
             strHex(blob);
-        if (l.state == 0 && l.vals.size() >= quorum_)
-        {
-            l.state = 1;
-            request(h, protocol::liBASE);
-            request(h, protocol::liTX_NODE, {SHAMapNodeID{}});
-        }
+        startFetch(h, l);
     }
 
     void
     onLedgerData(protocol::TMLedgerData const& m)
     {
+        if (m.has_error())
+            return;
+        if (m.type() == protocol::liBASE)
+        {
+            onBase(m);
+            return;
+        }
+        if (m.type() != protocol::liTX_NODE)
+            return;
         auto const it = m.ledgerhash().size() == 32
             ? ledgers_.find(uint256::fromVoid(m.ledgerhash().data()))
             : ledgers_.end();
@@ -561,64 +797,35 @@ private:
         auto& [h, l] = *it;
         try
         {
-            if (m.type() == protocol::liBASE && m.nodes_size() > 0)
+            // only the answer to a request of ours: one reply each
+            if (l.pending == 0)
+                return;
+            --l.pending;
+            for (auto const& n : m.nodes())
             {
-                auto const info =
-                    deserializeHeader(makeSlice(m.nodes(0).nodedata()));
-                if (calculateLedgerHash(info) == h)
-                    l.info = info;
-            }
-            else if (m.type() == protocol::liTX_NODE)
-            {
-                // only the answer to a request of ours: one reply each
-                if (l.pending == 0)
-                    return;
-                --l.pending;
-                for (auto const& n : m.nodes())
+                // a peer streaming nodes it was never asked for, or
+                // never sending the header, gets this far and no further
+                l.bytes += n.nodedata().size();
+                if (cfg_.maxLedgerBytes && l.bytes > cfg_.maxLedgerBytes)
                 {
-                    // a peer streaming nodes it was never asked for, or
-                    // never sending the header, gets this far and no further
-                    l.bytes += n.nodedata().size();
-                    if (cfg_.maxLedgerBytes && l.bytes > cfg_.maxLedgerBytes)
-                    {
-                        JLOG(j_.warn())
-                            << host_ << ": ledger " << l.seq << " exceeds "
-                            << cfg_.maxLedgerBytes
-                            << " bytes of nodes (max_ledger_bytes), giving "
-                               "up on it";
-                        l.state = 2;
-                        l.nodes.clear();
-                        return;
-                    }
-                    if (auto const node = SHAMapTreeNode::makeFromWire(
-                            makeSlice(n.nodedata())))
-                        l.nodes[node->getHash().as_uint256()] = node;
+                    JLOG(j_.warn())
+                        << host_ << ": ledger " << l.seq << " exceeds "
+                        << cfg_.maxLedgerBytes
+                        << " bytes of nodes (max_ledger_bytes), giving "
+                           "up on it";
+                    l.state = 2;
+                    l.nodes.clear();
+                    return;
                 }
+                if (auto const node =
+                        SHAMapTreeNode::makeFromWire(makeSlice(n.nodedata())))
+                    l.nodes[node->getHash().as_uint256()] = node;
             }
         }
         catch (std::exception const&)
         {
         }
-        if (!l.info || l.pending > 0)
-            return;
-
-        std::vector<SHAMapNodeID> missing;
-        std::vector<SHAMapLeafNode const*> leaves;
-        walk(l, l.info->txHash, {}, missing, leaves);
-        if (missing.empty())
-        {
-            l.state = 2;
-            for (auto const* leaf : leaves)
-                relay(l, *leaf);
-            ingest(h, l);
-        }
-        else if (++l.rounds < 16)
-            request(h, protocol::liTX_NODE, missing);
-        else
-            l.state = 2;
-        // the tree is only needed to be walked once
-        if (l.state == 2)
-            l.nodes.clear();
+        advance(h, l);
     }
 
     static void
