@@ -511,7 +511,8 @@ check_guard(
             REQUIRE(1);
             uint64_t callee_idx = LEB();
             // disallow calling of user defined functions inside a hook
-            if (callee_idx > last_import_idx)
+            if (last_import_idx < 0 ||
+                callee_idx > static_cast<uint64_t>(last_import_idx))
             {
                 GUARDLOG(hook::log::CALL_ILLEGAL)
                     << "GuardCheck "
@@ -923,6 +924,7 @@ validateGuards(
     int last_import_number = -1;
     int import_count = 0;
     int last_section_type = 0;
+    bool has_memory = false;  // a memory of at least one page was declared
     for (int i = 8, j = 0; i < wasm.size();)
     {
         if (j == i)
@@ -1297,11 +1299,44 @@ validateGuards(
                         << hook_api::max_memory_pages << " pages.\n";
                     return {};
                 }
+                if (memory_min >= 1)
+                    has_memory = true;
             }
         }
 
         i = next_section;
         continue;
+    }
+
+    // the import section is optional in the wasm grammar, so its absence must
+    // be rejected here rather than only inside the import section branch
+    if (guard_import_number == -1)
+    {
+        GUARDLOG(hook::log::GUARD_IMPORT)
+            << "Malformed transaction. "
+            << "Hook did not import _g (guard) function"
+            << "\n";
+        return {};
+    }
+
+    // _g and the other hook APIs fail without a memory to read from, so a hook
+    // with none (or an empty one) is never counted or stopped by its guards
+    if (!has_memory)
+    {
+        GUARDLOG(hook::log::MEMORY_MISSING)
+            << "Malformed transaction. "
+            << "Hook did not declare a memory of at least one page"
+            << "\n";
+        return {};
+    }
+
+    if (!hook_func_idx)
+    {
+        GUARDLOG(hook::log::EXPORT_MISSING)
+            << "Malformed transaction. "
+            << "Hook did not export: int64_t hook(uint32_t); "
+            << "\n";
+        return {};
     }
 
     // we must subtract import_count from the hook and cbak function in order to
@@ -1470,7 +1505,7 @@ validateGuards(
                             "param_count: %d param_type: %x\n",
                             j,
                             *hook_func_idx,
-                            *cbak_func_idx,
+                            (cbak_func_idx ? *cbak_func_idx : -1),
                             param_count,
                             param_type);
 
@@ -1542,7 +1577,7 @@ validateGuards(
                             "result_count: %d result_type: %x\n",
                             j,
                             *hook_func_idx,
-                            *cbak_func_idx,
+                            (cbak_func_idx ? *cbak_func_idx : -1),
                             result_count,
                             result_type);
 

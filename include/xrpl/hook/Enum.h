@@ -271,6 +271,7 @@ enum hook_log_code : uint16_t {
     TABLE_EXCESS = 88,    // the wasm declared tables that are too large
     MEMORY_EXCESS = 89,   // the wasm declared a memory that is too large
     LIMITS_INVALID = 90,  // a table or memory used an unsupported limits type
+    MEMORY_MISSING = 91,  // the wasm declared no memory of at least one page
     // RH NOTE: only HookSet msgs got log codes, possibly all Hook log lines
     // should get a code?
 };
