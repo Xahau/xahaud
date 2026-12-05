@@ -22,11 +22,14 @@
 
 #include <xrpld/app/consensus/RCLCxPeerPos.h>
 #include <xrpld/app/ledger/detail/LedgerReplayMsgHandler.h>
+#include <xrpld/overlay/PeerRequests.h>
 #include <xrpld/overlay/Squelch.h>
 #include <xrpld/overlay/detail/OverlayImpl.h>
 #include <xrpld/overlay/detail/ProtocolMessage.h>
 #include <xrpld/overlay/detail/ProtocolVersion.h>
+#include <xrpld/overlay/detail/Tuning.h>
 #include <xrpld/peerfinder/PeerfinderManager.h>
+#include <xrpl/basics/DecayingSample.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/RangeSet.h>
 #include <xrpl/basics/UnorderedContainers.h>
@@ -35,6 +38,7 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/STValidation.h>
 #include <xrpl/resource/Fees.h>
+#include <xrpl/resource/Tuning.h>
 
 #include <boost/circular_buffer.hpp>
 #include <boost/endian/conversion.hpp>
@@ -42,6 +46,7 @@
 #include <cstdint>
 #include <optional>
 #include <queue>
+#include <tuple>
 
 namespace ripple {
 
@@ -55,6 +60,21 @@ class PeerImp : public Peer,
 public:
     /** Whether the peer's view of the ledger converges or diverges from ours */
     enum class Tracking { diverged, unknown, converged };
+
+    /** A request relayed to a peer: the requester's ID, the ledger or
+        transaction set hash, and the info type, which the reply repeats. */
+    using RelayedRequest =
+        std::tuple<Peer::id_t, uint256, protocol::TMLedgerInfoType>;
+
+    /** The balance relayed requests and their replies build up, measured as a
+        resource manager measures a peer's balance. */
+    using RelayedBalance =
+        DecayingSample<Resource::decayWindowSeconds, Stopwatch>;
+
+    static_assert(
+        2 * Tuning::maxRelayedBalance <= Resource::warningThreshold,
+        "maxRelayedBalance is at most half the balance at which a peer is "
+        "warned");
 
 private:
     using clock_type = std::chrono::steady_clock;
@@ -178,6 +198,26 @@ private:
     bool gracefulClose_ = false;
     int large_sendq_ = 0;
     std::optional<LoadEvent> load_event_;
+
+    // The size of the message being handled as it arrived, uncompressed and
+    // with its header, fields its parse discarded included. Set by
+    // onMessageBegin and read only on the strand.
+    std::size_t inboundMessageBytes_{};
+
+    // The ledger and transaction set requests relayed to this peer on others'
+    // behalf.
+    PeerRequests<RelayedRequest> relayedRequests_{stopwatch()};
+
+    // What this peer charges for the requests relayed to it and their replies,
+    // as its resource manager measures the balance they build up.
+    std::mutex mutable relayedMutex_;
+    mutable RelayedBalance relayedBalance_{stopwatch().now()};
+
+    // What this node charges this peer for the requests it relays here and
+    // their replies, as this node's resource manager measures the balance they
+    // build up.
+    std::mutex mutable servedRelayedMutex_;
+    mutable RelayedBalance servedRelayedBalance_{stopwatch().now()};
     // The highest sequence of each PublisherList that has
     // been sent to or received from this peer.
     hash_map<PublicKey, std::size_t> publisherListSequences_;
@@ -420,6 +460,28 @@ public:
     bool
     hasRange(std::uint32_t uMin, std::uint32_t uMax) override;
 
+    /** Records a request relayed to this peer, so its reply is passed back to
+        the requester, and what this peer charges for it. Refused unless
+        `hasRelayedRequestRoom`.
+
+        @param request The requester, and what it asks for.
+        @param fee What this peer charges for the request.
+        @return Whether it was recorded, and so may be relayed.
+    */
+    [[nodiscard]] bool
+    addRelayedRequest(
+        RelayedRequest const& request,
+        Resource::Charge const& fee);
+
+    /** Whether a request from `requester` may be relayed to this peer, by
+        `hasRelayedBalanceRoom`.
+
+        @param requester The peer whose request would be relayed.
+        @return Whether its request may be relayed to this peer.
+    */
+    [[nodiscard]] bool
+    hasRelayedRequestRoom(Peer::id_t requester) const;
+
     // Called to determine our priority for querying
     int
     getScore(bool haveItem) const override;
@@ -648,8 +710,94 @@ private:
     std::shared_ptr<SHAMap const>
     getTxSet(std::shared_ptr<protocol::TMGetLedger> const& m) const;
 
+protected:
+    // Kept `protected` so test subclasses can drive the synchronous processor
+    // without routing through the JobQueue.
     void
     processLedgerRequest(std::shared_ptr<protocol::TMGetLedger> const& m);
+
+    /** Compute the charge for a reply from its size.
+
+        Replies of up to `Tuning::freeReplyBytes` are free; each further
+        `Tuning::replyBytesPerUnit` bytes, or part of them, cost one unit.
+
+        @param replyBytes The size of the reply.
+        @return The charge for the reply.
+    */
+    static Resource::Charge
+    computeReplyBytesFee(std::size_t replyBytes);
+
+    /** Compute the least a relayed TMGetLedger request is charged.
+
+        @param nodeIds How many node IDs the request lists, up to
+               `Tuning::softMaxReplyNodes`.
+        @return The charge for the request, before its reply.
+    */
+    static Resource::Charge
+    computeRelayedRequestFee(std::size_t nodeIds);
+
+    /** Records the charge for a request this peer relays here, unless
+        `hasRelayedAllowance` is false. A relay keeps its own requests under
+        that, so past it a request is dropped rather than charged, and a relay
+        pays only the per-message charge for the requests it passes on past it.
+
+        @param fee What the request is charged.
+        @return Whether the request may be served.
+    */
+    [[nodiscard]] bool
+    admitRelayedRequest(Resource::Charge const& fee);
+
+    /** Whether the requests this peer relays here and their replies have built
+        up less than `Tuning::maxRelayedBalance` here. A relayed request
+        admitted while earlier replies were queued is checked again before it
+        is served.
+
+        @return Whether another request this peer relays may be served.
+    */
+    [[nodiscard]] bool
+    hasRelayedAllowance() const;
+
+    /** Send a reply, first charging for it by its size if it is large enough
+        to be charged.
+
+        @param reply The reply.
+        @param context Why the charge was made.
+        @return What the reply was charged.
+    */
+    Resource::Charge
+    sendChargedReply(
+        std::shared_ptr<Message> const& reply,
+        std::string const& context);
+
+private:
+    /** Charges for ledger data that answers no awaited request, which is
+        dropped, as useless data. Unrequested data is also charged by its size,
+        as replies are, if that costs more.
+
+        @param late Whether it answers a request whose timeout ran out.
+        @param bytes The size of the data as it arrived, uncompressed.
+        @param what What the reply is, for the charge's reason.
+    */
+    void
+    chargeUnawaitedLedgerData(
+        bool late,
+        std::size_t bytes,
+        std::string const& what);
+
+    /** Whether another request from `requester` may be relayed to this peer:
+        the balance relayed requests have built up here, with each reply still
+        to come counted as a full-size reply, is under
+        `Tuning::maxRelayedBalance`, and `requester`'s requests await fewer
+        than `Tuning::maxRelayedRepliesPerRequester` replies.
+
+        Call with `relayedMutex_` held, so no request is recorded meanwhile.
+
+        @param balance The balance their requests and arrived replies built up.
+        @param requester The peer whose request would be relayed.
+        @return Whether its request may be relayed to this peer.
+    */
+    [[nodiscard]] bool
+    hasRelayedBalanceRoom(std::int64_t balance, Peer::id_t requester) const;
 };
 
 //------------------------------------------------------------------------------
