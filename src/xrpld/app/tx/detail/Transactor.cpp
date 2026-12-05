@@ -44,6 +44,7 @@
 #include <xrpl/protocol/UintTypes.h>
 #include <limits>
 #include <set>
+#include <tuple>
 
 namespace ripple {
 
@@ -1560,6 +1561,23 @@ Transactor::reset(XRPAmount fee)
     return {ter, fee};
 }
 
+std::pair<TER, XRPAmount>
+Transactor::resetToFeeClaim(TER result, XRPAmount fee)
+{
+    auto const [resetResult, resetFee] = reset(fee);
+    if (!isTesSuccess(resetResult))
+        return {resetResult, resetFee};
+
+    // Re-check invariants against the post-reset (fee-claim only) state.
+    // The transaction's effects are gone, so the invariants are re-run
+    // against the fee claim alone. A failure here excludes the tx from the
+    // ledger, whatever the result being claimed was.
+    if (ctx_.checkInvariants(result, resetFee) != result)
+        return {tefINVARIANT_FAILED, resetFee};
+
+    return {result, resetFee};
+}
+
 TER
 Transactor::executeHookChain(
     std::shared_ptr<ripple::STLedgerEntry const> const& hookSLE,
@@ -2505,18 +2523,9 @@ Transactor::finishApply(
 
         if (result == tecINVARIANT_FAILED)
         {
-            // if invariants checking failed again, reset the context and
-            // attempt to only claim a fee.
-            auto const resetResult = reset(fee);
-            if (!isTesSuccess(resetResult.first))
-                result = resetResult.first;
-
-            fee = resetResult.second;
-
-            // Check invariants again to ensure the fee claiming doesn't
-            // violate invariants.
-            if (isTesSuccess(result) || isTecClaim(result))
-                result = ctx_.checkInvariants(result, fee);
+            // Fee-claim reset: roll the transaction's effects back so that
+            // only the fee deduction remains.
+            std::tie(result, fee) = resetToFeeClaim(result, fee);
         }
 
         // We ran through the invariant checker, which can, in some cases,
@@ -2787,7 +2796,47 @@ Transactor::finishApply(
             ctx_.destroyXRP(fee);
 
         // Once we call apply, we will no longer be able to look at view()
-        metadata = ctx_.apply(result);
+        auto outcome = ctx_.apply(result);
+
+        if (outcome.metaDataTooLarge)
+        {
+            // The metadata does not fit in a transaction entry, so nothing was
+            // written. Replace the result with a tecOVERSIZE fee claim from a
+            // plain reset.
+            //
+            // tapFAIL_HARD is not re-checked here. It is only ever set on the
+            // open-ledger submission path, and metadata is only built on a
+            // closed ledger or in a dry run, so this branch cannot run with
+            // it.
+            std::tie(result, fee) = resetToFeeClaim(tecOVERSIZE, fee);
+            if (result != tecOVERSIZE)
+            {
+                JLOG(j_.trace()) << "not applied " << transToken(result);
+                return {result, false};
+            }
+
+            // The reset discarded the removal of the emission entry along
+            // with the view. An emitted transaction that only claims a fee
+            // still has to leave the emission directory.
+            if (hooksEnabled)
+                hook::removeEmissionEntry(ctx_);
+
+            // The reset discarded the fee destroyed above along with the view.
+            if (!view().open() && fee != beast::zero)
+                ctx_.destroyXRP(fee);
+
+            outcome = ctx_.apply(result);
+            if (outcome.metaDataTooLarge)
+            {
+                // Fee claims also consume the Ticket. If that metadata cannot
+                // fit, reject without charging or applying anything.
+                discardView();
+                JLOG(j_.trace()) << "not applied " << transToken(tefTOO_BIG);
+                return {tefTOO_BIG, false};
+            }
+        }
+
+        metadata = std::move(outcome.metadata);
     }
 
     if (ctx_.flags() & tapDRY_RUN)
