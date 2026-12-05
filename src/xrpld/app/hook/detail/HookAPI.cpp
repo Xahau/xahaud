@@ -3232,7 +3232,7 @@ HookAPI::get_stobject_length(
             if (upto > end)
                 return Unexpected(pe_unexpected_end);
         }
-        else
+        else if (length > 240 && length < 255)
         {
             int b2 = *upto++;
             if (upto >= end)
@@ -3242,6 +3242,13 @@ HookAPI::get_stobject_length(
             length += 12481 + (b2 * 256) + *upto++;
             if (upto >= end)
                 return Unexpected(pe_unexpected_end);
+            // the encoder never writes a longer VL; match SerialIter
+            if (length > Serializer::kMaxValueOfLengthFor3ByteHeader)
+                return Unexpected(pe_unexpected_end);
+        }
+        else
+        {
+            return Unexpected(pe_unexpected_end);
         }
     }
     else if (
