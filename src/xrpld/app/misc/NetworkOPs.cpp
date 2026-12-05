@@ -301,6 +301,17 @@ public:
     bool
     processTrustedProposal(RCLCxPeerPos proposal) override;
 
+    /**
+     * Handles a validation that a peer sent.
+     *
+     * Adds it to this node's validations and publishes it to subscribers.
+     *
+     * @param val The validation. The caller must have checked its signature.
+     * @param source The peer it came from, for logging
+     *
+     * @return true when the caller should relay the validation to peers, as
+     *         shouldRelayValidation decides
+     */
     bool
     recvValidation(
         std::shared_ptr<STValidation> const& val,
@@ -554,6 +565,33 @@ public:
     stateAccounting(Json::Value& obj) override;
 
 private:
+    /**
+     * Decides whether to relay a validation that recvValidation has handled.
+     *
+     * A trusted validation is always relayed. Under `[relay_validations]`
+     * "all", an untrusted one is relayed when the outcome is `Current`, when
+     * it is `Conflicting` or `Multiple` and its signer is listed, or when its
+     * signer is not listed, so it was not added. Any other validation gets
+     * false.
+     *
+     * `PeerImp::checkValidation`, which calls recvValidation, relays a
+     * validation from a cluster peer regardless of this result, even when
+     * handling it threw.
+     *
+     * @param val The validation, with its trust status as handleNewValidation
+     *        left it
+     * @param handled false if handling the validation threw
+     * @param outcome What adding it to this node's validations returned, or
+     *        unset if its signer is neither trusted nor listed
+     *
+     * @return true to relay the validation to peers
+     */
+    [[nodiscard]] bool
+    shouldRelayValidation(
+        STValidation const& val,
+        bool handled,
+        std::optional<ValStatus> outcome) const;
+
     void
     setTimer(
         boost::asio::steady_timer& timer,
@@ -2731,6 +2769,8 @@ NetworkOPsImp::recvValidation(
     // https://github.com/XRPLF/rippled/commit/fbbea9e6e25795a8a6bd1bf64b780771933a9579
     std::unique_lock lock(validationsMutex_);
     BypassAccept bypassAccept = BypassAccept::no;
+    bool handled = false;
+    std::optional<ValStatus> outcome;
     try
     {
         if (pendingValidations_.contains(val->getLedgerHash()))
@@ -2738,13 +2778,15 @@ NetworkOPsImp::recvValidation(
         else
             pendingValidations_.insert(val->getLedgerHash());
         scope_unlock unlock(lock);
-        handleNewValidation(app_, val, source, bypassAccept, m_journal);
+        outcome =
+            handleNewValidation(app_, val, source, bypassAccept, m_journal);
+        handled = true;
     }
-    catch (std::exception const& e)
+    catch (std::exception const& ex)
     {
         JLOG(m_journal.warn())
             << "Exception thrown for handling new validation "
-            << val->getLedgerHash() << ": " << e.what();
+            << val->getLedgerHash() << ": " << ex.what();
     }
     catch (...)
     {
@@ -2775,9 +2817,43 @@ NetworkOPsImp::recvValidation(
         return ss.str();
     }();
 
-    // We will always relay trusted validations; if configured, we will
-    // also relay all untrusted validations.
-    return app_.config().RELAY_UNTRUSTED_VALIDATIONS == 1 || val->isTrusted();
+    return shouldRelayValidation(*val, handled, outcome);
+}
+
+bool
+NetworkOPsImp::shouldRelayValidation(
+    STValidation const& val,
+    bool handled,
+    std::optional<ValStatus> outcome) const
+{
+    // The values of Config::RELAY_UNTRUSTED_VALIDATIONS
+    enum class RelayUntrustedValidations : int {
+        DropUntrusted = -1,
+        Trusted = 0,
+        All = 1
+    };
+
+    if (val.isTrusted())
+        return true;
+
+    if (app_.config().RELAY_UNTRUSTED_VALIDATIONS !=
+            static_cast<int>(RelayUntrustedValidations::All) ||
+        !handled)
+        return false;
+
+    // Its signer is neither trusted nor listed, so it was not added
+    if (!outcome)
+        return true;
+
+    if (outcome == ValStatus::current)
+        return true;
+
+    if (outcome == ValStatus::conflicting || outcome == ValStatus::multiple)
+        return app_.validators()
+            .getListedKey(val.getSignerPublic())
+            .has_value();
+
+    return false;
 }
 
 Json::Value
