@@ -3156,7 +3156,12 @@ DEFINE_HOOK_FUNCTION(
     auto const& accountID = result.value();
 
     WRITE_WASM_MEMORY_AND_RETURN(
-        write_ptr, write_len, accountID.data(), 20, memory, memory_length);
+        write_ptr,
+        write_len,
+        accountID.data(),
+        accountID.size(),
+        memory,
+        memory_length);
 
     HOOK_TEARDOWN();
 }

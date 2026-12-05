@@ -34,7 +34,7 @@ Expected<Bytes, HookReturnCode>
 HookAPI::util_accid(std::string raddress) const
 {
     auto const result = decodeBase58Token(raddress, TokenType::AccountID);
-    if (result.empty())
+    if (result.size() != AccountID::bytes)
         return Unexpected(INVALID_ARGUMENT);
     return Bytes(result.data(), result.data() + result.size());
 }
