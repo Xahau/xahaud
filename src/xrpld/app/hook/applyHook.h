@@ -223,6 +223,8 @@ struct HookContext
         0;  // used for caching, only generated when txn_burden is called
     std::map<uint32_t, uint32_t>
         guard_map{};  // iteration guard map <id -> upto_iteration>
+    // calls to _g, over all ids, in this execution
+    uint32_t guard_calls{0};
     HookResult result;
     std::optional<ripple::STObject>
         emitFailure;  // if this is a callback from a failed
