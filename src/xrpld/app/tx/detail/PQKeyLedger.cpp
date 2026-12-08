@@ -22,10 +22,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/PQPublicKey.h>
-#include <xrpl/protocol/TER.h>
-
-#include <algorithm>
-#include <iterator>
+#include <xrpl/protocol/PublicKey.h>
 
 namespace ripple {
 namespace pqkey {
@@ -39,37 +36,34 @@ read(ReadView const& view, AccountID const& id)
 }
 
 std::optional<Blob>
-readInlineKey(ReadView const& view, AccountID const& id)
+readKey(ReadView const& view, AccountID const& id)
 {
     auto const sle = read(view, id);
     if (!sle)
         return std::nullopt;
-    auto const type = pq::keyTypeFromByte(sle->getFieldU8(sfPublicKeyType));
-    if (!type)
-        return std::nullopt;
-    return pq::makeInlineKey(*type, makeSlice(sle->getFieldVL(sfPublicKeyData)));
+    return sle->getFieldVL(sfPQPublicKey);
 }
 
 STTx::PQKeyLookup
 makeLookup(ReadView const& view)
 {
-    return [&view](AccountID const& id) { return readInlineKey(view, id); };
+    return [&view](AccountID const& id) { return readKey(view, id); };
 }
 
 std::uint64_t
-unrevealedKeyBytes(ReadView const& view, STTx const& tx)
+unboundKeyBytes(ReadView const& view, STTx const& tx)
 {
     if (!view.rules().enabled(featurePQSignatures))
         return 0;
     std::uint64_t bytes = 0;
     for (auto const& [id, key] : tx.inlinePQKeys())
         if (!view.exists(keylet::pqPublicKey(id)))
-            bytes += key.size() - 2;  // the prefix and type byte are not stored
+            bytes += key.size();
     return bytes;
 }
 
 TER
-reveal(ApplyView& view, STTx const& tx, beast::Journal j)
+bind(ApplyView& view, STTx const& tx, beast::Journal j)
 {
     if (!view.rules().enabled(featurePQSignatures))
         return tesSUCCESS;
@@ -80,90 +74,38 @@ reveal(ApplyView& view, STTx const& tx, beast::Journal j)
         if (view.exists(k))
             continue;
 
-        auto const inlineKey = makeSlice(key);
-        auto const type = pq::inlineKeyType(inlineKey);
-        if (!type)
+        if (!pq::isPublicKey(makeSlice(key)))
             return tefINTERNAL;  // LCOV_EXCL_LINE: inlinePQKeys() filtered
 
         auto sle = std::make_shared<SLE>(k);
-        sle->setFieldU8(sfPublicKeyType, static_cast<std::uint8_t>(*type));
-        sle->setFieldVL(sfPublicKeyData, pq::rawKey(inlineKey));
-        sle->setFieldU64(sfReferenceCount, 1);
+        sle->setAccountID(sfAccount, id);
+        sle->setFieldVL(sfPQPublicKey, key);
         view.insert(sle);
 
-        JLOG(j.trace()) << "PQ public key revealed for " << toBase58(id);
+        JLOG(j.trace()) << "Post-quantum key bound to " << toBase58(id);
     }
     return tesSUCCESS;
 }
 
-void
-addReference(ApplyView& view, AccountID const& id, beast::Journal j)
+TER
+unbind(ApplyView& view, STTx const& tx, beast::Journal j)
 {
     if (!view.rules().enabled(featurePQSignatures))
-        return;
-    auto sle = view.peek(keylet::pqPublicKey(id));
+        return tesSUCCESS;
+
+    auto const spk = tx.getSigningPubKey();
+    if (!publicKeyType(makeSlice(spk)))
+        // No signing key: a simulation. There is nothing to act on.
+        return tecNO_ENTRY;
+
+    auto const id = calcAccountID(PublicKey(makeSlice(spk)));
+    auto const sle = view.peek(keylet::pqPublicKey(id));
     if (!sle)
-        return;
-    sle->setFieldU64(sfReferenceCount, sle->getFieldU64(sfReferenceCount) + 1);
-    view.update(sle);
-    JLOG(j.trace()) << "PQ public key " << toBase58(id) << " refcount +1";
-}
+        return tecNO_ENTRY;
 
-void
-removeReference(ApplyView& view, AccountID const& id, beast::Journal j)
-{
-    if (!view.rules().enabled(featurePQSignatures))
-        return;
-    auto sle = view.peek(keylet::pqPublicKey(id));
-    if (!sle)
-        return;
-    auto const count = sle->getFieldU64(sfReferenceCount);
-    if (count <= 1)
-    {
-        view.erase(sle);
-        JLOG(j.trace()) << "PQ public key " << toBase58(id) << " deleted";
-        return;
-    }
-    sle->setFieldU64(sfReferenceCount, count - 1);
-    view.update(sle);
-    JLOG(j.trace()) << "PQ public key " << toBase58(id) << " refcount -1";
-}
-
-void
-adjustReferences(
-    ApplyView& view,
-    std::vector<AccountID> before,
-    std::vector<AccountID> after,
-    beast::Journal j)
-{
-    if (!view.rules().enabled(featurePQSignatures))
-        return;
-    auto normalize = [](std::vector<AccountID>& v) {
-        std::sort(v.begin(), v.end());
-        v.erase(std::unique(v.begin(), v.end()), v.end());
-    };
-    normalize(before);
-    normalize(after);
-
-    std::vector<AccountID> removed;
-    std::vector<AccountID> added;
-    std::set_difference(
-        before.begin(),
-        before.end(),
-        after.begin(),
-        after.end(),
-        std::back_inserter(removed));
-    std::set_difference(
-        after.begin(),
-        after.end(),
-        before.begin(),
-        before.end(),
-        std::back_inserter(added));
-
-    for (auto const& id : removed)
-        removeReference(view, id, j);
-    for (auto const& id : added)
-        addReference(view, id, j);
+    view.erase(sle);
+    JLOG(j.trace()) << "Post-quantum key removed from " << toBase58(id);
+    return tesSUCCESS;
 }
 
 }  // namespace pqkey

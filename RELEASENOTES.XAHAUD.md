@@ -1,25 +1,45 @@
 # PQSignatures (unreleased, amendment, DefaultNo)
 
-Adds post-quantum transaction signatures using UOV OV(256,119,45) with
-compressed public keys (NIST additional-signatures round 3 candidate; pqov
-round-3 parameters). Everything is gated behind the `PQSignatures` amendment.
+Adds post-quantum co-signatures. A signature is either classical alone (as
+today) or classical plus post-quantum; there is no post-quantum-only
+signature, and no address, account, regular key or signer list changes. The
+post-quantum scheme is UOV OV(256,119,45) with compressed public keys (NIST
+additional-signatures round 3 candidate; pqov round-3 parameters). Everything
+is gated behind the `PQSignatures` amendment.
 
-- New `SigningPubKey` encodings: inline `0xF0 | type | key` (46,593 bytes) and
-  reference `0xF1 | AccountID` (21 bytes). Signatures are 135 raw bytes.
-- New ledger object `PublicKey` (`ltPUBLIC_KEY`, 0x004B), keyed by the key's
-  AccountID (`keylet::pqPublicKey`), with no owner and no owner directory. It
-  is created by the first transaction that signs with the key inline, costs one
-  drop per key byte (load-scaled, charged on `tes` and `tec`), and is
-  reference counted like `HookDefinition`: master key, `RegularKey` and
-  `SignerEntry` slots hold references; deleted at zero.
-- Reference-form signatures are verified at ingress against the open ledger
-  (never cached as bad) and again in preclaim against the applying view.
-- Hook API: `util_verify` accepts inline and reference PQ keys;
-  `util_keylet` adds `PQ_PUBLIC_KEY` (38). `ledger_entry` adds
-  `pq_public_key`.
-- Validator keys are unchanged (classical) in this release.
-- Vendors `external/pqov` with portable + AVX2 (x86-64) / NEON (aarch64)
-  builds selected at run time.
+- New transaction fields, also allowed in each `Signers` entry:
+  `PQSignature` (135 bytes) and `PQPublicKey` (one type byte and the
+  46,591-byte key).
+- The post-quantum key signs the bytes the classical key signed followed by
+  the classical signature.
+- New ledger object `PublicKey` (`ltPUBLIC_KEY`, 0x004B) at
+  `keylet::pqPublicKey(address of the classical signing key)`. It is created
+  by the first applied transaction in which that classical key signs while
+  carrying `PQPublicKey`, and costs that transaction one extra drop per byte
+  stored (46,592; load-scaled; charged on `tes` and `tec`). No owner
+  directory, no reserve.
+- Once the object exists, a signature by that classical key is refused
+  unless it comes with a valid `PQSignature`: as master key, as regular key
+  and as a multi-signer, for every account that names it.
+- The binding is removed only by an `AccountSet` carrying an empty
+  `PQPublicKey`, single-signed by both keys. It removes the binding of the key
+  that signed.
+- Signatures that do not carry their key are verified at ingress against the
+  open ledger (never cached as bad) and, authoritatively, in preclaim against
+  the applying view.
+- An `Import` cannot create a binding, and its signers are held to theirs. A
+  JsonTx cannot carry the fields, so a bound key cannot sign one.
+- Hook API: `util_verify` accepts a post-quantum key (type and key) or the
+  20-byte AccountID of a classical key (meaning its bound key);
+  `util_keylet` adds `PQ_PUBLIC_KEY` (38). `emit` refuses the new fields.
+  `ledger_entry` adds `pq_public_key`.
+- `sign`, `submit` (sign-and-submit) and `sign_for` accept `pq`, `pq_seed`
+  and `pq_bind`. By convention the post-quantum key is derived from the same
+  family seed as the classical key.
+- Validator keys, manifests, validations and proposals are unchanged
+  (classical) in this release, as are payment channel claims.
+- Vendors `external/pqov` with portable and AVX2 (x86-64) builds selected at
+  run time.
 
 # Release Notes
 

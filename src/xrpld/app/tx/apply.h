@@ -61,17 +61,19 @@ enum class Validity {
     @return `std::pair`, where `.first` is the status, and
             `.second` is the reason if appropriate.
 
-    @param pqKeyLedger A ledger used to resolve post-quantum key
-        *references* (featurePQSignatures, SigningPubKey of the form
-        0xF1 | AccountID). Every ingress path (network, RPC submit, sign)
-        must pass its open ledger, so that unverifiable transactions are
-        not relayed. A reference whose key is missing from that ledger is
-        reported SigBad but is NOT cached as bad: the key may exist in the
-        ledger the transaction is eventually applied to. When no ledger is
-        given (the transactor engine's preflight), reference signatures are
-        deferred to preclaim, where Transactor::checkSign verifies them
-        against the view the transaction is applied to; inline keys are
-        verified here as usual.
+    @param pqKeyLedger A ledger used to check post-quantum signatures
+        (featurePQSignatures) that do not carry their key. Such a signature
+        can only be verified against the key the ledger binds to the
+        classical signing key. Every ingress path (network, RPC submit,
+        sign) passes its open ledger, so that transactions whose
+        post-quantum signatures cannot be verified are not relayed. A failure
+        against that ledger is reported SigBad but is NOT cached: the binding
+        is ledger state, and may differ in the ledger the transaction is
+        eventually applied to. When no ledger is given (the transactor
+        engine's preflight) only what the transaction proves by itself is
+        checked here, and Transactor::checkSign settles the rest in preclaim,
+        against the view the transaction is applied to. That check is the
+        authoritative one, and always runs.
 
     @see Validity
 */

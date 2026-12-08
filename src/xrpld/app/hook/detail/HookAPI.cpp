@@ -45,36 +45,50 @@ Expected<bool, HookReturnCode>
 HookAPI::util_verify(Slice const& data, Slice const& sig, Slice const& key)
     const
 {
+    // featurePQSignatures adds two forms of key. Both verify `sig` as a raw
+    // post-quantum signature over `data`: a primitive, like the classical
+    // form. Nothing here knows about co-signing; a hook that wants the
+    // ledger's "classical plus post-quantum" rule verifies each half and
+    // builds the post-quantum message itself.
+    //
+    //   type | key  (pq::isPublicKey)   the key itself
+    //   AccountID   (20 bytes)          the key the ledger binds to the
+    //                                   classical key with that address
+    //
+    // With the amendment disabled every size but 33 is refused first, as it
+    // always was.
+    auto const& view = hookCtx.applyCtx.view();
+    if (key.size() != 33 && view.rules().enabled(featurePQSignatures))
+    {
+        bool const isKey = pq::isPublicKey(key);
+        bool const isAddress = key.size() == AccountID::bytes;
+        if (!isKey && !isAddress)
+            return Unexpected(INVALID_KEY);
+
+        if (data.size() == 0)
+            return Unexpected(TOO_SMALL);
+
+        if (sig.size() < 30)
+            return Unexpected(TOO_SMALL);
+
+        if (isKey)
+            return pq::verify(key, data, sig);
+
+        AccountID const id = AccountID::fromVoid(key.data());
+        auto const bound = pqkey::readKey(view, id);
+        if (!bound)
+            return Unexpected(DOESNT_EXIST);
+        return pq::verify(makeSlice(*bound), data, sig, &id);
+    }
+
+    if (key.size() != 33)
+        return Unexpected(INVALID_KEY);
+
     if (data.size() == 0)
         return Unexpected(TOO_SMALL);
 
     if (sig.size() < 30)
         return Unexpected(TOO_SMALL);
-
-    auto const& view = hookCtx.applyCtx.view();
-    if (view.rules().enabled(featurePQSignatures) && key.size() != 33)
-    {
-        if (pq::isInlineKey(key))
-            return pq::verify(key, data, sig);
-
-        if (pq::isKeyReference(key))
-        {
-            auto const id = pq::referenceAccountID(key);
-            auto const inlineKey = pqkey::readInlineKey(view, id);
-            if (!inlineKey)
-                return Unexpected(DOESNT_EXIST);
-            // Never trust the stored bytes blindly: they must hash to the
-            // AccountID the reference names.
-            if (pq::calcAccountID(makeSlice(*inlineKey)) != id)
-                return Unexpected(INVALID_KEY);
-            return pq::verify(makeSlice(*inlineKey), data, sig);
-        }
-
-        return Unexpected(INVALID_KEY);
-    }
-
-    if (key.size() != 33)
-        return Unexpected(INVALID_KEY);
 
     if (!publicKeyType(key))
         return Unexpected(INVALID_KEY);
@@ -683,6 +697,17 @@ HookAPI::emit(Slice const& txBlob) const
     {
         JLOG(s) << "HookEmit[" << HC_ACC()
                 << "]: sfAccountTxnID not allowed in emitted txns.";
+        return Unexpected(EMISSION_FAILURE);
+    }
+
+    // featurePQSignatures: an emitted transaction is not signed, so the
+    // post-quantum fields have no meaning on one. A build that predates
+    // them cannot parse such a transaction and fails above with this same
+    // code, so the two agree whether or not the amendment is enabled.
+    if (stpTrans->hasPQFields())
+    {
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: post-quantum fields not allowed in emitted txns.";
         return Unexpected(EMISSION_FAILURE);
     }
 

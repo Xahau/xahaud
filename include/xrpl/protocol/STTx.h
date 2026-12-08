@@ -22,6 +22,7 @@
 
 #include <xrpl/basics/Expected.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/STObject.h>
@@ -131,48 +132,71 @@ public:
     void
     sign(PublicKey const& publicKey, SecretKey const& secretKey);
 
+    /** Add the post-quantum signature (featurePQSignatures) to a
+        transaction that sign() has just signed.
+
+        If the transaction is to carry its post-quantum key (sfPQPublicKey),
+        set that field before calling sign(): it is a signing field, so the
+        classical signature covers it.
+
+        @return false if the signature could not be made. */
+    [[nodiscard]] bool
+    signPQ(pq::KeyType type, pq::SecretSeed const& secret);
+
     /** Check the signature.
         @return `true` if valid signature. If invalid, the error message string.
     */
     enum class RequireFullyCanonicalSig : bool { no, yes };
+    Expected<void, std::string>
+    checkSign(RequireFullyCanonicalSig requireCanonicalSig, Rules const& rules)
+        const;
 
-    /** Resolves a post-quantum key reference (featurePQSignatures).
+    /** Resolves the post-quantum key bound to a classical signing key
+        (featurePQSignatures).
 
-        Given the AccountID named by a 0xF1 reference, returns the key's
-        inline encoding (0xF0 | type | key) from a ledger, or std::nullopt
-        if that ledger holds no ltPUBLIC_KEY for it. */
+        Given the AccountID of a classical SigningPubKey, returns the bound
+        key in its sfPQPublicKey encoding (type | key) from some ledger, or
+        std::nullopt if that ledger binds no key to it. */
     using PQKeyLookup = std::function<std::optional<Blob>(AccountID const&)>;
 
-    /** How checkSign() treats a transaction whose SigningPubKey (or a
-        Signers entry's) is a post-quantum key *reference* when no lookup
-        is supplied: the signature cannot be verified without a ledger. */
-    enum class PQReferencePolicy : bool {
-        /// Report "Unverified PQ key reference": caller cannot verify here.
-        reject,
-        /// Treat as verified; the caller guarantees preclaim verifies it
-        /// against the ledger the transaction is applied to.
-        defer
-    };
+    /** Check the post-quantum half of every signature on this transaction.
 
-    /** Check the signature.
-        @param lookup resolves PQ key references; may be empty.
-        @return `true` if valid signature. If invalid, the error message string.
+        A "slot" is the transaction itself when it is single-signed, or one
+        entry of sfSigners. Each slot has a classical key, and may carry an
+        sfPQSignature and an sfPQPublicKey.
+
+        Without a lookup only what the transaction proves by itself is
+        checked: the fields are well formed, and a slot that carries its key
+        inline verifies against that key. A slot with a signature but no
+        key is left for a caller that has a ledger. checkSign() does this
+        much on its own, so its result is a function of the transaction alone
+        and may be cached.
+
+        With a lookup every slot is settled against that ledger:
+          - the classical key has a bound key: the slot must carry a
+            signature that verifies against the bound key, and an inline key,
+            if present, must be that same key;
+          - it has none: the slot is classical only, or carries the key
+            inline and a signature that verifies against it (which binds the
+            key when the transaction is applied).
+        The answer depends on the ledger and must not be cached.
+
+        The classical signatures are not checked here; see checkSign().
+
+        @return `true` if acceptable. Otherwise the error message string.
     */
     Expected<void, std::string>
-    checkSign(
-        RequireFullyCanonicalSig requireCanonicalSig,
-        Rules const& rules,
-        PQKeyLookup const& lookup = {},
-        PQReferencePolicy policy = PQReferencePolicy::reject) const;
+    checkPQSign(Rules const& rules, PQKeyLookup const& lookup = {}) const;
 
-    /** True if the transaction's SigningPubKey or any Signers entry's
-        SigningPubKey is a post-quantum key reference (0xF1 form). */
+    /** True if the transaction, or any entry of sfSigners, carries
+        sfPQPublicKey or sfPQSignature. */
     bool
-    usesPQKeyReference() const;
+    hasPQFields() const;
 
-    /** Inline post-quantum keys carried by this transaction: the
-        SigningPubKey and each Signers entry's SigningPubKey in 0xF0 form,
-        with the AccountID each hashes to. */
+    /** The post-quantum keys this transaction carries inline: for the
+        transaction and each entry of sfSigners with a non-empty
+        sfPQPublicKey, the AccountID of the slot's classical signing key and
+        the key. Each AccountID appears once. */
     std::vector<std::pair<AccountID, Blob>>
     inlinePQKeys() const;
 
@@ -193,18 +217,12 @@ public:
 
 private:
     Expected<void, std::string>
-    checkSingleSign(
-        RequireFullyCanonicalSig requireCanonicalSig,
-        Rules const& rules,
-        PQKeyLookup const& lookup,
-        PQReferencePolicy policy) const;
+    checkSingleSign(RequireFullyCanonicalSig requireCanonicalSig) const;
 
     Expected<void, std::string>
     checkMultiSign(
         RequireFullyCanonicalSig requireCanonicalSig,
-        Rules const& rules,
-        PQKeyLookup const& lookup,
-        PQReferencePolicy policy) const;
+        Rules const& rules) const;
 
     STBase*
     copy(std::size_t n, void* buf) const override;

@@ -53,6 +53,16 @@ checkValidity(
     auto const id = tx.getTransactionID();
     auto const flags = router.getFlags(id);
 
+    // featurePQSignatures: answered without touching the router, for the
+    // reason given for a JsonTx below. Every cached flag must be a function
+    // of the transaction alone. STTx::checkSign refuses these fields while
+    // the amendment is disabled; were that cached as SIGBAD, a transaction
+    // relayed across the activation boundary would be bad on the nodes that
+    // first saw it early and good on the rest.
+    bool const hasPQFields = tx.hasPQFields();
+    if (hasPQFields && !rules.enabled(featurePQSignatures))
+        return {Validity::Refused, "PQSignatures is not enabled."};
+
     // A delta decides which signature check applies, so it is examined before
     // anything else - including the emitted and manifest branches below, which
     // would otherwise accept a delta as inert ballast and give anyone who
@@ -184,35 +194,7 @@ checkValidity(
         // Signature is known bad
         return {Validity::SigBad, "Transaction has bad signature."};
 
-    // featurePQSignatures: a post-quantum key *reference* can only be
-    // verified against a ledger. With one, verify here (ingress); without
-    // one, leave it to preclaim (Transactor::checkSign), which verifies
-    // against the exact view the transaction is applied to. Either way the
-    // result is never cached: the referenced object can appear or vanish
-    // between ledgers.
-    bool const pqReference =
-        rules.enabled(featurePQSignatures) && tx.usesPQKeyReference();
-
-    if (pqReference)
-    {
-        if (pqKeyLedger)
-        {
-            auto const requireCanonicalSig =
-                rules.enabled(featureRequireFullyCanonicalSig)
-                ? STTx::RequireFullyCanonicalSig::yes
-                : STTx::RequireFullyCanonicalSig::no;
-            auto const sigVerify = tx.checkSign(
-                requireCanonicalSig,
-                rules,
-                pqkey::makeLookup(*pqKeyLedger),
-                STTx::PQReferencePolicy::reject);
-            if (!sigVerify)
-                return {Validity::SigBad, sigVerify.error()};
-        }
-        // Deferred (or verified for this ledger only): fall through to the
-        // local checks without touching the signature flags.
-    }
-    else if (!(flags & SF_SIGGOOD))
+    if (!(flags & SF_SIGGOOD))
     {
         // Don't know signature state. Check it.
         auto const requireCanonicalSig =
@@ -220,6 +202,10 @@ checkValidity(
             ? STTx::RequireFullyCanonicalSig::yes
             : STTx::RequireFullyCanonicalSig::no;
 
+        // This covers the classical signatures and everything the transaction
+        // proves by itself about its post-quantum ones (a signature that
+        // carries its key is verified against it). Both are functions of
+        // the transaction alone, so the result is cached.
         auto const sigVerify = tx.checkSign(requireCanonicalSig, rules);
         if (!sigVerify)
         {
@@ -227,6 +213,21 @@ checkValidity(
             return {Validity::SigBad, sigVerify.error()};
         }
         router.setFlags(id, SF_SIGGOOD);
+    }
+
+    // featurePQSignatures: a post-quantum signature that does not carry its
+    // key can only be verified against the key a ledger binds to the
+    // classical signing key. With a ledger (ingress), do that now so that an
+    // unverifiable transaction is not relayed. The result is for this ledger
+    // only and is never cached. Without one, and in any case again, preclaim
+    // (Transactor::checkSign) settles it against the view the transaction is
+    // applied to.
+    if (hasPQFields && pqKeyLedger)
+    {
+        auto const pqVerify =
+            tx.checkPQSign(rules, pqkey::makeLookup(*pqKeyLedger));
+        if (!pqVerify)
+            return {Validity::SigBad, pqVerify.error()};
     }
 
     // Signature is now known good

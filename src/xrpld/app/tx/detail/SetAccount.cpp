@@ -430,16 +430,12 @@ SetAccount::doApply()
 
         JLOG(j_.trace()) << "Set lsfDisableMaster.";
         uFlagsOut |= lsfDisableMaster;
-        // featurePQSignatures: an enabled master key references its key
-        // object; disabling the master releases that reference.
-        pqkey::removeReference(view(), account_, j_);
     }
 
     if ((uClearFlag == asfDisableMaster) && (uFlagsIn & lsfDisableMaster))
     {
         JLOG(j_.trace()) << "Clear lsfDisableMaster.";
         uFlagsOut &= ~lsfDisableMaster;
-        pqkey::addReference(view(), account_, j_);
     }
 
     //
@@ -783,6 +779,21 @@ SetAccount::doApply()
             sle->setFieldU16(sfHookStateScale, newScale);
         }
     }
+
+    // featurePQSignatures: an empty sfPQPublicKey removes the post-quantum
+    // key bound to the classical key that signed this transaction, after
+    // which that key signs alone again. This is the only way back, and
+    // preclaim has verified that both keys signed for it. It acts on the
+    // signing key, not on the account: a regular key removes its own
+    // binding, and only the master key can remove the master key's.
+    if (view().rules().enabled(featurePQSignatures) &&
+        tx.isFieldPresent(sfPQPublicKey) &&
+        tx.getFieldVL(sfPQPublicKey).empty())
+    {
+        if (TER const ter = pqkey::unbind(view(), tx, j_); !isTesSuccess(ter))
+            return ter;
+    }
+
     ctx_.view().update(sle);
 
     return tesSUCCESS;

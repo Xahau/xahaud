@@ -23,7 +23,10 @@
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/Slice.h>
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/KeyType.h>
+#include <xrpl/protocol/Seed.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -31,30 +34,29 @@
 namespace ripple {
 namespace pq {
 
-/** Post-quantum public keys (featurePQSignatures).
+/** Post-quantum co-signatures (featurePQSignatures).
 
-    Classical keys are 33 bytes and fit inside every transaction. A UOV
-    public key is 46,591 bytes, so it is sent once and stored in the ledger
-    as an ltPUBLIC_KEY object keyed by the key's AccountID; later
-    transactions refer to it by that AccountID.
+    A signature on Xahau is either classical alone ("L": secp256k1 or
+    ed25519, exactly as before) or classical plus post-quantum ("LR"). There
+    is no post-quantum-only signature: the classical key remains the
+    identity. Its AccountID is what an AccountRoot, a RegularKey and a
+    SignerEntry name, and none of those change.
 
-    Two new encodings may appear wherever a classical public key is accepted
-    (SigningPubKey of a transaction or of a Signers entry, the key argument
-    of the util_verify Hook API):
+    The post-quantum key ("R") is bound to a classical key, not to an
+    account: it is stored in the ledger at keylet::pqPublicKey(AccountID of
+    the classical key). Once it is there, that classical key's signature is
+    only accepted together with a signature by the bound key.
 
-      inline:    0xF0 | type (1 byte) | raw public key (publicKeyBytes(type))
-      reference: 0xF1 | AccountID (20 bytes)
+    Encodings
 
-    The AccountID of a key is calcAccountID() of its *inline* encoding, so a
-    master-key signer's Account is derived from the key exactly as for
-    classical keys, and the type byte is part of what is hashed.
+      public key  sfPQPublicKey   type (1 byte) | raw key
+      signature   sfPQSignature   raw signature of the key's type
 
-    Signatures are the scheme's raw signature bytes: there is no prefix, the
-    scheme is known from the key.
+    What R signs is HashPrefix::pqSign, then the exact bytes the classical
+    key signed, then the classical signature (signingData()). Covering the
+    classical signature means that whoever can forge the classical half
+    still cannot re-sign it and keep the post-quantum half valid.
 */
-
-constexpr std::uint8_t inlinePrefix = 0xF0;
-constexpr std::uint8_t referencePrefix = 0xF1;
 
 /** Scheme + parameter set. Values are never reused: a parameter tweak is a
     new type, so existing ledger objects and signatures stay verifiable. */
@@ -62,8 +64,6 @@ enum class KeyType : std::uint8_t {
     /// UOV, OV(256,119,45), compressed public key (pqov round-3 parameters)
     uovIp = 0x01,
 };
-
-constexpr std::size_t referenceBytes = 1 + AccountID::bytes;  // 21
 
 std::optional<KeyType>
 keyTypeFromByte(std::uint8_t b) noexcept;
@@ -80,61 +80,115 @@ signatureBytes(KeyType t) noexcept;
 std::size_t
 expandedPublicKeyBytes(KeyType t) noexcept;
 
-/** Returns the key type if `key` is a well-formed inline encoding:
-    prefix, known type, and exactly 2 + publicKeyBytes(type) bytes. */
+/** The type of a well-formed encoded public key: a known type byte followed
+    by exactly publicKeyBytes(type) bytes. std::nullopt otherwise. */
 std::optional<KeyType>
-inlineKeyType(Slice const& key) noexcept;
+keyTypeOf(Slice const& key) noexcept;
 
 inline bool
-isInlineKey(Slice const& key) noexcept
+isPublicKey(Slice const& key) noexcept
 {
-    return inlineKeyType(key).has_value();
+    return keyTypeOf(key).has_value();
 }
 
-/// True if `key` is exactly 0xF1 followed by 20 bytes
+/** True if `sig` has the length of a signature of some known type. This is
+    all that can be said about a signature without its key. */
 bool
-isKeyReference(Slice const& key) noexcept;
+isSignature(Slice const& sig) noexcept;
 
-/// The AccountID named by a well-formed reference (precondition: isKeyReference)
-AccountID
-referenceAccountID(Slice const& ref) noexcept;
-
-/// The AccountID of a well-formed inline key (precondition: isInlineKey)
-AccountID
-calcAccountID(Slice const& inlineKey) noexcept;
-
-/// Build the inline encoding from a type and the raw key bytes
+/// Build the encoding of a public key from its type and raw bytes
 Blob
-makeInlineKey(KeyType t, Slice const& rawKey);
+makePublicKey(KeyType t, Slice const& rawKey);
 
-/// Build a 21 byte reference
+/** The message the post-quantum key signs: HashPrefix::pqSign, then the
+    bytes the classical key signed, then the classical signature. */
 Blob
-makeReference(AccountID const& id);
+signingData(Slice const& classicalData, Slice const& classicalSignature);
 
-/// The raw key bytes of a well-formed inline key
-inline Slice
-rawKey(Slice const& inlineKey) noexcept
+/** Verify `sig` over `msg` with a well-formed encoded public key.
+
+    @param owner If given, the AccountID of the classical key this key is
+        bound to. The expanded form of the key is then cached under it, so
+        repeated verifications against the same key skip the expansion, which
+        is most of the work. The cache compares the key bytes on every use,
+        so a binding that has changed, or that differs between two ledgers,
+        can never verify against a stale key.
+
+    Returns false for malformed input. */
+bool
+verify(
+    Slice const& key,
+    Slice const& msg,
+    Slice const& sig,
+    AccountID const* owner = nullptr) noexcept;
+
+//------------------------------------------------------------------------------
+//
+// Secret keys. xahaud verifies; it signs only for the `sign` family of RPC
+// commands and for tests.
+//
+//------------------------------------------------------------------------------
+
+/** The 32 byte secret from which a post-quantum key pair is generated.
+    Erased on destruction. */
+class SecretSeed
 {
-    return Slice(inlineKey.data() + 2, inlineKey.size() - 2);
-}
+    std::array<std::uint8_t, 32> buf_;
 
-/** Verify `sig` over `msg` with a well-formed inline key.
+public:
+    SecretSeed() = delete;
+    SecretSeed(SecretSeed const&) = default;
+    SecretSeed&
+    operator=(SecretSeed const&) = default;
 
-    Expanded forms of recently used keys are cached process-wide (keyed by
-    the key's AccountID), so repeated verifications against the same key run
-    at the expanded-key speed. Returns false for malformed input. */
-bool
-verify(Slice const& inlineKey, Slice const& msg, Slice const& sig) noexcept;
+    explicit SecretSeed(Slice const& slice);
 
-/** Derive the inline public key from a 32 byte secret seed. Returns
-    std::nullopt on failure. Used by tooling and tests; xahaud never signs. */
+    ~SecretSeed();
+
+    std::uint8_t const*
+    data() const noexcept
+    {
+        return buf_.data();
+    }
+
+    std::size_t
+    size() const noexcept
+    {
+        return buf_.size();
+    }
+};
+
+/** Derive the post-quantum secret from a family seed.
+
+    By convention a wallet derives both halves from the one family seed it
+    already stores:
+
+        SHA-512Half( seed (16 bytes) | "xahau-pq-seed" | pq type | classical )
+
+    where `classical` is 0x00 if the seed's classical key is secp256k1, 0x01
+    if it is ed25519, and 0xFF for a family seed that is used for the
+    post-quantum key only (an account whose classical key was not generated
+    from a family seed). The derivation is one way in both directions:
+    neither secret reveals the other, or the seed.
+
+    The ledger neither knows nor checks how a key was derived.
+
+    @param classical the classical key type the seed is used with, or
+        std::nullopt for a post-quantum-only seed. */
+SecretSeed
+deriveSecretSeed(
+    Seed const& seed,
+    KeyType type,
+    std::optional<ripple::KeyType> classical);
+
+/** The encoded public key for a secret. std::nullopt on failure. */
 std::optional<Blob>
-publicKeyFromSeed(KeyType t, Slice const& seed);
+derivePublicKey(KeyType t, SecretSeed const& secret);
 
-/** Sign `msg` with a 32 byte secret seed. UOV signatures are salted and are
-    therefore not deterministic. */
+/** Sign `msg`. UOV signatures are salted and therefore not deterministic.
+    std::nullopt on failure. */
 std::optional<Blob>
-sign(KeyType t, Slice const& seed, Slice const& msg);
+sign(KeyType t, SecretSeed const& secret, Slice const& msg);
 
 /// Name of the SIMD variant in use ("avx2", "neon" or "portable")
 char const*

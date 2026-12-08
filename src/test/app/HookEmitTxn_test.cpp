@@ -776,9 +776,9 @@ private:
     testPublicKey(FeatureBitset const& features)
     {
         testcase("PublicKey");
-        // featurePQSignatures: created only by a transaction that carries an
-        // inline post-quantum key in a signing slot. emit() requires an
-        // all-zero SigningPubKey and refuses Signers; not emittable
+        // featurePQSignatures: created only when a classical key signs a
+        // transaction that carries its post-quantum key (sfPQPublicKey).
+        // emit() refuses the post-quantum fields and Signers; not emittable
         pass();
     }
 

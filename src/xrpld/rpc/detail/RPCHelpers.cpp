@@ -922,7 +922,8 @@ std::optional<std::pair<PublicKey, SecretKey>>
 keypairForSignature(
     Json::Value const& params,
     Json::Value& error,
-    unsigned int apiVersion)
+    unsigned int apiVersion,
+    std::optional<std::pair<Seed, KeyType>>* seedOut)
 {
     bool const has_key_type = params.isMember(jss::key_type);
 
@@ -1050,6 +1051,9 @@ keypairForSignature(
 
     if (keyType != KeyType::secp256k1 && keyType != KeyType::ed25519)
         LogicError("keypairForSignature: invalid key type");
+
+    if (seedOut)
+        seedOut->emplace(*seed, *keyType);
 
     return generateKeyPair(*keyType, *seed);
 }

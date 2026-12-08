@@ -3363,8 +3363,9 @@ DEFINE_HOOK_FUNCTION(
 
 // Validate either an secp256k1 signature or an ed25519 signature, using the
 // XRPLD convention for identifying the key type. With featurePQSignatures the
-// key may also be a post-quantum key, inline (0xF0 | type | key) or by
-// reference (0xF1 | AccountID) to an ltPUBLIC_KEY object in the ledger.
+// key may also be a post-quantum key (type | key), or the 20 byte AccountID
+// of a classical key, meaning the post-quantum key the ledger binds to it
+// (an ltPUBLIC_KEY object); see HookAPI::util_verify.
 // Pointer prefixes: d = data, s = signature, k = public key.
 DEFINE_HOOK_FUNCTION(
     int64_t,

@@ -26,74 +26,63 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/STTx.h>
-#include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/protocol/TER.h>
 
+#include <cstdint>
 #include <optional>
-#include <vector>
 
 namespace ripple {
 
-/** The ltPUBLIC_KEY ledger object (featurePQSignatures).
+/** The ltPUBLIC_KEY ledger object (featurePQSignatures): the post-quantum
+    key bound to a classical signing key, stored at the keylet of the
+    classical key's AccountID.
 
-    Every function here is a no-op unless featurePQSignatures is enabled in
-    the view's rules, so callers in consensus code need no extra gating.
+    Every function here is a no-op (or finds nothing) unless
+    featurePQSignatures is enabled in the view's rules, so callers in
+    consensus code need no extra gating.
 
-    Reference counting follows ltHOOK_DEFINITION: it is a garbage-collection
-    hint, not something correctness depends on. The count is incremented
-    when a slot that names the key (AccountRoot master key, RegularKey,
-    SignerEntry) is written while the object exists and decremented when
-    such a slot is cleared while it exists; the object is deleted at zero.
-    A slot written *before* the key was revealed is simply not counted, and
-    the worst case for a stale reference is that the key must be revealed
-    inline again (paying the byte fee again). Verification of a reference
-    always requires the object to be present, so a stale count can never
-    make a bad signature pass.
+    The object is created by bind() when a transaction that carries a key
+    inline is applied, and erased by unbind() for an AccountSet that carries
+    an empty sfPQPublicKey. Nothing else writes it. There is no reference
+    count: the binding belongs to the classical key, whichever accounts name
+    that key, and lives until that key removes it.
 */
 namespace pqkey {
 
-/// The ltPUBLIC_KEY object for the key whose AccountID is `id`, if any
+/// The object binding a post-quantum key to the classical key `id`, if any
 std::shared_ptr<SLE const>
 read(ReadView const& view, AccountID const& id);
 
-/// The inline (0xF0 | type | key) encoding stored for `id`, if any
+/// The key (type | key, as in sfPQPublicKey) bound to `id`, if any
 std::optional<Blob>
-readInlineKey(ReadView const& view, AccountID const& id);
+readKey(ReadView const& view, AccountID const& id);
 
-/** A lookup for STTx::checkSign that resolves references against `view`.
+/** A lookup for STTx::checkPQSign that resolves bound keys against `view`.
     The view must outlive the returned function. */
 STTx::PQKeyLookup
 makeLookup(ReadView const& view);
 
-/** Bytes of inline PQ keys in `tx` that `view` does not yet hold an
-    object for. The publication charge is one drop per byte. */
+/** Bytes of post-quantum keys that applying `tx` to `view` would store:
+    the inline keys of `tx` whose classical keys have no binding in `view`.
+    Storing a key costs one drop per byte, on top of the transaction's
+    other fees. */
 std::uint64_t
-unrevealedKeyBytes(ReadView const& view, STTx const& tx);
+unboundKeyBytes(ReadView const& view, STTx const& tx);
 
-/** Create an ltPUBLIC_KEY object (ReferenceCount = 1) for every inline PQ
-    key in `tx` that the view does not yet hold. Called by Transactor after
-    the fee is charged, on the tes and the tec path alike. */
+/** Create the binding for every inline key in `tx` whose classical key has
+    none in the view. Called by Transactor after the fee is charged, on the
+    tes and the tec path alike: a claimed fee always buys the binding.
+
+    Only called for transactions whose signatures passed preclaim, which has
+    verified that each inline key signed, and that it equals the bound key
+    where one already exists. */
 TER
-reveal(ApplyView& view, STTx const& tx, beast::Journal j);
+bind(ApplyView& view, STTx const& tx, beast::Journal j);
 
-/** If `view` holds a key object for `id`, increment its reference count. */
-void
-addReference(ApplyView& view, AccountID const& id, beast::Journal j);
-
-/** If `view` holds a key object for `id`, decrement its reference count,
-    deleting the object when it reaches zero. */
-void
-removeReference(ApplyView& view, AccountID const& id, beast::Journal j);
-
-/** Net reference adjustment when a set of referencing slots changes from
-    `before` to `after` (e.g. a SignerList replacement): ids only in
-    `before` lose a reference, ids only in `after` gain one. Both vectors
-    may be unsorted and may contain duplicates. */
-void
-adjustReferences(
-    ApplyView& view,
-    std::vector<AccountID> before,
-    std::vector<AccountID> after,
-    beast::Journal j);
+/** Erase the binding of the classical key that single-signed `tx`.
+    tecNO_ENTRY if there is none. */
+TER
+unbind(ApplyView& view, STTx const& tx, beast::Journal j);
 
 }  // namespace pqkey
 }  // namespace ripple

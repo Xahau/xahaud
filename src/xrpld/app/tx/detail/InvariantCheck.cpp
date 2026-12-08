@@ -2066,13 +2066,19 @@ ValidPQPublicKey::visitEntry(
     if (!sle || sle->getType() != ltPUBLIC_KEY)
         return;
     touched_ = true;
-    if (!isDelete)
+    if (isDelete)
+        deleted_ = true;
+    else
+    {
         live_.push_back(after);
+        if (before)
+            modified_ = true;
+    }
 }
 
 bool
 ValidPQPublicKey::finalize(
-    STTx const&,
+    STTx const& tx,
     TER const,
     XRPAmount const,
     ReadView const& view,
@@ -2091,19 +2097,21 @@ ValidPQPublicKey::finalize(
 
     for (auto const& sle : live_)
     {
-        auto const type = pq::keyTypeFromByte((*sle)[sfPublicKeyType]);
-        if (!type)
-            return fail("has an unknown key type");
-        auto const& data = sle->getFieldVL(sfPublicKeyData);
-        if (data.size() != pq::publicKeyBytes(*type))
-            return fail("has key data of the wrong size");
-        auto const id = pq::calcAccountID(
-            makeSlice(pq::makeInlineKey(*type, makeSlice(data))));
-        if (sle->key() != keylet::pqPublicKey(id).key)
-            return fail("is not keyed at the AccountID of its key");
-        if ((*sle)[sfReferenceCount] < 1)
-            return fail("has a zero reference count");
+        if (!pq::isPublicKey(makeSlice(sle->getFieldVL(sfPQPublicKey))))
+            return fail("does not hold a well formed key");
+        if (sle->key() != keylet::pqPublicKey(sle->getAccountID(sfAccount)).key)
+            return fail("is not keyed at the address it names");
     }
+
+    // A binding is made when a classical key signs with its post-quantum key
+    // inline, and removed only by an AccountSet. Nothing ever rewrites one in
+    // place: a different key means a removal and a new binding, each by its
+    // own transaction.
+    if (modified_)
+        return fail("was modified in place");
+    if (deleted_ && tx.getTxnType() != ttACCOUNT_SET)
+        return fail("was removed by something other than an AccountSet");
+
     return true;
 }
 

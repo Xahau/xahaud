@@ -51,6 +51,8 @@ InnerObjectFormats::InnerObjectFormats()
             {sfAccount, soeREQUIRED},
             {sfSigningPubKey, soeREQUIRED},
             {sfTxnSignature, soeREQUIRED},
+            {sfPQPublicKey, soeOPTIONAL},  // featurePQSignatures
+            {sfPQSignature, soeOPTIONAL},  // featurePQSignatures
         });
 
     add(sfMajority.jsonName,

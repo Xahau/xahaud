@@ -17,14 +17,18 @@
 */
 //==============================================================================
 
-#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/basics/hardened_hash.h>
+#include <xrpl/crypto/secure_erase.h>
+#include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/digest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 // pqov shim symbols (external/pqov/pqov_shim.c), one set per SIMD variant.
@@ -113,7 +117,7 @@ constexpr std::size_t uovIpSigBytes = 135;
 constexpr std::size_t seedBytes = 32;
 
 // Number of expanded public keys (321,300 bytes each) kept in memory.
-// 64 entries is ~20 MB.
+// 64 entries is ~23 MB with the compressed keys held beside them.
 constexpr std::size_t expandedCacheEntries = 64;
 
 struct Impl
@@ -177,63 +181,104 @@ impl() noexcept
     return chosen;
 }
 
-/** LRU cache of expanded public keys, keyed by the key's AccountID.
+/** LRU cache of expanded public keys, keyed by the AccountID of the
+    classical key each is bound to.
 
     Expanding a compressed UOV key is most of the cost of a verification
     (roughly 180k of 250k cycles with AVX2, and nearly all of it on the
-    portable build). Validators and active accounts verify against the same
-    few keys over and over, so caching the expanded form makes those
-    verifications run at the classic-key speed. */
+    portable build). Active accounts verify against the same few keys over
+    and over, so caching the expanded form makes those verifications cheap.
+
+    The AccountID alone does not identify a key: a binding can be removed
+    and made again with another key, and two ledgers (an open one and a
+    closed one, or two forks) can hold different keys for one address. So
+    each entry keeps the compressed key it was expanded from, and a lookup
+    is only a hit if those bytes equal the key being verified. Comparing
+    46 KB is far cheaper than hashing it.
+
+    Entries are immutable and shared, so the lock is held only to find or
+    replace a pointer, never while comparing, expanding or verifying. */
 class ExpandedKeyCache
 {
-    using Entry = std::pair<AccountID, std::unique_ptr<std::uint8_t[]>>;
+    struct Material
+    {
+        Blob cpk;
+        std::unique_ptr<std::uint8_t[]> pk;
+    };
+    using MaterialPtr = std::shared_ptr<Material const>;
+    using Entry = std::pair<AccountID, MaterialPtr>;
+
     std::mutex mutex_;
     std::list<Entry> lru_;
     std::unordered_map<AccountID, std::list<Entry>::iterator, hardened_hash<>>
         index_;
 
+    static MaterialPtr
+    expand(Slice const& cpk)
+    {
+        auto m = std::make_shared<Material>();
+        m->cpk.assign(cpk.data(), cpk.data() + cpk.size());
+        m->pk = std::make_unique<std::uint8_t[]>(uovIpPkBytes);
+        if (impl().expand(m->pk.get(), cpk.data()) != 0)
+            return nullptr;
+        return m;
+    }
+
 public:
-    // Returns a shared view of the expanded key, expanding (and caching) it
-    // on a miss. Copies out of the cache to avoid holding the lock during
-    // verification; 321 KB memcpy is far cheaper than a key expansion.
+    /// The expanded form of `cpk`, from the cache if `owner` has it.
+    MaterialPtr
+    get(AccountID const& owner, Slice const& cpk)
+    {
+        MaterialPtr found;
+        {
+            std::lock_guard lock(mutex_);
+            if (auto it = index_.find(owner); it != index_.end())
+            {
+                lru_.splice(lru_.begin(), lru_, it->second);
+                found = it->second->second;
+            }
+        }
+        if (found && found->cpk.size() == cpk.size() &&
+            std::memcmp(found->cpk.data(), cpk.data(), cpk.size()) == 0)
+            return found;
+
+        // Miss, or the address now has another key: expand outside the
+        // lock and make this the entry for the address.
+        auto fresh = expand(cpk);
+        if (!fresh)
+            return nullptr;
+
+        std::lock_guard lock(mutex_);
+        if (auto it = index_.find(owner); it != index_.end())
+        {
+            it->second->second = fresh;
+            lru_.splice(lru_.begin(), lru_, it->second);
+        }
+        else
+        {
+            lru_.emplace_front(owner, fresh);
+            index_[owner] = lru_.begin();
+            while (lru_.size() > expandedCacheEntries)
+            {
+                index_.erase(lru_.back().first);
+                lru_.pop_back();
+            }
+        }
+        return fresh;
+    }
+
     bool
     verify(
-        AccountID const& id,
+        AccountID const& owner,
         Slice const& cpk,
         Slice const& msg,
         Slice const& sig)
     {
-        auto pk = std::make_unique<std::uint8_t[]>(uovIpPkBytes);
-        bool hit = false;
-        {
-            std::lock_guard lock(mutex_);
-            if (auto it = index_.find(id); it != index_.end())
-            {
-                lru_.splice(lru_.begin(), lru_, it->second);
-                std::memcpy(pk.get(), it->second->second.get(), uovIpPkBytes);
-                hit = true;
-            }
-        }
-        if (!hit)
-        {
-            if (impl().expand(pk.get(), cpk.data()) != 0)
-                return false;
-            auto copy = std::make_unique<std::uint8_t[]>(uovIpPkBytes);
-            std::memcpy(copy.get(), pk.get(), uovIpPkBytes);
-            std::lock_guard lock(mutex_);
-            if (index_.find(id) == index_.end())
-            {
-                lru_.emplace_front(id, std::move(copy));
-                index_[id] = lru_.begin();
-                while (lru_.size() > expandedCacheEntries)
-                {
-                    index_.erase(lru_.back().first);
-                    lru_.pop_back();
-                }
-            }
-        }
-        return impl().verifyPk(msg.data(), msg.size(), sig.data(), pk.get()) ==
-            0;
+        auto const m = get(owner, cpk);
+        if (!m)
+            return false;
+        return impl().verifyPk(
+                   msg.data(), msg.size(), sig.data(), m->pk.get()) == 0;
     }
 };
 
@@ -243,6 +288,20 @@ cache()
     static ExpandedKeyCache c;
     return c;
 }
+
+/** Key generation needs about 250 KB of stack and signing about 110 KB
+    (see external/pqov/README.md). The RPC handlers that reach them run on
+    1 MB coroutine stacks, so both run on a thread of their own. They are
+    rare, and slow next to the cost of starting a thread. */
+template <class F>
+void
+runOnOwnStack(F&& f)
+{
+    std::thread t(std::forward<F>(f));
+    t.join();
+}
+
+constexpr std::uint8_t classicalNone = 0xFF;
 
 }  // namespace
 
@@ -292,73 +351,74 @@ expandedPublicKeyBytes(KeyType t) noexcept
 }
 
 std::optional<KeyType>
-inlineKeyType(Slice const& key) noexcept
+keyTypeOf(Slice const& key) noexcept
 {
-    if (key.size() < 2 || key[0] != inlinePrefix)
+    if (key.size() < 1)
         return std::nullopt;
-    auto const t = keyTypeFromByte(key[1]);
-    if (!t || key.size() != 2 + publicKeyBytes(*t))
+    auto const t = keyTypeFromByte(key[0]);
+    if (!t || key.size() != 1 + publicKeyBytes(*t))
         return std::nullopt;
     return t;
 }
 
 bool
-isKeyReference(Slice const& key) noexcept
+isSignature(Slice const& sig) noexcept
 {
-    return key.size() == referenceBytes && key[0] == referencePrefix;
-}
-
-AccountID
-referenceAccountID(Slice const& ref) noexcept
-{
-    AccountID id;
-    std::memcpy(id.data(), ref.data() + 1, AccountID::bytes);
-    return id;
-}
-
-AccountID
-calcAccountID(Slice const& inlineKey) noexcept
-{
-    static_assert(AccountID::bytes == sizeof(ripesha_hasher::result_type));
-    ripesha_hasher rsh;
-    rsh(inlineKey.data(), inlineKey.size());
-    return AccountID{static_cast<ripesha_hasher::result_type>(rsh)};
+    // One type today. With more, this is "the size of any known type".
+    return sig.size() == signatureBytes(KeyType::uovIp);
 }
 
 Blob
-makeInlineKey(KeyType t, Slice const& rawKey)
+makePublicKey(KeyType t, Slice const& rawKey)
 {
     Blob b;
-    b.reserve(2 + rawKey.size());
-    b.push_back(inlinePrefix);
+    b.reserve(1 + rawKey.size());
     b.push_back(static_cast<std::uint8_t>(t));
     b.insert(b.end(), rawKey.data(), rawKey.data() + rawKey.size());
     return b;
 }
 
 Blob
-makeReference(AccountID const& id)
+signingData(Slice const& classicalData, Slice const& classicalSignature)
 {
+    auto const prefix = static_cast<std::uint32_t>(HashPrefix::pqSign);
     Blob b;
-    b.reserve(referenceBytes);
-    b.push_back(referencePrefix);
-    b.insert(b.end(), id.data(), id.data() + AccountID::bytes);
+    b.reserve(4 + classicalData.size() + classicalSignature.size());
+    b.push_back(static_cast<std::uint8_t>(prefix >> 24));
+    b.push_back(static_cast<std::uint8_t>(prefix >> 16));
+    b.push_back(static_cast<std::uint8_t>(prefix >> 8));
+    b.push_back(static_cast<std::uint8_t>(prefix));
+    b.insert(
+        b.end(),
+        classicalData.data(),
+        classicalData.data() + classicalData.size());
+    b.insert(
+        b.end(),
+        classicalSignature.data(),
+        classicalSignature.data() + classicalSignature.size());
     return b;
 }
 
 bool
-verify(Slice const& inlineKey, Slice const& msg, Slice const& sig) noexcept
+verify(
+    Slice const& key,
+    Slice const& msg,
+    Slice const& sig,
+    AccountID const* owner) noexcept
 {
-    auto const t = inlineKeyType(inlineKey);
+    auto const t = keyTypeOf(key);
     if (!t || sig.size() != signatureBytes(*t))
         return false;
     try
     {
+        Slice const raw(key.data() + 1, key.size() - 1);
         switch (*t)
         {
             case KeyType::uovIp:
-                return cache().verify(
-                    calcAccountID(inlineKey), rawKey(inlineKey), msg, sig);
+                if (owner)
+                    return cache().verify(*owner, raw, msg, sig);
+                return impl().verifyCpk(
+                           msg.data(), msg.size(), sig.data(), raw.data()) == 0;
         }
     }
     catch (std::exception const&)
@@ -367,24 +427,78 @@ verify(Slice const& inlineKey, Slice const& msg, Slice const& sig) noexcept
     return false;
 }
 
-std::optional<Blob>
-publicKeyFromSeed(KeyType t, Slice const& seed)
+//------------------------------------------------------------------------------
+
+SecretSeed::SecretSeed(Slice const& slice)
 {
-    if (t != KeyType::uovIp || seed.size() != seedBytes)
-        return std::nullopt;
-    Blob raw(uovIpCpkBytes);
-    if (impl().keypair(raw.data(), seed.data()) != 0)
-        return std::nullopt;
-    return makeInlineKey(t, makeSlice(raw));
+    if (slice.size() != buf_.size())
+        LogicError("pq::SecretSeed: invalid size");
+    std::copy_n(slice.data(), buf_.size(), buf_.data());
+}
+
+SecretSeed::~SecretSeed()
+{
+    secure_erase(buf_.data(), buf_.size());
+}
+
+SecretSeed
+deriveSecretSeed(
+    Seed const& seed,
+    KeyType type,
+    std::optional<ripple::KeyType> classical)
+{
+    static constexpr char tag[] = "xahau-pq-seed";
+
+    std::uint8_t const typeByte = static_cast<std::uint8_t>(type);
+    std::uint8_t const classicalByte = !classical
+        ? classicalNone
+        : (*classical == ripple::KeyType::ed25519 ? std::uint8_t{0x01}
+                                                  : std::uint8_t{0x00});
+
+    // 16 + 13 + 1 + 1 bytes: a length neither classical derivation hashes
+    // (ed25519 hashes the 16 byte seed, secp256k1 the seed and a 4 byte
+    // counter), so this can never reproduce a classical secret.
+    sha512_half_hasher_s h;
+    h(seed.data(), seed.size());
+    h(tag, sizeof(tag) - 1);
+    h(&typeByte, 1);
+    h(&classicalByte, 1);
+    auto digest = static_cast<sha512_half_hasher_s::result_type>(h);
+
+    SecretSeed secret{Slice{digest.data(), digest.size()}};
+    secure_erase(digest.data(), digest.size());
+    return secret;
 }
 
 std::optional<Blob>
-sign(KeyType t, Slice const& seed, Slice const& msg)
+derivePublicKey(KeyType t, SecretSeed const& secret)
 {
-    if (t != KeyType::uovIp || seed.size() != seedBytes)
+    static_assert(sizeof(std::array<std::uint8_t, 32>) == seedBytes);
+    if (t != KeyType::uovIp)
         return std::nullopt;
+
+    Blob key(1 + uovIpCpkBytes);
+    key[0] = static_cast<std::uint8_t>(t);
+    int result = -1;
+    runOnOwnStack(
+        [&] { result = impl().keypair(key.data() + 1, secret.data()); });
+    if (result != 0)
+        return std::nullopt;
+    return key;
+}
+
+std::optional<Blob>
+sign(KeyType t, SecretSeed const& secret, Slice const& msg)
+{
+    if (t != KeyType::uovIp)
+        return std::nullopt;
+
     Blob sig(uovIpSigBytes);
-    if (impl().sign(sig.data(), seed.data(), msg.data(), msg.size()) != 0)
+    int result = -1;
+    runOnOwnStack([&] {
+        result = impl().sign(sig.data(), secret.data(), msg.data(), msg.size());
+    });
+    if (result != 0)
         return std::nullopt;
     return sig;
 }

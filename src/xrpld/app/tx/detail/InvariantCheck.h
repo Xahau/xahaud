@@ -742,14 +742,16 @@ public:
 /**
  * @brief Invariant: every ltPUBLIC_KEY object is well formed.
  *
- * For every ltPUBLIC_KEY created or changed by a transaction:
- * featurePQSignatures is enabled; its key is the keylet of the AccountID the
- * stored key hashes to; the key data has the exact size for its type; and
- * its ReferenceCount is at least one.
+ * For every ltPUBLIC_KEY a transaction touches: featurePQSignatures is
+ * enabled; the object holds a well formed key (a known type and exactly that
+ * type's size); it is stored at the keylet of the address in its sfAccount;
+ * it was created or erased, never modified; and if erased, by an AccountSet.
  */
 class ValidPQPublicKey
 {
     bool touched_ = false;
+    bool modified_ = false;
+    bool deleted_ = false;
     std::vector<std::shared_ptr<SLE const>> live_;
 
 public:

@@ -96,6 +96,11 @@ enum class HashPrefix : std::uint32_t {
 
     /** Credentials signature */
     credential = detail::make_hash_prefix('C', 'R', 'D'),
+
+    /** post-quantum co-signature (featurePQSignatures): what the
+        post-quantum key signs is this prefix, then the exact bytes the
+        classical key signed, then the classical signature */
+    pqSign = detail::make_hash_prefix('P', 'Q', 'S'),
 };
 
 template <class Hasher>
