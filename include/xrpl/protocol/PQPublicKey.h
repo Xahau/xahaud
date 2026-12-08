@@ -42,15 +42,24 @@ namespace pq {
     identity. Its AccountID is what an AccountRoot, a RegularKey and a
     SignerEntry name, and none of those change.
 
-    The post-quantum key ("R") is bound to a classical key, not to an
-    account: it is stored in the ledger at keylet::pqPublicKey(AccountID of
-    the classical key). Once it is there, that classical key's signature is
-    only accepted together with a signature by the bound key.
+    L and R are Left and Right. No field is added to a transaction: the
+    right-hand part is appended to the existing field.
 
-    Encodings
+      SigningPubKey   L key                      (33 bytes), to sign
+                      L key | R key              to sign and bind the R key
+      TxnSignature    L signature
+                      L signature | R signature
 
-      public key  sfPQPublicKey   type (1 byte) | raw key
-      signature   sfPQSignature   raw signature of the key's type
+    where an R key is one type byte followed by the raw key (the same bytes
+    the ledger stores in sfPQPublicKey), and an R signature is the raw
+    signature of that key's type. Both splits are unambiguous: a classical
+    key is 33 bytes, and a classical signature says how long it is (ed25519
+    is 64 bytes; a DER secp256k1 signature carries its length).
+
+    The R key is bound to a classical key, not to an account: it is stored
+    in the ledger at keylet::pqPublicKey(AccountID of the classical key).
+    Once it is there, that classical key's signature is only accepted with a
+    signature by the bound key appended.
 
     What R signs is HashPrefix::pqSign, then the exact bytes the classical
     key signed, then the classical signature (signingData()). Covering the
@@ -99,6 +108,61 @@ isSignature(Slice const& sig) noexcept;
 /// Build the encoding of a public key from its type and raw bytes
 Blob
 makePublicKey(KeyType t, Slice const& rawKey);
+
+//------------------------------------------------------------------------------
+//
+// The two halves of a SigningPubKey and of a signature field.
+//
+//------------------------------------------------------------------------------
+
+/** A SigningPubKey split into its halves. `pq` is empty when the field is
+    the classical key alone. Both slices point into the field. */
+struct SigningKeyParts
+{
+    Slice classical;
+    Slice pq;
+};
+
+/** Split a SigningPubKey. std::nullopt unless the field is a valid classical
+    public key (33 bytes), alone or followed by a well formed post-quantum
+    key (isPublicKey). */
+std::optional<SigningKeyParts>
+splitSigningKey(Slice const& signingPubKey) noexcept;
+
+/** The classical half of a SigningPubKey.
+
+    With `pqEnabled` (featurePQSignatures), the first 33 bytes of a field
+    that splitSigningKey() accepts. Otherwise, and for any field it does not
+    accept, the field itself, so that existing checks treat it exactly as
+    they did before the amendment. Every place that turns a SigningPubKey
+    into a PublicKey or an AccountID goes through this. */
+Slice
+classicalSigningKey(bool pqEnabled, Slice const& signingPubKey) noexcept;
+
+/** A signature field split into its halves. `pq` is empty when the field is
+    a classical signature alone. Both slices point into the field. */
+struct SignatureParts
+{
+    Slice classical;
+    Slice pq;
+};
+
+/** Split a signature field made by a classical key of type `classical`.
+
+    If the field is exactly a classical signature of that type's length
+    followed by a post-quantum signature (isSignature), returns the two.
+    Anything else is returned whole as the classical half, for the classical
+    verification to judge as it always has.
+
+    No classical signature that verifies today has the two-part form: an
+    ed25519 signature is 64 bytes, and a secp256k1 signature must be exactly
+    the DER structure its own length byte describes. */
+SignatureParts
+splitSignature(ripple::KeyType classical, Slice const& signature) noexcept;
+
+/// `left` followed by `right`
+Blob
+join(Slice const& left, Slice const& right);
 
 /** The message the post-quantum key signs: HashPrefix::pqSign, then the
     bytes the classical key signed, then the classical signature. */

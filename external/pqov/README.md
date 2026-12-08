@@ -10,9 +10,12 @@ public keys ("uov-Ip-pkc"), used by the `PQSignatures` amendment.
 | Licence | CC0 or Apache-2.0 (`LICENSE`) |
 | Ours | `CMakeLists.txt`, `pqov_shim.c`, `test/pqov_selftest.c`, this file |
 
-Everything under `src/` and `utils/` is an unmodified copy of the upstream
-file of the same path. Nothing upstream is patched; the build is steered with
-compile definitions only.
+Every `.c` file under `src/` and `utils/` is a byte-for-byte copy of the
+upstream file of the same path. The `.h` files have the same content but were
+passed through this repository's clang-format when they were committed
+(whitespace and include order only). Nothing upstream is patched; the build is
+steered with compile definitions only. To keep later updates diffable against
+upstream, exclude `external/` from the formatting hook.
 
 ## Why this commit
 

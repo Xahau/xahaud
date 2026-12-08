@@ -70,10 +70,11 @@ class PQSignatures_test : public beast::unit_test::suite
         binding     // LR, key carried
     };
 
-    /** Single-sign with `signer`'s classical key and its post-quantum key.
-        With `carry`, the transaction carries the post-quantum public key.
-        `pqFrom` substitutes another account's post-quantum key, to build
-        transactions that must be refused. */
+    /** Single-sign LR with `signer`'s classical key and its post-quantum
+        key: the post-quantum signature is appended to the TxnSignature.
+        With `carry`, the post-quantum public key is appended to the
+        SigningPubKey as well. `pqFrom` substitutes another account's
+        post-quantum key, to build transactions that must be refused. */
     struct lr
     {
         jtx::Account signer;
@@ -98,21 +99,29 @@ class PQSignatures_test : public beast::unit_test::suite
             jt.signer = [signer = signer, carry = carry, pqFrom = pqFrom](
                             jtx::Env&, jtx::JTx& jtx) {
                 auto const pqk = pqOf(pqFrom ? *pqFrom : signer);
-                if (carry)
-                    jtx[sfPQPublicKey.getJsonName()] = strHex(pqk.key);
 
-                // classical, over everything including the key if carried
-                jtx::sign(jtx.jv, signer);
+                // L key, or L key | R key. It is a signing field, so it is
+                // set before anything is signed.
+                jtx[sfSigningPubKey.getJsonName()] = strHex(
+                    carry ? pq::join(signer.pk().slice(), makeSlice(pqk.key))
+                          : Blob(
+                                signer.pk().slice().data(),
+                                signer.pk().slice().data() +
+                                    signer.pk().slice().size()));
 
                 Serializer ss;
                 ss.add32(HashPrefix::txSign);
                 jtx::parse(jtx.jv).addWithoutSigningFields(ss);
                 auto const sigL =
-                    strUnHex(jtx.jv[jss::TxnSignature].asString());
-                auto const message =
-                    pq::signingData(ss.slice(), makeSlice(*sigL));
+                    ripple::sign(signer.pk(), signer.sk(), ss.slice());
+                Slice const left{sigL.data(), sigL.size()};
+
+                auto const message = pq::signingData(ss.slice(), left);
                 auto const sigR = pq::sign(uov, pqk.secret, makeSlice(message));
-                jtx[sfPQSignature.getJsonName()] = strHex(*sigR);
+
+                // L signature | R signature
+                jtx[sfTxnSignature.getJsonName()] =
+                    strHex(pq::join(left, makeSlice(*sigR)));
             };
         }
     };
@@ -149,33 +158,37 @@ class PQSignatures_test : public beast::unit_test::suite
                     auto& jo =
                         js[static_cast<Json::UInt>(i)][sfSigner.getJsonName()];
                     jo[jss::Account] = e.acct.human();
-                    jo[jss::SigningPubKey] = strHex(e.acct.pk().slice());
 
                     Serializer ss{buildMultiSigningData(st, e.acct.id())};
                     std::optional<PQ> pqk;
                     if (e.mode != classical)
                         pqk = pqOf(e.acct);
+
+                    Slice const pk = e.acct.pk().slice();
                     if (e.mode == binding)
                     {
                         // a signer that carries its key signs over it
                         ss.addRaw(makeSlice(pqk->key));
-                        jo[sfPQPublicKey.getJsonName()] = strHex(pqk->key);
+                        jo[jss::SigningPubKey] =
+                            strHex(pq::join(pk, makeSlice(pqk->key)));
                     }
+                    else
+                        jo[jss::SigningPubKey] = strHex(pk);
 
                     auto const sig = ripple::sign(
-                        *publicKeyType(e.acct.pk().slice()),
-                        e.acct.sk(),
-                        ss.slice());
-                    jo[sfTxnSignature.getJsonName()] =
-                        strHex(Slice{sig.data(), sig.size()});
+                        *publicKeyType(pk), e.acct.sk(), ss.slice());
+                    Slice const left{sig.data(), sig.size()};
 
                     if (pqk)
                     {
-                        auto const message = pq::signingData(
-                            ss.slice(), Slice{sig.data(), sig.size()});
-                        jo[sfPQSignature.getJsonName()] = strHex(
-                            *pq::sign(uov, pqk->secret, makeSlice(message)));
+                        auto const message = pq::signingData(ss.slice(), left);
+                        auto const sigR =
+                            pq::sign(uov, pqk->secret, makeSlice(message));
+                        jo[sfTxnSignature.getJsonName()] =
+                            strHex(pq::join(left, makeSlice(*sigR)));
                     }
+                    else
+                        jo[sfTxnSignature.getJsonName()] = strHex(left);
                 }
             };
         }
@@ -192,7 +205,7 @@ class PQSignatures_test : public beast::unit_test::suite
     removal(jtx::Account const& account)
     {
         Json::Value jv = jtx::noop(account);
-        jv[sfPQPublicKey.getJsonName()] = "";
+        jv[jss::SetFlag] = asfRemovePQKey;
         return jv;
     }
 
@@ -208,7 +221,8 @@ public:
         env.fund(XRP(10000), alice);
         env.close();
 
-        // The fields are refused before anything is verified or charged.
+        // A two-part key or signature is refused before anything is
+        // verified or charged.
         env(noop(alice), lr(alice, true), fee(XRP(1)), ter(telENV_RPC_FAILED));
         env(noop(alice), lr(alice, false), ter(telENV_RPC_FAILED));
         env.close();
@@ -264,7 +278,8 @@ public:
         // ...signs with the post-quantum key, at the ordinary fee...
         env(noop(alice), lr(alice, false));
         // ...and may still carry the key, which is checked against the
-        // binding and costs nothing more.
+        // binding and costs nothing more. (A wallet does this until it has
+        // seen the binding validated.)
         env(noop(alice), lr(alice, true));
         env.close();
 
@@ -328,19 +343,18 @@ public:
         env.fund(XRP(10000), alice, bob);
         env.close();
 
+        // Nothing bound: nothing to remove. (An unknown SetFlag did nothing
+        // before the amendment; with it, this one reports what it found.)
+        env(removal(alice), ter(tecNO_ENTRY));
+        env.close();
+
         env(noop(alice), lr(alice, true), fee(XRP(1)));
         env.close();
         BEAST_EXPECT(isBound(env, alice));
 
-        // Only an AccountSet removes a binding.
-        {
-            Json::Value jv = pay(alice, bob, XRP(1));
-            jv[sfPQPublicKey.getJsonName()] = "";
-            env(jv, lr(alice, false), ter(temMALFORMED));
-        }
         // It takes both signatures: the classical key cannot shed its
         // post-quantum key by itself.
-        env(removal(alice), ter(telENV_RPC_FAILED));
+        env(removal(alice), ter(tefBAD_AUTH));
         BEAST_EXPECT(isBound(env, alice));
 
         env(removal(alice), lr(alice, false));
@@ -350,14 +364,22 @@ public:
         // Classical again.
         env(noop(alice));
         env(noop(alice), lr(alice, false), ter(telENV_RPC_FAILED));
-        // Nothing left to remove.
-        env(removal(alice), lr(alice, false), ter(telENV_RPC_FAILED));
 
         // Binding again is paid for again.
         env(noop(alice), lr(alice, true), fee(tooLittle), ter(telINSUF_FEE_P));
         env(noop(alice), lr(alice, true), fee(XRP(1)));
         env.close();
         BEAST_EXPECT(isBound(env, alice));
+
+        // A multi-signed AccountSet names no one key and removes nothing.
+        env(signers(alice, 1, {{bob, 1}}), lr(alice, false));
+        env.close();
+        {
+            Json::Value jv = removal(alice);
+            env(jv, msig(bob), fee(XRP(1)), ter(tecNO_PERMISSION));
+            env.close();
+            BEAST_EXPECT(isBound(env, alice));
+        }
     }
 
     void
@@ -472,6 +494,13 @@ public:
         env.close();
 
         auto const pqk = pqOf(alice);
+        std::string const keyL = strHex(alice.pk().slice());
+        std::string const keyLR =
+            strHex(pq::join(alice.pk().slice(), makeSlice(pqk.key)));
+        // hex digits of a secp256k1 signature at its longest, and of the
+        // post-quantum signature appended to an LR one
+        constexpr std::size_t maxL = 2 * 72;
+        constexpr std::size_t lenR = 2 * 135;
 
         auto signWith = [&](Json::Value extra) {
             Json::Value params = std::move(extra);
@@ -484,24 +513,26 @@ public:
                 "submit", signedResult[jss::tx_blob].asString())[jss::result];
         };
 
-        // Nothing asked for and nothing bound: classical.
+        // Nothing asked for and nothing bound: L.
         {
             auto const r = signWith(Json::objectValue);
             BEAST_EXPECT(r[jss::status] == "success");
-            BEAST_EXPECT(!r[jss::tx_json].isMember(sfPQSignature.jsonName));
-            BEAST_EXPECT(!r[jss::tx_json].isMember(sfPQPublicKey.jsonName));
+            BEAST_EXPECT(r[jss::tx_json][jss::SigningPubKey] == keyL);
+            BEAST_EXPECT(
+                r[jss::tx_json][jss::TxnSignature].asString().size() <= maxL);
         }
 
-        // pq: both signatures, and since nothing is bound yet, the key.
-        // The key is the one a wallet derives from the same seed.
+        // pq: LR, and since nothing is bound yet, the key is appended to
+        // the SigningPubKey. It is the key a wallet derives from the same
+        // seed.
         {
             Json::Value extra;
             extra[jss::pq] = true;
             auto const r = signWith(extra);
             BEAST_EXPECT(r[jss::status] == "success");
+            BEAST_EXPECT(r[jss::tx_json][jss::SigningPubKey] == keyLR);
             BEAST_EXPECT(
-                r[jss::tx_json][sfPQPublicKey.jsonName] == strHex(pqk.key));
-            BEAST_EXPECT(r[jss::tx_json].isMember(sfPQSignature.jsonName));
+                r[jss::tx_json][jss::TxnSignature].asString().size() > lenR);
 
             auto const s = submit(r);
             BEAST_EXPECT(s[jss::engine_result] == "tesSUCCESS");
@@ -509,12 +540,13 @@ public:
             BEAST_EXPECT(isBound(env, alice));
         }
 
-        // Bound: both signatures without being asked, and no key.
+        // Bound: LR without being asked, and the key is not sent again.
         {
             auto const r = signWith(Json::objectValue);
             BEAST_EXPECT(r[jss::status] == "success");
-            BEAST_EXPECT(r[jss::tx_json].isMember(sfPQSignature.jsonName));
-            BEAST_EXPECT(!r[jss::tx_json].isMember(sfPQPublicKey.jsonName));
+            BEAST_EXPECT(r[jss::tx_json][jss::SigningPubKey] == keyL);
+            BEAST_EXPECT(
+                r[jss::tx_json][jss::TxnSignature].asString().size() > lenR);
 
             auto const s = submit(r);
             BEAST_EXPECT(s[jss::engine_result] == "tesSUCCESS");

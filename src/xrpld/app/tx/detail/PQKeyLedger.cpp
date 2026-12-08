@@ -93,12 +93,13 @@ unbind(ApplyView& view, STTx const& tx, beast::Journal j)
     if (!view.rules().enabled(featurePQSignatures))
         return tesSUCCESS;
 
-    auto const spk = tx.getSigningPubKey();
-    if (!publicKeyType(makeSlice(spk)))
+    auto const signingPubKey = tx.getSigningPubKey();
+    Slice const spk = pq::classicalSigningKey(true, makeSlice(signingPubKey));
+    if (!publicKeyType(spk))
         // No signing key: a simulation. There is nothing to act on.
         return tecNO_ENTRY;
 
-    auto const id = calcAccountID(PublicKey(makeSlice(spk)));
+    auto const id = calcAccountID(PublicKey(spk));
     auto const sle = view.peek(keylet::pqPublicKey(id));
     if (!sle)
         return tecNO_ENTRY;

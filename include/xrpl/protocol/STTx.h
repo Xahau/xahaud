@@ -132,12 +132,13 @@ public:
     void
     sign(PublicKey const& publicKey, SecretKey const& secretKey);
 
-    /** Add the post-quantum signature (featurePQSignatures) to a
-        transaction that sign() has just signed.
+    /** Append the post-quantum signature (featurePQSignatures) to the
+        classical signature that sign() has just made, turning sfTxnSignature
+        from L into L | R.
 
-        If the transaction is to carry its post-quantum key (sfPQPublicKey),
-        set that field before calling sign(): it is a signing field, so the
-        classical signature covers it.
+        If the transaction is to bind its post-quantum key, append that key
+        to sfSigningPubKey before calling sign(): it is a signing field, so
+        the classical signature covers it.
 
         @return false if the signature could not be made. */
     [[nodiscard]] bool
@@ -154,31 +155,34 @@ public:
     /** Resolves the post-quantum key bound to a classical signing key
         (featurePQSignatures).
 
-        Given the AccountID of a classical SigningPubKey, returns the bound
-        key in its sfPQPublicKey encoding (type | key) from some ledger, or
+        Given the AccountID of a classical signing key, returns the bound
+        key (type | key, as in sfPQPublicKey) from some ledger, or
         std::nullopt if that ledger binds no key to it. */
     using PQKeyLookup = std::function<std::optional<Blob>(AccountID const&)>;
 
     /** Check the post-quantum half of every signature on this transaction.
 
         A "slot" is the transaction itself when it is single-signed, or one
-        entry of sfSigners. Each slot has a classical key, and may carry an
-        sfPQSignature and an sfPQPublicKey.
+        entry of sfSigners. Each slot has an sfSigningPubKey, which is a
+        classical key that may have a post-quantum key appended, and an
+        sfTxnSignature, which is a classical signature that may have a
+        post-quantum signature appended (see pq::splitSigningKey,
+        pq::splitSignature).
 
         Without a lookup only what the transaction proves by itself is
-        checked: the fields are well formed, and a slot that carries its key
-        inline verifies against that key. A slot with a signature but no
-        key is left for a caller that has a ledger. checkSign() does this
-        much on its own, so its result is a function of the transaction alone
-        and may be cached.
+        checked: a slot that carries its post-quantum key verifies against
+        that key. A slot with a post-quantum signature but no key is left
+        for a caller that has a ledger. checkSign() does this much on its
+        own, so its result is a function of the transaction alone and may be
+        cached.
 
         With a lookup every slot is settled against that ledger:
           - the classical key has a bound key: the slot must carry a
-            signature that verifies against the bound key, and an inline key,
-            if present, must be that same key;
-          - it has none: the slot is classical only, or carries the key
-            inline and a signature that verifies against it (which binds the
-            key when the transaction is applied).
+            post-quantum signature that verifies against the bound key, and
+            a carried key, if any, must be that same key;
+          - it has none: the slot is classical only, or carries the key and
+            a signature that verifies against it (which binds the key when
+            the transaction is applied).
         The answer depends on the ledger and must not be cached.
 
         The classical signatures are not checked here; see checkSign().
@@ -188,15 +192,20 @@ public:
     Expected<void, std::string>
     checkPQSign(Rules const& rules, PQKeyLookup const& lookup = {}) const;
 
-    /** True if the transaction, or any entry of sfSigners, carries
-        sfPQPublicKey or sfPQSignature. */
-    bool
-    hasPQFields() const;
+    /** True if any slot of this transaction has the two-part form: a
+        post-quantum key appended to its sfSigningPubKey, or a post-quantum
+        signature appended to its sfTxnSignature.
 
-    /** The post-quantum keys this transaction carries inline: for the
-        transaction and each entry of sfSigners with a non-empty
-        sfPQPublicKey, the AccountID of the slot's classical signing key and
-        the key. Each AccountID appears once. */
+        This looks only at the shape of the fields and does not depend on
+        whether featurePQSignatures is enabled. A transaction of this shape
+        cannot be valid without the amendment. */
+    bool
+    usesPQSignatures() const;
+
+    /** The post-quantum keys this transaction carries: for the transaction
+        and each entry of sfSigners whose sfSigningPubKey has one appended,
+        the AccountID of the slot's classical key and the key. Each
+        AccountID appears once. */
     std::vector<std::pair<AccountID, Blob>>
     inlinePQKeys() const;
 
@@ -217,7 +226,9 @@ public:
 
 private:
     Expected<void, std::string>
-    checkSingleSign(RequireFullyCanonicalSig requireCanonicalSig) const;
+    checkSingleSign(
+        RequireFullyCanonicalSig requireCanonicalSig,
+        Rules const& rules) const;
 
     Expected<void, std::string>
     checkMultiSign(

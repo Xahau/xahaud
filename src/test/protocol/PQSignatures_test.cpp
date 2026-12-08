@@ -121,18 +121,35 @@ class PQSignatures_test : public beast::unit_test::suite
         });
     }
 
-    // Single-signed by `s`: classical only, or with the post-quantum
-    // signature, with or without the key carried inline.
+    // Single-signed by `s`: L, or LR, with or without the post-quantum key
+    // appended to the SigningPubKey.
     static STTx
     signedTx(Signer const& s, bool pqSign, bool carryKey, std::uint32_t seq = 1)
     {
-        STTx tx = makeTx(s.id, s.pk.slice(), seq);
-        if (carryKey)
-            tx.setFieldVL(sfPQPublicKey, s.pqKey);
+        STTx tx = carryKey
+            ? makeTx(
+                  s.id,
+                  makeSlice(pq::join(s.pk.slice(), makeSlice(s.pqKey))),
+                  seq)
+            : makeTx(s.id, s.pk.slice(), seq);
         tx.sign(s.pk, s.sk);
         if (pqSign && !tx.signPQ(uov, s.pqSecret))
             Throw<std::runtime_error>("signPQ failed");
         return tx;
+    }
+
+    // The two halves of a slot's signature.
+    static pq::SignatureParts
+    halves(Signer const& s, Blob const& signature)
+    {
+        return pq::splitSignature(
+            *publicKeyType(s.pk.slice()), makeSlice(signature));
+    }
+
+    static Blob
+    toBlob(Slice const& s)
+    {
+        return Blob(s.data(), s.data() + s.size());
     }
 
     // One Signers entry for `tx`, made as a wallet would make it.
@@ -141,22 +158,25 @@ class PQSignatures_test : public beast::unit_test::suite
     {
         Serializer data = buildMultiSigningData(tx, s.id);
         if (carryKey)
+            // a signer that carries its key signs over it
             data.addRaw(makeSlice(s.pqKey));
         auto const sig = ripple::sign(s.pk, s.sk, data.slice());
+        Slice const sigL{sig.data(), sig.size()};
 
         STObject entry{sfSigner};
         entry.setAccountID(sfAccount, s.id);
-        entry.setFieldVL(sfSigningPubKey, s.pk.slice());
-        entry.setFieldVL(sfTxnSignature, sig);
-        if (carryKey)
-            entry.setFieldVL(sfPQPublicKey, s.pqKey);
+        entry.setFieldVL(
+            sfSigningPubKey,
+            carryKey ? pq::join(s.pk.slice(), makeSlice(s.pqKey))
+                     : toBlob(s.pk.slice()));
         if (pqSign)
         {
-            auto const message =
-                pq::signingData(data.slice(), Slice{sig.data(), sig.size()});
-            entry.setFieldVL(
-                sfPQSignature, *pq::sign(uov, s.pqSecret, makeSlice(message)));
+            auto const message = pq::signingData(data.slice(), sigL);
+            auto const sigR = pq::sign(uov, s.pqSecret, makeSlice(message));
+            entry.setFieldVL(sfTxnSignature, pq::join(sigL, makeSlice(*sigR)));
         }
+        else
+            entry.setFieldVL(sfTxnSignature, sigL);
         return entry;
     }
 
@@ -239,6 +259,89 @@ public:
         BEAST_EXPECT(!pq::isSignature(makeSlice(Blob(134, 0))));
         BEAST_EXPECT(!pq::isSignature(makeSlice(Blob(136, 0))));
         BEAST_EXPECT(!pq::isSignature(Slice{}));
+
+        // --- the two halves of a SigningPubKey
+        {
+            Signer const alice{"alice", KeyType::secp256k1};
+            Slice const l = alice.pk.slice();
+            Blob const lr = pq::join(l, makeSlice(alice.pqKey));
+            BEAST_EXPECT(lr.size() == 33 + 1 + 46591);
+
+            auto const one = pq::splitSigningKey(l);
+            BEAST_EXPECT(one && one->classical == l && one->pq.empty());
+            auto const two = pq::splitSigningKey(makeSlice(lr));
+            BEAST_EXPECT(
+                two && two->classical == l &&
+                two->pq == makeSlice(alice.pqKey));
+
+            // not a classical key; too short; junk after the classical key;
+            // a key of an unknown type; one byte too many
+            BEAST_EXPECT(!pq::splitSigningKey(makeSlice(Blob(33, 0))));
+            BEAST_EXPECT(!pq::splitSigningKey(Slice{l.data(), 32}));
+            Blob junk = toBlob(l);
+            junk.push_back(0x01);
+            BEAST_EXPECT(!pq::splitSigningKey(makeSlice(junk)));
+            Blob unknown = lr;
+            unknown[33] = 0x7f;
+            BEAST_EXPECT(!pq::splitSigningKey(makeSlice(unknown)));
+            Blob longer = lr;
+            longer.push_back(0);
+            BEAST_EXPECT(!pq::splitSigningKey(makeSlice(longer)));
+
+            // The classical half is taken only with the amendment, and only
+            // from a field that splits; otherwise the field is returned as
+            // it is, for the existing checks to refuse.
+            BEAST_EXPECT(pq::classicalSigningKey(true, makeSlice(lr)) == l);
+            BEAST_EXPECT(
+                pq::classicalSigningKey(false, makeSlice(lr)) == makeSlice(lr));
+            BEAST_EXPECT(
+                pq::classicalSigningKey(true, makeSlice(unknown)) ==
+                makeSlice(unknown));
+            BEAST_EXPECT(pq::classicalSigningKey(true, l) == l);
+        }
+
+        // --- the two halves of a signature
+        {
+            Blob const r(135, 0xAB);
+
+            // ed25519: 64 bytes, or 64 + 135
+            Blob const ed(64, 0x11);
+            auto p = pq::splitSignature(KeyType::ed25519, makeSlice(ed));
+            BEAST_EXPECT(p.classical == makeSlice(ed) && p.pq.empty());
+            Blob const edLR = pq::join(makeSlice(ed), makeSlice(r));
+            p = pq::splitSignature(KeyType::ed25519, makeSlice(edLR));
+            BEAST_EXPECT(p.classical == makeSlice(ed) && p.pq == makeSlice(r));
+            // any other length is left whole
+            Blob edOdd = edLR;
+            edOdd.push_back(0);
+            p = pq::splitSignature(KeyType::ed25519, makeSlice(edOdd));
+            BEAST_EXPECT(p.classical == makeSlice(edOdd) && p.pq.empty());
+
+            // secp256k1: the DER length byte says where the left half ends
+            for (std::uint8_t body : {std::uint8_t{68}, std::uint8_t{70}})
+            {
+                Blob der(2 + body, 0x22);
+                der[0] = 0x30;
+                der[1] = body;
+                p = pq::splitSignature(KeyType::secp256k1, makeSlice(der));
+                BEAST_EXPECT(p.classical == makeSlice(der) && p.pq.empty());
+                Blob const derLR = pq::join(makeSlice(der), makeSlice(r));
+                p = pq::splitSignature(KeyType::secp256k1, makeSlice(derLR));
+                BEAST_EXPECT(
+                    p.classical == makeSlice(der) && p.pq == makeSlice(r));
+
+                // a length byte that disagrees: left whole
+                Blob wrong = derLR;
+                wrong[1] = body - 1;
+                p = pq::splitSignature(KeyType::secp256k1, makeSlice(wrong));
+                BEAST_EXPECT(p.classical == makeSlice(wrong) && p.pq.empty());
+                // not DER at all
+                wrong = derLR;
+                wrong[0] = 0x31;
+                p = pq::splitSignature(KeyType::secp256k1, makeSlice(wrong));
+                BEAST_EXPECT(p.classical == makeSlice(wrong) && p.pq.empty());
+            }
+        }
 
         // prefix | classical data | classical signature
         Blob const data{1, 2, 3};
@@ -432,10 +535,10 @@ public:
         Bindings const none;
         Bindings const bound{{alice.id, alice.pqKey}};
 
-        // --- classical only
+        // --- L
         {
             auto const tx = signedTx(alice, false, false);
-            BEAST_EXPECT(!tx.hasPQFields());
+            BEAST_EXPECT(!tx.usesPQSignatures());
             BEAST_EXPECT(tx.inlinePQKeys().empty());
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
             BEAST_EXPECT(good(tx.checkSign(canonical, off)));
@@ -448,10 +551,13 @@ public:
                     "requires a post-quantum signature"));
         }
 
-        // --- both signatures, key carried (the binding transaction)
+        // --- LR, key carried (the binding transaction)
         {
             auto const tx = signedTx(alice, true, true);
-            BEAST_EXPECT(tx.hasPQFields());
+            BEAST_EXPECT(tx.usesPQSignatures());
+            BEAST_EXPECT(
+                tx.getFieldVL(sfSigningPubKey) ==
+                pq::join(alice.pk.slice(), makeSlice(alice.pqKey)));
             auto const keys = tx.inlinePQKeys();
             BEAST_EXPECT(
                 keys.size() == 1 && keys[0].first == alice.id &&
@@ -470,19 +576,25 @@ public:
                 bad(tx.checkPQSign(on, lookupIn(otherKey)),
                     "differs from the key bound"));
 
-            // amendment disabled: refused, by both entry points
-            BEAST_EXPECT(bad(tx.checkSign(canonical, off), "not enabled"));
-            BEAST_EXPECT(bad(tx.checkPQSign(off), "not enabled"));
+            // Without the amendment nothing is split: the field is not a
+            // public key, exactly as before.
+            BEAST_EXPECT(
+                bad(tx.checkSign(canonical, off), "Invalid signature"));
         }
 
-        // --- both signatures, key not carried (the usual transaction)
+        // --- LR, key not carried (the usual transaction)
         {
             auto const tx = signedTx(alice, true, false);
-            BEAST_EXPECT(tx.hasPQFields());
+            BEAST_EXPECT(tx.usesPQSignatures());
             BEAST_EXPECT(tx.inlinePQKeys().empty());
+            BEAST_EXPECT(tx.getFieldVL(sfSigningPubKey).size() == 33);
+            auto const sig = tx.getFieldVL(sfTxnSignature);
+            auto const parts = halves(alice, sig);
+            BEAST_EXPECT(parts.pq.size() == 135);
+            BEAST_EXPECT(parts.classical.size() + 135 == sig.size());
 
-            // Without a ledger there is nothing to verify it against, and
-            // that is not an error here.
+            // Without a ledger there is nothing to verify the right half
+            // against, and that is not an error here.
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
             BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(bound))));
             BEAST_EXPECT(
@@ -492,100 +604,107 @@ public:
             BEAST_EXPECT(
                 bad(tx.checkPQSign(on, lookupIn(otherKey)),
                     "Invalid post-quantum signature"));
+
+            // Without the amendment the signature is not split and is
+            // simply not a signature.
+            BEAST_EXPECT(
+                bad(tx.checkSign(canonical, off), "Invalid signature"));
         }
 
-        // --- the post-quantum signature of one transaction on another
+        // --- the right half of one transaction's signature on another
         {
             auto const one = signedTx(alice, true, false, 1);
             auto two = signedTx(alice, true, false, 2);
-            two.setFieldVL(sfPQSignature, one.getFieldVL(sfPQSignature));
+            auto const sigOne = one.getFieldVL(sfTxnSignature);
+            auto const sigTwo = two.getFieldVL(sfTxnSignature);
+            two.setFieldVL(
+                sfTxnSignature,
+                pq::join(
+                    halves(alice, sigTwo).classical, halves(alice, sigOne).pq));
             BEAST_EXPECT(good(two.checkSign(canonical, on)));
             BEAST_EXPECT(
                 bad(two.checkPQSign(on, lookupIn(bound)),
                     "Invalid post-quantum signature"));
         }
 
-        // --- the post-quantum signature covers the classical signature
+        // --- the right half covers the left half
         {
             // Whoever can forge the classical half must not be able to
             // swap it for another classical signature and keep the
             // post-quantum half, or they could give someone else's
-            // transaction a new ID. Any change to the classical signature
-            // breaks the post-quantum one.
+            // transaction a new ID. Any change to the left half breaks the
+            // right one.
             auto tx = signedTx(alice, true, false);
             Blob sig = tx.getFieldVL(sfTxnSignature);
-            sig.back() ^= 0x01;
+            sig[sig.size() - 135 - 1] ^= 0x01;  // last byte of the left half
             tx.setFieldVL(sfTxnSignature, sig);
             BEAST_EXPECT(
                 bad(tx.checkPQSign(on, lookupIn(bound)),
                     "Invalid post-quantum signature"));
         }
 
-        // --- someone else's key carried with their signature
+        // --- someone else's key appended, with their signature
         {
-            // Mallory cannot bind her key to Alice's classical key: the
-            // key is a signing field, so Alice's classical signature does
-            // not survive its being added or swapped.
+            // Mallory cannot bind her key to Alice's classical key. The
+            // SigningPubKey is a signing field, so Alice's classical
+            // signature does not survive a key being appended to it.
             auto tx = signedTx(alice, false, false);
-            tx.setFieldVL(sfPQPublicKey, mallory.pqKey);
+            Blob const sigL = tx.getFieldVL(sfTxnSignature);
+            tx.setFieldVL(
+                sfSigningPubKey,
+                pq::join(alice.pk.slice(), makeSlice(mallory.pqKey)));
             auto const data = [&tx] {
                 Serializer s;
                 s.add32(HashPrefix::txSign);
                 tx.addWithoutSigningFields(s);
                 return s.getData();
             }();
-            auto const message = pq::signingData(
-                makeSlice(data), makeSlice(tx.getFieldVL(sfTxnSignature)));
+            auto const message =
+                pq::signingData(makeSlice(data), makeSlice(sigL));
+            auto const sigR =
+                pq::sign(uov, mallory.pqSecret, makeSlice(message));
             tx.setFieldVL(
-                sfPQSignature,
-                *pq::sign(uov, mallory.pqSecret, makeSlice(message)));
+                sfTxnSignature, pq::join(makeSlice(sigL), makeSlice(*sigR)));
             // her post-quantum signature is fine...
             BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(none))));
             // ...but the classical one no longer is
             BEAST_EXPECT(bad(tx.checkSign(canonical, on), "Invalid signature"));
         }
 
-        // --- malformed
+        // --- a key appended and no right half on the signature
         {
-            auto tx = signedTx(alice, true, true);
-            tx.makeFieldAbsent(sfPQSignature);
-            BEAST_EXPECT(
-                bad(tx.checkPQSign(on), "PQPublicKey without PQSignature"));
-        }
-        {
-            auto tx = signedTx(alice, true, false);
-            Blob sig = tx.getFieldVL(sfPQSignature);
-            sig.pop_back();
-            tx.setFieldVL(sfPQSignature, sig);
-            BEAST_EXPECT(bad(tx.checkPQSign(on), "Malformed PQSignature"));
-        }
-        {
-            auto tx = makeTx(alice.id, alice.pk.slice());
-            Blob key = alice.pqKey;
-            key[0] = 0x7f;
-            tx.setFieldVL(sfPQPublicKey, key);
+            STTx tx = makeTx(
+                alice.id,
+                makeSlice(pq::join(alice.pk.slice(), makeSlice(alice.pqKey))));
             tx.sign(alice.pk, alice.sk);
-            BEAST_EXPECT(tx.signPQ(uov, alice.pqSecret));
-            BEAST_EXPECT(bad(tx.checkPQSign(on), "Malformed PQPublicKey"));
-            BEAST_EXPECT(tx.inlinePQKeys().empty());
+            BEAST_EXPECT(tx.usesPQSignatures());
+            BEAST_EXPECT(
+                bad(tx.checkPQSign(on),
+                    "post-quantum key without a post-quantum signature"));
+            BEAST_EXPECT(bad(tx.checkSign(canonical, on), "without"));
         }
 
-        // --- removal request: an empty key is not a key
+        // --- a right half of the wrong length is not a right half
         {
-            auto tx = makeTx(alice.id, alice.pk.slice());
-            tx.setFieldVL(sfPQPublicKey, Blob{});
+            auto tx = signedTx(alice, true, false);
+            Blob sig = tx.getFieldVL(sfTxnSignature);
+            sig.pop_back();
+            tx.setFieldVL(sfTxnSignature, sig);
+            BEAST_EXPECT(!tx.usesPQSignatures());
+            BEAST_EXPECT(bad(tx.checkSign(canonical, on), "Invalid signature"));
+        }
+
+        // --- something that is not a key appended to the classical key
+        {
+            Blob key = alice.pqKey;
+            key[0] = 0x7f;
+            STTx tx = makeTx(
+                alice.id,
+                makeSlice(pq::join(alice.pk.slice(), makeSlice(key))));
             tx.sign(alice.pk, alice.sk);
-            // without the post-quantum signature
-            BEAST_EXPECT(
-                bad(tx.checkPQSign(on), "PQPublicKey without PQSignature"));
-            BEAST_EXPECT(tx.signPQ(uov, alice.pqSecret));
+            BEAST_EXPECT(!tx.usesPQSignatures());
             BEAST_EXPECT(tx.inlinePQKeys().empty());
-            BEAST_EXPECT(good(tx.checkSign(canonical, on)));
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(bound))));
-            // nothing to remove: there is no key to verify against
-            BEAST_EXPECT(
-                bad(tx.checkPQSign(on, lookupIn(none)),
-                    "No post-quantum key is bound"));
+            BEAST_EXPECT(bad(tx.checkSign(canonical, on), "Invalid signature"));
         }
     }
 
@@ -612,7 +731,7 @@ public:
                 base,
                 {signerEntry(base, alice, false, false),
                  signerEntry(base, bob, false, false)});
-            BEAST_EXPECT(!tx.hasPQFields());
+            BEAST_EXPECT(!tx.usesPQSignatures());
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
             BEAST_EXPECT(good(tx.checkSign(canonical, off)));
             BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(none))));
@@ -621,13 +740,13 @@ public:
                     "requires a post-quantum signature"));
         }
 
-        // --- mixed: alice co-signs (already bound), bob is classical
+        // --- mixed: alice signs LR (already bound), bob signs L
         {
             auto const tx = withSigners(
                 base,
                 {signerEntry(base, alice, true, false),
                  signerEntry(base, bob, false, false)});
-            BEAST_EXPECT(tx.hasPQFields());
+            BEAST_EXPECT(tx.usesPQSignatures());
             BEAST_EXPECT(tx.inlinePQKeys().empty());
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
             BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(aliceBound))));
@@ -637,7 +756,8 @@ public:
             BEAST_EXPECT(
                 bad(tx.checkPQSign(on, lookupIn(none)),
                     "No post-quantum key is bound"));
-            BEAST_EXPECT(bad(tx.checkSign(canonical, off), "not enabled"));
+            BEAST_EXPECT(
+                bad(tx.checkSign(canonical, off), "Invalid signature"));
         }
 
         // --- both bind in this transaction
@@ -651,25 +771,33 @@ public:
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
             BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(none))));
             BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(bothBound))));
+            // An entry is still exactly Account, SigningPubKey,
+            // TxnSignature.
+            for (auto const& e : tx.getFieldArray(sfSigners))
+                BEAST_EXPECT(e.getCount() == 3);
         }
 
-        // --- a key added to someone else's entry
+        // --- a key appended to someone else's entry
         {
             // sfSigners is not a signing field, so anyone relaying this
-            // transaction can edit an entry. Mallory adds her own key and a
-            // valid signature by it to Alice's classical-only entry, hoping
-            // to have her key bound to Alice's. A signer that carries a key
-            // signs over it, so Alice's classical signature, made without
-            // one, no longer verifies.
+            // transaction can edit an entry. Mallory appends her own key to
+            // the SigningPubKey of Alice's classical-only entry, and a
+            // valid signature by it to the TxnSignature, hoping to have her
+            // key bound to Alice's. A signer that carries a key signs over
+            // it, so Alice's classical signature, made without one, no
+            // longer verifies.
             STObject entry = signerEntry(base, alice, false, false);
+            Blob const sigL = entry.getFieldVL(sfTxnSignature);
             Serializer data = buildMultiSigningData(base, alice.id);
             data.addRaw(makeSlice(mallory.pqKey));
-            auto const message = pq::signingData(
-                data.slice(), makeSlice(entry.getFieldVL(sfTxnSignature)));
-            entry.setFieldVL(sfPQPublicKey, mallory.pqKey);
+            auto const message = pq::signingData(data.slice(), makeSlice(sigL));
+            auto const sigR =
+                pq::sign(uov, mallory.pqSecret, makeSlice(message));
             entry.setFieldVL(
-                sfPQSignature,
-                *pq::sign(uov, mallory.pqSecret, makeSlice(message)));
+                sfSigningPubKey,
+                pq::join(alice.pk.slice(), makeSlice(mallory.pqKey)));
+            entry.setFieldVL(
+                sfTxnSignature, pq::join(makeSlice(sigL), makeSlice(*sigR)));
 
             auto const tx = withSigners(
                 base, {std::move(entry), signerEntry(base, bob, false, false)});
@@ -682,7 +810,7 @@ public:
         // --- a key stripped from an entry
         {
             STObject entry = signerEntry(base, alice, true, true);
-            entry.makeFieldAbsent(sfPQPublicKey);
+            entry.setFieldVL(sfSigningPubKey, alice.pk.slice());
             auto const tx = withSigners(
                 base, {std::move(entry), signerEntry(base, bob, false, false)});
             BEAST_EXPECT(bad(tx.checkSign(canonical, on), "Invalid signature"));
@@ -699,16 +827,18 @@ public:
                 Serializer data = buildMultiSigningData(base, signerAccount);
                 data.addRaw(makeSlice(pqFrom.pqKey));
                 auto const sig = ripple::sign(alice.pk, alice.sk, data.slice());
+                Slice const sigL{sig.data(), sig.size()};
+                auto const message = pq::signingData(data.slice(), sigL);
+                auto const sigR =
+                    pq::sign(uov, pqFrom.pqSecret, makeSlice(message));
+
                 STObject entry{sfSigner};
                 entry.setAccountID(sfAccount, signerAccount);
-                entry.setFieldVL(sfSigningPubKey, alice.pk.slice());
-                entry.setFieldVL(sfTxnSignature, sig);
-                entry.setFieldVL(sfPQPublicKey, pqFrom.pqKey);
-                auto const message = pq::signingData(
-                    data.slice(), Slice{sig.data(), sig.size()});
                 entry.setFieldVL(
-                    sfPQSignature,
-                    *pq::sign(uov, pqFrom.pqSecret, makeSlice(message)));
+                    sfSigningPubKey,
+                    pq::join(alice.pk.slice(), makeSlice(pqFrom.pqKey)));
+                entry.setFieldVL(
+                    sfTxnSignature, pq::join(sigL, makeSlice(*sigR)));
                 return entry;
             };
 
@@ -719,20 +849,9 @@ public:
 
             auto const differ = withSigners(
                 base, {entryFor(bob.id, alice), entryFor(carol.id, mallory)});
-            BEAST_EXPECT(bad(
-                differ.checkSign(canonical, on), "Conflicting PQPublicKeys"));
-        }
-
-        // --- the fields belong in the entries, not on the transaction
-        {
-            STTx top = base;
-            top.setFieldVL(sfPQSignature, Blob(135, 0));
-            auto const tx = withSigners(
-                top,
-                {signerEntry(top, alice, false, false),
-                 signerEntry(top, bob, false, false)});
             BEAST_EXPECT(
-                bad(tx.checkPQSign(on), "transaction with no signing key"));
+                bad(differ.checkSign(canonical, on),
+                    "Conflicting post-quantum keys"));
         }
     }
 

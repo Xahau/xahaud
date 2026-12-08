@@ -169,7 +169,7 @@ public:
                the classical key does not come from a family seed the
                post-quantum key should share. Without it the post-quantum key
                is derived from the same seed as the classical key.
-      pq_bind  true: carry the post-quantum public key in the transaction,
+      pq_bind  true: append the post-quantum public key to SigningPubKey,
                which binds it to the classical key when the transaction is
                applied and costs one drop per byte. false: do not. Absent:
                carry it if the current ledger has no binding yet (never when
@@ -714,12 +714,15 @@ transactionPreProcessImpl(
             sfSigningPubKey,
             signingArgs.isMultiSigning() ? Slice(nullptr, 0) : pk.slice());
 
-        // featurePQSignatures: a single-signed transaction carries the key
-        // as a signing field, so it goes in before anything is signed. (A
+        // featurePQSignatures: a single-signed transaction that binds its
+        // post-quantum key carries it after the classical key. The field
+        // is a signing field, so it goes in before anything is signed. (A
         // multi-signer's key goes in its Signers entry.)
         if (signingArgs.isSingleSigning() && *pqSigner &&
             (*pqSigner)->publicKey)
-            parsed.object->setFieldVL(sfPQPublicKey, *(*pqSigner)->publicKey);
+            parsed.object->setFieldVL(
+                sfSigningPubKey,
+                pq::join(pk.slice(), makeSlice(*(*pqSigner)->publicKey)));
 
         stTx = std::make_shared<STTx>(std::move(parsed.object.value()));
     }
@@ -1334,11 +1337,22 @@ transactionSignFor(
         signer.setFieldVL(
             sfSigningPubKey, signForParams.getPublicKey().slice());
 
-        // featurePQSignatures
+        // featurePQSignatures: the post-quantum parts are appended to the
+        // classical ones (L | R).
         if (!signForParams.getPQSignature().empty())
-            signer.setFieldVL(sfPQSignature, signForParams.getPQSignature());
+            signer.setFieldVL(
+                sfTxnSignature,
+                pq::join(
+                    Slice{
+                        signForParams.getSignature().data(),
+                        signForParams.getSignature().size()},
+                    makeSlice(signForParams.getPQSignature())));
         if (!signForParams.getPQPublicKey().empty())
-            signer.setFieldVL(sfPQPublicKey, signForParams.getPQPublicKey());
+            signer.setFieldVL(
+                sfSigningPubKey,
+                pq::join(
+                    signForParams.getPublicKey().slice(),
+                    makeSlice(signForParams.getPQPublicKey())));
 
         // If there is not yet a Signers array, make one.
         if (!sttx->isFieldPresent(sfSigners))

@@ -48,8 +48,8 @@ HookAPI::util_verify(Slice const& data, Slice const& sig, Slice const& key)
     // featurePQSignatures adds two forms of key. Both verify `sig` as a raw
     // post-quantum signature over `data`: a primitive, like the classical
     // form. Nothing here knows about co-signing; a hook that wants the
-    // ledger's "classical plus post-quantum" rule verifies each half and
-    // builds the post-quantum message itself.
+    // ledger's "classical plus post-quantum" rule splits the two fields,
+    // verifies each half and builds the post-quantum message itself.
     //
     //   type | key  (pq::isPublicKey)   the key itself
     //   AccountID   (20 bytes)          the key the ledger binds to the
@@ -697,17 +697,6 @@ HookAPI::emit(Slice const& txBlob) const
     {
         JLOG(s) << "HookEmit[" << HC_ACC()
                 << "]: sfAccountTxnID not allowed in emitted txns.";
-        return Unexpected(EMISSION_FAILURE);
-    }
-
-    // featurePQSignatures: an emitted transaction is not signed, so the
-    // post-quantum fields have no meaning on one. A build that predates
-    // them cannot parse such a transaction and fails above with this same
-    // code, so the two agree whether or not the amendment is enabled.
-    if (stpTrans->hasPQFields())
-    {
-        JLOG(s) << "HookEmit[" << HC_ACC()
-                << "]: post-quantum fields not allowed in emitted txns.";
         return Unexpected(EMISSION_FAILURE);
     }
 

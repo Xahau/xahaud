@@ -55,12 +55,15 @@ checkValidity(
 
     // featurePQSignatures: answered without touching the router, for the
     // reason given for a JsonTx below. Every cached flag must be a function
-    // of the transaction alone. STTx::checkSign refuses these fields while
-    // the amendment is disabled; were that cached as SIGBAD, a transaction
-    // relayed across the activation boundary would be bad on the nodes that
-    // first saw it early and good on the rest.
-    bool const hasPQFields = tx.hasPQFields();
-    if (hasPQFields && !rules.enabled(featurePQSignatures))
+    // of the transaction alone. A transaction whose key or signature field
+    // has the two-part form is a bad signature while the amendment is
+    // disabled and may be a good one once it is enabled; were the first
+    // answer cached as SIGBAD, a transaction relayed across the activation
+    // boundary would be bad on the nodes that saw it early and good on the
+    // rest. Such a transaction can never be valid without the amendment, so
+    // refusing it here changes nothing else.
+    bool const usesPQ = tx.usesPQSignatures();
+    if (usesPQ && !rules.enabled(featurePQSignatures))
         return {Validity::Refused, "PQSignatures is not enabled."};
 
     // A delta decides which signature check applies, so it is examined before
@@ -203,8 +206,8 @@ checkValidity(
             : STTx::RequireFullyCanonicalSig::no;
 
         // This covers the classical signatures and everything the transaction
-        // proves by itself about its post-quantum ones (a signature that
-        // carries its key is verified against it). Both are functions of
+        // proves by itself about its post-quantum ones (a slot that carries
+        // its key is verified against it). Both are functions of
         // the transaction alone, so the result is cached.
         auto const sigVerify = tx.checkSign(requireCanonicalSig, rules);
         if (!sigVerify)
@@ -222,7 +225,7 @@ checkValidity(
     // only and is never cached. Without one, and in any case again, preclaim
     // (Transactor::checkSign) settles it against the view the transaction is
     // applied to.
-    if (hasPQFields && pqKeyLedger)
+    if (usesPQ && pqKeyLedger)
     {
         auto const pqVerify =
             tx.checkPQSign(rules, pqkey::makeLookup(*pqKeyLedger));
