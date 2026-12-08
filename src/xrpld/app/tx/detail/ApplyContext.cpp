@@ -77,7 +77,7 @@ ApplyContext::discard()
     }
 }
 
-std::optional<TxMeta>
+ApplyOutcome
 ApplyContext::apply(TER ter)
 {
     return view_->apply(base_, tx, ter, flags_ & tapDRY_RUN, journal);
