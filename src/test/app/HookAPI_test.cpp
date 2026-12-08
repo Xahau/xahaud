@@ -4810,6 +4810,17 @@ public:
         auto aliceid = alice.id();
         BEAST_EXPECT(accid.value() == Bytes(aliceid.begin(), aliceid.end()));
 
+        // Valid base58check tokens whose payload is not exactly 20 bytes
+        // must be rejected
+        for (std::size_t const len : {1, 19, 21})
+        {
+            std::string const payload(len, '\x01');
+            auto const token = encodeBase58Token(
+                TokenType::AccountID, payload.data(), payload.size());
+            auto const r = api.util_accid(token);
+            BEAST_EXPECT(!r && r.error() == INVALID_ARGUMENT);
+        }
+
         // Bytes outside the base58 alphabet, including >= 0x80, must be
         // rejected wherever they appear (signed-char lookup regression)
         {

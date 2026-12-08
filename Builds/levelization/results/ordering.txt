@@ -22,6 +22,7 @@ test.app > xrpld.core
 test.app > xrpld.ledger
 test.app > xrpld.nodestore
 test.app > xrpld.overlay
+test.app > xrpld.peerfinder
 test.app > xrpld.rpc
 test.app > xrpld.shamap
 test.app > xrpl.hook
@@ -98,6 +99,7 @@ test.overlay > test.unit_test
 test.overlay > xrpl.basics
 test.overlay > xrpld.app
 test.overlay > xrpld.core
+test.overlay > xrpld.nodestore
 test.overlay > xrpld.overlay
 test.overlay > xrpld.peerfinder
 test.overlay > xrpld.shamap

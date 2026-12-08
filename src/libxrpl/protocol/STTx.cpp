@@ -655,6 +655,25 @@ invalidMPTAmountInTx(STObject const& tx)
 }
 
 bool
+roundTripsSerialization(STObject const& st)
+{
+    try
+    {
+        Serializer s1;
+        st.add(s1);
+        SerialIter sit1(s1.slice());
+        STTx const rt{sit1};
+        Serializer s2;
+        rt.add(s2);
+        return s1.peekData() == s2.peekData();
+    }
+    catch (std::exception const&)
+    {
+        return false;
+    }
+}
+
+bool
 passesLocalChecks(STObject const& st, std::string& reason)
 {
     if (!isMemoOkay(st, reason))
@@ -675,6 +694,18 @@ passesLocalChecks(STObject const& st, std::string& reason)
     if (invalidMPTAmountInTx(st))
     {
         reason = "Amount can not be MPT.";
+        return false;
+    }
+
+    // Local policy only (checkValidity maps this to SigGoodOnly, which
+    // preflight2 accepts): refuse a transaction whose serialization does
+    // not read back to the same bytes. Open ledgers store the canonical
+    // re-serialization and re-parse it on every iteration, so one that
+    // throws (e.g. an all-zero account step in Paths) breaks them.
+    bool const ok = roundTripsSerialization(st);
+    if (!ok)
+    {
+        reason = "Transaction does not round-trip its serialization.";
         return false;
     }
 

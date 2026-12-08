@@ -741,7 +741,10 @@ Import::preflight(PreflightContext const& ctx)
 
     JLOG(ctx.j.trace()) << "totalValidatorCount: " << totalValidatorCount;
 
-    uint64_t quorum = totalValidatorCount * 0.8;
+    // 80% rounded up, as the validator quorum itself is. Rounding down
+    // accepts fewer than 80% whenever the list size is not a multiple of
+    // five, e.g. 4 of 6.
+    uint64_t quorum = (static_cast<uint64_t>(totalValidatorCount) * 4 + 4) / 5;
 
     if (quorum == 0)
     {
