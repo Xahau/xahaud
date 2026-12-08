@@ -339,16 +339,31 @@ RCLConsensus::Adaptor::onClose(
         std::make_shared<SHAMap>(SHAMapType::TRANSACTION, app_.getNodeFamily());
     initialSet->setUnbacked();
 
-    // Build SHAMap containing all transactions in our open ledger
-    for (auto const& tx : initialLedger->txs)
+    // Build SHAMap containing all transactions in our open ledger.
+    // Each transaction is parsed from its serialization when the
+    // iterator is dereferenced -- the dereference happens before the
+    // loop body, so the try must surround `auto const tx = *it;` --
+    // and a transaction that cannot be read back would otherwise
+    // throw here and stop us syncing.
+    for (auto it = initialLedger->txs.begin(), end = initialLedger->txs.end();
+         it != end;
+         ++it)
     {
-        JLOG(j_.trace()) << "Adding open ledger TX "
-                         << tx.first->getTransactionID();
-        Serializer s(2048);
-        tx.first->add(s);
-        initialSet->addItem(
-            SHAMapNodeType::tnTRANSACTION_NM,
-            make_shamapitem(tx.first->getTransactionID(), s.slice()));
+        try
+        {
+            auto const tx = *it;
+            JLOG(j_.trace())
+                << "Adding open ledger TX " << tx.first->getTransactionID();
+            Serializer s(2048);
+            tx.first->add(s);
+            initialSet->addItem(
+                SHAMapNodeType::tnTRANSACTION_NM,
+                make_shamapitem(tx.first->getTransactionID(), s.slice()));
+        }
+        catch (std::exception const& ex)
+        {
+            JLOG(j_.warn()) << "Unreadable open ledger tx: " << ex.what();
+        }
     }
 
     // featureRNG: our entropy contribution, if we add one. It is not tracked
