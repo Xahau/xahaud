@@ -2696,6 +2696,17 @@ DEFINE_HOOK_FUNCTION(
     ripple::Slice txBlob{
         reinterpret_cast<const void*>(memory + read_ptr), read_len};
 
+    bool const fixWriteLen =
+        applyCtx.view().rules().enabled(fixHookPrepareWriteLen);
+
+    // prepare() allocates an emit nonce when the input has no EmitDetails.
+    // Remember the nonce state so a TOO_SMALL return below can undo it and
+    // the hook can retry with a larger buffer.
+    auto const savedNonceCounter = hookCtx.emit_nonce_counter;
+    std::map<ripple::uint256, bool> savedNonceUsed;
+    if (fixWriteLen)
+        savedNonceUsed = hookCtx.nonce_used;
+
     auto const res = api.prepare(txBlob);
     if (!res)
         return res.error();
@@ -2705,9 +2716,12 @@ DEFINE_HOOK_FUNCTION(
     // fixHookPrepareWriteLen: don't write past the end of the caller's
     // buffer. Without the fix, write_len is ignored and the whole prepared
     // blob is written at write_ptr.
-    if (applyCtx.view().rules().enabled(fixHookPrepareWriteLen) &&
-        tx_blob.size() > write_len)
+    if (fixWriteLen && tx_blob.size() > write_len)
+    {
+        hookCtx.emit_nonce_counter = savedNonceCounter;
+        hookCtx.nonce_used = std::move(savedNonceUsed);
         return TOO_SMALL;
+    }
 
     WRITE_WASM_MEMORY_AND_RETURN(
         write_ptr,
