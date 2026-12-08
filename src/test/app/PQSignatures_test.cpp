@@ -474,10 +474,19 @@ public:
         env(noop(alice), lrmsig({{bob, both}, {carol, binding}}), fee(XRP(1)));
         env.close();
         BEAST_EXPECT(isBound(env, carol));
+        // Carol signs alone while Bob signs with both keys. Because the
+        // transaction has a post-quantum part, every signer is settled
+        // against the open ledger when it is submitted, so this is refused
+        // there, before it reaches the transaction engine. (With no
+        // post-quantum part at all, as above, nothing is looked up at
+        // submission and preclaim refuses it with tefBAD_SIGNATURE.)
         env(noop(alice),
             lrmsig({{bob, both}, {carol, classical}}),
             fee(XRP(1)),
-            ter(tefBAD_SIGNATURE));
+            ter(telENV_RPC_FAILED));
+        // The same omission with nobody signing with both keys reaches
+        // preclaim.
+        env(noop(alice), msig(bob, carol), fee(XRP(1)), ter(tefBAD_SIGNATURE));
         env(noop(alice), lrmsig({{bob, both}, {carol, both}}), fee(XRP(1)));
         env.close();
     }
