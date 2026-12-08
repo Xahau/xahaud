@@ -2702,6 +2702,13 @@ DEFINE_HOOK_FUNCTION(
 
     auto tx_blob = res.value();
 
+    // fixHookPrepareWriteLen: don't write past the end of the caller's
+    // buffer. Without the fix, write_len is ignored and the whole prepared
+    // blob is written at write_ptr.
+    if (applyCtx.view().rules().enabled(fixHookPrepareWriteLen) &&
+        tx_blob.size() > write_len)
+        return TOO_SMALL;
+
     WRITE_WASM_MEMORY_AND_RETURN(
         write_ptr,
         tx_blob.size(),
