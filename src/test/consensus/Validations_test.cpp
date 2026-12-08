@@ -753,6 +753,17 @@ class Validations_test : public beast::unit_test::suite
         harness.clock().advance(harness.parms().validationSET_EXPIRES);
         harness.vals().expire(j);
         BEAST_EXPECT(harness.vals().numTrustedForLedger(ledgerC.id()) == 0);
+
+        // Expiring also releases the sequence state of nodes whose largest
+        // sequence has expired
+        harness.clock().advance(harness.parms().validationSET_EXPIRES);
+        harness.vals().expire(j);
+        BEAST_EXPECT(harness.vals().sizeOfSeqEnforcersCache() == 0);
+        BEAST_EXPECT(ValStatus::current == harness.add(a.validate(ledgerC)));
+        BEAST_EXPECT(harness.vals().sizeOfSeqEnforcersCache() == 1);
+        harness.clock().advance(harness.parms().validationSET_EXPIRES / 2);
+        harness.vals().expire(j);
+        BEAST_EXPECT(harness.vals().sizeOfSeqEnforcersCache() == 1);
     }
 
     void

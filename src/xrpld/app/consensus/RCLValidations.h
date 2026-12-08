@@ -239,22 +239,32 @@ private:
 /// Alias for RCL-specific instantiation of generic Validations
 using RCLValidations = Validations<RCLValidationsAdaptor>;
 
-/** Handle a new validation
-
-    Also sets the trust status of a validation based on the validating node's
-    public key and this node's current UNL.
-
-    @param app Application object containing validations and ledgerMaster
-    @param val The validation to add
-    @param source Name associated with validation used in logging
-*/
-void
+/**
+ * Handle a new validation
+ *
+ * Also sets the trust status of a validation based on the validating node's
+ * public key and this node's current UNL.
+ *
+ * A validation whose signer is neither trusted nor listed is not added.
+ *
+ * @param app Application object containing validations and ledgerMaster
+ * @param val The validation to add
+ * @param source Where the validation came from. Unused.
+ * @param bypassAccept Yes to skip `LedgerMaster::checkAccept` for a current
+ *        trusted validation
+ * @param journal Journal for the trace message logged when bypassAccept is
+ *        Yes
+ *
+ * @return The outcome of adding the validation to this node's validations,
+ *         or unset when its signer is neither trusted nor listed
+ */
+std::optional<ValStatus>
 handleNewValidation(
     Application& app,
     std::shared_ptr<STValidation> const& val,
     std::string const& source,
     BypassAccept const bypassAccept = BypassAccept::no,
-    std::optional<beast::Journal> j = std::nullopt);
+    beast::Journal journal = beast::Journal{beast::Journal::getNullSink()});
 
 }  // namespace ripple
 
