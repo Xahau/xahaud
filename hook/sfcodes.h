@@ -229,7 +229,6 @@
 #define sfProvider ((7U << 16U) + 30U)
 #define sfMPTokenMetadata ((7U << 16U) + 31U)
 #define sfCredentialType ((7U << 16U) + 32U)
-#define sfPQSignature ((7U << 16U) + 93U)
 #define sfPQPublicKey ((7U << 16U) + 94U)
 #define sfJsonTxDelta ((7U << 16U) + 95U)
 #define sfAppLoader ((7U << 16U) + 96U)

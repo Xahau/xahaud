@@ -62,10 +62,10 @@ enum class Validity {
             `.second` is the reason if appropriate.
 
     @param pqKeyLedger A ledger used to check post-quantum signatures
-        (featurePQSignatures) that do not carry their key. Such a signature
-        can only be verified against the key the ledger binds to the
-        classical signing key. Every ingress path (network, RPC submit,
-        sign) passes its open ledger, so that transactions whose
+        (featurePQSignatures) whose key is not carried in the transaction.
+        Such a signature can only be verified against the key the ledger
+        binds to the classical signing key. Every ingress path (network, RPC
+        submit, sign) passes its open ledger, so that transactions whose
         post-quantum signatures cannot be verified are not relayed. A failure
         against that ledger is reported SigBad but is NOT cached: the binding
         is ledger state, and may differ in the ledger the transaction is

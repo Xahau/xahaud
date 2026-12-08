@@ -148,14 +148,14 @@ LEDGER_ENTRY(ltIMPORT_VLSEQ, 0x0049, ImportVLSequence, import_vlseq, ({
     Keyed by the AccountID (r-address) of the classical key, which is also
     stored in sfAccount (keylet::pqPublicKey). That address need not be a
     funded account: a regular key or a multi-signer has one too. Once this
-    object exists, a signature by that classical key is only accepted
-    together with a signature by the key held here.
+    object exists, a signature by that classical key is only accepted with a
+    signature by the key held here appended to it.
 
     Created by the first applied transaction in which the classical key signs
-    while carrying sfPQPublicKey, and paid for by that transaction at one drop
-    per byte stored. It is in no owner directory and takes no reserve. It is
-    removed only by an AccountSet, signed by both keys, that carries an empty
-    sfPQPublicKey.
+    with the post-quantum key appended to its SigningPubKey, and paid for by
+    that transaction at one drop per byte stored. It is in no owner directory
+    and takes no reserve. It is removed only by an AccountSet with SetFlag
+    asfRemovePQKey, signed by both keys.
 
     sfPQPublicKey holds one type byte followed by the raw key (pq::KeyType).
 

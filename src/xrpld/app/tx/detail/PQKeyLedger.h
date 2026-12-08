@@ -42,10 +42,10 @@ namespace ripple {
     consensus code need no extra gating.
 
     The object is created by bind() when a transaction that carries a key
-    inline is applied, and erased by unbind() for an AccountSet that carries
-    an empty sfPQPublicKey. Nothing else writes it. There is no reference
-    count: the binding belongs to the classical key, whichever accounts name
-    that key, and lives until that key removes it.
+    (appended to an sfSigningPubKey) is applied, and erased by unbind() for
+    an AccountSet with SetFlag asfRemovePQKey. Nothing else writes it. There is
+   no reference count: the binding belongs to the classical key, whichever
+   accounts name that key, and lives until that key removes it.
 */
 namespace pqkey {
 
@@ -63,18 +63,18 @@ STTx::PQKeyLookup
 makeLookup(ReadView const& view);
 
 /** Bytes of post-quantum keys that applying `tx` to `view` would store:
-    the inline keys of `tx` whose classical keys have no binding in `view`.
+    the keys `tx` carries whose classical keys have no binding in `view`.
     Storing a key costs one drop per byte, on top of the transaction's
     other fees. */
 std::uint64_t
 unboundKeyBytes(ReadView const& view, STTx const& tx);
 
-/** Create the binding for every inline key in `tx` whose classical key has
+/** Create the binding for every key `tx` carries whose classical key has
     none in the view. Called by Transactor after the fee is charged, on the
     tes and the tec path alike: a claimed fee always buys the binding.
 
     Only called for transactions whose signatures passed preclaim, which has
-    verified that each inline key signed, and that it equals the bound key
+    verified that each carried key signed, and that it equals the bound key
     where one already exists. */
 TER
 bind(ApplyView& view, STTx const& tx, beast::Journal j);

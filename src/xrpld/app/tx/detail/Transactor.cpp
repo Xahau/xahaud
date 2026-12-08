@@ -39,6 +39,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/JSONTxSignatures.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -48,69 +49,6 @@
 #include <tuple>
 
 namespace ripple {
-
-/** featurePQSignatures: where sfPQPublicKey and sfPQSignature may appear.
-
-    Both are common fields (and fields of a Signers entry), so every
-    transaction type can carry them the moment this binary ships. A node on
-    an older build cannot parse them, so accepting one into a ledger before
-    the amendment activates would split consensus. That is refused here, in
-    preflight0, because this is the one preflight step that every
-    transaction passes through: emitted and pseudo-transactions skip the
-    signature check, where these fields are otherwise examined.
-
-    After activation the same reasoning keeps them off transactions that are
-    not signed by an account's keys at all, where nothing would ever look at
-    them.
-*/
-static NotTEC
-preflightPQFields(PreflightContext const& ctx)
-{
-    auto const& tx = ctx.tx;
-    if (!tx.hasPQFields())
-        return tesSUCCESS;
-
-    if (!ctx.rules.enabled(featurePQSignatures))
-        return temDISABLED;
-
-    // Never signed by an account's keys: emitted transactions,
-    // pseudo-transactions, and a SetManifest (authorised by its manifest).
-    if (tx.isFieldPresent(sfEmitDetails) || isPseudoTx(tx) ||
-        tx.getTxnType() == ttMANIFEST_SET)
-        return temMALFORMED;
-
-    // A JsonTx signs a plaintext preimage that has no spelling for them.
-    if (tx.isFieldPresent(sfJsonTxDelta))
-        return temMALFORMED;
-
-    bool const hasKeyField = tx.isFieldPresent(sfPQPublicKey);
-    bool const emptyKey = hasKeyField && tx.getFieldVL(sfPQPublicKey).empty();
-
-    // An empty key asks for the binding to be removed. Only an AccountSet
-    // does that.
-    if (emptyKey && tx.getTxnType() != ttACCOUNT_SET)
-        return temMALFORMED;
-
-    // An Import's signers are those of a transaction on another chain. It
-    // may be co-signed here, but it cannot create a binding.
-    if (tx.getTxnType() == ttIMPORT && !tx.inlinePQKeys().empty())
-        return temMALFORMED;
-
-    if (tx.isFieldPresent(sfSigners))
-    {
-        for (auto const& signer : tx.getFieldArray(sfSigners))
-        {
-            // Removal is for the key that single-signs an AccountSet.
-            if (signer.isFieldPresent(sfPQPublicKey) &&
-                signer.getFieldVL(sfPQPublicKey).empty())
-                return temMALFORMED;
-        }
-    }
-
-    // Sizes, pairing of the two fields, and the signatures themselves are
-    // checked with the signature (STTx::checkPQSign).
-    return tesSUCCESS;
-}
 
 /** Performs early sanity checks on the txid */
 NotTEC
@@ -162,9 +100,6 @@ preflight0(PreflightContext const& ctx, std::uint32_t flagMask)
         return temINVALID_FLAG;
     }
 
-    if (auto const ret = preflightPQFields(ctx))
-        return ret;
-
     return tesSUCCESS;
 }
 
@@ -175,10 +110,18 @@ namespace detail {
  * Normally called from preflight1.
  */
 NotTEC
-preflightCheckSigningKey(STObject const& sigObject, beast::Journal j)
+preflightCheckSigningKey(
+    STObject const& sigObject,
+    Rules const& rules,
+    beast::Journal j)
 {
-    if (auto const spk = sigObject.getFieldVL(sfSigningPubKey);
-        !spk.empty() && !publicKeyType(makeSlice(spk)))
+    // featurePQSignatures: with the amendment the field may be a classical
+    // key with a post-quantum key appended; classicalSigningKey() then
+    // returns the classical part. Without it, or for any other content, it
+    // returns the field as it is and this check is what it always was.
+    if (auto const spk = sigObject.getFieldVL(sfSigningPubKey); !spk.empty() &&
+        !publicKeyType(pq::classicalSigningKey(
+            rules.enabled(featurePQSignatures), makeSlice(spk))))
     {
         JLOG(j.debug()) << "preflightCheckSigningKey: invalid signing key";
         return temBAD_SIGNATURE;
@@ -335,7 +278,8 @@ Transactor::preflight1(PreflightContext const& ctx, std::uint32_t flagMask)
             return temMALFORMED;
     }
 
-    if (auto const ret = detail::preflightCheckSigningKey(ctx.tx, ctx.j))
+    if (auto const ret =
+            detail::preflightCheckSigningKey(ctx.tx, ctx.rules, ctx.j))
         return ret;
 
     // An AccountTxnID field constrains transaction ordering more than the
@@ -1180,7 +1124,6 @@ static bool
 checkPQSign(PreclaimContext const& ctx)
 {
     if (!ctx.view.rules().enabled(featurePQSignatures))
-        // preflight0 has refused the fields
         return true;
 
     auto const ok =
@@ -1225,6 +1168,8 @@ Transactor::checkSign(PreclaimContext const& ctx)
         // has bound a post-quantum key on this chain must not be able to
         // act without it by going through an Import, so the outer
         // transaction's signers are held to their bindings like any other.
+        // (An Import cannot bind a key: its SigningPubKeys must equal those
+        // of the inner transaction, which are classical keys alone.)
         if (!checkPQSign(ctx))
             return ctx.tx.getSigningPubKey().empty() ? tefBAD_SIGNATURE
                                                      : tefBAD_AUTH;
@@ -1263,8 +1208,14 @@ NotTEC
 Transactor::checkSingleSign(PreclaimContext const& ctx)
 {
     // Check that the value in the signing key slot is a public key.
-    auto const pkSigner = ctx.tx.getSigningPubKey();
-    if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(makeSlice(pkSigner)))
+    // featurePQSignatures: the field may carry a post-quantum key after the
+    // classical key. Who may sign for the account is a question about the
+    // classical key alone.
+    auto const signingPubKey = ctx.tx.getSigningPubKey();
+    Slice const pkSigner = pq::classicalSigningKey(
+        ctx.view.rules().enabled(featurePQSignatures),
+        makeSlice(signingPubKey));
+    if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(pkSigner))
     {
         JLOG(ctx.j.trace())
             << "checkSingleSign: signing public key type is unknown";
@@ -1282,9 +1233,8 @@ Transactor::checkSingleSign(PreclaimContext const& ctx)
     XRPL_ASSERT(
         (ctx.flags & tapDRY_RUN) || !pkSigner.empty(),
         "ripple::Transactor::checkSingleSign : non-empty signer or simulation");
-    auto const idSigner = pkSigner.empty()
-        ? idAccount
-        : calcAccountID(PublicKey(makeSlice(pkSigner)));
+    auto const idSigner =
+        pkSigner.empty() ? idAccount : calcAccountID(PublicKey(pkSigner));
     bool const isMasterDisabled = sleAccount->isFlag(lsfDisableMaster);
 
     if (ctx.view.rules().enabled(fixMasterKeyAsRegularKey))
@@ -1405,9 +1355,13 @@ Transactor::checkMultiSign(PreclaimContext const& ctx)
         // We found the SigningAccount in the list of valid signers.  Now we
         // need to compute the accountID that is associated with the signer's
         // public key.
-        auto const spk = txSigner.getFieldVL(sfSigningPubKey);
+        // featurePQSignatures: the classical key, as in checkSingleSign.
+        auto const signingPubKey = txSigner.getFieldVL(sfSigningPubKey);
+        Slice const spk = pq::classicalSigningKey(
+            ctx.view.rules().enabled(featurePQSignatures),
+            makeSlice(signingPubKey));
 
-        if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(makeSlice(spk)))
+        if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(spk))
         {
             JLOG(ctx.j.trace())
                 << "checkMultiSign: signing public key type is unknown";
@@ -1419,9 +1373,8 @@ Transactor::checkMultiSign(PreclaimContext const& ctx)
             (ctx.flags & tapDRY_RUN) || !spk.empty(),
             "ripple::Transactor::checkMultiSign : non-empty signer or "
             "simulation");
-        AccountID const signingAcctIDFromPubKey = spk.empty()
-            ? txSignerAcctID
-            : calcAccountID(PublicKey(makeSlice(spk)));
+        AccountID const signingAcctIDFromPubKey =
+            spk.empty() ? txSignerAcctID : calcAccountID(PublicKey(spk));
 
         // Verify that the signingAcctID and the signingAcctIDFromPubKey
         // belong together.  Here are the rules:

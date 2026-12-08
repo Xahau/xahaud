@@ -21,6 +21,7 @@
 #include <xrpl/crypto/secure_erase.h>
 #include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/PQPublicKey.h>
+#include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/digest.h>
 
 #include <algorithm>
@@ -375,6 +376,76 @@ makePublicKey(KeyType t, Slice const& rawKey)
     b.reserve(1 + rawKey.size());
     b.push_back(static_cast<std::uint8_t>(t));
     b.insert(b.end(), rawKey.data(), rawKey.data() + rawKey.size());
+    return b;
+}
+
+std::optional<SigningKeyParts>
+splitSigningKey(Slice const& signingPubKey) noexcept
+{
+    constexpr std::size_t classicalBytes = 33;
+
+    if (signingPubKey.size() < classicalBytes)
+        return std::nullopt;
+
+    Slice const classical{signingPubKey.data(), classicalBytes};
+    if (!ripple::publicKeyType(classical))
+        return std::nullopt;
+
+    Slice const rest{
+        signingPubKey.data() + classicalBytes,
+        signingPubKey.size() - classicalBytes};
+    if (!rest.empty() && !isPublicKey(rest))
+        return std::nullopt;
+
+    return SigningKeyParts{classical, rest};
+}
+
+Slice
+classicalSigningKey(bool pqEnabled, Slice const& signingPubKey) noexcept
+{
+    if (pqEnabled)
+        if (auto const parts = splitSigningKey(signingPubKey))
+            return parts->classical;
+    return signingPubKey;
+}
+
+SignatureParts
+splitSignature(ripple::KeyType classical, Slice const& signature) noexcept
+{
+    // One post-quantum type today. With more, try each known size.
+    std::size_t const pqBytes = signatureBytes(KeyType::uovIp);
+
+    if (signature.size() > pqBytes)
+    {
+        std::size_t const left = signature.size() - pqBytes;
+        bool isClassicalLength = false;
+        switch (classical)
+        {
+            case ripple::KeyType::ed25519:
+                isClassicalLength = left == 64;
+                break;
+            case ripple::KeyType::secp256k1:
+                // DER: 0x30, a one byte length, then that many bytes.
+                isClassicalLength = left >= 2 && signature[0] == 0x30 &&
+                    signature[1] < 0x80 &&
+                    left == std::size_t{2} + signature[1];
+                break;
+        }
+        if (isClassicalLength)
+            return SignatureParts{
+                Slice{signature.data(), left},
+                Slice{signature.data() + left, pqBytes}};
+    }
+    return SignatureParts{signature, Slice{}};
+}
+
+Blob
+join(Slice const& left, Slice const& right)
+{
+    Blob b;
+    b.reserve(left.size() + right.size());
+    b.insert(b.end(), left.data(), left.data() + left.size());
+    b.insert(b.end(), right.data(), right.data() + right.size());
     return b;
 }
 

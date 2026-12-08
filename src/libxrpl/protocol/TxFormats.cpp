@@ -52,8 +52,6 @@ TxFormats::TxFormats()
         {sfHookName, soeOPTIONAL},
         {sfTime, soeOPTIONAL},
         {sfJsonTxDelta, soeOPTIONAL},
-        {sfPQPublicKey, soeOPTIONAL},  // featurePQSignatures
-        {sfPQSignature, soeOPTIONAL},  // featurePQSignatures
     };
 
 #pragma push_macro("UNWRAP")
