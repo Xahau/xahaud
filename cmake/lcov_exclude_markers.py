@@ -5,6 +5,11 @@ gcovr and lcov drop the lines marked LCOV_EXCL_LINE, and those between
 LCOV_EXCL_START and LCOV_EXCL_STOP, while they build a report. llvm-cov does
 not read the sources for markers, so its lcov export still reports them.
 
+The branch records of a line that holds JLOG( are dropped as well. The macro
+expands to an `if` on whether the stream is active, which is a property of
+the test run and not of the code: without them the line counts as covered
+when it ran, instead of as partially covered.
+
     lcov_exclude_markers.py coverage.lcov.raw > coverage.lcov
 """
 
@@ -12,8 +17,9 @@ import sys
 
 
 def excluded_lines(path):
-    """The line numbers of `path` that the markers exclude."""
-    excluded = set()
+    """The line numbers of `path` that the markers exclude, and those of
+    its JLOG( lines."""
+    excluded, logs = set(), set()
     try:
         with open(path, errors="replace") as source:
             in_region = False
@@ -24,13 +30,16 @@ def excluded_lines(path):
                     excluded.add(number)
                 if "LCOV_EXCL_STOP" in text:
                     in_region = False
+                if "JLOG(" in text:
+                    logs.add(number)
     except OSError:
         pass  # not a file we can read (generated, external): nothing to apply
-    return excluded
+    return excluded, logs
 
 
-def filter_record(record, excluded):
-    """One SF..end_of_record block without its excluded lines.
+def filter_record(record, excluded, logs):
+    """One SF..end_of_record block without its excluded lines, and without
+    the branches of its `logs` lines.
 
     The LF/LH/BRF/BRH/FNF/FNH totals stay as llvm-cov wrote them. It counts
     them its own way (a template once, not once per instantiation), so the
@@ -52,8 +61,10 @@ def filter_record(record, excluded):
 
     def keep(line):
         key, first, rest = field(line)
-        if key in ("DA", "BRDA"):
+        if key == "DA":
             return int(first) not in excluded
+        if key == "BRDA":
+            return int(first) not in excluded and int(first) not in logs
         if key in ("FN", "FNDA"):
             return rest not in dropped_functions
         return True
@@ -68,9 +79,9 @@ def main(tracefile, out):
             record.append(line.rstrip("\n"))
             if record[-1] != "end_of_record":
                 continue
-            excluded = excluded_lines(record[0].partition(":")[2])
-            if excluded:
-                record = filter_record(record, excluded)
+            excluded, logs = excluded_lines(record[0].partition(":")[2])
+            if excluded or logs:
+                record = filter_record(record, excluded, logs)
             out.write("\n".join(record) + "\n")
             record = []
 
@@ -94,6 +105,14 @@ def self_test():
                 "// LCOV_EXCL_STOP\n"  # 8
                 "int after() { return 3; }\n"  # 9
             )
+        logging = os.path.join(tmp, "b.cpp")
+        with open(logging, "w") as f:
+            f.write(
+                "void f(bool x) {\n"  # 1
+                "    JLOG(j.info()) << x;\n"  # 2
+                "    if (x) g();\n"  # 3
+                "}\n"  # 4
+            )
         tracefile = os.path.join(tmp, "in.lcov")
         with open(tracefile, "w") as f:
             f.write(
@@ -102,6 +121,9 @@ def self_test():
                 "DA:1,1\nDA:2,0\nDA:3,1\nDA:5,0\nDA:6,0\nDA:9,0\n"
                 "BRDA:2,0,0,0\nBRDA:6,0,0,-\nBRDA:9,0,0,1\nBRDA:9,0,1,0\n"
                 "BRF:4\nBRH:1\nLF:6\nLH:2\nend_of_record\n"
+                f"SF:{logging}\nDA:2,1\nDA:3,1\n"
+                "BRDA:2,0,0,1\nBRDA:2,0,1,0\nBRDA:3,0,0,1\nBRDA:3,0,1,0\n"
+                "end_of_record\n"
                 "SF:/nonexistent\nDA:1,0\nLF:1\nLH:0\nend_of_record\n"
             )
         out = io.StringIO()
@@ -112,6 +134,9 @@ def self_test():
             "DA:1,1\nDA:3,1\nDA:9,0\n"
             "BRDA:9,0,0,1\nBRDA:9,0,1,0\n"
             "BRF:4\nBRH:1\nLF:6\nLH:2\nend_of_record\n"
+            f"SF:{logging}\nDA:2,1\nDA:3,1\n"
+            "BRDA:3,0,0,1\nBRDA:3,0,1,0\n"
+            "end_of_record\n"
             "SF:/nonexistent\nDA:1,0\nLF:1\nLH:0\nend_of_record\n"
         ), out.getvalue()
 
