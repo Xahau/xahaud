@@ -1,4 +1,4 @@
-# pqov (vendored)
+# pqov
 
 UOV post-quantum signatures, parameter set OV(256,119,45) with compressed
 public keys ("uov-Ip-pkc"), used by the `PQSignatures` amendment.
@@ -7,12 +7,22 @@ public keys ("uov-Ip-pkc"), used by the `PQSignatures` amendment.
 |:--|:--|
 | Upstream | https://github.com/pqov/pqov |
 | Commit | `7409e03` (2026-11-30) |
-| Licence | CC0 or Apache-2.0 (`LICENSE`) |
-| Ours | `CMakeLists.txt`, `pqov_shim.c`, `test/pqov_selftest.c`, this file |
+| Licence | CC0 or Apache-2.0 (upstream `LICENSE`, packaged under `licenses/`) |
+| Here | `conanfile.py`, `conandata.yml`, `CMakeLists.txt`, `pqov_shim.c`, `test/pqov_selftest.c`, this file |
 
-Everything under `src/` and `utils/` is an unmodified copy of the upstream
-file of the same path. Nothing upstream is patched; the build is steered with
-compile definitions only.
+The upstream sources are not in this tree. `conanfile.py` downloads the
+archive of the commit above, checks it against the SHA-256 in `conandata.yml`
+and packages its `src/` and `utils/` unchanged. Nothing upstream is patched;
+the build is steered with compile definitions only.
+
+The recipe compiles nothing. `CMakeLists.txt` builds the packaged sources
+together with `pqov_shim.c` as part of xahaud, so a change to the files in
+this directory takes effect without exporting the recipe again. Export it
+once per pinned commit:
+
+```
+conan export external/pqov --user xahaud --channel stable
+```
 
 ## Why this commit
 
@@ -42,7 +52,7 @@ The caller selects a variant at run time from the CPU's features.
 
 NEON is not built. Architectures other than x86-64 get the portable variant.
 
-Files left out because nothing here needs them: the other parameter sets'
+Not compiled because nothing here needs them: the other parameter sets'
 drivers, `src/neon`, `src/gfni`, `utils/fips202.*` (hashing goes through
 OpenSSL's SHAKE256), `utils/utils_randombytes.c` (replaced, see below),
 `sign.c` / `api.h` (the NIST API), benchmarks, unit tests and integrations.
@@ -68,11 +78,14 @@ for signing are wiped before they are freed.
 Key generation needs roughly 250 KB of stack and signing roughly 110 KB.
 Verification and key expansion need under 20 KB.
 
-## Checking the copy
+## Self test
+
+Configured on its own, this directory builds a self test. Point it at a
+checkout of upstream at the commit above:
 
 ```
-cmake -S external/pqov -B /tmp/pqov && cmake --build /tmp/pqov
-/tmp/pqov/pqov_selftest
+cmake -S external/pqov -B /tmp/pqov -DPQOV_UPSTREAM_DIR=<pqov checkout>
+cmake --build /tmp/pqov && /tmp/pqov/pqov_selftest
 ```
 
 The self test checks the first three vectors of the submitters' NIST
@@ -95,7 +108,9 @@ upstream lists in `SHA256SUMS` for `KAT/Ip-pkc`.
 
 ## Updating
 
-Copy the same file list from the new upstream commit, rebuild, run the self
-test and the two known-answer commands. A change of parameters or of key
+Add the new commit's archive and SHA-256 to `conandata.yml` under a new
+version, set that version in `conanfile.py` here and in the `requires` line
+of the top-level `conanfile.py`, export, rebuild, and run the self test and
+the two known-answer commands. A change of parameters or of key
 format is a new `pq::KeyType` in xahaud, never an edit to this directory's
 definitions.

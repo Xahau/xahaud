@@ -6,7 +6,7 @@ The Conan recipes include patches we have not yet pushed upstream.
 |:----------------|:---------------------------------------------|:------------|
 | `antithesis-sdk`| [Project](https://github.com/antithesishq/antithesis-sdk-cpp/) | [Antithesis](https://antithesis.com/docs/using_antithesis/sdk/cpp/overview.html) SDK for C++ |
 | `ed25519-donna` | [Project](https://github.com/floodyberry/ed25519-donna) | [Ed25519](http://ed25519.cr.yp.to/) digital signatures |
-| `pqov`          | [Project](https://github.com/pqov/pqov) | [UOV](https://www.uovsig.org/) post-quantum digital signatures |
+| `pqov`          | [Project](https://github.com/pqov/pqov) | [UOV](https://www.uovsig.org/) post-quantum digital signatures. Our own recipe fetches the sources; the CMake here builds them. |
 | `rocksdb`       | [Recipe](https://github.com/conan-io/conan-center-index/tree/master/recipes/rocksdb) | Fast key/value database. (Supports rotational disks better than NuDB.) |
 | `secp256k1`     | [Project](https://github.com/bitcoin-core/secp256k1)    | ECDSA digital signatures using the **secp256k1** curve |
 | `snappy`        | [Recipe](https://github.com/conan-io/conan-center-index/tree/master/recipes/snappy)  | "Snappy" lossless compression algorithm. |
