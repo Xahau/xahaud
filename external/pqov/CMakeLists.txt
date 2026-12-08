@@ -7,7 +7,8 @@ project(pqov
 #[=========================================================[
    UOV post-quantum signatures, OV(256,119,45) with compressed
    public keys ("uov-Ip-pkc"), from https://github.com/pqov/pqov.
-   See README.md for the upstream commit and the file set.
+   The upstream sources are not in this tree: the Conan recipe in
+   this directory delivers them, pinned by hash. See README.md.
 
    Two static libraries are built from the same sources:
 
@@ -33,16 +34,32 @@ if(NOT TARGET OpenSSL::Crypto)
   find_package(OpenSSL REQUIRED)
 endif()
 
+# Where upstream's src/ and utils/ are. The Conan package sets this through
+# find_package; pass -DPQOV_UPSTREAM_DIR=<pqov checkout> to build without it.
+if(NOT PQOV_UPSTREAM_DIR)
+  find_package(pqov_upstream QUIET)
+  if(NOT pqov_upstream_FOUND)
+    message(FATAL_ERROR
+      "pqov sources not found. Run\n"
+      "  conan export external/pqov --user xahaud --channel stable\n"
+      "and then `conan install` again.")
+  endif()
+  set(PQOV_UPSTREAM_DIR "${pqov_upstream_INCLUDE_DIR}")
+endif()
+if(NOT EXISTS "${PQOV_UPSTREAM_DIR}/src/ov.c")
+  message(FATAL_ERROR "No pqov sources in PQOV_UPSTREAM_DIR=${PQOV_UPSTREAM_DIR}")
+endif()
+
 set(pqov_common_sources
-  src/blas_matrix.c
-  src/ov.c
-  src/ov_keypair.c
-  src/ov_keypair_computation.c
-  src/ov_publicmap.c
-  src/parallel_matrix_op.c
-  src/ref/blas_matrix_ref.c
-  utils/utils_hash.c
-  utils/utils_prng.c
+  "${PQOV_UPSTREAM_DIR}/src/blas_matrix.c"
+  "${PQOV_UPSTREAM_DIR}/src/ov.c"
+  "${PQOV_UPSTREAM_DIR}/src/ov_keypair.c"
+  "${PQOV_UPSTREAM_DIR}/src/ov_keypair_computation.c"
+  "${PQOV_UPSTREAM_DIR}/src/ov_publicmap.c"
+  "${PQOV_UPSTREAM_DIR}/src/parallel_matrix_op.c"
+  "${PQOV_UPSTREAM_DIR}/src/ref/blas_matrix_ref.c"
+  "${PQOV_UPSTREAM_DIR}/utils/utils_hash.c"
+  "${PQOV_UPSTREAM_DIR}/utils/utils_prng.c"
   pqov_shim.c
 )
 
@@ -60,10 +77,10 @@ function(pqov_add_variant name)
     PQOV_SHIM_VARIANT=${name}
   )
   target_include_directories(pqov_${name} PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/ref"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/amd64"
-    "${CMAKE_CURRENT_SOURCE_DIR}/utils"
+    "${PQOV_UPSTREAM_DIR}/src"
+    "${PQOV_UPSTREAM_DIR}/src/ref"
+    "${PQOV_UPSTREAM_DIR}/src/amd64"
+    "${PQOV_UPSTREAM_DIR}/utils"
   )
   set_target_properties(pqov_${name} PROPERTIES
     C_STANDARD 11
@@ -93,8 +110,8 @@ endfunction()
 # only where the compiler has no inline assembly), so it is built once, here.
 pqov_add_variant(portable
   ${pqov_common_sources}
-  src/gf16.c
-  utils/aes128_4r_ffs.c
+  "${PQOV_UPSTREAM_DIR}/src/gf16.c"
+  "${PQOV_UPSTREAM_DIR}/utils/aes128_4r_ffs.c"
 )
 target_compile_definitions(pqov_portable PRIVATE _BLAS_UINT64_)
 # Upstream leaves the bitsliced AES helpers outside its namespace.
@@ -110,11 +127,11 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   set(pqov_have_avx2 1)
   pqov_add_variant(avx2
     ${pqov_common_sources}
-    src/ssse3/blas_matrix_sse.c
-    src/ssse3/gf16_tabs.c
-    src/avx2/blas_matrix_avx2.c
-    src/avx2/gf256_tabs.c
-    utils/x86aesni/x86aesni.c
+    "${PQOV_UPSTREAM_DIR}/src/ssse3/blas_matrix_sse.c"
+    "${PQOV_UPSTREAM_DIR}/src/ssse3/gf16_tabs.c"
+    "${PQOV_UPSTREAM_DIR}/src/avx2/blas_matrix_avx2.c"
+    "${PQOV_UPSTREAM_DIR}/src/avx2/gf256_tabs.c"
+    "${PQOV_UPSTREAM_DIR}/utils/x86aesni/x86aesni.c"
   )
   target_compile_definitions(pqov_avx2 PRIVATE
     _BLAS_AVX2_
@@ -122,9 +139,9 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     _UTILS_AESNI_
   )
   target_include_directories(pqov_avx2 PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/ssse3"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/avx2"
-    "${CMAKE_CURRENT_SOURCE_DIR}/utils/x86aesni"
+    "${PQOV_UPSTREAM_DIR}/src/ssse3"
+    "${PQOV_UPSTREAM_DIR}/src/avx2"
+    "${PQOV_UPSTREAM_DIR}/utils/x86aesni"
   )
   # Upstream leaves the AES-NI helpers and two SSE products outside its
   # namespace.

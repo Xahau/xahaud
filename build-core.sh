@@ -56,6 +56,7 @@ git checkout src/libxrpl/protocol/BuildInfo.cpp &&
 sed -i "s/\"0.0.0\"/\"$VERSION\"/g" src/libxrpl/protocol/BuildInfo.cpp &&
 conan export external/snappy --version 1.1.10 --user xahaud --channel stable &&
 conan export external/soci --version 4.0.3 --user xahaud --channel stable &&
+conan export external/pqov --user xahaud --channel stable &&
 cd release-build &&
 # Install dependencies. The Conan profile tags package_ids with the glibc
 # baseline, so tools like b2/protoc are built locally instead of downloaded.
