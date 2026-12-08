@@ -1274,8 +1274,16 @@ OverlayImpl::relay(
     if (relay)
     {
         auto& txn = tx->get();
-        SerialIter sit(makeSlice(txn.rawtransaction()));
-        relay = !isPseudoTx(STTx{sit});
+        try
+        {
+            SerialIter sit(makeSlice(txn.rawtransaction()));
+            relay = !isPseudoTx(STTx{sit});
+        }
+        catch (std::exception const&)
+        {
+            // Unreadable: do not relay it.
+            relay = false;
+        }
     }
 
     Overlay::PeerSequence peers = {};
