@@ -214,6 +214,11 @@ private:
     friend class detail::STVar;
 };
 
+/** Whether the serialization of `st` parses back (as an STTx) to identical
+    bytes. False on a mismatch or any exception. */
+bool
+roundTripsSerialization(STObject const& st);
+
 bool
 passesLocalChecks(STObject const& st, std::string&);
 
