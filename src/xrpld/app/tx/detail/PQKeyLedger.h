@@ -22,6 +22,7 @@
 
 #include <xrpld/ledger/ApplyView.h>
 #include <xrpld/ledger/ReadView.h>
+#include <xrpl/basics/BasicConfig.h>
 #include <xrpl/basics/Blob.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/protocol/AccountID.h>
@@ -29,38 +30,70 @@
 #include <xrpl/protocol/TER.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 namespace ripple {
 
-/** The ltPUBLIC_KEY ledger object (featurePQSignatures): the post-quantum
-    key bound to a classical signing key, stored at the keylet of the
-    classical key's AccountID.
+class PQKeyFile;
+
+/** Post-quantum keys in the ledger (featurePQSignatures).
+
+    A binding is two ltPUBLIC_KEY objects named after the AccountID of a
+    classical signing key: a small binding record holding the fingerprint of
+    the key (keylet::pqPublicKey), and the key record holding the 46 KB key
+    (keylet::pqPublicKeyData). They are created together by bind() when a
+    transaction that carries a key is applied, and erased together by
+    unbind() for an AccountSet with SetFlag asfRemovePQKey. Nothing else
+    writes them.
+
+    A signature check reads the binding record and, through makeSource(),
+    looks for the key in this order, stopping at the first that has it:
+
+        1. the memo of verifications already made       (pq::verifyByHash)
+        2. the expanded keys in memory                  (pq::verifyByHash)
+        3. the node's file of recently used keys        (PQKeyFile)
+        4. the key record in the ledger
+
+    Only (4) reads the 46 KB object, and a ledger object that has been read
+    stays in memory, so the point of (3) is that most keys never get there.
+    The ledger remains the authority: everything in (1) to (3) is addressed
+    by the key's fingerprint, which the binding record supplies.
 
     Every function here is a no-op (or finds nothing) unless
     featurePQSignatures is enabled in the view's rules, so callers in
     consensus code need no extra gating.
-
-    The object is created by bind() when a transaction that carries a key
-    (appended to an sfSigningPubKey) is applied, and erased by unbind() for
-    an AccountSet with SetFlag asfRemovePQKey. Nothing else writes it. There is
-   no reference count: the binding belongs to the classical key, whichever
-   accounts name that key, and lives until that key removes it.
 */
 namespace pqkey {
 
-/// The object binding a post-quantum key to the classical key `id`, if any
+/// The binding record of the classical key `id`, if it has a bound key
 std::shared_ptr<SLE const>
 read(ReadView const& view, AccountID const& id);
 
-/// The key (type | key, as in sfPQPublicKey) bound to `id`, if any
-std::optional<Blob>
-readKey(ReadView const& view, AccountID const& id);
+/// The fingerprint of the key bound to `id`, if any
+std::optional<uint256>
+boundHash(ReadView const& view, AccountID const& id);
 
-/** A lookup for STTx::checkPQSign that resolves bound keys against `view`.
-    The view must outlive the returned function. */
-STTx::PQKeyLookup
-makeLookup(ReadView const& view);
+/** The key bound to `id`, whose fingerprint is `hash`: from the key file if
+    it is there, otherwise from the ledger (and then added to the file).
+    std::nullopt if the view has no such key. What is returned has that
+    fingerprint. */
+std::optional<Blob>
+loadKey(ReadView const& view, AccountID const& id, uint256 const& hash);
+
+/** A key source for STTx::checkPQSign that answers from `view`.
+    The view must outlive the returned object. */
+STTx::PQKeySource
+makeSource(ReadView const& view);
+
+/** Verify `sig` as a raw post-quantum signature over `msg` with the key
+    bound to `id`. std::nullopt if `id` has no bound key. */
+std::optional<bool>
+verifyBound(
+    ReadView const& view,
+    AccountID const& id,
+    Slice const& msg,
+    Slice const& sig);
 
 /** Bytes of post-quantum keys that applying `tx` to `view` would store:
     the keys `tx` carries whose classical keys have no binding in `view`.
@@ -74,7 +107,7 @@ unboundKeyBytes(ReadView const& view, STTx const& tx);
     tes and the tec path alike: a claimed fee always buys the binding.
 
     Only called for transactions whose signatures passed preclaim, which has
-    verified that each carried key signed, and that it equals the bound key
+    verified that each carried key signed, and that it is the bound key
     where one already exists. */
 TER
 bind(ApplyView& view, STTx const& tx, beast::Journal j);
@@ -83,6 +116,40 @@ bind(ApplyView& view, STTx const& tx, beast::Journal j);
     tecNO_ENTRY if there is none. */
 TER
 unbind(ApplyView& view, STTx const& tx, beast::Journal j);
+
+//------------------------------------------------------------------------------
+
+/** Set up the node's key caches from its configuration. Called once, when
+    the application starts.
+
+        [pq_key_cache]
+        path = /var/lib/xahaud/db/pqkeys.cache
+        file_mb = 1024
+        memory_keys = 128
+
+    path         The file of recently used keys. Default: pqkeys.cache in
+                 [database_path]. It is sparse, a cache, and safe to delete
+                 while the server is stopped.
+    file_mb      Its size. Each key takes 48 KB, so 1024 holds about 21,800
+                 keys. 0 turns the file off.
+    memory_keys  Expanded keys kept in memory, 321 KB each.
+
+    Without the stanza the file is used by a networked server that has a
+    [database_path], and not in standalone mode.
+
+    The file is shared by the whole process and is addressed by content, so
+    it does not matter which ledger, or which Application, a key came from.
+    The first call that opens a file decides which file it is. */
+void
+configure(BasicConfig const& config, bool standalone, beast::Journal j);
+
+/// The key file, or nullptr if there is none
+std::shared_ptr<PQKeyFile>
+keyFile();
+
+/// Replace the key file (nullptr: none). For tests.
+void
+setKeyFile(std::shared_ptr<PQKeyFile> file);
 
 }  // namespace pqkey
 }  // namespace ripple

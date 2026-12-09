@@ -29,6 +29,8 @@
 #include <boost/multiprecision/cpp_int.hpp>
 
 #include <cstdint>
+#include <map>
+#include <set>
 #include <tuple>
 
 namespace ripple {
@@ -742,17 +744,27 @@ public:
 /**
  * @brief Invariant: every ltPUBLIC_KEY object is well formed.
  *
- * For every ltPUBLIC_KEY a transaction touches: featurePQSignatures is
- * enabled; the object holds a well formed key (a known type and exactly that
- * type's size); it is stored at the keylet of the address in its sfAccount;
- * it was created or erased, never modified; and if erased, by an AccountSet.
+ * A binding is two ltPUBLIC_KEY objects: the binding record, which holds the
+ * fingerprint of a key, and the key record, which holds the key. For every
+ * such object a transaction touches: featurePQSignatures is enabled; it is
+ * one of the two and sits at that record's keylet for the address in its
+ * sfAccount; a key record holds a well formed key; the two records of an
+ * address are created together, with the binding record holding the
+ * fingerprint of the key in the key record, and erased together; neither is
+ * ever modified; and they are erased only by an AccountSet.
  */
 class ValidPQPublicKey
 {
     bool touched_ = false;
+    bool malformed_ = false;
     bool modified_ = false;
     bool deleted_ = false;
-    std::vector<std::shared_ptr<SLE const>> live_;
+    // by address: the fingerprint a created binding record states, and the
+    // fingerprint of the key in a created key record
+    std::map<AccountID, uint256> createdBindings_;
+    std::map<AccountID, uint256> createdKeys_;
+    std::set<AccountID> deletedBindings_;
+    std::set<AccountID> deletedKeys_;
 
 public:
     void

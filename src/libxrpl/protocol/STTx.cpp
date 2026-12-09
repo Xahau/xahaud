@@ -368,7 +368,7 @@ STTx::inlinePQKeys() const
 }
 
 Expected<void, std::string>
-STTx::checkPQSign(Rules const& rules, PQKeyLookup const& lookup) const
+STTx::checkPQSign(Rules const& rules, PQKeySource const* source) const
 {
     try
     {
@@ -429,41 +429,63 @@ STTx::checkPQSign(Rules const& rules, PQKeyLookup const& lookup) const
                         parts->pqKey.data() + parts->pqKey.size()));
             }
 
-            std::optional<Blob> const bound =
-                lookup ? lookup(id) : std::nullopt;
+            std::optional<uint256> const bound =
+                (source && source->bound) ? source->bound(id) : std::nullopt;
 
-            Slice verifyWith;
             if (bound)
             {
                 if (!hasSig)
                     return std::string(
                         "This signing key requires a post-quantum "
                         "signature.");
-                if (hasKey && makeSlice(*bound) != parts->pqKey)
+                if (hasKey && pq::keyHash(parts->pqKey) != *bound)
                     return std::string(
                         "The post-quantum key differs from the key bound to "
                         "this signing key.");
-                verifyWith = makeSlice(*bound);
             }
-            else if (hasKey)
+            else if (!hasKey)
             {
-                verifyWith = parts->pqKey;
-            }
-            else if (hasSig && lookup)
-            {
-                return std::string(
-                    "No post-quantum key is bound to this signing key.");
-            }
+                if (hasSig && source)
+                    return std::string(
+                        "No post-quantum key is bound to this signing key.");
 
-            if (verifyWith.empty())
                 // Classical only, or a signature whose key only a ledger
                 // can supply and no ledger was given.
                 return std::nullopt;
+            }
 
             Blob const classical = classicalData(parts->pqKey);
             Blob const message =
                 pq::signingData(makeSlice(classical), parts->classicalSig);
-            if (!pq::verify(verifyWith, makeSlice(message), parts->pqSig, &id))
+
+            if (!bound)
+            {
+                // Not bound: the slot carries its key, and proves itself.
+                if (!pq::verify(parts->pqKey, makeSlice(message), parts->pqSig))
+                    return std::string("Invalid post-quantum signature.");
+                return std::nullopt;
+            }
+
+            // Bound: verify against the key the ledger names. It is asked
+            // for only if it is in no cache, and a slot that carries the
+            // key (shown above to be that key) saves the asking.
+            auto const verdict = pq::verifyByHash(
+                *bound,
+                makeSlice(message),
+                parts->pqSig,
+                [&]() -> std::optional<Blob> {
+                    if (hasKey)
+                        return Blob(
+                            parts->pqKey.data(),
+                            parts->pqKey.data() + parts->pqKey.size());
+                    if (source->load)
+                        return source->load(id, *bound);
+                    return std::nullopt;
+                });
+            if (verdict == pq::Verdict::unavailable)
+                return std::string(
+                    "The bound post-quantum key could not be loaded.");
+            if (verdict != pq::Verdict::good)
                 return std::string("Invalid post-quantum signature.");
             return std::nullopt;
         };

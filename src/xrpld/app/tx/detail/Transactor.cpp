@@ -1117,8 +1117,11 @@ Transactor::apply()
 
     It is the authoritative check and runs on every application: the binding
     is ledger state, so nothing about it may be remembered from ingress or
-    from another ledger. It costs one verification per signer that has, or
-    brings, a post-quantum key, against a cached expanded key.
+    from another ledger. What it reads is the small binding record of each
+    signing key. The verification itself is remembered by its inputs (key,
+    message, signature), so a transaction that was verified on ingress or in
+    the open ledger is not verified again here, and the 46 KB key is read
+    only when no cache has it (pqkey::makeSource).
 */
 static bool
 checkPQSign(PreclaimContext const& ctx)
@@ -1126,8 +1129,8 @@ checkPQSign(PreclaimContext const& ctx)
     if (!ctx.view.rules().enabled(featurePQSignatures))
         return true;
 
-    auto const ok =
-        ctx.tx.checkPQSign(ctx.view.rules(), pqkey::makeLookup(ctx.view));
+    auto const source = pqkey::makeSource(ctx.view);
+    auto const ok = ctx.tx.checkPQSign(ctx.view.rules(), &source);
     if (!ok)
     {
         JLOG(ctx.j.trace()) << "checkSign: " << ok.error();

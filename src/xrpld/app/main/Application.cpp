@@ -49,6 +49,7 @@
 #include <xrpld/app/rdb/RelationalDatabase.h>
 #include <xrpld/app/rdb/Wallet.h>
 #include <xrpld/app/tx/apply.h>
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/core/DatabaseCon.h>
 #include <xrpld/nodestore/DummyScheduler.h>
 #include <xrpld/overlay/Cluster.h>
@@ -1237,6 +1238,10 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
 
     if (!initRelationalDatabase() || !initNodeStore())
         return false;
+
+    // featurePQSignatures: the caches of post-quantum keys, including the
+    // file of recently used ones. See [pq_key_cache].
+    pqkey::configure(*config_, config_->standalone(), logs_->journal("PQKeys"));
 
     if (!peerReservations_->load(getWalletDB()))
     {

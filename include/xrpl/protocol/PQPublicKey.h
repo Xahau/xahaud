@@ -22,6 +22,7 @@
 
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/Slice.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/Seed.h>
@@ -29,6 +30,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 namespace ripple {
@@ -169,14 +171,61 @@ join(Slice const& left, Slice const& right);
 Blob
 signingData(Slice const& classicalData, Slice const& classicalSignature);
 
+//------------------------------------------------------------------------------
+//
+// Verification.
+//
+// A key is 46 KB and has to be expanded to 321 KB before it can verify
+// anything. Three things keep that off the path of an ordinary transaction:
+//
+//   1. A memo of verifications already made. A check is a pure function of
+//      (key, message, signature), and the same transaction is checked on
+//      ingress, when it enters the open ledger, and again each time
+//      consensus applies it. Only the first costs anything.
+//   2. A cache of expanded keys, in memory, for the keys in current use.
+//   3. A loader, supplied by the caller, that is asked for the key only if
+//      (1) and (2) both miss. The node's loader tries a file of recently
+//      used keys before it reads the ledger (pqkey::KeySource).
+//
+// Everything is addressed by the fingerprint of the key (keyHash), so a
+// cached entry can never be stale: another key is another fingerprint.
+//
+//------------------------------------------------------------------------------
+
+/** The fingerprint of an encoded public key: SHA-512Half of its bytes
+    (type | key). The ledger stores it in the binding record (sfPQKeyHash). */
+uint256
+keyHash(Slice const& key);
+
+enum class Verdict {
+    good,
+    bad,
+    /// the key was in no cache and the loader could not supply it
+    unavailable
+};
+
+/** Supplies the encoded key with the fingerprint being verified against.
+    The loader vouches for it: either it read the key from the ledger object
+    the fingerprint names, or it has hashed what it returns. */
+using KeyLoader = std::function<std::optional<Blob>()>;
+
+/** Verify `sig` over `msg` with the key whose fingerprint is `hash`.
+    `load` is called only if the expanded key is not cached. */
+Verdict
+verifyByHash(
+    uint256 const& hash,
+    Slice const& msg,
+    Slice const& sig,
+    KeyLoader const& load) noexcept;
+
 /** Verify `sig` over `msg` with a well-formed encoded public key.
 
-    @param owner If given, the AccountID of the classical key this key is
-        bound to. The expanded form of the key is then cached under it, so
-        repeated verifications against the same key skip the expansion, which
-        is most of the work. The cache compares the key bytes on every use,
-        so a binding that has changed, or that differs between two ledgers,
-        can never verify against a stale key.
+    With `cache`, this is verifyByHash() under the key's own fingerprint, so
+    a key that arrives in a transaction is expanded once however often the
+    transaction is checked, and is ready for the transactions that follow.
+    Without it the key is expanded, used and dropped; that is for callers
+    that can be handed arbitrary keys (a hook) and must not be able to push
+    real ones out of the cache.
 
     Returns false for malformed input. */
 bool
@@ -184,7 +233,22 @@ verify(
     Slice const& key,
     Slice const& msg,
     Slice const& sig,
-    AccountID const* owner = nullptr) noexcept;
+    bool cache = true) noexcept;
+
+/// Number of expanded keys (321 KB each) kept in memory. Default 128.
+void
+setExpandedCacheEntries(std::size_t entries) noexcept;
+
+/** Counters since start, for tests and diagnostics. */
+struct CacheStats
+{
+    std::uint64_t memoHits = 0;      // answered without verifying
+    std::uint64_t expandedHits = 0;  // verified with a cached expanded key
+    std::uint64_t loads = 0;         // key loaded and expanded
+};
+
+CacheStats
+cacheStats() noexcept;
 
 //------------------------------------------------------------------------------
 //

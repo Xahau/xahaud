@@ -152,13 +152,27 @@ public:
     checkSign(RequireFullyCanonicalSig requireCanonicalSig, Rules const& rules)
         const;
 
-    /** Resolves the post-quantum key bound to a classical signing key
-        (featurePQSignatures).
+    /** Where bound post-quantum keys come from (featurePQSignatures).
 
-        Given the AccountID of a classical signing key, returns the bound
-        key (type | key, as in sfPQPublicKey) from some ledger, or
-        std::nullopt if that ledger binds no key to it. */
-    using PQKeyLookup = std::function<std::optional<Blob>(AccountID const&)>;
+        A check needs to know, for a classical signing key, whether some
+        ledger binds a post-quantum key to it, and then needs that key. The
+        two are separate because the first is asked for every signature and
+        answered from a record of under 100 bytes, while the key is 46 KB
+        and, for a key in current use, is already expanded in memory. */
+    struct PQKeySource
+    {
+        /** The fingerprint (pq::keyHash, as stored in sfPQKeyHash) of the
+            key bound to the classical key with this AccountID, or
+            std::nullopt if none is bound. */
+        std::function<std::optional<uint256>(AccountID const&)> bound;
+
+        /** The key bound to that classical key, in its sfPQPublicKey
+            encoding, whose fingerprint is the second argument. Called only
+            when the key is in no cache; see pq::KeyLoader for what the
+            answer must guarantee. */
+        std::function<std::optional<Blob>(AccountID const&, uint256 const&)>
+            load;
+    };
 
     /** Check the post-quantum half of every signature on this transaction.
 
@@ -169,14 +183,14 @@ public:
         post-quantum signature appended (see pq::splitSigningKey,
         pq::splitSignature).
 
-        Without a lookup only what the transaction proves by itself is
+        Without a source only what the transaction proves by itself is
         checked: a slot that carries its post-quantum key verifies against
         that key. A slot with a post-quantum signature but no key is left
         for a caller that has a ledger. checkSign() does this much on its
         own, so its result is a function of the transaction alone and may be
         cached.
 
-        With a lookup every slot is settled against that ledger:
+        With a source every slot is settled against its ledger:
           - the classical key has a bound key: the slot must carry a
             post-quantum signature that verifies against the bound key, and
             a carried key, if any, must be that same key;
@@ -190,7 +204,7 @@ public:
         @return `true` if acceptable. Otherwise the error message string.
     */
     Expected<void, std::string>
-    checkPQSign(Rules const& rules, PQKeyLookup const& lookup = {}) const;
+    checkPQSign(Rules const& rules, PQKeySource const* source = nullptr) const;
 
     /** True if any slot of this transaction has the two-part form: a
         post-quantum key appended to its sfSigningPubKey, or a post-quantum

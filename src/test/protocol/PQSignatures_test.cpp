@@ -93,17 +93,32 @@ class PQSignatures_test : public beast::unit_test::suite
         return Rules(pqEnabled ? on : off);
     }
 
-    // A ledger, as far as STTx::checkPQSign is concerned.
+    // A ledger, as far as STTx::checkPQSign is concerned: which classical
+    // keys have a post-quantum key bound, and that key.
     using Bindings = std::map<AccountID, Blob>;
 
-    static STTx::PQKeyLookup
-    lookupIn(Bindings const& bindings)
+    // Counts how often the key itself had to be fetched.
+    int loads_ = 0;
+    STTx::PQKeySource held_;
+
+    STTx::PQKeySource const*
+    in(Bindings const& bindings)
     {
-        return [&bindings](AccountID const& id) -> std::optional<Blob> {
+        held_.bound =
+            [&bindings](AccountID const& id) -> std::optional<uint256> {
+            if (auto it = bindings.find(id); it != bindings.end())
+                return pq::keyHash(makeSlice(it->second));
+            return std::nullopt;
+        };
+        held_.load = [&bindings, this](
+                         AccountID const& id,
+                         uint256 const&) -> std::optional<Blob> {
+            ++loads_;
             if (auto it = bindings.find(id); it != bindings.end())
                 return it->second;
             return std::nullopt;
         };
+        return &held_;
     }
 
     static STTx
@@ -444,10 +459,7 @@ public:
             BEAST_EXPECT(pq::verify(
                 makeSlice(alice.pqKey), makeSlice(msg), makeSlice(*sig)));
             BEAST_EXPECT(pq::verify(
-                makeSlice(alice.pqKey),
-                makeSlice(msg),
-                makeSlice(*sig),
-                &alice.id));
+                makeSlice(alice.pqKey), makeSlice(msg), makeSlice(*sig)));
         }
 
         // salted: a second signature differs and verifies too
@@ -456,18 +468,12 @@ public:
         BEAST_EXPECT(
             sig2 &&
             pq::verify(
-                makeSlice(alice.pqKey),
-                makeSlice(msg),
-                makeSlice(*sig2),
-                &alice.id));
+                makeSlice(alice.pqKey), makeSlice(msg), makeSlice(*sig2)));
 
         // wrong message, wrong key, damaged signature, wrong sizes
         Blob const other{'h', 'e', 'l', 'l', 'O'};
         BEAST_EXPECT(!pq::verify(
-            makeSlice(alice.pqKey),
-            makeSlice(other),
-            makeSlice(*sig),
-            &alice.id));
+            makeSlice(alice.pqKey), makeSlice(other), makeSlice(*sig)));
         BEAST_EXPECT(
             !pq::verify(makeSlice(bob.pqKey), makeSlice(msg), makeSlice(*sig)));
         for (std::size_t at :
@@ -476,10 +482,7 @@ public:
             Blob damaged = *sig;
             damaged[at] ^= 0x01;
             BEAST_EXPECT(!pq::verify(
-                makeSlice(alice.pqKey),
-                makeSlice(msg),
-                makeSlice(damaged),
-                &alice.id));
+                makeSlice(alice.pqKey), makeSlice(msg), makeSlice(damaged)));
         }
         Blob shortSig(sig->begin(), sig->end() - 1);
         BEAST_EXPECT(!pq::verify(
@@ -488,35 +491,21 @@ public:
         BEAST_EXPECT(
             !pq::verify(makeSlice(shortKey), makeSlice(msg), makeSlice(*sig)));
 
-        // The cache is keyed by the classical key's address but must never
-        // answer for a key other than the one asked about: the binding of
-        // an address can change, and differ between ledgers. Alternate two
-        // keys under one address.
+        // The caches are addressed by the fingerprint of the key, so one
+        // key can never answer for another. Alternate two keys.
         auto const bobSig = pq::sign(uov, bob.pqSecret, makeSlice(msg));
         if (!BEAST_EXPECT(bobSig))
             return;
         for (int i = 0; i < 3; ++i)
         {
             BEAST_EXPECT(pq::verify(
-                makeSlice(alice.pqKey),
-                makeSlice(msg),
-                makeSlice(*sig),
-                &alice.id));
+                makeSlice(alice.pqKey), makeSlice(msg), makeSlice(*sig)));
             BEAST_EXPECT(pq::verify(
-                makeSlice(bob.pqKey),
-                makeSlice(msg),
-                makeSlice(*bobSig),
-                &alice.id));
+                makeSlice(bob.pqKey), makeSlice(msg), makeSlice(*bobSig)));
             BEAST_EXPECT(!pq::verify(
-                makeSlice(bob.pqKey),
-                makeSlice(msg),
-                makeSlice(*sig),
-                &alice.id));
+                makeSlice(bob.pqKey), makeSlice(msg), makeSlice(*sig)));
             BEAST_EXPECT(!pq::verify(
-                makeSlice(alice.pqKey),
-                makeSlice(msg),
-                makeSlice(*bobSig),
-                &alice.id));
+                makeSlice(alice.pqKey), makeSlice(msg), makeSlice(*bobSig)));
         }
     }
 
@@ -543,11 +532,11 @@ public:
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
             BEAST_EXPECT(good(tx.checkSign(canonical, off)));
             // a ledger that binds nothing to the key: still fine
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(none))));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(none))));
             // a ledger that binds a key: the classical signature alone is
             // no longer enough
             BEAST_EXPECT(
-                bad(tx.checkPQSign(on, lookupIn(bound)),
+                bad(tx.checkPQSign(on, in(bound)),
                     "requires a post-quantum signature"));
         }
 
@@ -567,13 +556,13 @@ public:
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
             BEAST_EXPECT(good(tx.checkPQSign(on)));
             // against a ledger with no binding (it will make one)
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(none))));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(none))));
             // against a ledger that already binds this key
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(bound))));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(bound))));
             // against a ledger that binds another key
             Bindings const otherKey{{alice.id, mallory.pqKey}};
             BEAST_EXPECT(
-                bad(tx.checkPQSign(on, lookupIn(otherKey)),
+                bad(tx.checkPQSign(on, in(otherKey)),
                     "differs from the key bound"));
 
             // Without the amendment nothing is split: the field is not a
@@ -596,13 +585,12 @@ public:
             // Without a ledger there is nothing to verify the right half
             // against, and that is not an error here.
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(bound))));
-            BEAST_EXPECT(
-                bad(tx.checkPQSign(on, lookupIn(none)),
-                    "No post-quantum key is bound"));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(bound))));
+            BEAST_EXPECT(bad(
+                tx.checkPQSign(on, in(none)), "No post-quantum key is bound"));
             Bindings const otherKey{{alice.id, mallory.pqKey}};
             BEAST_EXPECT(
-                bad(tx.checkPQSign(on, lookupIn(otherKey)),
+                bad(tx.checkPQSign(on, in(otherKey)),
                     "Invalid post-quantum signature"));
 
             // Without the amendment the signature is not split and is
@@ -623,7 +611,7 @@ public:
                     halves(alice, sigTwo).classical, halves(alice, sigOne).pq));
             BEAST_EXPECT(good(two.checkSign(canonical, on)));
             BEAST_EXPECT(
-                bad(two.checkPQSign(on, lookupIn(bound)),
+                bad(two.checkPQSign(on, in(bound)),
                     "Invalid post-quantum signature"));
         }
 
@@ -639,7 +627,7 @@ public:
             sig[sig.size() - 135 - 1] ^= 0x01;  // last byte of the left half
             tx.setFieldVL(sfTxnSignature, sig);
             BEAST_EXPECT(
-                bad(tx.checkPQSign(on, lookupIn(bound)),
+                bad(tx.checkPQSign(on, in(bound)),
                     "Invalid post-quantum signature"));
         }
 
@@ -666,7 +654,7 @@ public:
             tx.setFieldVL(
                 sfTxnSignature, pq::join(makeSlice(sigL), makeSlice(*sigR)));
             // her post-quantum signature is fine...
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(none))));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(none))));
             // ...but the classical one no longer is
             BEAST_EXPECT(bad(tx.checkSign(canonical, on), "Invalid signature"));
         }
@@ -734,9 +722,9 @@ public:
             BEAST_EXPECT(!tx.usesPQSignatures());
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
             BEAST_EXPECT(good(tx.checkSign(canonical, off)));
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(none))));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(none))));
             BEAST_EXPECT(
-                bad(tx.checkPQSign(on, lookupIn(aliceBound)),
+                bad(tx.checkPQSign(on, in(aliceBound)),
                     "requires a post-quantum signature"));
         }
 
@@ -749,13 +737,12 @@ public:
             BEAST_EXPECT(tx.usesPQSignatures());
             BEAST_EXPECT(tx.inlinePQKeys().empty());
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(aliceBound))));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(aliceBound))));
             BEAST_EXPECT(
-                bad(tx.checkPQSign(on, lookupIn(bothBound)),
+                bad(tx.checkPQSign(on, in(bothBound)),
                     "requires a post-quantum signature"));
-            BEAST_EXPECT(
-                bad(tx.checkPQSign(on, lookupIn(none)),
-                    "No post-quantum key is bound"));
+            BEAST_EXPECT(bad(
+                tx.checkPQSign(on, in(none)), "No post-quantum key is bound"));
             BEAST_EXPECT(
                 bad(tx.checkSign(canonical, off), "Invalid signature"));
         }
@@ -769,8 +756,8 @@ public:
             auto const keys = tx.inlinePQKeys();
             BEAST_EXPECT(keys.size() == 2);
             BEAST_EXPECT(good(tx.checkSign(canonical, on)));
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(none))));
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(bothBound))));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(none))));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(bothBound))));
             // An entry is still exactly Account, SigningPubKey,
             // TxnSignature.
             for (auto const& e : tx.getFieldArray(sfSigners))
@@ -802,7 +789,7 @@ public:
             auto const tx = withSigners(
                 base, {std::move(entry), signerEntry(base, bob, false, false)});
             // Mallory's own signature is good...
-            BEAST_EXPECT(good(tx.checkPQSign(on, lookupIn(none))));
+            BEAST_EXPECT(good(tx.checkPQSign(on, in(none))));
             // ...and the transaction is not.
             BEAST_EXPECT(bad(tx.checkSign(canonical, on), "Invalid signature"));
         }
@@ -856,6 +843,106 @@ public:
     }
 
     void
+    testCaches()
+    {
+        testcase("Memo, expanded keys, loader");
+
+        // Signers nobody else in this suite uses, so nothing about them is
+        // cached yet.
+        Signer const dave{"dave-caches", KeyType::secp256k1};
+        Signer const erin{"erin-caches", KeyType::ed25519};
+        Rules const on = rulesWith(true);
+        Bindings const bound{{dave.id, dave.pqKey}, {erin.id, erin.pqKey}};
+
+        auto const one = signedTx(dave, true, false, 1);
+        auto const two = signedTx(dave, true, false, 2);
+        auto const three = signedTx(dave, true, false, 3);
+        auto const other = signedTx(erin, true, false, 1);
+
+        // First check of the first transaction: the key is in no cache, so
+        // it is fetched, once.
+        loads_ = 0;
+        auto before = pq::cacheStats();
+        BEAST_EXPECT(good(one.checkPQSign(on, in(bound))));
+        auto after = pq::cacheStats();
+        BEAST_EXPECT(loads_ == 1);
+        BEAST_EXPECT(after.loads == before.loads + 1);
+
+        // The same transaction again (as on each later application): the
+        // verification is remembered. Nothing is fetched or verified.
+        before = after;
+        BEAST_EXPECT(good(one.checkPQSign(on, in(bound))));
+        BEAST_EXPECT(good(one.checkPQSign(on, in(bound))));
+        after = pq::cacheStats();
+        BEAST_EXPECT(loads_ == 1);
+        BEAST_EXPECT(after.memoHits == before.memoHits + 2);
+        BEAST_EXPECT(after.loads == before.loads);
+        BEAST_EXPECT(after.expandedHits == before.expandedHits);
+
+        // Another transaction by the same key: verified, with the expanded
+        // key already in memory.
+        before = after;
+        BEAST_EXPECT(good(two.checkPQSign(on, in(bound))));
+        after = pq::cacheStats();
+        BEAST_EXPECT(loads_ == 1);
+        BEAST_EXPECT(after.expandedHits == before.expandedHits + 1);
+        BEAST_EXPECT(after.loads == before.loads);
+
+        // A failure is not remembered: it fails again, by verifying again.
+        {
+            auto bad2 = signedTx(dave, true, false, 9);
+            Blob sig = bad2.getFieldVL(sfTxnSignature);
+            sig.back() ^= 0x01;
+            bad2.setFieldVL(sfTxnSignature, sig);
+            before = pq::cacheStats();
+            BEAST_EXPECT(
+                bad(bad2.checkPQSign(on, in(bound)),
+                    "Invalid post-quantum signature"));
+            BEAST_EXPECT(
+                bad(bad2.checkPQSign(on, in(bound)),
+                    "Invalid post-quantum signature"));
+            after = pq::cacheStats();
+            BEAST_EXPECT(after.memoHits == before.memoHits);
+            BEAST_EXPECT(after.expandedHits == before.expandedHits + 2);
+        }
+
+        // Room for one expanded key: Erin's pushes Dave's out, and Dave's
+        // next transaction fetches it again.
+        pq::setExpandedCacheEntries(1);
+        BEAST_EXPECT(good(other.checkPQSign(on, in(bound))));
+        BEAST_EXPECT(loads_ == 2);
+        BEAST_EXPECT(good(three.checkPQSign(on, in(bound))));
+        BEAST_EXPECT(loads_ == 3);
+        // ...but what was verified before is still remembered.
+        BEAST_EXPECT(good(one.checkPQSign(on, in(bound))));
+        BEAST_EXPECT(loads_ == 3);
+
+        // A key that is bound, in no cache, and that the source cannot
+        // supply: refused, and said to be unavailable rather than invalid.
+        {
+            Signer const frank{"frank-caches", KeyType::secp256k1};
+            auto const tx = signedTx(frank, true, false);
+            STTx::PQKeySource source;
+            source.bound = [&](AccountID const&) -> std::optional<uint256> {
+                return pq::keyHash(makeSlice(frank.pqKey));
+            };
+            source.load = [](AccountID const&,
+                             uint256 const&) -> std::optional<Blob> {
+                return std::nullopt;
+            };
+            BEAST_EXPECT(
+                bad(tx.checkPQSign(on, &source), "could not be loaded"));
+        }
+
+        pq::setExpandedCacheEntries(128);
+
+        // The fingerprint is the SHA-512Half of the encoded key.
+        BEAST_EXPECT(
+            pq::keyHash(makeSlice(dave.pqKey)) ==
+            sha512Half(makeSlice(dave.pqKey)));
+    }
+
+    void
     run() override
     {
         testEncodings();
@@ -864,6 +951,7 @@ public:
         testSingleSign(KeyType::secp256k1);
         testSingleSign(KeyType::ed25519);
         testMultiSign();
+        testCaches();
     }
 };
 

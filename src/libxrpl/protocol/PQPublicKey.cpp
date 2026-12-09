@@ -25,12 +25,14 @@
 #include <xrpl/protocol/digest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 // pqov shim symbols (external/pqov/pqov_shim.c), one set per SIMD variant.
 extern "C" {
@@ -117,10 +119,6 @@ constexpr std::size_t uovIpPkBytes = 321300;
 constexpr std::size_t uovIpSigBytes = 135;
 constexpr std::size_t seedBytes = 32;
 
-// Number of expanded public keys (321,300 bytes each) kept in memory.
-// 64 entries is ~23 MB with the compressed keys held beside them.
-constexpr std::size_t expandedCacheEntries = 64;
-
 struct Impl
 {
     char const* name;
@@ -182,104 +180,83 @@ impl() noexcept
     return chosen;
 }
 
-/** LRU cache of expanded public keys, keyed by the AccountID of the
-    classical key each is bound to.
+/** Expanded public keys, in memory, by fingerprint.
 
-    Expanding a compressed UOV key is most of the cost of a verification
-    (roughly 180k of 250k cycles with AVX2, and nearly all of it on the
-    portable build). Active accounts verify against the same few keys over
-    and over, so caching the expanded form makes those verifications cheap.
+    Expanding a compressed UOV key takes about three times as long as
+    verifying with the expanded one, so the keys in current use are kept
+    expanded. An entry is 321 KB, which is why this is small and is not the
+    only cache: see the memo below, and pqkey::KeySource for where a key
+    comes from when it is not here.
 
-    The AccountID alone does not identify a key: a binding can be removed
-    and made again with another key, and two ledgers (an open one and a
-    closed one, or two forks) can hold different keys for one address. So
-    each entry keeps the compressed key it was expanded from, and a lookup
-    is only a hit if those bytes equal the key being verified. Comparing
-    46 KB is far cheaper than hashing it.
+    Addressed by the fingerprint of the key, an entry cannot go stale: a
+    binding that changes names another fingerprint, and two ledgers that
+    disagree about an address simply ask for different entries.
 
     Entries are immutable and shared, so the lock is held only to find or
-    replace a pointer, never while comparing, expanding or verifying. */
+    replace a pointer, never while expanding or verifying. */
 class ExpandedKeyCache
 {
-    struct Material
-    {
-        Blob cpk;
-        std::unique_ptr<std::uint8_t[]> pk;
-    };
-    using MaterialPtr = std::shared_ptr<Material const>;
-    using Entry = std::pair<AccountID, MaterialPtr>;
+public:
+    using Pointer = std::shared_ptr<std::uint8_t const[]>;
+
+private:
+    using Entry = std::pair<uint256, Pointer>;
 
     std::mutex mutex_;
+    std::size_t limit_ = 128;
     std::list<Entry> lru_;
-    std::unordered_map<AccountID, std::list<Entry>::iterator, hardened_hash<>>
+    std::unordered_map<uint256, std::list<Entry>::iterator, hardened_hash<>>
         index_;
 
-    static MaterialPtr
-    expand(Slice const& cpk)
+public:
+    void
+    setLimit(std::size_t entries)
     {
-        auto m = std::make_shared<Material>();
-        m->cpk.assign(cpk.data(), cpk.data() + cpk.size());
-        m->pk = std::make_unique<std::uint8_t[]>(uovIpPkBytes);
-        if (impl().expand(m->pk.get(), cpk.data()) != 0)
-            return nullptr;
-        return m;
+        std::lock_guard lock(mutex_);
+        limit_ = std::max<std::size_t>(entries, 1);
+        while (lru_.size() > limit_)
+        {
+            index_.erase(lru_.back().first);
+            lru_.pop_back();
+        }
     }
 
-public:
-    /// The expanded form of `cpk`, from the cache if `owner` has it.
-    MaterialPtr
-    get(AccountID const& owner, Slice const& cpk)
+    Pointer
+    find(uint256 const& hash)
     {
-        MaterialPtr found;
-        {
-            std::lock_guard lock(mutex_);
-            if (auto it = index_.find(owner); it != index_.end())
-            {
-                lru_.splice(lru_.begin(), lru_, it->second);
-                found = it->second->second;
-            }
-        }
-        if (found && found->cpk.size() == cpk.size() &&
-            std::memcmp(found->cpk.data(), cpk.data(), cpk.size()) == 0)
-            return found;
-
-        // Miss, or the address now has another key: expand outside the
-        // lock and make this the entry for the address.
-        auto fresh = expand(cpk);
-        if (!fresh)
+        std::lock_guard lock(mutex_);
+        auto const it = index_.find(hash);
+        if (it == index_.end())
             return nullptr;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return it->second->second;
+    }
+
+    /// Expand `cpk` (outside the lock) and make it the entry for `hash`.
+    Pointer
+    expandAndInsert(uint256 const& hash, Slice const& cpk)
+    {
+        std::shared_ptr<std::uint8_t[]> pk(new std::uint8_t[uovIpPkBytes]);
+        if (impl().expand(pk.get(), cpk.data()) != 0)
+            return nullptr;
+        Pointer const result = pk;
 
         std::lock_guard lock(mutex_);
-        if (auto it = index_.find(owner); it != index_.end())
+        if (auto const it = index_.find(hash); it != index_.end())
         {
-            it->second->second = fresh;
+            // Someone else expanded the same key meanwhile. Theirs is
+            // identical; keep it.
             lru_.splice(lru_.begin(), lru_, it->second);
+            return it->second->second;
         }
-        else
+        lru_.emplace_front(hash, result);
+        index_[hash] = lru_.begin();
+        while (lru_.size() > limit_)
         {
-            lru_.emplace_front(owner, fresh);
-            index_[owner] = lru_.begin();
-            while (lru_.size() > expandedCacheEntries)
-            {
-                index_.erase(lru_.back().first);
-                lru_.pop_back();
-            }
+            index_.erase(lru_.back().first);
+            lru_.pop_back();
         }
-        return fresh;
-    }
-
-    bool
-    verify(
-        AccountID const& owner,
-        Slice const& cpk,
-        Slice const& msg,
-        Slice const& sig)
-    {
-        auto const m = get(owner, cpk);
-        if (!m)
-            return false;
-        return impl().verifyPk(
-                   msg.data(), msg.size(), sig.data(), m->pk.get()) == 0;
+        return result;
     }
 };
 
@@ -289,6 +266,67 @@ cache()
     static ExpandedKeyCache c;
     return c;
 }
+
+/** Verifications that have already succeeded.
+
+    Whether a signature verifies is a function of the key, the message and
+    the signature and of nothing else, so the answer for one triple never
+    changes. The same transaction is checked several times on its way into a
+    ledger; this makes every check after the first a hash and a lookup.
+
+    Only successes are remembered. Two generations bound the size: when the
+    current one is full it becomes the previous one and the oldest is
+    dropped. */
+class VerifiedMemo
+{
+    static constexpr std::size_t generationSize = 65536;
+
+    std::mutex mutex_;
+    std::unordered_set<uint256, hardened_hash<>> current_;
+    std::unordered_set<uint256, hardened_hash<>> previous_;
+
+public:
+    static uint256
+    key(uint256 const& keyHash, Slice const& msg, Slice const& sig)
+    {
+        // Two fixed-size parts and then the message: unambiguous.
+        sha512_half_hasher h;
+        h(keyHash.data(), keyHash.size());
+        h(sig.data(), sig.size());
+        h(msg.data(), msg.size());
+        return static_cast<sha512_half_hasher::result_type>(h);
+    }
+
+    bool
+    contains(uint256 const& k)
+    {
+        std::lock_guard lock(mutex_);
+        return current_.count(k) != 0 || previous_.count(k) != 0;
+    }
+
+    void
+    insert(uint256 const& k)
+    {
+        std::lock_guard lock(mutex_);
+        if (current_.size() >= generationSize)
+        {
+            previous_ = std::move(current_);
+            current_.clear();
+        }
+        current_.insert(k);
+    }
+};
+
+VerifiedMemo&
+memo()
+{
+    static VerifiedMemo m;
+    return m;
+}
+
+std::atomic<std::uint64_t> statMemoHits{0};
+std::atomic<std::uint64_t> statExpandedHits{0};
+std::atomic<std::uint64_t> statLoads{0};
 
 /** Key generation needs about 250 KB of stack and signing about 110 KB
     (see external/pqov/README.md). The RPC handlers that reach them run on
@@ -470,32 +508,118 @@ signingData(Slice const& classicalData, Slice const& classicalSignature)
     return b;
 }
 
+uint256
+keyHash(Slice const& key)
+{
+    return sha512Half(key);
+}
+
+Verdict
+verifyByHash(
+    uint256 const& hash,
+    Slice const& msg,
+    Slice const& sig,
+    KeyLoader const& load) noexcept
+{
+    try
+    {
+        // One type today, so the signature's length is known without the
+        // key. With more, the cached entry and the loaded key say which.
+        if (sig.size() != signatureBytes(KeyType::uovIp))
+            return Verdict::bad;
+
+        uint256 const memoKey = VerifiedMemo::key(hash, msg, sig);
+        if (memo().contains(memoKey))
+        {
+            ++statMemoHits;
+            return Verdict::good;
+        }
+
+        auto pk = cache().find(hash);
+        if (pk)
+        {
+            ++statExpandedHits;
+        }
+        else
+        {
+            if (!load)
+                return Verdict::unavailable;
+            auto const key = load();
+            if (!key)
+                return Verdict::unavailable;
+            auto const t = keyTypeOf(makeSlice(*key));
+            if (!t || *t != KeyType::uovIp)
+                return Verdict::unavailable;
+            pk = cache().expandAndInsert(
+                hash, Slice{key->data() + 1, key->size() - 1});
+            if (!pk)
+                return Verdict::bad;
+            ++statLoads;
+        }
+
+        if (impl().verifyPk(msg.data(), msg.size(), sig.data(), pk.get()) != 0)
+            return Verdict::bad;
+
+        memo().insert(memoKey);
+        return Verdict::good;
+    }
+    catch (std::exception const&)
+    {
+    }
+    return Verdict::bad;
+}
+
 bool
 verify(
     Slice const& key,
     Slice const& msg,
     Slice const& sig,
-    AccountID const* owner) noexcept
+    bool useCache) noexcept
 {
     auto const t = keyTypeOf(key);
     if (!t || sig.size() != signatureBytes(*t))
         return false;
     try
     {
-        Slice const raw(key.data() + 1, key.size() - 1);
+        if (useCache)
+            return verifyByHash(keyHash(key), msg, sig, [&key] {
+                       return std::optional<Blob>{
+                           Blob(key.data(), key.data() + key.size())};
+                   }) == Verdict::good;
+
         switch (*t)
         {
             case KeyType::uovIp:
-                if (owner)
-                    return cache().verify(*owner, raw, msg, sig);
                 return impl().verifyCpk(
-                           msg.data(), msg.size(), sig.data(), raw.data()) == 0;
+                           msg.data(),
+                           msg.size(),
+                           sig.data(),
+                           key.data() + 1) == 0;
         }
     }
     catch (std::exception const&)
     {
     }
     return false;
+}
+
+void
+setExpandedCacheEntries(std::size_t entries) noexcept
+{
+    try
+    {
+        cache().setLimit(entries);
+    }
+    catch (std::exception const&)
+    {
+    }
+}
+
+CacheStats
+cacheStats() noexcept
+{
+    return CacheStats{
+        statMemoHits.load(), statExpandedHits.load(), statLoads.load()};
 }
 
 //------------------------------------------------------------------------------

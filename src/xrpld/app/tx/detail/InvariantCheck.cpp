@@ -2066,13 +2066,50 @@ ValidPQPublicKey::visitEntry(
     if (!sle || sle->getType() != ltPUBLIC_KEY)
         return;
     touched_ = true;
+
+    // Which of the two records is it? Exactly one of the two fields, at
+    // that record's keylet for the address it names.
+    bool const hasHash = sle->isFieldPresent(sfPQKeyHash);
+    bool const hasKey = sle->isFieldPresent(sfPQPublicKey);
+    if (hasHash == hasKey)
+    {
+        malformed_ = true;
+        return;
+    }
+    AccountID const id = sle->getAccountID(sfAccount);
+    if (sle->key() !=
+        (hasHash ? keylet::pqPublicKey(id) : keylet::pqPublicKeyData(id)).key)
+    {
+        malformed_ = true;
+        return;
+    }
+
     if (isDelete)
+    {
         deleted_ = true;
+        (hasHash ? deletedBindings_ : deletedKeys_).insert(id);
+        return;
+    }
+
+    if (before)
+    {
+        modified_ = true;
+        return;
+    }
+
+    if (hasHash)
+    {
+        createdBindings_[id] = sle->getFieldH256(sfPQKeyHash);
+    }
     else
     {
-        live_.push_back(after);
-        if (before)
-            modified_ = true;
+        auto const key = sle->getFieldVL(sfPQPublicKey);
+        if (!pq::isPublicKey(makeSlice(key)))
+        {
+            malformed_ = true;
+            return;
+        }
+        createdKeys_[id] = pq::keyHash(makeSlice(key));
     }
 }
 
@@ -2095,22 +2132,24 @@ ValidPQPublicKey::finalize(
     if (!view.rules().enabled(featurePQSignatures))
         return fail("changed before featurePQSignatures was enabled");
 
-    for (auto const& sle : live_)
-    {
-        if (!pq::isPublicKey(makeSlice(sle->getFieldVL(sfPQPublicKey))))
-            return fail("does not hold a well formed key");
-        if (sle->key() != keylet::pqPublicKey(sle->getAccountID(sfAccount)).key)
-            return fail("is not keyed at the address it names");
-    }
+    if (malformed_)
+        return fail("is malformed or at the wrong keylet");
 
     // A binding is made when a classical key signs with its post-quantum key
-    // inline, and removed only by an AccountSet. Nothing ever rewrites one in
-    // place: a different key means a removal and a new binding, each by its
-    // own transaction.
+    // appended, and removed only by an AccountSet. Nothing ever rewrites one
+    // in place: a different key means a removal and a new binding, each by
+    // its own transaction.
     if (modified_)
         return fail("was modified in place");
     if (deleted_ && tx.getTxnType() != ttACCOUNT_SET)
         return fail("was removed by something other than an AccountSet");
+
+    // The two records come and go together, and the binding record states
+    // the fingerprint of the key in the key record.
+    if (createdBindings_ != createdKeys_)
+        return fail("records were not created as a matching pair");
+    if (deletedBindings_ != deletedKeys_)
+        return fail("records were not removed as a pair");
 
     return true;
 }

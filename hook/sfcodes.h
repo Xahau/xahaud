@@ -160,6 +160,7 @@
 #define sfNextRandomDigest ((5U << 16U) + 89U)
 #define sfRandomData ((5U << 16U) + 90U)
 #define sfManifestID ((5U << 16U) + 91U)
+#define sfPQKeyHash ((5U << 16U) + 92U)
 #define sfHookOnOutgoing ((5U << 16U) + 93U)
 #define sfHookOnIncoming ((5U << 16U) + 94U)
 #define sfCron ((5U << 16U) + 95U)

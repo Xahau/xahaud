@@ -227,8 +227,8 @@ checkValidity(
     // applied to.
     if (usesPQ && pqKeyLedger)
     {
-        auto const pqVerify =
-            tx.checkPQSign(rules, pqkey::makeLookup(*pqKeyLedger));
+        auto const source = pqkey::makeSource(*pqKeyLedger);
+        auto const pqVerify = tx.checkPQSign(rules, &source);
         if (!pqVerify)
             return {Validity::SigBad, pqVerify.error()};
     }

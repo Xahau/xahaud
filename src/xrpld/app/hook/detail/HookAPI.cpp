@@ -71,14 +71,16 @@ HookAPI::util_verify(Slice const& data, Slice const& sig, Slice const& key)
         if (sig.size() < 30)
             return Unexpected(TOO_SMALL);
 
+        // A key handed in by the hook is used and dropped: a hook must not
+        // be able to fill the key caches.
         if (isKey)
-            return pq::verify(key, data, sig);
+            return pq::verify(key, data, sig, false);
 
         AccountID const id = AccountID::fromVoid(key.data());
-        auto const bound = pqkey::readKey(view, id);
-        if (!bound)
+        auto const result = pqkey::verifyBound(view, id, data, sig);
+        if (!result)
             return Unexpected(DOESNT_EXIST);
-        return pq::verify(makeSlice(*bound), data, sig, &id);
+        return *result;
     }
 
     if (key.size() != 33)

@@ -96,6 +96,7 @@ enum class LedgerNameSpace : std::uint16_t {
     PERMISSIONED_DOMAIN = 'm',
     RANDOM = 0x526E,  // Rn
     PUBLIC_KEY = LEDGER_NAMESPACE2(0x01, 'K'),
+    PUBLIC_KEY_DATA = LEDGER_NAMESPACE2(0x01, 'D'),
 
     // No longer used or supported. Left here to reserve the space
     // to avoid accidental reuse.
@@ -210,6 +211,12 @@ Keylet
 pqPublicKey(AccountID const& id) noexcept
 {
     return {ltPUBLIC_KEY, indexHash(LedgerNameSpace::PUBLIC_KEY, id)};
+}
+
+Keylet
+pqPublicKeyData(AccountID const& id) noexcept
+{
+    return {ltPUBLIC_KEY, indexHash(LedgerNameSpace::PUBLIC_KEY_DATA, id)};
 }
 
 Keylet

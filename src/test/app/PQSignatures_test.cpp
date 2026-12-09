@@ -18,8 +18,11 @@
 //==============================================================================
 
 #include <test/jtx.h>
+#include <xrpld/app/misc/PQKeyFile.h>
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/basics/strHex.h>
+#include <xrpl/beast/utility/temp_dir.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/Indexes.h>
@@ -264,12 +267,24 @@ public:
         env.close();
         BEAST_EXPECT(env.balance(alice) == before - XRP(1));
 
+        // A binding is two objects: a small record with the fingerprint of
+        // the key, which every signature check reads, and the key.
         {
-            auto const sle = env.le(keylet::pqPublicKey(alice.id()));
-            if (BEAST_EXPECT(sle))
+            auto const binding = env.le(keylet::pqPublicKey(alice.id()));
+            if (BEAST_EXPECT(binding))
             {
-                BEAST_EXPECT(sle->getAccountID(sfAccount) == alice.id());
-                BEAST_EXPECT(sle->getFieldVL(sfPQPublicKey) == pqk.key);
+                BEAST_EXPECT(binding->getAccountID(sfAccount) == alice.id());
+                BEAST_EXPECT(
+                    binding->getFieldH256(sfPQKeyHash) ==
+                    pq::keyHash(makeSlice(pqk.key)));
+                BEAST_EXPECT(!binding->isFieldPresent(sfPQPublicKey));
+            }
+            auto const data = env.le(keylet::pqPublicKeyData(alice.id()));
+            if (BEAST_EXPECT(data))
+            {
+                BEAST_EXPECT(data->getAccountID(sfAccount) == alice.id());
+                BEAST_EXPECT(data->getFieldVL(sfPQPublicKey) == pqk.key);
+                BEAST_EXPECT(!data->isFieldPresent(sfPQKeyHash));
             }
         }
 
@@ -302,7 +317,10 @@ public:
             auto const jr = env.rpc("json", "ledger_entry", to_string(params));
             auto const& node = jr[jss::result][jss::node];
             BEAST_EXPECT(node[sfAccount.jsonName] == alice.human());
-            BEAST_EXPECT(node[sfPQPublicKey.jsonName] == strHex(pqk.key));
+            BEAST_EXPECT(
+                node[sfPQKeyHash.jsonName] ==
+                to_string(pq::keyHash(makeSlice(pqk.key))));
+            BEAST_EXPECT(!node.isMember(sfPQPublicKey.jsonName));
         }
     }
 
@@ -360,6 +378,8 @@ public:
         env(removal(alice), lr(alice, false));
         env.close();
         BEAST_EXPECT(!isBound(env, alice));
+        // both records go
+        BEAST_EXPECT(!env.le(keylet::pqPublicKeyData(alice.id())));
 
         // Classical again.
         env(noop(alice));
@@ -582,6 +602,91 @@ public:
     }
 
     void
+    testMetadata()
+    {
+        testcase("The key stays out of metadata");
+        using namespace jtx;
+
+        Env env{*this, supported_amendments()};
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+
+        // The binding transaction carries the 46 KB key, and creates an
+        // object holding it. Its metadata must not repeat it.
+        env(noop(alice), lr(alice, true), fee(XRP(1)));
+        auto const meta = env.meta();
+        if (BEAST_EXPECT(meta))
+        {
+            Serializer s;
+            meta->add(s);
+            BEAST_EXPECT(s.size() < 2048);
+        }
+        BEAST_EXPECT(isBound(env, alice));
+    }
+
+    void
+    testKeyFile()
+    {
+        testcase("Key file, then the ledger");
+        using namespace jtx;
+
+        Env env{*this, supported_amendments()};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        beast::temp_dir dir;
+        auto const file = std::make_shared<PQKeyFile>(
+            dir.file("pqkeys.cache"), 16, env.journal);
+        BEAST_EXPECT(file->isOpen());
+        pqkey::setKeyFile(file);
+        // Room for one expanded key in memory, so that the two accounts
+        // keep pushing each other out and the key has to come from
+        // somewhere else.
+        pq::setExpandedCacheEntries(1);
+
+        // Binding in a closed ledger files the key.
+        env(noop(alice), lr(alice, true), fee(XRP(1)));
+        env(noop(bob), lr(bob, true), fee(XRP(1)));
+        env.close();
+        BEAST_EXPECT(file->size() == 2);
+        BEAST_EXPECT(
+            file->get(pq::keyHash(makeSlice(pqOf(alice).key))).has_value());
+
+        // Alice, then Bob, then Alice: each finds the other's key in
+        // memory and its own in the file.
+        auto const hitsBefore = file->stats().hits;
+        env(noop(alice), lr(alice, false));
+        env(noop(bob), lr(bob, false));
+        env(noop(alice), lr(alice, false));
+        env.close();
+        BEAST_EXPECT(file->stats().hits > hitsBefore);
+
+        // Without the file the key comes from the ledger, and everything
+        // still verifies.
+        pqkey::setKeyFile(nullptr);
+        env(noop(bob), lr(bob, false));
+        env(noop(alice), lr(alice, false));
+        env(noop(bob), lr(bob, false));
+        env.close();
+
+        // A file that has lost its contents is refilled from the ledger.
+        auto const empty = std::make_shared<PQKeyFile>(
+            dir.file("pqkeys2.cache"), 16, env.journal);
+        pqkey::setKeyFile(empty);
+        env(noop(alice), lr(alice, false));
+        env(noop(bob), lr(bob, false));
+        env(noop(alice), lr(alice, false));
+        env.close();
+        BEAST_EXPECT(empty->size() >= 1);
+
+        pqkey::setKeyFile(nullptr);
+        pq::setExpandedCacheEntries(128);
+    }
+
+    void
     run() override
     {
         testDisabled();
@@ -592,6 +697,8 @@ public:
         testRegularKey();
         testMultiSign();
         testRPCSign();
+        testMetadata();
+        testKeyFile();
     }
 };
 
