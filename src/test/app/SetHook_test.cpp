@@ -4281,6 +4281,65 @@ public:
             BEAST_EXPECT(!defA->isFieldPresent(sfHookCost));
             BEAST_EXPECT(!defB->isFieldPresent(sfHookCost));
         }
+
+        // A loop inside a loop: the inner loop may run 5 times in all, the
+        // outer one 3 times, so the checker scales the inner block by 5/3
+        // and then everything in the outer block by 3. The cost is rounded
+        // up at the first step; rounded down, the 3 would turn the lost
+        // fraction into whole units that are never charged.
+        //   inner block: guard 103 + drop, nop, end = 106
+        //   outer block: guard 103 + drop, loop, end = 106
+        //   function:    loop, 3 consts, call, end + api 100 = 106
+        // inner: ceil(106 * 5 / 3) = 177, outer: (106 + 177) * 3 = 849,
+        // total: 106 + 849 + 103 for the guard call that ends a run = 1058.
+        // What can really run is 106 + 106 * 3 + 106 * 5 + 103 = 1057;
+        // rounding down gave 1055.
+        TestHook nested_wasm = wasm[R"[test.hook](
+            (module
+              (type (func (param i32 i32) (result i32)))
+              (type (func (param i32 i32 i64) (result i64)))
+              (type (func (param i32) (result i64)))
+              (import "env" "_g" (func $_g (type 0)))
+              (import "env" "accept" (func $accept (type 1)))
+              (memory 1)
+              (export "memory" (memory 0))
+              (func $hook (type 2) (param i32) (result i64)
+                (loop
+                  i32.const 1
+                  i32.const 3
+                  call $_g
+                  drop
+                  (loop
+                    i32.const 2
+                    i32.const 5
+                    call $_g
+                    drop
+                    nop
+                  )
+                )
+                i32.const 0
+                i32.const 0
+                i64.const 0
+                call $accept
+              )
+              (export "hook" (func $hook))
+            )
+                )[test.hook]"];
+        HASH_WASM(nested);
+
+        env(ripple::test::jtx::hook(
+                alice, {{hso(nested_wasm, overrideFlag)}}, 0),
+            M("nested loops"),
+            HSFEE);
+        env.close();
+
+        auto const defNested = env.le(nested_keylet);
+        BEAST_REQUIRE(defNested);
+        if (withCost)
+            BEAST_EXPECT(defNested->getFieldU64(sfHookCost) == 1058);
+        else
+            // inner: 3 * 5 / 3 = 5, outer: (3 + 5) * 3 = 24, function: 6
+            BEAST_EXPECT(defNested->getFieldAmount(sfFee) == XRPAmount{30});
     }
 
     void
