@@ -23,6 +23,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/tx/detail/SetHook.h>
 #include <xrpl/hook/Enum.h>
+#include <xrpl/hook/Guard.h>
 #include <xrpl/json/json_reader.h>
 #include <xrpl/json/json_writer.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -1296,8 +1297,6 @@ public:
         auto const bob = Account{"bob"};
         env.fund(XRP(10000000), bob);
 
-        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
-
         std::string hook =
             "0061736D01000000012A0660057F7F7F7F7F017E60027F7F017E60027F7F017F60"
             "047F7F7F7F017E60037F7F7E017E60017F017E02520603656E7605747261636500"
@@ -1328,18 +1327,21 @@ public:
             HSFEE);
         env.close();
 
+        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
+        auto const preOwnerCount = (*env.le(alice))[sfOwnerCount];
+
         env(invoke::invoke(alice),
             M("test simple"),
             fee(XRP(1)),
-            ter(tesSUCCESS));
+            ter(hasFix ? TER{tesSUCCESS} : TER{tecHOOK_REJECTED}));
         env.close();
 
         BEAST_EXPECT(
-            (*env.le(alice))[sfHookStateCount] == hasFix ? preHookCount + 200
-                                                         : preHookCount + 64);
+            (*env.le(alice))[sfHookStateCount] ==
+            (hasFix ? preHookCount + 201 : preHookCount));
         BEAST_EXPECT(
-            (*env.le(alice))[sfOwnerCount] == hasFix ? preHookCount + 202
-                                                     : preHookCount + 66);
+            (*env.le(alice))[sfOwnerCount] ==
+            (hasFix ? preOwnerCount + 201 : preOwnerCount));
     }
 
     void
@@ -3561,6 +3563,147 @@ public:
             M("Must only contain hook and cbak"),
             HSFEE,
             ter(temMALFORMED));
+
+        {
+            // No import section at all: hook() calls func1, which calls
+            // itself. Without the _g import requirement the call whitelist
+            // is never armed and this would be accepted.
+            std::vector<uint8_t> wasm = {
+                0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,  // header
+                0x01, 0x06, 0x01, 0x60, 0x01, 0x7F, 0x01, 0x7E,  // type
+                0x03, 0x03, 0x02, 0x00, 0x00,                    // function
+                0x07, 0x08, 0x01, 0x04, 'h',  'o',  'o',  'k',   // export
+                0x00, 0x00, 0x0A, 0x1F, 0x02,              // code: 2 bodies
+                0x06, 0x00, 0x20, 0x00, 0x10, 0x01, 0x0B,  // hook: call 1
+                0x16, 0x00,  // func1: 16 nops, call 1 (itself)
+            };
+            wasm.insert(wasm.end(), 16, 0x01);
+            wasm.insert(wasm.end(), {0x20, 0x00, 0x10, 0x01, 0x0B});
+
+            std::stringstream logStream;
+            BEAST_EXPECT(!validateGuards(
+                wasm,
+                logStream,
+                "",
+                hook_api::getImportWhitelist(env.current()->rules()),
+                hook_api::getGuardRulesVersion(env.current()->rules())));
+            BEAST_EXPECT(
+                logStream.str().find("did not import _g") != std::string::npos);
+
+            env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+                M("Must import guard: no import section"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        {
+            // Imports _g and exports hook (returns 0) but has no usable
+            // memory. _g fails before counting without one, so guards would
+            // never end a loop. Not executed here.
+            auto const build = [](std::vector<uint8_t> const& memorySection) {
+                std::vector<uint8_t> wasm = {
+                    0x00,
+                    0x61,
+                    0x73,
+                    0x6D,
+                    0x01,
+                    0x00,
+                    0x00,
+                    0x00,
+                    // type: (i32,i32)->i32, (i32)->i64
+                    0x01,
+                    0x0C,
+                    0x02,
+                    0x60,
+                    0x02,
+                    0x7F,
+                    0x7F,
+                    0x01,
+                    0x7F,
+                    0x60,
+                    0x01,
+                    0x7F,
+                    0x01,
+                    0x7E,
+                    // import: env._g, type 0
+                    0x02,
+                    0x0A,
+                    0x01,
+                    0x03,
+                    'e',
+                    'n',
+                    'v',
+                    0x02,
+                    '_',
+                    'g',
+                    0x00,
+                    0x00,
+                    // function: one function of type 1
+                    0x03,
+                    0x02,
+                    0x01,
+                    0x01};
+                wasm.insert(
+                    wasm.end(), memorySection.begin(), memorySection.end());
+                wasm.insert(
+                    wasm.end(),
+                    {// export: hook = func 1
+                     0x07,
+                     0x08,
+                     0x01,
+                     0x04,
+                     'h',
+                     'o',
+                     'o',
+                     'k',
+                     0x00,
+                     0x01,
+                     // code: 10 nops, i64.const 0
+                     0x0A,
+                     0x10,
+                     0x01,
+                     0x0E,
+                     0x00});
+                wasm.insert(wasm.end(), 10, 0x01);
+                wasm.insert(wasm.end(), {0x42, 0x00, 0x0B});
+                return wasm;
+            };
+
+            auto const validate = [&](std::vector<uint8_t> const& wasm,
+                                      std::stringstream& log) {
+                return validateGuards(
+                    wasm,
+                    log,
+                    "",
+                    hook_api::getImportWhitelist(env.current()->rules()),
+                    hook_api::getGuardRulesVersion(env.current()->rules()));
+            };
+
+            // control: one page of memory is accepted
+            {
+                std::stringstream log;
+                BEAST_EXPECT(
+                    validate(build({0x05, 0x03, 0x01, 0x00, 0x01}), log));
+            }
+
+            // no memory section, and a memory of zero pages
+            for (auto const& memorySection :
+                 {std::vector<uint8_t>{},
+                  std::vector<uint8_t>{0x05, 0x03, 0x01, 0x00, 0x00}})
+            {
+                auto const wasm = build(memorySection);
+                std::stringstream log;
+                BEAST_EXPECT(!validate(wasm, log));
+                BEAST_EXPECT(
+                    log.str().find("memory of at least one page") !=
+                    std::string::npos);
+
+                env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+                    M("Must declare a memory of at least one page"),
+                    HSFEE,
+                    ter(temMALFORMED));
+            }
+        }
     }
 
     void
@@ -16864,6 +17007,111 @@ protected:
         )[test.hook]"];
 
     HASH_WASM_MEMBER(emit_invoke);
+
+    // This hook is used in HookEmitTxn_test.cpp
+    TestHook emit_tx_wasm = wasm[
+        R"[test.hook](
+          #include <stdint.h>
+          extern int32_t _g(uint32_t id, uint32_t maxiter);
+          extern int64_t accept(uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+          extern int64_t rollback(uint32_t read_ptr, uint32_t read_len,
+                                  int64_t error_code);
+          extern int64_t emit(uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr,
+                              uint32_t read_len);
+          extern int64_t hook_account(uint32_t write_ptr, uint32_t write_len);
+          extern int64_t etxn_reserve(uint32_t);
+          extern int64_t etxn_fee_base(uint32_t read_ptr, uint32_t read_len);
+          extern int64_t etxn_details(uint32_t write_ptr, uint32_t write_len);
+          extern int64_t ledger_seq(void);
+          extern int64_t otxn_field(uint32_t write_ptr, uint32_t write_len,
+                                    uint32_t field_id);
+          extern int64_t trace(uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr,
+                               uint32_t read_len, int32_t as_hex);
+          #define sfBlob ((7U << 16U) + 26U)
+          
+          #define SBUF(x) (uint32_t) x, sizeof(x)
+          
+          uint8_t blob[1000];
+          
+          #define FLIP_ENDIAN_32(value)                                                  \
+            (uint32_t)(((value & 0xFFU) << 24) | ((value & 0xFF00U) << 8) |              \
+                       ((value & 0xFF0000U) >> 8) | ((value & 0xFF000000U) >> 24))
+          
+          #define SET_UINT32(ptr, value) *((uint32_t *)(ptr)) = FLIP_ENDIAN_32(value);
+          
+          #define SET_NATIVE_AMOUNT(ptr, amount)                                         \
+            do {                                                                         \
+              uint8_t *b = (ptr);                                                        \
+              *b++ = 0b01000000 + ((amount >> 56) & 0b00111111);                         \
+              *b++ = (amount >> 48) & 0xFFU;                                             \
+              *b++ = (amount >> 40) & 0xFFU;                                             \
+              *b++ = (amount >> 32) & 0xFFU;                                             \
+              *b++ = (amount >> 24) & 0xFFU;                                             \
+              *b++ = (amount >> 16) & 0xFFU;                                             \
+              *b++ = (amount >> 8) & 0xFFU;                                              \
+              *b++ = (amount >> 0) & 0xFFU;                                              \
+            } while (0)
+          
+          #define PREPARE_TXN(ptr, len)                                                  \
+            do {                                                                         \
+              uint8_t *nextPtr = (uint8_t *)(ptr);                                       \
+              nextPtr += len;                                                            \
+              etxn_reserve(1);                                                           \
+              uint32_t fls = (uint32_t)ledger_seq() + 1;                                 \
+              /** firstledgersequence = ledger_seq + 1 */                                \
+              *nextPtr++ = 0x20U;                                                        \
+              *nextPtr++ = 0x1AU;                                                        \
+              txn_len += 2;                                                              \
+              SET_UINT32((uint32_t)nextPtr, fls);                                        \
+              nextPtr += 4;                                                              \
+              txn_len += 4;                                                              \
+              /** lastledgersequence = ledger_seq + 5 */                                 \
+              *nextPtr++ = 0x20U;                                                        \
+              *nextPtr++ = 0x1BU;                                                        \
+              txn_len += 2;                                                              \
+              SET_UINT32((uint32_t)nextPtr, fls + 4);                                    \
+              nextPtr += 4;                                                              \
+              txn_len += 4;                                                              \
+              /** account = hook_account */                                              \
+              *nextPtr++ = 0x81U;                                                        \
+              *nextPtr++ = 0x14U;                                                        \
+              txn_len += 2;                                                              \
+              hook_account((uint32_t)nextPtr, 20);                                       \
+              nextPtr += 20;                                                             \
+              txn_len += 20;                                                             \
+              /** emit details */                                                        \
+              etxn_details((uint32_t)nextPtr, 116U);                                     \
+              nextPtr += 116;                                                            \
+              txn_len += 116;                                                            \
+              /** fee */                                                                 \
+              *nextPtr++ = 0x68U;                                                        \
+              *nextPtr++ = 0x40U;                                                        \
+              txn_len += 1;                                                              \
+              SET_NATIVE_AMOUNT((uint32_t)--nextPtr, 0);                                 \
+              txn_len += 8;                                                              \
+              int64_t fee = etxn_fee_base((uint32_t)ptr, txn_len);                       \
+              SET_NATIVE_AMOUNT((uint32_t)nextPtr, fee);                                 \
+            } while (0)
+          
+          int64_t hook(uint32_t reserved) {
+            _g(1, 1);
+          
+            int64_t blob_len = otxn_field(SBUF(blob), sfBlob);
+            uint64_t prefix_len = (blob[0] < 193) ? 1 : (blob[0] < 241) ? 2 : 3;
+          
+          #define txn_ptr (blob + prefix_len)
+            uint32_t txn_len = blob_len - prefix_len;
+          
+            PREPARE_TXN(txn_ptr, txn_len);
+            uint8_t emithash[32];
+            int64_t emit_result = emit(SBUF(emithash), txn_ptr, txn_len);
+            if (emit_result < 0)
+              return rollback(SBUF("Emit failed."), __LINE__);
+            return accept(SBUF("Emit succeeded."), __LINE__);
+          }
+        )[test.hook]"];
+
+    HASH_WASM_MEMBER(emit_tx);
 };
 
 #define SETHOOK_TEST(i, last)                      \

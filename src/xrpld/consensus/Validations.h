@@ -102,22 +102,39 @@ class SeqEnforcer
     time_point when_;
 
 public:
+    /** Tells whether the largest observed sequence has expired.
+
+        @param cutoff The current time less the expiry window
+
+        @return true when the largest sequence was last advanced before
+                `cutoff`
+    */
+    [[nodiscard]] bool
+    expired(time_point cutoff) const
+    {
+        return when_ < cutoff;
+    }
+
     /** Try advancing the largest observed validation ledger sequence
 
         Try setting the largest validation sequence observed, but return false
         if it violates the invariant that a validation must be larger than all
         unexpired validation sequence numbers.
 
+        If the largest sequence has expired, it is reset to zero before
+        comparing. The times come from a steady clock, so an expired sequence
+        stays expired until this operator advances it.
+
         @param now The current time
         @param s The sequence number we want to validate
-        @param p Validation parameters
+        @param p Validation parameters, which give the expiry window
 
         @return Whether the validation satisfies the invariant
     */
     bool
     operator()(time_point now, Seq s, ValidationParms const& p)
     {
-        if (now > (when_ + p.validationSET_EXPIRES))
+        if (expired(now - p.validationSET_EXPIRES))
             seq_ = Seq{0};
         if (s <= seq_)
             return false;
@@ -307,7 +324,8 @@ class Validations
     // Used to enforce the largest validation invariant for the local node
     SeqEnforcer<Seq> localSeqEnforcer_;
 
-    // Sequence of the largest validation received from each node
+    // Sequence of the largest validation received from each node. add()
+    // advances an entry; expire() erases it once it has expired.
     hash_map<NodeID, SeqEnforcer<Seq>> seqEnforcers_;
 
     //! Validations from listed nodes, indexed by ledger id (partial and full)
@@ -722,8 +740,9 @@ public:
 
     /** Expire old validation sets
 
-        Remove validation sets that were accessed more than
-        validationSET_EXPIRES ago and were not asked to keep.
+        Remove validation sets that were accessed at least
+        validationSET_EXPIRES ago and were not asked to keep. Also erase the
+        sequence state of every node whose largest sequence has expired.
     */
     void
     expire(beast::Journal& j)
@@ -772,6 +791,15 @@ public:
 
             beast::expire(byLedger_, parms_.validationSET_EXPIRES);
             beast::expire(bySequence_, parms_.validationSET_EXPIRES);
+
+            // An expired entry would reset on its next use in add(), so
+            // erasing it leaves every result of add() unchanged.
+            std::erase_if(
+                seqEnforcers_,
+                [cutoff = byLedger_.clock().now() -
+                     parms_.validationSET_EXPIRES](auto const& entry) {
+                    return entry.second.expired(cutoff);
+                });
         }
         JLOG(j.debug())
             << "Validations sets sweep lock duration "
