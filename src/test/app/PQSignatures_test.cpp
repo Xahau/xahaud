@@ -473,6 +473,85 @@ public:
     }
 
     void
+    testSharedKey()
+    {
+        testcase("One signing key, many accounts");
+        using namespace jtx;
+
+        Env env{*this, supported_amendments()};
+        // only ever a key; never funded
+        Account const reg{"reg"};
+        std::vector<Account> accounts;
+        for (char const* name : {"shared1", "shared2", "shared3", "shared4"})
+            accounts.emplace_back(name);
+        for (auto const& a : accounts)
+            env.fund(XRP(10000), a);
+        env.close();
+        for (auto const& a : accounts)
+            env(regkey(a, reg));
+        env.close();
+
+        // ltPUBLIC_KEY objects in the last closed ledger. A binding is two.
+        auto const countKeyObjects = [&env] {
+            std::size_t n = 0;
+            for (auto const& sle : env.closed()->sles)
+                if (sle->getType() == ltPUBLIC_KEY)
+                    ++n;
+            return n;
+        };
+        BEAST_EXPECT(countKeyObjects() == 0);
+
+        auto const pqk = pqOf(reg);
+        auto const base =
+            static_cast<std::uint64_t>(env.current()->fees().base.drops());
+
+        // The first account the key signs LR for binds it, and pays for it.
+        {
+            auto const minFee = bindingFee(env, pqk.key);
+            auto const before = env.balance(accounts[0]);
+            env(noop(accounts[0]), lr(reg, true), fee(minFee));
+            env.close();
+            BEAST_EXPECT(env.balance(accounts[0]) == before - drops(minFee));
+        }
+
+        // The binding is at the key's address and nowhere else: one pair of
+        // objects, however many accounts name the key.
+        BEAST_EXPECT(isBound(env, reg));
+        BEAST_EXPECT(countKeyObjects() == 2);
+        for (auto const& a : accounts)
+            BEAST_EXPECT(!isBound(env, a));
+
+        // Every other account is held to that binding without having done
+        // anything, signs LR without carrying the key, and pays the ordinary
+        // fee. Carrying it again is accepted, stores nothing and adds no
+        // byte fee.
+        for (std::size_t i = 1; i < accounts.size(); ++i)
+        {
+            auto const& a = accounts[i];
+            env(noop(a), sig(reg), ter(tefBAD_AUTH));
+            auto const before = env.balance(a);
+            env(noop(a), lr(reg, false), fee(base));
+            env(noop(a), lr(reg, true), fee(base));
+            env.close();
+            BEAST_EXPECT(env.balance(a) == before - drops(2 * base));
+            // The account's master key is another key.
+            env(noop(a), sig(a));
+        }
+        env.close();
+        BEAST_EXPECT(countKeyObjects() == 2);
+
+        // Removal is by the key too. Through any one account it signs for,
+        // it frees the key for all of them.
+        env(removal(accounts.back()), lr(reg, false));
+        env.close();
+        BEAST_EXPECT(!isBound(env, reg));
+        BEAST_EXPECT(countKeyObjects() == 0);
+        for (auto const& a : accounts)
+            env(noop(a), sig(reg));
+        env.close();
+    }
+
+    void
     testMultiSign()
     {
         testcase("Multi-sign");
@@ -721,6 +800,7 @@ public:
         testBindOnTec();
         testRemove();
         testRegularKey();
+        testSharedKey();
         testMultiSign();
         testRPCSign();
         testMetadata();
