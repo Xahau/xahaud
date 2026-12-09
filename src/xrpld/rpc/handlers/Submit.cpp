@@ -336,7 +336,12 @@ doSubmit(RPC::JsonContext& context)
             context.app.config(),
             tapNONE,
             context.app.openLedger().current());
-        if (validity != Validity::Valid)
+        // featurePQSignatures: a transaction the open ledger refuses for
+        // its post-quantum signatures (Validity::PQRefused) is not
+        // malformed. It goes on to processTransaction, which refuses it
+        // with an engine result, as it does a transaction signed by a key
+        // the account does not authorise.
+        if (validity != Validity::Valid && validity != Validity::PQRefused)
         {
             jvResult[jss::error] = "invalidTransaction";
             jvResult[jss::error_exception] = "fails local checks: " + reason;

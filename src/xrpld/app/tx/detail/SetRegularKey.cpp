@@ -17,6 +17,7 @@
 */
 //==============================================================================
 
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/app/tx/detail/SetRegularKey.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/protocol/Feature.h>
@@ -35,7 +36,10 @@ SetRegularKey::calculateBaseFee(ReadView const& view, STTx const& tx)
     Slice const spk = pq::classicalSigningKey(
         view.rules().enabled(featurePQSignatures), makeSlice(signingPubKey));
 
-    if (publicKeyType(spk))
+    // A transaction that binds a post-quantum key stores 46 KB and pays for
+    // it: it takes the ordinary path, which charges the bytes, and leaves
+    // the account's one free SetRegularKey for another time.
+    if (publicKeyType(spk) && pqkey::unboundKeyBytes(view, tx) == 0)
     {
         if (calcAccountID(PublicKey(spk)) == id)
         {

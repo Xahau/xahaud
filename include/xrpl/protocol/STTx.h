@@ -145,6 +145,14 @@ public:
     signPQ(pq::KeyType type, pq::SecretSeed const& secret);
 
     /** Check the signature.
+
+        The verdict depends on `rules` as well as on the transaction: a
+        field of the two-part form (featurePQSignatures) is a bad key or a
+        bad signature until that amendment is enabled, and may be a good
+        one afterwards. A caller that caches the verdict by transaction ID
+        must not let it cross that boundary; checkValidity() refuses such a
+        transaction, uncached, while the amendment is disabled.
+
         @return `true` if valid signature. If invalid, the error message string.
     */
     enum class RequireFullyCanonicalSig : bool { no, yes };

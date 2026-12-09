@@ -45,7 +45,14 @@ _Static_assert(LEN_SKSEED == 32, "secret seed size");
 
 // pqov draws the per-signature salt from randombytes(). Upstream's OpenSSL
 // wrapper ignores the result of RAND_bytes(), which would sign with an
-// uninitialised salt if the generator ever failed; this one does not return.
+// uninitialised salt if the generator ever failed. randombytes() cannot
+// report a failure and ov_sign() does not ask, so this one records it: the
+// buffer is zeroed, so that nothing indeterminate is used, and
+// sign_from_seed() below discards the signature and fails. Only signing
+// draws random bytes; signing happens in an RPC handler, and a generator
+// that fails there is not a reason to stop the server.
+static _Thread_local int shim_random_failed = 0;
+
 void
 randombytes(unsigned char* x, unsigned long long xlen)
 {
@@ -53,7 +60,11 @@ randombytes(unsigned char* x, unsigned long long xlen)
     {
         int const n = xlen > 0x40000000ULL ? 0x40000000 : (int)xlen;
         if (RAND_bytes(x, n) != 1)
-            abort();
+        {
+            shim_random_failed = 1;
+            memset(x, 0, (size_t)xlen);
+            return;
+        }
         x += n;
         xlen -= (unsigned long long)n;
     }
@@ -130,9 +141,17 @@ PQOV_SHIM(sign_from_seed)(
     sk_t* sk = shim_alloc_sk();
     if (!sk)
         return -1;
+    shim_random_failed = 0;
     int r = expand_sk(sk, seed);
     if (r == 0)
         r = ov_sign(sig, sk, msg, mlen);
     shim_free_sk(sk);
+    if (shim_random_failed)
+    {
+        // Made with a salt that was not random. Nobody gets to see it.
+        shim_random_failed = 0;
+        OPENSSL_cleanse(sig, OV_SIGNATUREBYTES);
+        r = -1;
+    }
     return r == 0 ? 0 : -1;
 }

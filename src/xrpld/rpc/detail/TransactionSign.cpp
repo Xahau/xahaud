@@ -617,7 +617,26 @@ transactionPreProcessImpl(
         return std::move(pqSigner.error());
 
     {
-        bool const feeGiven = tx_json.isMember(jss::Fee);
+        // featurePQSignatures: binding a key costs a drop per byte, and the
+        // fee that checkFee() fills in is computed from tx_json. So when
+        // the fee is to be filled in for a transaction that will carry its
+        // key, let the computation see the SigningPubKey the transaction
+        // will have. The byte charge is then added exactly when the ledger
+        // would charge it (not for a key that is already bound), and is
+        // scaled with the load and held to the fee limits like the rest of
+        // the fee. tx_json is put back as it was: the field is set from
+        // the key pair below, whatever tx_json says.
+        bool const priceCarriedKey = !tx_json.isMember(jss::Fee) &&
+            signingArgs.isSingleSigning() && *pqSigner &&
+            (*pqSigner)->publicKey;
+        std::optional<Json::Value> givenSigningPubKey;
+        if (priceCarriedKey)
+        {
+            if (tx_json.isMember(jss::SigningPubKey))
+                givenSigningPubKey = tx_json[jss::SigningPubKey];
+            tx_json[jss::SigningPubKey] = strHex(
+                pq::join(pk.slice(), makeSlice(*(*pqSigner)->publicKey)));
+        }
 
         Json::Value err = checkFee(
             params,
@@ -628,22 +647,16 @@ transactionPreProcessImpl(
             app.getTxQ(),
             app);
 
+        if (priceCarriedKey)
+        {
+            if (givenSigningPubKey)
+                tx_json[jss::SigningPubKey] = *givenSigningPubKey;
+            else
+                tx_json.removeMember(jss::SigningPubKey.c_str());
+        }
+
         if (RPC::contains_error(err))
             return err;
-
-        // A fee that was filled in here knows nothing of the drop per byte
-        // that binding a key costs. Add it, so that an autofilled binding
-        // transaction is not refused for its fee on an unloaded server. (On
-        // a loaded one the byte charge scales with the load as well; give
-        // the Fee explicitly there.)
-        if (!feeGiven && tx_json.isMember(jss::Fee) && *pqSigner &&
-            (*pqSigner)->publicKey)
-        {
-            std::uint64_t fee = 0;
-            if (beast::lexicalCastChecked(fee, tx_json[jss::Fee].asString()))
-                tx_json[jss::Fee] =
-                    std::to_string(fee + (*pqSigner)->publicKey->size());
-        }
     }
 
     {
@@ -819,13 +832,14 @@ transactionConstructImpl(
                     app.getHashRouter(),
                     sttxNew->getTransactionID(),
                     Validity::SigGoodOnly);
+            // featurePQSignatures: no ledger is passed. This is a check
+            // that what was just built holds together, and whether some
+            // ledger accepts its post-quantum signatures is not part of
+            // that: `sign` and `sign_for` must work offline and ahead of a
+            // binding, and the submitting commands get that answer, as an
+            // engine result, from processTransaction.
             if (checkValidity(
-                    app.getHashRouter(),
-                    *sttxNew,
-                    rules,
-                    app.config(),
-                    tapNONE,
-                    app.openLedger().current())
+                    app.getHashRouter(), *sttxNew, rules, app.config())
                     .first != Validity::Valid)
             {
                 ret.first = RPC::make_error(rpcINTERNAL, "Invalid signature.");

@@ -46,7 +46,15 @@ enum class Validity {
     /// Signature and local checks are good / passed.
     Valid,
     /// Refused under the current rules; no signature check was performed.
-    Refused
+    Refused,
+    /// featurePQSignatures: the ledger the transaction was checked against
+    /// does not accept its signatures. A key that ledger binds signed
+    /// without its post-quantum key, or a post-quantum signature has no
+    /// bound key to be checked against, or does not verify against the one
+    /// that is bound. This says something about that ledger and nothing
+    /// about the transaction: it is never cached, and the transaction must
+    /// be dropped without being marked bad.
+    PQRefused
 };
 
 /** Checks transaction signature and local checks.
@@ -67,9 +75,12 @@ enum class Validity {
         binds to the classical signing key. Every ingress path (network, RPC
         submit, sign) passes its open ledger, so that transactions whose
         post-quantum signatures cannot be verified are not relayed. A failure
-        against that ledger is reported SigBad but is NOT cached: the binding
-        is ledger state, and may differ in the ledger the transaction is
-        eventually applied to. When no ledger is given (the transactor
+        against that ledger is reported as Validity::PQRefused and is NOT
+        cached: the binding is ledger state, and may differ in the ledger
+        the transaction is eventually applied to. A caller must not mark
+        such a transaction bad either (SF_BAD), or it would refuse the same
+        bytes once its ledger has caught up. Without a ledger PQRefused is
+        never returned. When no ledger is given (the transactor
         engine's preflight) only what the transaction proves by itself is
         checked here, and Transactor::checkSign settles the rest in preclaim,
         against the view the transaction is applied to. That check is the

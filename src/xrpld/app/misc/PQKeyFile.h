@@ -69,6 +69,10 @@ namespace ripple {
         fault. The mapping is read-only.
       - Nothing is synced. Deleting the file while the server is stopped
         costs only the misses that refill it.
+      - One process at a time. The index is held in memory, so two
+        processes writing one file would each give away slots the other
+        believes it knows the contents of. The file is locked (flock) for
+        as long as it is open, and a second opener gets a file that is off.
 
     Reading through a mapping does have one failure that cannot be handled:
     if the file is truncated by something else while the server runs, or
@@ -101,7 +105,12 @@ public:
     /** Open, or create, the file at `path` with room for `slots` entries of
         `entryBytes` each. An existing file with another geometry or an
         unknown header is replaced. Always returns an object; isOpen() says
-        whether it is usable. */
+        whether it is usable. It is not if the file is already open, in
+        this process or another.
+
+        `j` is used while opening only. The file can outlive whoever opened
+        it (it is shared by the process, and every Data keeps it alive), so
+        a failure later on is reported to the process's debug log. */
     static std::shared_ptr<PQKeyFile>
     open(
         std::string const& path,
@@ -181,12 +190,15 @@ private:
     PQKeyFile(
         std::string const& path,
         std::uint32_t slots,
-        std::uint32_t entryBytes,
-        beast::Journal j);
+        std::uint32_t entryBytes);
 
     void
-    init();
+    init(beast::Journal j);
 
+    void
+    fail(char const* what, beast::Journal j);
+
+    // fail(), reported to the debug log: for use after init()
     void
     fail(char const* what);
 
@@ -214,7 +226,6 @@ private:
     std::string const path_;
     std::uint32_t const slotCount_;
     std::uint32_t const entryBytes_;
-    beast::Journal const j_;
 
     mutable std::mutex mutex_;
     int fd_ = -1;

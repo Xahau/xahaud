@@ -27,6 +27,7 @@
 #include <cstring>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -146,22 +147,21 @@ PQKeyFile::open(
     std::uint32_t entryBytes,
     beast::Journal j)
 {
-    std::shared_ptr<PQKeyFile> file(new PQKeyFile(path, slots, entryBytes, j));
-    file->init();
+    std::shared_ptr<PQKeyFile> file(new PQKeyFile(path, slots, entryBytes));
+    file->init(j);
     return file;
 }
 
 PQKeyFile::PQKeyFile(
     std::string const& path,
     std::uint32_t slots,
-    std::uint32_t entryBytes,
-    beast::Journal j)
-    : path_(path), slotCount_(slots), entryBytes_(entryBytes), j_(j)
+    std::uint32_t entryBytes)
+    : path_(path), slotCount_(slots), entryBytes_(entryBytes)
 {
 }
 
 void
-PQKeyFile::init()
+PQKeyFile::init(beast::Journal j)
 {
     if (slotCount_ == 0 || entryBytes_ == 0 || path_.empty())
         return;
@@ -169,15 +169,32 @@ PQKeyFile::init()
     fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd_ < 0)
     {
-        JLOG(j_.warn()) << "PQKeyFile: cannot open " << path_ << ": "
-                        << std::strerror(errno);
+        JLOG(j.warn()) << "PQKeyFile: cannot open " << path_ << ": "
+                       << std::strerror(errno);
+        return;
+    }
+
+    // One user at a time. The index is in memory: a second process (or a
+    // second object in this one) would replace entries this one has
+    // already checked, and a signature would then be verified against
+    // another key's bytes under the first key's fingerprint. The lock goes
+    // with the descriptor, which is closed in the destructor.
+    if (::flock(fd_, LOCK_EX | LOCK_NB) != 0)
+    {
+        JLOG(j.warn()) << "PQKeyFile: " << path_
+                       << " is in use by another server ("
+                       << std::strerror(errno)
+                       << "). The key file is off; keys are expanded from "
+                          "the ledger.";
+        ::close(fd_);
+        fd_ = -1;
         return;
     }
 
     slots_.resize(slotCount_);
     if (!load() && !create())
     {
-        fail("cannot initialise");
+        fail("cannot initialise", j);
         return;
     }
 
@@ -193,15 +210,15 @@ PQKeyFile::init()
     if (m == MAP_FAILED)
     {
         mapBytes_ = 0;
-        fail("cannot map");
+        fail("cannot map", j);
         return;
     }
     map_ = static_cast<std::uint8_t const*>(m);
     usable_ = true;
 
-    JLOG(j_.info()) << "PQKeyFile: " << path_ << ", " << slotCount_
-                    << " slots of " << entryBytes_ << " bytes, "
-                    << index_.size() << " keys";
+    JLOG(j.info()) << "PQKeyFile: " << path_ << ", " << slotCount_
+                   << " slots of " << entryBytes_ << " bytes, " << index_.size()
+                   << " keys";
 }
 
 PQKeyFile::~PQKeyFile()
@@ -239,16 +256,24 @@ PQKeyFile::stats() const
 // descriptor stay until the destructor: there may be pointers into the
 // mapping, and they remain valid.
 void
-PQKeyFile::fail(char const* what)
+PQKeyFile::fail(char const* what, beast::Journal j)
 {
-    JLOG(j_.warn()) << "PQKeyFile: " << what << " (" << path_
-                    << "): " << std::strerror(errno)
-                    << ". The key file is off; keys are expanded from the "
-                       "ledger.";
+    JLOG(j.warn()) << "PQKeyFile: " << what << " (" << path_
+                   << "): " << std::strerror(errno)
+                   << ". The key file is off; keys are expanded from the "
+                      "ledger.";
     usable_ = false;
     index_.clear();
     for (auto& s : slots_)
         s.used = false;
+}
+
+// After init() the journal the file was opened with may be gone: the file
+// is shared by the process and can outlive the Application that opened it.
+void
+PQKeyFile::fail(char const* what)
+{
+    fail(what, debugLog());
 }
 
 std::uint8_t const*

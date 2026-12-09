@@ -96,7 +96,7 @@ enum class LedgerNameSpace : std::uint16_t {
     PERMISSIONED_DOMAIN = 'm',
     RANDOM = 0x526E,  // Rn
     PUBLIC_KEY = LEDGER_NAMESPACE2(0x01, 'K'),
-    PUBLIC_KEY_DATA = LEDGER_NAMESPACE2(0x01, 'D'),
+    PUBLIC_KEY_DATA = LEDGER_NAMESPACE2(0x01, 'k'),
 
     // No longer used or supported. Left here to reserve the space
     // to avoid accidental reuse.

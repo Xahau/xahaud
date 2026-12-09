@@ -197,6 +197,41 @@ public:
     }
 
     void
+    testOneUser()
+    {
+        testcase("One user at a time");
+        beast::temp_dir dir;
+        std::string const path = dir.file("keys");
+        auto const a = makeEntry(7);
+
+        auto first = PQKeyFile::open(path, 4, small, j_);
+        BEAST_EXPECT(first->isOpen());
+        auto held = first->put(fp(a), a.data());
+        BEAST_EXPECT(same(held, a));
+
+        // A second opener gets a file that is off, and the first is left
+        // alone.
+        {
+            auto const second = PQKeyFile::open(path, 4, small, j_);
+            BEAST_EXPECT(!second->isOpen());
+            BEAST_EXPECT(!second->get(fp(a)));
+            BEAST_EXPECT(!second->put(fp(a), a.data()));
+        }
+        BEAST_EXPECT(same(first->get(fp(a)), a));
+
+        // The file stays taken for as long as anything points into it...
+        first.reset();
+        BEAST_EXPECT(!PQKeyFile::open(path, 4, small, j_)->isOpen());
+        BEAST_EXPECT(same(held, a));
+
+        // ...and no longer.
+        held.reset();
+        auto const third = PQKeyFile::open(path, 4, small, j_);
+        BEAST_EXPECT(third->isOpen());
+        BEAST_EXPECT(same(third->get(fp(a)), a));
+    }
+
+    void
     testEviction()
     {
         testcase("Eviction and held slots");
@@ -405,7 +440,10 @@ public:
             Blob
             sign(Blob const& msg) const
             {
-                return *pq::sign(pq::KeyType::uovIp, secret, makeSlice(msg));
+                auto sig = pq::sign(pq::KeyType::uovIp, secret, makeSlice(msg));
+                if (!sig)
+                    Throw<std::runtime_error>("pq::sign failed");
+                return std::move(*sig);
             }
         };
         Party const alice{"pqkeyfile-alice"};
@@ -503,6 +541,7 @@ public:
         testBasics();
         testRealSize();
         testPersistence();
+        testOneUser();
         testEviction();
         testDamage();
         testUnusable();

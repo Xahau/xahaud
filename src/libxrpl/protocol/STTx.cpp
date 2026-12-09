@@ -417,17 +417,23 @@ STTx::checkPQSign(Rules const& rules, PQKeySource const* source, PQCheck mode)
 
             if (hasKey)
             {
+                bool seenBefore = false;
                 for (auto const& seen : carried)
-                    if (seen.first == id &&
-                        makeSlice(seen.second) != parts->pqKey)
+                {
+                    if (seen.first != id)
+                        continue;
+                    if (makeSlice(seen.second) != parts->pqKey)
                         return std::string(
                             "Conflicting post-quantum keys for one signing "
                             "key.");
-                carried.emplace_back(
-                    id,
-                    Blob(
-                        parts->pqKey.data(),
-                        parts->pqKey.data() + parts->pqKey.size()));
+                    seenBefore = true;
+                }
+                if (!seenBefore)
+                    carried.emplace_back(
+                        id,
+                        Blob(
+                            parts->pqKey.data(),
+                            parts->pqKey.data() + parts->pqKey.size()));
             }
 
             std::optional<uint256> const bound =

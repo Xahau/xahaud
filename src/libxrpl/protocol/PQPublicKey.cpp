@@ -391,17 +391,6 @@ signatureBytes(KeyType t) noexcept
     return 0;
 }
 
-std::size_t
-expandedPublicKeyBytes(KeyType t) noexcept
-{
-    switch (t)
-    {
-        case KeyType::uovIp:
-            return uovIpPkBytes;
-    }
-    return 0;
-}
-
 std::optional<KeyType>
 keyTypeOf(Slice const& key) noexcept
 {

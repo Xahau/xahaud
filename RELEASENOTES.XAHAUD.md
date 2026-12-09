@@ -14,24 +14,34 @@ is gated behind the `PQSignatures` amendment.
   - `SigningPubKey` is the 33-byte classical key, or, to bind a post-quantum
     key, the classical key followed by one type byte and the 46,591-byte key.
   - The same holds for the two fields of each `Signers` entry.
-- The post-quantum key signs the bytes the classical key signed followed by
-  the classical signature. A multi-signer that carries its post-quantum key
-  signs over it.
-- New ledger object `PublicKey` (`ltPUBLIC_KEY`, 0x004B) at
-  `keylet::pqPublicKey(address of the classical signing key)`. It is created
-  by the first applied transaction in which that classical key signs with its
-  post-quantum key appended to `SigningPubKey`, and costs that transaction
+  - A transaction is at most 1 MB, so it can carry about 20 post-quantum
+    keys however many signers it has. A signer list with more signers than
+    that binds its keys over several transactions; a signer whose key is
+    bound no longer carries it.
+- The post-quantum key signs the four bytes `PQS\0` (`HashPrefix::pqSign`),
+  then the bytes the classical key signed, then the classical signature. A
+  multi-signer that carries its post-quantum key signs over it: the key
+  (type byte and key) is appended to the bytes its classical key signs.
+- New ledger object type `PublicKey` (`ltPUBLIC_KEY`, 0x004B). A binding is
+  two objects, both named after the address of the classical signing key: a
+  small record at `keylet::pqPublicKey` holding the SHA-512Half of the key
+  (`PQKeyHash`), and the key itself at `keylet::pqPublicKeyData`
+  (`PQPublicKey`, never copied into metadata). They are created by the first
+  applied transaction in which that classical key signs with its
+  post-quantum key appended to `SigningPubKey`, and cost that transaction
   one extra drop per byte stored (46,592; load-scaled; charged on `tes` and
-  `tec`). No owner directory, no reserve.
-- Once the object exists, a signature by that classical key is refused
+  on a `tec` whose fee is paid in full). No owner directory, no reserve.
+- Once the binding exists, a signature by that classical key is refused
   unless it is LR: as master key, as regular key and as a multi-signer, for
   every account that names it.
 - The binding is removed only by an `AccountSet` with `SetFlag` 18
   (`asfRemovePQKey`), single-signed LR. It removes the binding of the key
   that signed.
-- LR signatures that do not carry their key are verified at ingress against
-  the open ledger (never cached as bad) and, authoritatively, in preclaim
-  against the applying view.
+- Signatures are held to the bindings at ingress, against the open ledger,
+  and, authoritatively, in preclaim against the applying view. A transaction
+  the open ledger refuses on those grounds is dropped, not relayed and not
+  remembered as bad; submitted over RPC it gets `tefBAD_AUTH`
+  (`tefBAD_SIGNATURE` if multi-signed), as it does from preclaim.
 - An `Import` cannot create a binding, and its signers are held to theirs. A
   JsonTx is classical only, so a bound key cannot sign one.
 - Hook API: `util_verify` accepts a post-quantum key (type and key) or the
@@ -41,11 +51,16 @@ is gated behind the `PQSignatures` amendment.
   `pq_public_key`.
 - `sign`, `submit` (sign-and-submit) and `sign_for` accept `pq`, `pq_seed`
   and `pq_bind`. By convention the post-quantum key is derived from the same
-  family seed as the classical key.
+  family seed as the classical key. `pq_seed` is masked in logs and echoed
+  requests like the other secrets.
+- New optional `[pq_key_cache]` stanza for the node's file of expanded
+  post-quantum keys; see `cfg/xahaud-example.cfg`.
 - Validator keys, manifests, validations and proposals are unchanged
   (classical) in this release, as are payment channel claims.
-- Vendors `external/pqov` with portable and AVX2 (x86-64) builds selected at
-  run time.
+- Builds pqov (`external/pqov`; the upstream sources come from a Conan
+  recipe, pinned by hash) in a portable and an AVX2 (x86-64) variant, selected
+  at run time. Existing build directories need
+  `conan export external/pqov --user xahaud --channel stable` once.
 
 # Release Notes
 

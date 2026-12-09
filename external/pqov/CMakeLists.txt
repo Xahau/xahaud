@@ -52,6 +52,7 @@ endif()
 
 set(pqov_common_sources
   "${PQOV_UPSTREAM_DIR}/src/blas_matrix.c"
+  "${PQOV_UPSTREAM_DIR}/src/gf16.c"
   "${PQOV_UPSTREAM_DIR}/src/ov.c"
   "${PQOV_UPSTREAM_DIR}/src/ov_keypair.c"
   "${PQOV_UPSTREAM_DIR}/src/ov_keypair_computation.c"
@@ -91,8 +92,13 @@ function(pqov_add_variant name)
   # Signature verification is on the transaction path. An unoptimised build
   # of this code is tens of times slower, so it is optimised in every
   # configuration, like a system library would be.
+  #
+  # Upstream reads and writes byte arrays through uint32_t and uint64_t
+  # lvalues wherever the pointers are aligned (blas_u32.h, blas_u64.h).
+  # Alignment does not make that defined, so the code is compiled with the
+  # rule it breaks turned off, as the kernel and other such code are.
   if(NOT MSVC)
-    target_compile_options(pqov_${name} PRIVATE -O3)
+    target_compile_options(pqov_${name} PRIVATE -O3 -fno-strict-aliasing)
   endif()
   target_link_libraries(pqov_${name} PUBLIC OpenSSL::Crypto)
 endfunction()
@@ -106,11 +112,12 @@ function(pqov_rename_symbols name)
   endforeach()
 endfunction()
 
-# Plain C on 64-bit words. gf16.c holds the one global of the library (used
-# only where the compiler has no inline assembly), so it is built once, here.
+# Plain C on 64-bit words. (gf16.c, in the common sources, holds the one
+# global of the library. It is used only where the compiler has no inline
+# assembly, and pqov namespaces it by implementation, so each variant has
+# its own.)
 pqov_add_variant(portable
   ${pqov_common_sources}
-  "${PQOV_UPSTREAM_DIR}/src/gf16.c"
   "${PQOV_UPSTREAM_DIR}/utils/aes128_4r_ffs.c"
 )
 target_compile_definitions(pqov_portable PRIVATE _BLAS_UINT64_)
@@ -158,8 +165,6 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   # Only these translation units may use AVX2. Nothing here runs unless the
   # caller has checked the CPU first.
   target_compile_options(pqov_avx2 PRIVATE -mavx2 -maes -mssse3)
-  # The AVX2 variant takes the library's one global from the portable one.
-  target_link_libraries(pqov_avx2 PUBLIC pqov_portable)
 endif()
 
 add_library(pqov INTERFACE)

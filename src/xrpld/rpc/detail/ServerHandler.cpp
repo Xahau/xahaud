@@ -1664,6 +1664,8 @@ ServerHandler::processUDP(
                 rq[jss::seed.c_str()] = "<masked>";
             if (rq.isMember(jss::seed_hex.c_str()))
                 rq[jss::seed_hex.c_str()] = "<masked>";
+            if (rq.isMember(jss::pq_seed.c_str()))
+                rq[jss::pq_seed.c_str()] = "<masked>";
         }
 
         jr[jss::request] = rq;
@@ -1810,6 +1812,8 @@ ServerHandler::processSession(
                 rq[jss::seed.c_str()] = "<masked>";
             if (rq.isMember(jss::seed_hex.c_str()))
                 rq[jss::seed_hex.c_str()] = "<masked>";
+            if (rq.isMember(jss::pq_seed.c_str()))
+                rq[jss::pq_seed.c_str()] = "<masked>";
         }
 
         jr[jss::request] = rq;
@@ -2226,6 +2230,8 @@ ServerHandler::processRequest(
                         rq[jss::seed.c_str()] = "<masked>";
                     if (rq.isMember(jss::seed_hex.c_str()))
                         rq[jss::seed_hex.c_str()] = "<masked>";
+                    if (rq.isMember(jss::pq_seed.c_str()))
+                        rq[jss::pq_seed.c_str()] = "<masked>";
                 }
 
                 result[jss::status] = jss::error;

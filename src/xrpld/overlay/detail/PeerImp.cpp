@@ -3344,6 +3344,19 @@ PeerImp::checkTransaction(
             if (valid == Validity::Refused)
                 return;
 
+            // featurePQSignatures: refused by this server's open ledger,
+            // which may simply be behind the sender's (a signature that
+            // waits for a binding this ledger does not have yet). Not a
+            // bad signature and not to be remembered as one; but nothing
+            // this server can use either.
+            if (valid == Validity::PQRefused)
+            {
+                charge(
+                    Resource::feeUselessData,
+                    "post-quantum signature refused by the open ledger");
+                return;
+            }
+
             // Probably not necessary to set SF_BAD, but doesn't hurt.
             app_.getHashRouter().setFlags(stx->getTransactionID(), SF_BAD);
             charge(

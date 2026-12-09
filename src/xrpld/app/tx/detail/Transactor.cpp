@@ -1099,7 +1099,7 @@ Transactor::apply()
 
         // featurePQSignatures: the byte fee was just paid, so bind any
         // inline post-quantum keys now. reset() repeats this on the tec
-        // path so that a claimed fee always buys the binding.
+        // path so that a fee claimed in full always buys the binding.
         result = pqkey::bind(view(), ctx_.tx, j_);
         if (!isTesSuccess(result))
             return result;
@@ -1628,6 +1628,13 @@ Transactor::reset(XRPAmount fee)
         balance != beast::zero && (!view().open() || balance >= fee),
         "ripple::Transactor::reset : valid balance");
 
+    // featurePQSignatures: a binding is bought by a fee that is paid in
+    // full, below. An account that cannot cover its declared fee gets a fee
+    // claim and nothing else. That is also the one case in which this is
+    // reached without the signature check having run against this view:
+    // checkFee() returns tecINSUFF_FEE before checkSign() is called.
+    bool const feePaidInFull = fee <= balance;
+
     // We retry/reject the transaction if the account balance is zero or we're
     // applying against an open ledger and the balance is less than the fee
     if (fee > balance)
@@ -1649,9 +1656,13 @@ Transactor::reset(XRPAmount fee)
         view().update(txnAcct);
         // featurePQSignatures: the view was discarded, so the bindings
         // made in apply() are gone; make them again, the fee for them has
-        // just been charged again.
-        if (TER const r = pqkey::bind(view(), ctx_.tx, j_); !isTesSuccess(r))
-            return {r, fee};
+        // just been charged again. Unless it could not be: see above.
+        if (feePaidInFull)
+        {
+            if (TER const r = pqkey::bind(view(), ctx_.tx, j_);
+                !isTesSuccess(r))
+                return {r, fee};
+        }
     }
 
     return {ter, fee};

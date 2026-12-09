@@ -88,10 +88,6 @@ publicKeyBytes(KeyType t) noexcept;
 std::size_t
 signatureBytes(KeyType t) noexcept;
 
-/// Size of the expanded public key kept in the verification cache
-std::size_t
-expandedPublicKeyBytes(KeyType t) noexcept;
-
 /** The type of a well-formed encoded public key: a known type byte followed
     by exactly publicKeyBytes(type) bytes. std::nullopt otherwise. */
 std::optional<KeyType>
@@ -137,8 +133,10 @@ splitSigningKey(Slice const& signingPubKey) noexcept;
     With `pqEnabled` (featurePQSignatures), the first 33 bytes of a field
     that splitSigningKey() accepts. Otherwise, and for any field it does not
     accept, the field itself, so that existing checks treat it exactly as
-    they did before the amendment. Every place that turns a SigningPubKey
-    into a PublicKey or an AccountID goes through this. */
+    they did before the amendment. A place that turns a SigningPubKey into
+    a PublicKey or an AccountID must use this, or the classical half that
+    splitSigningKey() returns when it needs the appended key as well
+    (STTx::checkMultiSign, STTx::checkPQSign); never the whole field. */
 Slice
 classicalSigningKey(bool pqEnabled, Slice const& signingPubKey) noexcept;
 
@@ -350,7 +348,7 @@ derivePublicKey(KeyType t, SecretSeed const& secret);
 std::optional<Blob>
 sign(KeyType t, SecretSeed const& secret, Slice const& msg);
 
-/// Name of the SIMD variant in use ("avx2", "neon" or "portable")
+/// Name of the SIMD variant in use ("avx2" or "portable")
 char const*
 implementationName() noexcept;
 

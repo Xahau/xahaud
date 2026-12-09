@@ -71,9 +71,14 @@ OpenSSL's SHAKE256), `utils/utils_randombytes.c` (replaced, see below),
 | `verify_pk(msg, mlen, sig, pk)` | verify with an expanded key |
 
 It also supplies `randombytes()`. Upstream's OpenSSL wrapper ignores the
-result of `RAND_bytes()`; the one here aborts if the generator fails, so a
-signature can never be made with an uninitialised salt. Secret keys expanded
-for signing are wiped before they are freed.
+result of `RAND_bytes()`; the one here records a failure, and
+`sign_from_seed` then wipes the signature and returns an error, so a
+signature made with a salt that was not random never leaves the shim, and a
+failing generator does not stop the server. Secret keys expanded for signing
+are wiped before they are freed.
+
+Both variants are compiled with `-fno-strict-aliasing`: upstream reads byte
+arrays through wider integer types wherever the pointers are aligned.
 
 Key generation needs roughly 250 KB of stack and signing roughly 110 KB.
 Verification and key expansion need under 20 KB.

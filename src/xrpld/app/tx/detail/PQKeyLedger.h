@@ -107,11 +107,13 @@ unboundKeyBytes(ReadView const& view, STTx const& tx);
 
 /** Create the binding for every key `tx` carries whose classical key has
     none in the view. Called by Transactor after the fee is charged, on the
-    tes and the tec path alike: a claimed fee always buys the binding.
+    tes and the tec path alike: a fee claimed in full buys the binding.
 
     Only called for transactions whose signatures passed preclaim, which has
     verified that each carried key signed, and that it is the bound key
-    where one already exists. */
+    where one already exists. The one fee claim that is made without
+    preclaim's signature check (tecINSUFF_FEE: the account cannot cover its
+    declared fee) binds nothing; see Transactor::reset(). */
 TER
 bind(ApplyView& view, STTx const& tx, beast::Journal j);
 

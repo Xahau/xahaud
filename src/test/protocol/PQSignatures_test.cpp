@@ -81,6 +81,17 @@ class PQSignatures_test : public beast::unit_test::suite
         }
     };
 
+    // A post-quantum signature by `signer`. Throws if it cannot be made, so
+    // that a broken fixture is reported and not dereferenced.
+    static Blob
+    signR(Signer const& signer, Slice const& message)
+    {
+        auto sig = pq::sign(uov, signer.pqSecret, message);
+        if (!sig)
+            Throw<std::runtime_error>("pq::sign failed");
+        return std::move(*sig);
+    }
+
     // Rules keeps a reference to the set it is given, so the sets must
     // outlive it.
     static Rules
@@ -188,8 +199,8 @@ class PQSignatures_test : public beast::unit_test::suite
         if (pqSign)
         {
             auto const message = pq::signingData(data.slice(), sigL);
-            auto const sigR = pq::sign(uov, s.pqSecret, makeSlice(message));
-            entry.setFieldVL(sfTxnSignature, pq::join(sigL, makeSlice(*sigR)));
+            auto const sigR = signR(s, makeSlice(message));
+            entry.setFieldVL(sfTxnSignature, pq::join(sigL, makeSlice(sigR)));
         }
         else
             entry.setFieldVL(sfTxnSignature, sigL);
@@ -253,7 +264,7 @@ public:
         BEAST_EXPECT(pq::publicKeyBytes(uov) == 46591);
         log << "pqov implementation: " << pq::implementationName() << std::endl;
         BEAST_EXPECT(pq::signatureBytes(uov) == 135);
-        BEAST_EXPECT(pq::expandedPublicKeyBytes(uov) == 321300);
+        BEAST_EXPECT(pq::expandedKeyBytes(uov) == 321300);
         BEAST_EXPECT(pq::keyTypeFromByte(0x01) == uov);
         BEAST_EXPECT(!pq::keyTypeFromByte(0x00));
         BEAST_EXPECT(!pq::keyTypeFromByte(0x02));
@@ -650,10 +661,9 @@ public:
             }();
             auto const message =
                 pq::signingData(makeSlice(data), makeSlice(sigL));
-            auto const sigR =
-                pq::sign(uov, mallory.pqSecret, makeSlice(message));
+            auto const sigR = signR(mallory, makeSlice(message));
             tx.setFieldVL(
-                sfTxnSignature, pq::join(makeSlice(sigL), makeSlice(*sigR)));
+                sfTxnSignature, pq::join(makeSlice(sigL), makeSlice(sigR)));
             // her post-quantum signature is fine...
             BEAST_EXPECT(good(tx.checkPQSign(on, in(none))));
             // ...but the classical one no longer is
@@ -779,13 +789,12 @@ public:
             Serializer data = buildMultiSigningData(base, alice.id);
             data.addRaw(makeSlice(mallory.pqKey));
             auto const message = pq::signingData(data.slice(), makeSlice(sigL));
-            auto const sigR =
-                pq::sign(uov, mallory.pqSecret, makeSlice(message));
+            auto const sigR = signR(mallory, makeSlice(message));
             entry.setFieldVL(
                 sfSigningPubKey,
                 pq::join(alice.pk.slice(), makeSlice(mallory.pqKey)));
             entry.setFieldVL(
-                sfTxnSignature, pq::join(makeSlice(sigL), makeSlice(*sigR)));
+                sfTxnSignature, pq::join(makeSlice(sigL), makeSlice(sigR)));
 
             auto const tx = withSigners(
                 base, {std::move(entry), signerEntry(base, bob, false, false)});
@@ -817,8 +826,7 @@ public:
                 auto const sig = ripple::sign(alice.pk, alice.sk, data.slice());
                 Slice const sigL{sig.data(), sig.size()};
                 auto const message = pq::signingData(data.slice(), sigL);
-                auto const sigR =
-                    pq::sign(uov, pqFrom.pqSecret, makeSlice(message));
+                auto const sigR = signR(pqFrom, makeSlice(message));
 
                 STObject entry{sfSigner};
                 entry.setAccountID(sfAccount, signerAccount);
@@ -826,7 +834,7 @@ public:
                     sfSigningPubKey,
                     pq::join(alice.pk.slice(), makeSlice(pqFrom.pqKey)));
                 entry.setFieldVL(
-                    sfTxnSignature, pq::join(sigL, makeSlice(*sigR)));
+                    sfTxnSignature, pq::join(sigL, makeSlice(sigR)));
                 return entry;
             };
 

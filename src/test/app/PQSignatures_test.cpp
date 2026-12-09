@@ -67,6 +67,28 @@ class PQSignatures_test : public beast::unit_test::suite
         return PQ{secret, *key};
     }
 
+    // A post-quantum signature. Like pqOf(), it throws if the fixture
+    // cannot be made, so that a failure is reported and not dereferenced.
+    static Blob
+    signR(PQ const& pqk, Blob const& message)
+    {
+        auto sig = pq::sign(uov, pqk.secret, makeSlice(message));
+        if (!sig)
+            Throw<std::runtime_error>("pq::sign failed");
+        return std::move(*sig);
+    }
+
+    // What the ledger charges, unloaded, for a transaction that binds
+    // `key`: a base fee for the transaction and one for each multi-signer,
+    // and a drop per byte of key.
+    static std::uint64_t
+    bindingFee(jtx::Env& env, Blob const& key, std::size_t signers = 0)
+    {
+        auto const base =
+            static_cast<std::uint64_t>(env.current()->fees().base.drops());
+        return base * (1 + signers) + key.size();
+    }
+
     enum Mode {
         classical,  // L
         both,       // LR, key not carried
@@ -120,11 +142,11 @@ class PQSignatures_test : public beast::unit_test::suite
                 Slice const left{sigL.data(), sigL.size()};
 
                 auto const message = pq::signingData(ss.slice(), left);
-                auto const sigR = pq::sign(uov, pqk.secret, makeSlice(message));
+                auto const sigR = signR(pqk, message);
 
                 // L signature | R signature
                 jtx[sfTxnSignature.getJsonName()] =
-                    strHex(pq::join(left, makeSlice(*sigR)));
+                    strHex(pq::join(left, makeSlice(sigR)));
             };
         }
     };
@@ -185,10 +207,9 @@ class PQSignatures_test : public beast::unit_test::suite
                     if (pqk)
                     {
                         auto const message = pq::signingData(ss.slice(), left);
-                        auto const sigR =
-                            pq::sign(uov, pqk->secret, makeSlice(message));
+                        auto const sigR = signR(*pqk, message);
                         jo[sfTxnSignature.getJsonName()] =
-                            strHex(pq::join(left, makeSlice(*sigR)));
+                            strHex(pq::join(left, makeSlice(sigR)));
                     }
                     else
                         jo[sfTxnSignature.getJsonName()] = strHex(left);
@@ -254,18 +275,24 @@ public:
 
         // Not bound: classical signatures work, and a post-quantum
         // signature without its key has nothing to be verified against.
+        // That is a fact about the ledger, not a malformed transaction: it
+        // is refused with the result preclaim gives, and not marked bad.
         BEAST_EXPECT(!isBound(env, alice));
         env(noop(alice));
-        env(noop(alice), lr(alice, false), ter(telENV_RPC_FAILED));
+        env(noop(alice), lr(alice, false), ter(tefBAD_AUTH));
 
-        // Binding costs a drop per byte stored, on top of the usual fee.
+        // Binding costs a drop per byte stored (the type byte included), on
+        // top of the usual fee: exactly that, and not a drop less.
+        auto const minFee = bindingFee(env, pqk.key);
+        BEAST_EXPECT(pqk.key.size() == 46592);
         env(noop(alice), lr(alice, true), fee(tooLittle), ter(telINSUF_FEE_P));
+        env(noop(alice), lr(alice, true), fee(minFee - 1), ter(telINSUF_FEE_P));
         BEAST_EXPECT(!isBound(env, alice));
 
         auto const before = env.balance(alice);
-        env(noop(alice), lr(alice, true), fee(XRP(1)));
+        env(noop(alice), lr(alice, true), fee(minFee));
         env.close();
-        BEAST_EXPECT(env.balance(alice) == before - XRP(1));
+        BEAST_EXPECT(env.balance(alice) == before - drops(minFee));
 
         // A binding is two objects: a small record with the fingerprint of
         // the key, which every signature check reads, and the key.
@@ -300,9 +327,9 @@ public:
 
         // A different key, even with a good signature by it, is refused:
         // carried in place of the bound one...
-        env(noop(alice), lr(alice, true, mallory), ter(telENV_RPC_FAILED));
+        env(noop(alice), lr(alice, true, mallory), ter(tefBAD_AUTH));
         // ...or just signing in its place.
-        env(noop(alice), lr(alice, false, mallory), ter(telENV_RPC_FAILED));
+        env(noop(alice), lr(alice, false, mallory), ter(tefBAD_AUTH));
 
         // Mallory is not affected by any of this.
         BEAST_EXPECT(!isBound(env, mallory));
@@ -383,7 +410,7 @@ public:
 
         // Classical again.
         env(noop(alice));
-        env(noop(alice), lr(alice, false), ter(telENV_RPC_FAILED));
+        env(noop(alice), lr(alice, false), ter(tefBAD_AUTH));
 
         // Binding again is paid for again.
         env(noop(alice), lr(alice, true), fee(tooLittle), ter(telINSUF_FEE_P));
@@ -465,17 +492,19 @@ public:
         env(noop(alice), msig(bob, carol), fee(XRP(1)));
         env.close();
 
-        // Bob binds his key while signing for alice; alice pays for it.
+        // Bob binds his key while signing for alice; alice pays for it:
+        // the multi-signed fee and a drop per byte of his key, exactly.
+        auto const minFee = bindingFee(env, pqOf(bob).key, 2);
         env(noop(alice),
             lrmsig({{bob, binding}, {carol, classical}}),
-            fee(tooLittle),
+            fee(minFee - 1),
             ter(telINSUF_FEE_P));
         auto const before = env.balance(alice);
         env(noop(alice),
             lrmsig({{bob, binding}, {carol, classical}}),
-            fee(XRP(1)));
+            fee(minFee));
         env.close();
-        BEAST_EXPECT(env.balance(alice) == before - XRP(1));
+        BEAST_EXPECT(env.balance(alice) == before - drops(minFee));
         BEAST_EXPECT(isBound(env, bob));
         BEAST_EXPECT(!isBound(env, carol));
         BEAST_EXPECT(!isBound(env, alice));
@@ -494,18 +523,13 @@ public:
         env(noop(alice), lrmsig({{bob, both}, {carol, binding}}), fee(XRP(1)));
         env.close();
         BEAST_EXPECT(isBound(env, carol));
-        // Carol signs alone while Bob signs with both keys. Because the
-        // transaction has a post-quantum part, every signer is settled
-        // against the open ledger when it is submitted, so this is refused
-        // there, before it reaches the transaction engine. (With no
-        // post-quantum part at all, as above, nothing is looked up at
-        // submission and preclaim refuses it with tefBAD_SIGNATURE.)
+        // Carol signs alone while Bob signs with both keys: every signer
+        // is held to its own binding.
         env(noop(alice),
             lrmsig({{bob, both}, {carol, classical}}),
             fee(XRP(1)),
-            ter(telENV_RPC_FAILED));
-        // The same omission with nobody signing with both keys reaches
-        // preclaim.
+            ter(tefBAD_SIGNATURE));
+        // The same omission with nobody signing with both keys.
         env(noop(alice), msig(bob, carol), fee(XRP(1)), ter(tefBAD_SIGNATURE));
         env(noop(alice), lrmsig({{bob, both}, {carol, both}}), fee(XRP(1)));
         env.close();

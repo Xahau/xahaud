@@ -1223,6 +1223,15 @@ NetworkOPsImp::submitTransaction(std::shared_ptr<STTx const> const& iTrans)
             tapNONE,
             app_.openLedger().current());
 
+        if (validity == Validity::PQRefused)
+        {
+            // featurePQSignatures: refused by the open ledger, which may
+            // only be behind. Not invalid, and nothing to warn about.
+            JLOG(m_journal.debug())
+                << "Submitted transaction refused: " << reason;
+            return;
+        }
+
         if (validity != Validity::Valid)
         {
             JLOG(m_journal.warn())
@@ -1478,6 +1487,20 @@ NetworkOPsImp::processTransaction(
         JLOG(m_journal.debug()) << "Transaction refused: " << reason;
         transaction->setStatus(INVALID);
         transaction->setResult(temDISABLED);
+        return;
+    }
+    if (validity == Validity::PQRefused)
+    {
+        // featurePQSignatures: this ledger does not accept the
+        // transaction's signatures (see Validity::PQRefused). Give it the
+        // result preclaim would, and do not mark it bad: the answer
+        // belongs to this ledger, and the next may give another.
+        JLOG(m_journal.debug()) << "Transaction refused: " << reason;
+        transaction->setStatus(INVALID);
+        transaction->setResult(
+            transaction->getSTransaction()->getSigningPubKey().empty()
+                ? tefBAD_SIGNATURE
+                : tefBAD_AUTH);
         return;
     }
     XRPL_ASSERT(

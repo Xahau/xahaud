@@ -208,7 +208,9 @@ checkValidity(
     // classical one does and a transaction needs both. Anything that would
     // need a key loaded is left for after the classical check, below.
     //
-    // Like every answer that depends on a ledger, this one is not cached.
+    // Like every answer that depends on a ledger, this one is not cached,
+    // and it is reported as PQRefused, not SigBad: the same bytes may be
+    // acceptable to the next ledger, so no caller may mark them bad.
     bool const pqAtIngress = pqKeyLedger && rules.enabled(featurePQSignatures);
     std::optional<STTx::PQKeySource> pqSource;
     if (pqAtIngress)
@@ -217,7 +219,7 @@ checkValidity(
         auto const early =
             tx.checkPQSign(rules, &*pqSource, STTx::PQCheck::cheap);
         if (!early)
-            return {Validity::SigBad, early.error()};
+            return {Validity::PQRefused, early.error()};
     }
 
     if (!(flags & SF_SIGGOOD))
@@ -254,7 +256,7 @@ checkValidity(
     {
         auto const pqVerify = tx.checkPQSign(rules, &*pqSource);
         if (!pqVerify)
-            return {Validity::SigBad, pqVerify.error()};
+            return {Validity::PQRefused, pqVerify.error()};
     }
 
     // Signature is now known good
@@ -293,6 +295,7 @@ forceValidity(HashRouter& router, uint256 const& txid, Validity validity)
             [[fallthrough]];
         case Validity::SigBad:
         case Validity::Refused:
+        case Validity::PQRefused:
             // would be silly to call directly
             break;
     }
