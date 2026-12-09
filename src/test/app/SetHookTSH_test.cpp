@@ -8349,6 +8349,68 @@ private:
         testTSHStrongWeak(env, tshSTRONG, __LINE__);
     }
 
+    // The weak tsh pays for its own hook chain, the sender does not
+    void
+    testWeakTSHFee(FeatureBitset features)
+    {
+        testcase("weak tsh fee");
+
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        test::jtx::Env env{
+            *this,
+            network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+            features};
+
+        auto const account = Account("alice");
+        auto const cross = Account("bob");
+        auto const dest = Account("carol");
+        auto const gw = Account{"gateway"};
+        env.fund(XRP(1000), account, cross, dest, gw);
+        env.close();
+
+        // setup rippling: alice -> bob -> carol
+        auto const USDA = account["USD"];
+        auto const USDB = cross["USD"];
+        env.trust(USDA(10), cross);
+        env.trust(USDB(10), dest);
+
+        // bob collects with a hook
+        addWeakTSH(env, cross);
+        setTSHHook(env, cross, false);
+
+        auto const def = env.le(keylet::hookDefinition(ripple::sha512Half_s(
+            ripple::Slice(TshHook.data(), TshHook.size()))));
+        if (!BEAST_EXPECT(def))
+            return;
+        auto const hookFee = def->isFieldPresent(sfHookCost)
+            ? hook::hookCostToFee(def->getFieldU64(sfHookCost))
+            : def->getFieldAmount(sfFee).xrp();
+        BEAST_EXPECT(hookFee > beast::zero);
+        BEAST_EXPECT(
+            def->isFieldPresent(sfHookCost) == features[featureHookFeeV2]);
+
+        auto const base = env.current()->fees().base;
+        auto const aliceBefore = env.balance(account);
+        auto const bobBefore = env.balance(cross);
+
+        // the weak tsh is not among those the sender pays for: the base fee
+        // is enough
+        env(pay(account, dest, USDB(10)),
+            paths(USDA),
+            fee(base),
+            ter(tesSUCCESS));
+        env.close();
+
+        // it ran
+        testTSHStrongWeak(env, tshWEAK, __LINE__);
+
+        // alice paid the fee she set, bob paid for his hook
+        BEAST_EXPECT(env.balance(account) == aliceBefore - base);
+        BEAST_EXPECT(env.balance(cross) == bobBefore - hookFee);
+    }
+
     void
     testEmissionOrdering(FeatureBitset features)
     {
@@ -8644,6 +8706,7 @@ public:
         if (BEAST_EXPECT(instance < feats.size()))
         {
             testTSH(feats[instance]);
+            testWeakTSHFee(feats[instance]);
         }
         if (instance == 0)
         {

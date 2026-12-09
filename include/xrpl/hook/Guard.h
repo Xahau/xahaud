@@ -271,10 +271,15 @@ compute_wce(
         instruction_count = 1.0;
 
     // the loop multiplier must apply to the execution cost as well, otherwise
-    // an api call inside a loop is only ever charged for a single iteration
-    execution_cost *= multiplier;
-    if (execution_cost < 1.0)
-        execution_cost = 1.0;
+    // an api call inside a loop is only ever charged for a single iteration.
+    // It is applied in integers and rounded up: the ancestors multiply the
+    // result by the parent's bound again, so rounding down here would leave up
+    // to that many units uncharged.
+    execution_cost =
+        (execution_cost * blk->iteration_bound + parent->iteration_bound - 1) /
+        parent->iteration_bound;
+    if (execution_cost < 1)
+        execution_cost = 1;
 
     PRINT_WCE(3);
     return {instruction_count, execution_cost};
@@ -337,6 +342,9 @@ check_guard(
         std::make_unique<WasmBlkInf>(1, 0, (WasmBlkInf*)0, start_offset, true);
 
     WasmBlkInf* current = &(*root);
+
+    // whether the function contains a loop, see the use below
+    bool has_loop = false;
 
     if (DEBUG_GUARD)
         printf("\n\n\nstart of guard analysis for codesec %d\n", codesec);
@@ -464,6 +472,7 @@ check_guard(
                 current->execution_cost +=
                     hook_api::loop_head_guard_instructions +
                     hook_api::api_call_cost;
+                has_loop = true;
             }
             continue;
         }
@@ -858,6 +867,14 @@ check_guard(
         max_level = 32;
     auto [instruction_count, execution_cost] =
         compute_wce(&(*root), 0, max_level, &recursion_limit_reached);
+
+    // A loop block is charged its guard once for each iteration it is allowed.
+    // The guard call that goes over the bound runs as well, and ends the
+    // execution, so there is at most one of those however many loops there
+    // are.
+    if (has_loop)
+        execution_cost +=
+            hook_api::loop_head_guard_instructions + hook_api::api_call_cost;
     if (recursion_limit_reached)
     {
         GUARDLOG(hook::log::NESTING_LIMIT)

@@ -66,8 +66,20 @@ HookDefinitionUpdate::doApply()
 
     Blob hook = hookDefSle->getFieldVL(sfCreateCode);
 
-    auto const result =
-        hook::doValidateGuards(tx, hook, view.rules(), ctx_.journal);
+    // the guard checker throws on wasm it cannot parse. As in SetHook, that
+    // is handled the same way as wasm it rejects.
+    std::optional<std::pair<uint64_t, uint64_t>> result;
+    try
+    {
+        result = hook::doValidateGuards(tx, hook, view.rules(), ctx_.journal);
+    }
+    catch (std::exception const& e)
+    {
+        JLOG(j_.warn()) << "HookDefinitionUpdate: guard validation of "
+                        << tx.getFieldH256(sfHookHash)
+                        << " threw: " << e.what();
+    }
+
     if (!result)
         // TODO: TEQU better error code
         // For compatibility, if an already deployed HookDefinition fails with a
