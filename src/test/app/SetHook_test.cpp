@@ -1328,18 +1328,12 @@ public:
         auto const preHookCount = (*env.le(alice))[sfHookStateCount];
         auto const preOwnerCount = (*env.le(alice))[sfOwnerCount];
 
-        env(invoke::invoke(alice),
-            M("test simple"),
-            fee(XRP(1)),
-            ter(hasFix ? TER{tesSUCCESS} : TER{tecHOOK_REJECTED}));
+        env(invoke::invoke(alice), M("test simple"), fee(XRP(1)));
         env.close();
 
         BEAST_EXPECT(
-            (*env.le(alice))[sfHookStateCount] ==
-            (hasFix ? preHookCount + 201 : preHookCount));
-        BEAST_EXPECT(
-            (*env.le(alice))[sfOwnerCount] ==
-            (hasFix ? preOwnerCount + 201 : preOwnerCount));
+            (*env.le(alice))[sfHookStateCount] == (preHookCount + 201));
+        BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == (preOwnerCount + 201));
     }
 
     void
