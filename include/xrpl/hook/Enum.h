@@ -268,6 +268,10 @@ enum hook_log_code : uint16_t {
     CUSTOM_SECTION_DISALLOWED =
         86,               // the wasm contained a custom section (id=0)
     INTERNAL_ERROR = 87,  // an internal error described by the log text
+    TABLE_EXCESS = 88,    // the wasm declared tables that are too large
+    MEMORY_EXCESS = 89,   // the wasm declared a memory that is too large
+    LIMITS_INVALID = 90,  // a table or memory used an unsupported limits type
+    MEMORY_MISSING = 91,  // the wasm declared no memory of at least one page
     // RH NOTE: only HookSet msgs got log codes, possibly all Hook log lines
     // should get a code?
 };
@@ -404,6 +408,21 @@ const uint8_t max_nonce = 255;
 const uint16_t max_rng_draws = 256;  // featureRNG, per Hook execution
 const uint8_t max_emit = 255;
 const uint8_t max_params = 16;
+
+// The limits below are enforced when a hook is set, and
+// max_guard_iterations is additionally enforced each time _g is called.
+//
+// A hook whose worst case execution is 0xFFFF instructions or more is refused,
+// and the worst case is never less than the largest loop bound, so no valid
+// hook has a loop guard above this.
+const uint32_t max_guard_iterations = 0xFFFFU;
+// The most 64 KiB pages of linear memory a hook may declare. memory.grow is
+// not available to hooks, so this is also the most a hook can ever have.
+const uint32_t max_memory_pages = 64;
+// The most table elements a hook may declare, across all of its tables.
+// call_indirect is not available to hooks, so tables are of no use to them,
+// but some toolchains emit a small one regardless.
+const uint32_t max_table_elements = 1024;
 const double fee_base_multiplier = 1.1f;
 
 using APIWhitelist = std::map<std::string, std::vector<uint8_t>>;
