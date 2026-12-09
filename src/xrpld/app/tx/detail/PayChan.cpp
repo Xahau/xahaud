@@ -208,15 +208,16 @@ PayChanCreate::makeTxConsequences(PreflightContext const& ctx)
         ctx.tx, isXRP(ctx.tx[sfAmount]) ? ctx.tx[sfAmount].xrp() : beast::zero};
 }
 
+std::uint32_t
+PayChanCreate::getFlagsMask(PreflightContext const& ctx)
+{
+    // 0 means "Allow any flags"
+    return ctx.rules.enabled(fix1543) ? tfUniversalMask : 0;
+}
+
 NotTEC
 PayChanCreate::preflight(PreflightContext const& ctx)
 {
-    if (ctx.rules.enabled(fix1543) && ctx.tx.getFlags() & tfUniversalMask)
-        return temINVALID_FLAG;
-
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
     STAmount const amount{ctx.tx[sfAmount]};
     if (!isXRP(amount))
     {
@@ -239,7 +240,7 @@ PayChanCreate::preflight(PreflightContext const& ctx)
     if (!publicKeyType(ctx.tx[sfPublicKey]))
         return temMALFORMED;
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
@@ -437,15 +438,16 @@ PayChanFund::makeTxConsequences(PreflightContext const& ctx)
         ctx.tx, isXRP(ctx.tx[sfAmount]) ? ctx.tx[sfAmount].xrp() : beast::zero};
 }
 
+std::uint32_t
+PayChanFund::getFlagsMask(PreflightContext const& ctx)
+{
+    // 0 means "Allow any flags"
+    return ctx.rules.enabled(fix1543) ? tfUniversalMask : 0;
+}
+
 NotTEC
 PayChanFund::preflight(PreflightContext const& ctx)
 {
-    if (ctx.rules.enabled(fix1543) && ctx.tx.getFlags() & tfUniversalMask)
-        return temINVALID_FLAG;
-
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
     STAmount const amount{ctx.tx[sfAmount]};
     if (!isXRP(amount))
     {
@@ -462,7 +464,7 @@ PayChanFund::preflight(PreflightContext const& ctx)
     if (ctx.tx[sfAmount] <= beast::zero)
         return temBAD_AMOUNT;
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
@@ -482,6 +484,16 @@ PayChanFund::doApply()
     auto const txAccount = ctx_.tx[sfAccount];
     auto const expiration = (*slep)[~sfExpiration];
     bool const isIssuer = amount.getIssuer() == txAccount;
+
+    // Funds can only be added in the asset the channel holds.
+    // The check further down is skipped when the sender issues the amount
+    // being added, since an issuer locks nothing. That let the owner of a
+    // channel in another issuer's currency top it up, for free, with a
+    // currency of the same code that it issues itself. The channel amount
+    // grew in the channel's asset, and claims against it were then paid from
+    // the locked balance backing the owner's other channels and escrows.
+    if (slep->getFieldAmount(sfAmount).issue() != amount.issue())
+        return temBAD_CURRENCY;
 
     // if this is a Fund operation on an IOU then perform a dry run here
     if (!isXRP(amount) &&
@@ -606,16 +618,23 @@ PayChanFund::doApply()
 
 //------------------------------------------------------------------------------
 
+bool
+PayChanClaim::checkExtraFeatures(PreflightContext const& ctx)
+{
+    return !ctx.tx.isFieldPresent(sfCredentialIDs) ||
+        ctx.rules.enabled(featureCredentials);
+}
+
+std::uint32_t
+PayChanClaim::getFlagsMask(PreflightContext const& ctx)
+{
+    // 0 means "Allow any flags"
+    return ctx.rules.enabled(fix1543) ? tfPayChanClaimMask : 0;
+}
+
 NotTEC
 PayChanClaim::preflight(PreflightContext const& ctx)
 {
-    if (ctx.tx.isFieldPresent(sfCredentialIDs) &&
-        !ctx.rules.enabled(featureCredentials))
-        return temDISABLED;
-
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
     auto const bal = ctx.tx[~sfBalance];
     if (bal)
     {
@@ -644,9 +663,6 @@ PayChanClaim::preflight(PreflightContext const& ctx)
 
     {
         auto const flags = ctx.tx.getFlags();
-
-        if (ctx.rules.enabled(fix1543) && (flags & tfPayChanClaimMask))
-            return temINVALID_FLAG;
 
         if ((flags & tfClose) && (flags & tfRenew))
             return temMALFORMED;
@@ -691,7 +707,7 @@ PayChanClaim::preflight(PreflightContext const& ctx)
     if (auto const err = credentials::checkFields(ctx); !isTesSuccess(err))
         return err;
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
@@ -748,6 +764,18 @@ PayChanClaim::doApply()
             if (ctx_.tx[sfPublicKey] != pk)
                 return temBAD_SIGNER;
         }
+
+        // The claim must be in the asset the channel holds. The comparisons
+        // below look at currency only, so a balance naming another issuer of
+        // the same currency passed them, and the payout was then taken from
+        // the owner's locked balance with that issuer while the signature
+        // covered the channel's own asset.
+        if (reqBalance.issue() != chanFunds.issue())
+            return temBAD_CURRENCY;
+
+        if (auto const authAmt = ctx_.tx[~sfAmount];
+            authAmt && authAmt->issue() != chanFunds.issue())
+            return temBAD_CURRENCY;
 
         if (reqBalance > chanFunds)
             return tecUNFUNDED_PAYMENT;
