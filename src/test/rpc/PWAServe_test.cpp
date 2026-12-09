@@ -43,7 +43,7 @@
 #include <xrpl/protocol/jss.h>
 #include <xrpl/resource/Fees.h>
 #include <xrpl/resource/ResourceManager.h>
-#include <xrpl/resource/detail/Tuning.h>
+#include <xrpl/resource/Tuning.h>
 
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/asio.hpp>

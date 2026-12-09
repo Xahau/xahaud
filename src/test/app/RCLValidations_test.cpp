@@ -56,6 +56,32 @@ class RCLValidations_test : public beast::unit_test::suite
     }
 
     void
+    testUnlistedSignerNotTracked()
+    {
+        testcase("Validation from an unlisted signer is not tracked");
+        using namespace jtx;
+        Env env(*this);
+        auto& validations = env.app().getValidations();
+
+        auto const keys = randomKeyPair(KeyType::secp256k1);
+        auto v = std::make_shared<STValidation>(
+            env.app().timeKeeper().now(),
+            keys.first,
+            keys.second,
+            calcNodeID(keys.first),
+            [&](STValidation& v) {
+                v.setFieldU32(sfLedgerSequence, 123456);
+                v.setFieldH256(sfLedgerHash, uint256{1});
+            });
+        v->setUntrusted();
+
+        BEAST_EXPECT(!handleNewValidation(env.app(), v, "test"));
+        BEAST_EXPECT(!v->isTrusted());
+        BEAST_EXPECT(validations.getCurrentNodeIDs().empty());
+        BEAST_EXPECT(validations.sizeOfSeqEnforcersCache() == 0);
+    }
+
+    void
     testRCLValidatedLedger()
     {
         testcase("RCLValidatedLedger ancestry");
@@ -324,6 +350,7 @@ public:
     run() override
     {
         testChangeTrusted();
+        testUnlistedSignerNotTracked();
         testRCLValidatedLedger();
         testLedgerTrieRCLValidatedLedger();
     }
