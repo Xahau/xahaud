@@ -1505,7 +1505,7 @@ struct JsonTx_test : public beast::unit_test::suite
     run() override
     {
         using namespace jtx;
-        auto const all = supported_amendments();
+        auto const all = supported_amendments() | featureJsonTx;
 
         testDisabled(all);
         testActivationBoundary(all);
