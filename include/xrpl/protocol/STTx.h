@@ -166,13 +166,26 @@ public:
             std::nullopt if none is bound. */
         std::function<std::optional<uint256>(AccountID const&)> bound;
 
-        /** The key bound to that classical key, in its sfPQPublicKey
-            encoding, whose fingerprint is the second argument. Called only
-            when the key is in no cache; see pq::KeyLoader for what the
-            answer must guarantee. */
-        std::function<std::optional<Blob>(AccountID const&, uint256 const&)>
-            load;
+        /** The key bound to that classical key, expanded, whose fingerprint
+            is the second argument. Called only when the key is not in
+            memory; see pq::KeyLoader for what the answer must guarantee. */
+        std::function<pq::ExpandedKey(AccountID const&, uint256 const&)> load;
+
+        /** See pq::KeyRecheck. Optional. */
+        std::function<bool(AccountID const&, uint256 const&)> intact;
     };
+
+    /** How far checkPQSign goes.
+
+        `cheap` is for ingress, before the classical signature has been
+        verified: everything that can be decided from the binding records
+        alone, and a verification only where the expanded key is already in
+        memory. That costs a few microseconds, or about a fifth of an
+        Ed25519 verification, and it is enough to refuse a transaction
+        whose classical signature would then not need checking at all.
+        Whatever it cannot settle cheaply it leaves, and says nothing
+        about; `full` settles everything. */
+    enum class PQCheck { full, cheap };
 
     /** Check the post-quantum half of every signature on this transaction.
 
@@ -204,7 +217,10 @@ public:
         @return `true` if acceptable. Otherwise the error message string.
     */
     Expected<void, std::string>
-    checkPQSign(Rules const& rules, PQKeySource const* source = nullptr) const;
+    checkPQSign(
+        Rules const& rules,
+        PQKeySource const* source = nullptr,
+        PQCheck mode = PQCheck::full) const;
 
     /** True if any slot of this transaction has the two-part form: a
         post-quantum key appended to its sfSigningPubKey, or a post-quantum

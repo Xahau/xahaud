@@ -638,13 +638,15 @@ public:
         env.close();
 
         beast::temp_dir dir;
-        auto const file = std::make_shared<PQKeyFile>(
-            dir.file("pqkeys.cache"), 16, env.journal);
+        auto const entry = static_cast<std::uint32_t>(
+            pq::expandedKeyBytes(pq::KeyType::uovIp));
+        auto const file =
+            PQKeyFile::open(dir.file("pqkeys.cache"), 16, entry, env.journal);
         BEAST_EXPECT(file->isOpen());
         pqkey::setKeyFile(file);
-        // Room for one expanded key in memory, so that the two accounts
-        // keep pushing each other out and the key has to come from
-        // somewhere else.
+        // Only one key is held in place in memory, so that the two accounts
+        // keep pushing each other out and each key has to be found again:
+        // in the file, as a pointer into the mapping.
         pq::setExpandedCacheEntries(1);
 
         // Binding in a closed ledger files the key.
@@ -653,7 +655,7 @@ public:
         env.close();
         BEAST_EXPECT(file->size() == 2);
         BEAST_EXPECT(
-            file->get(pq::keyHash(makeSlice(pqOf(alice).key))).has_value());
+            file->get(pq::keyHash(makeSlice(pqOf(alice).key))) != nullptr);
 
         // Alice, then Bob, then Alice: each finds the other's key in
         // memory and its own in the file.
@@ -673,8 +675,8 @@ public:
         env.close();
 
         // A file that has lost its contents is refilled from the ledger.
-        auto const empty = std::make_shared<PQKeyFile>(
-            dir.file("pqkeys2.cache"), 16, env.journal);
+        auto const empty =
+            PQKeyFile::open(dir.file("pqkeys2.cache"), 16, entry, env.journal);
         pqkey::setKeyFile(empty);
         env(noop(alice), lr(alice, false));
         env(noop(bob), lr(bob, false));

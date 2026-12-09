@@ -26,6 +26,7 @@
 #include <xrpl/basics/Blob.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 
@@ -52,13 +53,16 @@ class PQKeyFile;
 
         1. the memo of verifications already made       (pq::verifyByHash)
         2. the expanded keys in memory                  (pq::verifyByHash)
-        3. the node's file of recently used keys        (PQKeyFile)
-        4. the key record in the ledger
+        3. the node's mapped file of expanded keys      (PQKeyFile)
+        4. the key record in the ledger, expanded
 
-    Only (4) reads the 46 KB object, and a ledger object that has been read
-    stays in memory, so the point of (3) is that most keys never get there.
-    The ledger remains the authority: everything in (1) to (3) is addressed
-    by the key's fingerprint, which the binding record supplies.
+    (2) and (3) are the same bytes on a node with a key file: an entry in
+    memory is a pointer into the mapping that holds its slot in place.
+    Only (4) reads the 46 KB object and expands it, and a ledger object
+    that has been read stays in memory, so the point of (3) is that most
+    keys never get there. The ledger remains the authority: everything in
+    (1) to (3) is addressed by the key's fingerprint, which the binding
+    record supplies.
 
     Every function here is a no-op (or finds nothing) unless
     featurePQSignatures is enabled in the view's rules, so callers in
@@ -74,11 +78,10 @@ read(ReadView const& view, AccountID const& id);
 std::optional<uint256>
 boundHash(ReadView const& view, AccountID const& id);
 
-/** The key bound to `id`, whose fingerprint is `hash`: from the key file if
-    it is there, otherwise from the ledger (and then added to the file).
-    std::nullopt if the view has no such key. What is returned has that
-    fingerprint. */
-std::optional<Blob>
+/** The key bound to `id`, whose fingerprint is `hash`, expanded: from the
+    key file if it is there, otherwise read from the ledger, expanded, and
+    filed. nullptr if the view has no such key. */
+pq::ExpandedKey
 loadKey(ReadView const& view, AccountID const& id, uint256 const& hash);
 
 /** A key source for STTx::checkPQSign that answers from `view`.
@@ -124,15 +127,19 @@ unbind(ApplyView& view, STTx const& tx, beast::Journal j);
 
         [pq_key_cache]
         path = /var/lib/xahaud/db/pqkeys.cache
-        file_mb = 1024
+        file_mb = 4096
         memory_keys = 128
 
-    path         The file of recently used keys. Default: pqkeys.cache in
-                 [database_path]. It is sparse, a cache, and safe to delete
-                 while the server is stopped.
-    file_mb      Its size. Each key takes 48 KB, so 1024 holds about 21,800
-                 keys. 0 turns the file off.
-    memory_keys  Expanded keys kept in memory, 321 KB each.
+    path         The mapped file of expanded keys. Default: pqkeys.cache in
+                 [database_path]. It is sparse (it takes up disk only for
+                 the keys in it), a cache, and safe to delete while the
+                 server is stopped. Never truncate it under a running one.
+    file_mb      Its size. Each key takes 316 KiB, so 4096 holds about
+                 13,200 keys. 0 turns the file off.
+    memory_keys  Keys held in place in memory, so that they are never
+                 evicted from the file or re-validated. With a file these
+                 cost no memory of their own; without one they are 321 KB
+                 each on the heap.
 
     Without the stanza the file is used by a networked server that has a
     [database_path], and not in standalone mode.

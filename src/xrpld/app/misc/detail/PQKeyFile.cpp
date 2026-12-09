@@ -19,13 +19,15 @@
 
 #include <xrpld/app/misc/PQKeyFile.h>
 #include <xrpl/basics/Log.h>
-#include <xrpl/protocol/digest.h>
+
+#include <xxhash.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -34,11 +36,16 @@ namespace ripple {
 
 namespace {
 
-constexpr char fileMagic[8] = {'X', 'P', 'Q', 'K', 'E', 'Y', 'S', '1'};
-constexpr std::uint32_t fileVersion = 1;
+constexpr char fileMagic[8] = {'X', 'P', 'Q', 'K', 'E', 'Y', 'S', '2'};
+constexpr std::uint32_t fileVersion = 2;
 constexpr std::size_t headerBytes = 64;
-constexpr std::size_t indexEntryBytes = 40;  // fingerprint, length, reserved
-constexpr std::uint64_t pageBytes = 4096;
+// fingerprint (32), used (4), reserved (4), checksum (8)
+constexpr std::size_t indexEntryBytes = 48;
+// The data is mapped from an offset that must be a multiple of the page
+// size, which is 4 KiB on x86-64 and 16 KiB on Apple silicon. 64 KiB is a
+// multiple of both.
+constexpr std::uint64_t dataAlignment = 65536;
+constexpr std::uint64_t slotAlignment = 4096;
 
 void
 put32(std::uint8_t* p, std::uint32_t v)
@@ -54,6 +61,19 @@ get32(std::uint8_t const* p)
 {
     return (std::uint32_t{p[0]} << 24) | (std::uint32_t{p[1]} << 16) |
         (std::uint32_t{p[2]} << 8) | std::uint32_t{p[3]};
+}
+
+void
+put64(std::uint8_t* p, std::uint64_t v)
+{
+    put32(p, static_cast<std::uint32_t>(v >> 32));
+    put32(p + 4, static_cast<std::uint32_t>(v));
+}
+
+std::uint64_t
+get64(std::uint8_t const* p)
+{
+    return (std::uint64_t{get32(p)} << 32) | get32(p + 4);
 }
 
 // pread / pwrite until done. false on error or short file.
@@ -92,22 +112,58 @@ writeAll(int fd, std::uint8_t const* buf, std::size_t n, std::uint64_t off)
 }
 
 std::uint64_t
-dataStart(std::uint32_t slots)
+roundUp(std::uint64_t n, std::uint64_t to)
 {
-    std::uint64_t const end =
-        headerBytes + std::uint64_t{slots} * indexEntryBytes;
-    return (end + pageBytes - 1) / pageBytes * pageBytes;
+    return (n + to - 1) / to * to;
+}
+
+std::uint64_t
+checksumOf(std::uint8_t const* data, std::size_t n)
+{
+    return XXH3_64bits(data, n);
 }
 
 }  // namespace
 
+std::uint64_t
+PQKeyFile::slotStride(std::uint32_t entryBytes)
+{
+    return roundUp(entryBytes, slotAlignment);
+}
+
+std::uint64_t
+PQKeyFile::dataStart() const
+{
+    return roundUp(
+        headerBytes + std::uint64_t{slotCount_} * indexEntryBytes,
+        dataAlignment);
+}
+
+std::shared_ptr<PQKeyFile>
+PQKeyFile::open(
+    std::string const& path,
+    std::uint32_t slots,
+    std::uint32_t entryBytes,
+    beast::Journal j)
+{
+    std::shared_ptr<PQKeyFile> file(new PQKeyFile(path, slots, entryBytes, j));
+    file->init();
+    return file;
+}
+
 PQKeyFile::PQKeyFile(
     std::string const& path,
     std::uint32_t slots,
+    std::uint32_t entryBytes,
     beast::Journal j)
-    : path_(path), slotCount_(slots), j_(j)
+    : path_(path), slotCount_(slots), entryBytes_(entryBytes), j_(j)
 {
-    if (slotCount_ == 0 || path_.empty())
+}
+
+void
+PQKeyFile::init()
+{
+    if (slotCount_ == 0 || entryBytes_ == 0 || path_.empty())
         return;
 
     fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -125,12 +181,35 @@ PQKeyFile::PQKeyFile(
         return;
     }
 
+    // Map the data, read-only. Writes go through the descriptor.
+    mapBytes_ = std::uint64_t{slotCount_} * slotStride(entryBytes_);
+    void* const m = ::mmap(
+        nullptr,
+        mapBytes_,
+        PROT_READ,
+        MAP_SHARED,
+        fd_,
+        static_cast<off_t>(dataStart()));
+    if (m == MAP_FAILED)
+    {
+        mapBytes_ = 0;
+        fail("cannot map");
+        return;
+    }
+    map_ = static_cast<std::uint8_t const*>(m);
+    usable_ = true;
+
     JLOG(j_.info()) << "PQKeyFile: " << path_ << ", " << slotCount_
-                    << " slots, " << index_.size() << " keys";
+                    << " slots of " << entryBytes_ << " bytes, "
+                    << index_.size() << " keys";
 }
 
 PQKeyFile::~PQKeyFile()
 {
+    // Nothing can still point into the mapping: every Data holds a
+    // reference to this object.
+    if (map_)
+        ::munmap(const_cast<std::uint8_t*>(map_), mapBytes_);
     if (fd_ >= 0)
         ::close(fd_);
 }
@@ -139,7 +218,7 @@ bool
 PQKeyFile::isOpen() const
 {
     std::lock_guard lock(mutex_);
-    return fd_ >= 0;
+    return usable_;
 }
 
 std::uint32_t
@@ -156,23 +235,26 @@ PQKeyFile::stats() const
     return stats_;
 }
 
-// Called with the lock held, or from the constructor.
+// Called with the lock held, or from init(). The mapping and the
+// descriptor stay until the destructor: there may be pointers into the
+// mapping, and they remain valid.
 void
 PQKeyFile::fail(char const* what)
 {
     JLOG(j_.warn()) << "PQKeyFile: " << what << " (" << path_
                     << "): " << std::strerror(errno)
-                    << ". The key file is off; keys are read from the ledger.";
-    if (fd_ >= 0)
-        ::close(fd_);
-    fd_ = -1;
+                    << ". The key file is off; keys are expanded from the "
+                       "ledger.";
+    usable_ = false;
     index_.clear();
+    for (auto& s : slots_)
+        s.used = false;
 }
 
-std::uint64_t
-PQKeyFile::dataOffset(std::uint32_t slot) const
+std::uint8_t const*
+PQKeyFile::slotData(std::uint32_t slot) const
 {
-    return dataStart(slotCount_) + std::uint64_t{slot} * slotBytes;
+    return map_ + std::uint64_t{slot} * slotStride(entryBytes_);
 }
 
 bool
@@ -183,19 +265,20 @@ PQKeyFile::create()
     index_.clear();
     hand_ = 0;
 
-    // Start from nothing, so that the index reads as zeros (all empty), and
-    // size the file without writing it: the slots are filled as they are
-    // used.
+    // Start from nothing, so that the index reads as zeros (all unused),
+    // and size the file without writing it: slots take up disk as they are
+    // filled.
     if (::ftruncate(fd_, 0) != 0)
         return false;
-    std::uint64_t const total = dataOffset(slotCount_);
+    std::uint64_t const total =
+        dataStart() + std::uint64_t{slotCount_} * slotStride(entryBytes_);
     if (::ftruncate(fd_, static_cast<off_t>(total)) != 0)
         return false;
 
     std::uint8_t header[headerBytes] = {};
     std::memcpy(header, fileMagic, sizeof(fileMagic));
     put32(header + 8, fileVersion);
-    put32(header + 12, slotBytes);
+    put32(header + 12, entryBytes_);
     put32(header + 16, slotCount_);
     return writeAll(fd_, header, sizeof(header), 0);
 }
@@ -207,13 +290,14 @@ PQKeyFile::load()
     if (!readAll(fd_, header, sizeof(header), 0))
         return false;
     if (std::memcmp(header, fileMagic, sizeof(fileMagic)) != 0 ||
-        get32(header + 8) != fileVersion || get32(header + 12) != slotBytes ||
+        get32(header + 8) != fileVersion || get32(header + 12) != entryBytes_ ||
         get32(header + 16) != slotCount_)
         return false;
 
     struct stat st;
     if (::fstat(fd_, &st) != 0 ||
-        static_cast<std::uint64_t>(st.st_size) < dataOffset(slotCount_))
+        static_cast<std::uint64_t>(st.st_size) <
+            dataStart() + std::uint64_t{slotCount_} * slotStride(entryBytes_))
         return false;
 
     std::vector<std::uint8_t> raw(std::size_t{slotCount_} * indexEntryBytes);
@@ -224,10 +308,9 @@ PQKeyFile::load()
     for (std::uint32_t i = 0; i < slotCount_; ++i)
     {
         std::uint8_t const* e = raw.data() + std::size_t{i} * indexEntryBytes;
-        std::uint32_t const length = get32(e + 32);
         Slot& s = slots_[i];
         s = Slot{};
-        if (length == 0 || length > slotBytes)
+        if (get32(e + 32) != 1)
             continue;
         s.hash = uint256::fromVoid(e);
         // An index can name one fingerprint twice only if it is damaged;
@@ -237,7 +320,9 @@ PQKeyFile::load()
             s = Slot{};
             continue;
         }
-        s.length = length;
+        s.checksum = get64(e + 40);
+        s.used = true;
+        // verified stays false: the data is checked when it is first used.
     }
     return true;
 }
@@ -248,122 +333,222 @@ PQKeyFile::writeIndexEntry(std::uint32_t slot)
 {
     std::uint8_t e[indexEntryBytes] = {};
     Slot const& s = slots_[slot];
-    std::memcpy(e, s.hash.data(), s.hash.size());
-    put32(e + 32, s.length);
+    if (s.used)
+    {
+        std::memcpy(e, s.hash.data(), s.hash.size());
+        put32(e + 32, 1);
+        put64(e + 40, s.checksum);
+    }
     return writeAll(
         fd_, e, sizeof(e), headerBytes + std::uint64_t{slot} * indexEntryBytes);
 }
 
-std::optional<Blob>
+// Called with the lock held, by a caller that has already pinned the slot.
+PQKeyFile::Data
+PQKeyFile::lease(std::uint32_t slot)
+{
+    return Data(
+        slotData(slot), [self = shared_from_this(), slot](std::uint8_t const*) {
+            self->unpin(slot);
+        });
+}
+
+void
+PQKeyFile::unpin(std::uint32_t slot)
+{
+    std::lock_guard lock(mutex_);
+    if (slots_[slot].pins > 0)
+        --slots_[slot].pins;
+}
+
+// Called with the lock held. Forget the entry in `slot` if it is still the
+// one filed under `hash`.
+void
+PQKeyFile::discard(std::uint32_t slot, uint256 const& hash)
+{
+    auto const it = index_.find(hash);
+    if (it == index_.end() || it->second != slot)
+        return;
+    ++stats_.rejected;
+    index_.erase(it);
+    slots_[slot].used = false;
+    slots_[slot].verified = false;
+    if (usable_ && !writeIndexEntry(slot))
+        fail("cannot write index");
+}
+
+PQKeyFile::Data
 PQKeyFile::get(uint256 const& hash)
 {
     std::uint32_t slot;
-    std::uint32_t length;
-    int fd;
+    std::uint64_t checksum;
     {
         std::lock_guard lock(mutex_);
-        if (fd_ < 0)
-            return std::nullopt;
+        if (!usable_)
+            return nullptr;
         auto const it = index_.find(hash);
         if (it == index_.end())
         {
             ++stats_.misses;
-            return std::nullopt;
+            return nullptr;
         }
         slot = it->second;
-        slots_[slot].referenced = true;
-        length = slots_[slot].length;
-        fd = fd_;
+        Slot& s = slots_[slot];
+        s.referenced = true;
+        ++s.pins;
+        if (s.verified)
+        {
+            ++stats_.hits;
+            return lease(slot);
+        }
+        checksum = s.checksum;
     }
 
-    // Read without the lock. If the slot is being given to another key
-    // meanwhile, the bytes read will not have this fingerprint, and that
-    // is checked next.
-    Blob key(length);
-    bool const read = readAll(fd, key.data(), key.size(), dataOffset(slot));
-
-    if (read && sha512Half(makeSlice(key)) == hash)
-    {
-        std::lock_guard lock(mutex_);
-        ++stats_.hits;
-        return key;
-    }
+    // First use since the file was opened: check that what is in the slot
+    // is what was stored. The slot is pinned, so it cannot change, and the
+    // lock is not held while its pages are read in.
+    bool const good = checksumOf(slotData(slot), entryBytes_) == checksum;
 
     std::lock_guard lock(mutex_);
-    ++stats_.misses;
-    // Still this key's slot? Then what is in it is damaged: forget it.
-    if (fd_ >= 0)
+    if (!good)
     {
-        auto const it = index_.find(hash);
-        if (it != index_.end() && it->second == slot)
-        {
-            ++stats_.rejected;
-            index_.erase(it);
-            slots_[slot] = Slot{};
-            if (!writeIndexEntry(slot))
-                fail("cannot write index");
-        }
+        --slots_[slot].pins;
+        ++stats_.misses;
+        discard(slot, hash);
+        return nullptr;
     }
-    return std::nullopt;
+    slots_[slot].verified = true;
+    ++stats_.hits;
+    return lease(slot);
 }
 
-void
-PQKeyFile::put(uint256 const& hash, Slice const& key)
+bool
+PQKeyFile::intact(uint256 const& hash)
 {
-    if (key.empty() || key.size() > slotBytes)
-        return;
+    std::uint32_t slot;
+    std::uint64_t checksum;
+    {
+        std::lock_guard lock(mutex_);
+        if (!usable_)
+            return true;
+        auto const it = index_.find(hash);
+        if (it == index_.end())
+            return true;
+        slot = it->second;
+        ++slots_[slot].pins;
+        checksum = slots_[slot].checksum;
+    }
+
+    bool const good = checksumOf(slotData(slot), entryBytes_) == checksum;
 
     std::lock_guard lock(mutex_);
-    if (fd_ < 0)
-        return;
+    --slots_[slot].pins;
+    if (!good)
+        discard(slot, hash);
+    return good;
+}
 
-    if (auto const it = index_.find(hash); it != index_.end())
-    {
-        slots_[it->second].referenced = true;
-        return;
-    }
+PQKeyFile::Data
+PQKeyFile::put(uint256 const& hash, std::uint8_t const* data)
+{
+    if (!data)
+        return nullptr;
 
-    // Clock: take the first slot that is empty or has not been read since
-    // the hand last passed it. Two turns always find one.
-    std::uint32_t victim = hand_;
-    for (std::uint64_t n = 0; n < std::uint64_t{slotCount_} * 2; ++n)
+    // Already filed? Then that copy is the answer, if it is sound. get()
+    // discards it if it is not, and the code below files it again.
+    if (auto existing = get(hash))
+        return existing;
+
+    std::uint32_t victim = 0;
     {
-        Slot& s = slots_[hand_];
-        victim = hand_;
-        hand_ = (hand_ + 1) % slotCount_;
-        if (s.length == 0)
+        std::lock_guard lock(mutex_);
+        if (!usable_)
+            return nullptr;
+        if (index_.count(hash))
+            // Someone filed it between the two looks.
+            return nullptr;
+
+        // Clock: take the first slot nobody holds that is unused or has
+        // not been read since the hand last passed it. Two turns find one
+        // unless every slot is held.
+        bool found = false;
+        for (std::uint64_t n = 0; n < std::uint64_t{slotCount_} * 2; ++n)
+        {
+            Slot& s = slots_[hand_];
+            std::uint32_t const here = hand_;
+            hand_ = (hand_ + 1) % slotCount_;
+            if (s.pins != 0)
+                continue;
+            if (s.used && s.referenced)
+            {
+                s.referenced = false;
+                continue;
+            }
+            victim = here;
+            found = true;
             break;
-        if (!s.referenced)
-            break;
-        s.referenced = false;
-    }
+        }
+        if (!found)
+            return nullptr;
 
-    Slot& s = slots_[victim];
-    if (s.length != 0)
-    {
-        index_.erase(s.hash);
-        ++stats_.evictions;
-    }
-
-    // The data, then the index entry that names it. A crash in between
-    // leaves an entry whose bytes do not match its fingerprint, which a
-    // read discards.
-    if (!writeAll(fd_, key.data(), key.size(), dataOffset(victim)))
-    {
+        Slot& s = slots_[victim];
+        if (s.used)
+        {
+            index_.erase(s.hash);
+            ++stats_.evictions;
+        }
+        // Take the slot out of use and hold it while it is written, so
+        // that nobody reads it and nobody else is given it.
         s = Slot{};
-        fail("cannot write key");
-        return;
+        s.pins = 1;
+        if (!writeIndexEntry(victim))
+        {
+            s.pins = 0;
+            fail("cannot write index");
+            return nullptr;
+        }
     }
+
+    // Write without the lock: it is 321 KB.
+    std::uint64_t const checksum = checksumOf(data, entryBytes_);
+    bool const written = writeAll(
+        fd_,
+        data,
+        entryBytes_,
+        dataStart() + std::uint64_t{victim} * slotStride(entryBytes_));
+
+    std::lock_guard lock(mutex_);
+    Slot& s = slots_[victim];
+    if (!written)
+    {
+        s.pins = 0;
+        fail("cannot write key");
+        return nullptr;
+    }
+    if (!usable_ || index_.count(hash))
+    {
+        // Turned off meanwhile, or someone else filed the same key in
+        // another slot. Leave this one empty.
+        s.pins = 0;
+        return nullptr;
+    }
+
+    // The data is in place; now the index entry that names it. A crash
+    // between the two leaves an unused slot.
     s.hash = hash;
-    s.length = static_cast<std::uint32_t>(key.size());
+    s.checksum = checksum;
+    s.used = true;
     s.referenced = true;
+    s.verified = true;
     if (!writeIndexEntry(victim))
     {
+        s.pins = 0;
         fail("cannot write index");
-        return;
+        return nullptr;
     }
     index_.emplace(hash, victim);
     ++stats_.writes;
+    return lease(victim);  // takes over the pin
 }
 
 }  // namespace ripple

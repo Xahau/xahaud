@@ -368,7 +368,8 @@ STTx::inlinePQKeys() const
 }
 
 Expected<void, std::string>
-STTx::checkPQSign(Rules const& rules, PQKeySource const* source) const
+STTx::checkPQSign(Rules const& rules, PQKeySource const* source, PQCheck mode)
+    const
 {
     try
     {
@@ -454,6 +455,13 @@ STTx::checkPQSign(Rules const& rules, PQKeySource const* source) const
                 return std::nullopt;
             }
 
+            bool const cheap = mode == PQCheck::cheap;
+
+            // A key that is not bound has to be expanded before it can
+            // verify anything. That is not cheap.
+            if (cheap && !bound)
+                return std::nullopt;
+
             Blob const classical = classicalData(parts->pqKey);
             Blob const message =
                 pq::signingData(makeSlice(classical), parts->classicalSig);
@@ -467,24 +475,31 @@ STTx::checkPQSign(Rules const& rules, PQKeySource const* source) const
             }
 
             // Bound: verify against the key the ledger names. It is asked
-            // for only if it is in no cache, and a slot that carries the
-            // key (shown above to be that key) saves the asking.
-            auto const verdict = pq::verifyByHash(
-                *bound,
-                makeSlice(message),
-                parts->pqSig,
-                [&]() -> std::optional<Blob> {
+            // for only if it is not in memory, and a slot that carries the
+            // key (shown above to be that key) saves the asking. A cheap
+            // check does not ask.
+            pq::KeyLoader load;
+            if (!cheap)
+                load = [&]() -> pq::ExpandedKey {
                     if (hasKey)
-                        return Blob(
-                            parts->pqKey.data(),
-                            parts->pqKey.data() + parts->pqKey.size());
+                        return pq::expand(parts->pqKey);
                     if (source->load)
                         return source->load(id, *bound);
-                    return std::nullopt;
-                });
+                    return nullptr;
+                };
+            pq::KeyRecheck intact;
+            if (!cheap && !hasKey && source->intact)
+                intact = [&] { return source->intact(id, *bound); };
+
+            auto const verdict = pq::verifyByHash(
+                *bound, makeSlice(message), parts->pqSig, load, intact);
             if (verdict == pq::Verdict::unavailable)
+            {
+                if (cheap)
+                    return std::nullopt;
                 return std::string(
                     "The bound post-quantum key could not be loaded.");
+            }
             if (verdict != pq::Verdict::good)
                 return std::string("Invalid post-quantum signature.");
             return std::nullopt;

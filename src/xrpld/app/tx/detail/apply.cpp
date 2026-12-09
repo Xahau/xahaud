@@ -197,6 +197,29 @@ checkValidity(
         // Signature is known bad
         return {Validity::SigBad, "Transaction has bad signature."};
 
+    // featurePQSignatures, at ingress: before paying for the classical
+    // signature, ask the ledger what can be asked cheaply. The binding
+    // record of each signing key says whether this transaction has the form
+    // that key must sign in (a bound key signing alone, a post-quantum
+    // signature with no key to check it against, a carried key that is not
+    // the bound one: all refused here for the price of a small ledger
+    // read). And where the bound key is already expanded in memory, its
+    // signature is verified now, because that costs a fifth of what the
+    // classical one does and a transaction needs both. Anything that would
+    // need a key loaded is left for after the classical check, below.
+    //
+    // Like every answer that depends on a ledger, this one is not cached.
+    bool const pqAtIngress = pqKeyLedger && rules.enabled(featurePQSignatures);
+    std::optional<STTx::PQKeySource> pqSource;
+    if (pqAtIngress)
+    {
+        pqSource = pqkey::makeSource(*pqKeyLedger);
+        auto const early =
+            tx.checkPQSign(rules, &*pqSource, STTx::PQCheck::cheap);
+        if (!early)
+            return {Validity::SigBad, early.error()};
+    }
+
     if (!(flags & SF_SIGGOOD))
     {
         // Don't know signature state. Check it.
@@ -220,15 +243,16 @@ checkValidity(
 
     // featurePQSignatures: a post-quantum signature that does not carry its
     // key can only be verified against the key a ledger binds to the
-    // classical signing key. With a ledger (ingress), do that now so that an
-    // unverifiable transaction is not relayed. The result is for this ledger
-    // only and is never cached. Without one, and in any case again, preclaim
-    // (Transactor::checkSign) settles it against the view the transaction is
-    // applied to.
-    if (usesPQ && pqKeyLedger)
+    // classical signing key. With a ledger (ingress), finish that now so
+    // that an unverifiable transaction is not relayed: whatever the cheap
+    // check above settled is remembered and costs nothing here, and the
+    // rest loads its key. The result is for this ledger only and is never
+    // cached. Without a ledger, and in any case again, preclaim
+    // (Transactor::checkSign) settles it against the view the transaction
+    // is applied to.
+    if (usesPQ && pqAtIngress)
     {
-        auto const source = pqkey::makeSource(*pqKeyLedger);
-        auto const pqVerify = tx.checkPQSign(rules, &source);
+        auto const pqVerify = tx.checkPQSign(rules, &*pqSource);
         if (!pqVerify)
             return {Validity::SigBad, pqVerify.error()};
     }

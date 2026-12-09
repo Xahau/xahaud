@@ -112,12 +112,13 @@ class PQSignatures_test : public beast::unit_test::suite
         };
         held_.load = [&bindings, this](
                          AccountID const& id,
-                         uint256 const&) -> std::optional<Blob> {
+                         uint256 const&) -> pq::ExpandedKey {
             ++loads_;
             if (auto it = bindings.find(id); it != bindings.end())
-                return it->second;
-            return std::nullopt;
+                return pq::expand(makeSlice(it->second));
+            return nullptr;
         };
+        held_.intact = nullptr;
         return &held_;
     }
 
@@ -927,12 +928,124 @@ public:
                 return pq::keyHash(makeSlice(frank.pqKey));
             };
             source.load = [](AccountID const&,
-                             uint256 const&) -> std::optional<Blob> {
-                return std::nullopt;
+                             uint256 const&) -> pq::ExpandedKey {
+                return nullptr;
             };
             BEAST_EXPECT(
                 bad(tx.checkPQSign(on, &source), "could not be loaded"));
         }
+
+        // The cheap check, as run at ingress before the classical
+        // signature is verified. It never loads a key.
+        {
+            auto const cheap = STTx::PQCheck::cheap;
+            Signer const gina{"gina-caches", KeyType::ed25519};
+            Bindings const b{{dave.id, dave.pqKey}, {gina.id, gina.pqKey}};
+            pq::setExpandedCacheEntries(128);
+
+            // Gina's key is in memory nowhere. A good signature and a bad
+            // one are both left alone...
+            auto const fine = signedTx(gina, true, false, 1);
+            auto broken = signedTx(gina, true, false, 2);
+            {
+                Blob sig = broken.getFieldVL(sfTxnSignature);
+                sig.back() ^= 0x01;
+                broken.setFieldVL(sfTxnSignature, sig);
+            }
+            loads_ = 0;
+            BEAST_EXPECT(good(fine.checkPQSign(on, in(b), cheap)));
+            BEAST_EXPECT(good(broken.checkPQSign(on, in(b), cheap)));
+            BEAST_EXPECT(loads_ == 0);
+
+            // ...but what the binding record alone decides is decided: a
+            // bound key signing alone, and a carried key that is not the
+            // bound one.
+            BEAST_EXPECT(
+                bad(signedTx(gina, false, false).checkPQSign(on, in(b), cheap),
+                    "requires a post-quantum signature"));
+            {
+                Bindings const other{{gina.id, dave.pqKey}};
+                BEAST_EXPECT(
+                    bad(signedTx(gina, true, true)
+                            .checkPQSign(on, in(other), cheap),
+                        "differs from the key bound"));
+            }
+            {
+                Bindings const nobody;
+                BEAST_EXPECT(
+                    bad(fine.checkPQSign(on, in(nobody), cheap),
+                        "No post-quantum key is bound"));
+                // a carried key for an unbound signer is not cheap: left
+                BEAST_EXPECT(good(signedTx(gina, true, true)
+                                      .checkPQSign(on, in(nobody), cheap)));
+            }
+            BEAST_EXPECT(loads_ == 0);
+
+            // The full check loads the key. After that the cheap check
+            // does verify: the bad signature is refused without a load,
+            // and the good one is answered from the memo.
+            BEAST_EXPECT(good(fine.checkPQSign(on, in(b))));
+            BEAST_EXPECT(loads_ == 1);
+            BEAST_EXPECT(
+                bad(broken.checkPQSign(on, in(b), cheap),
+                    "Invalid post-quantum signature"));
+            BEAST_EXPECT(good(fine.checkPQSign(on, in(b), cheap)));
+            BEAST_EXPECT(loads_ == 1);
+        }
+
+        // A failure is final only if the key is what was stored. A source
+        // that keeps keys somewhere they can be damaged is asked, and if
+        // it says the key was damaged the check is repeated with a key
+        // loaded afresh.
+        {
+            Signer const hank{"hank-caches", KeyType::secp256k1};
+            Signer const ivan{"ivan-caches", KeyType::secp256k1};
+            auto const tx = signedTx(hank, true, false, 1);
+
+            int loads = 0;
+            int asked = 0;
+            STTx::PQKeySource source;
+            source.bound = [&](AccountID const&) -> std::optional<uint256> {
+                return pq::keyHash(makeSlice(hank.pqKey));
+            };
+            // The first load returns the wrong key, as a damaged store
+            // would; the second returns the right one.
+            source.load = [&](AccountID const&,
+                              uint256 const&) -> pq::ExpandedKey {
+                return pq::expand(
+                    makeSlice(++loads == 1 ? ivan.pqKey : hank.pqKey));
+            };
+            source.intact = [&](AccountID const&, uint256 const&) {
+                ++asked;
+                return false;
+            };
+            BEAST_EXPECT(good(tx.checkPQSign(on, &source)));
+            BEAST_EXPECT(loads == 2);
+            BEAST_EXPECT(asked == 1);
+
+            // A genuinely bad signature against an intact key: asked once,
+            // not reloaded, and refused.
+            auto bad2 = signedTx(hank, true, false, 2);
+            Blob sig = bad2.getFieldVL(sfTxnSignature);
+            sig.back() ^= 0x01;
+            bad2.setFieldVL(sfTxnSignature, sig);
+            source.intact = [&](AccountID const&, uint256 const&) {
+                ++asked;
+                return true;
+            };
+            BEAST_EXPECT(
+                bad(bad2.checkPQSign(on, &source),
+                    "Invalid post-quantum signature"));
+            BEAST_EXPECT(loads == 2);
+            BEAST_EXPECT(asked == 2);
+        }
+
+        // Expanding by hand gives what verification uses.
+        BEAST_EXPECT(pq::expandedKeyBytes(pq::KeyType::uovIp) == 321300);
+        BEAST_EXPECT(pq::expand(makeSlice(dave.pqKey)) != nullptr);
+        BEAST_EXPECT(pq::expand(Slice{dave.pqKey.data(), 100}) == nullptr);
+        BEAST_EXPECT(
+            pq::findExpanded(pq::keyHash(makeSlice(dave.pqKey))) != nullptr);
 
         pq::setExpandedCacheEntries(128);
 

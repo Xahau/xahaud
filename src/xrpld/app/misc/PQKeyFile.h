@@ -20,53 +20,73 @@
 #ifndef RIPPLE_APP_MISC_PQKEYFILE_H_INCLUDED
 #define RIPPLE_APP_MISC_PQKEYFILE_H_INCLUDED
 
-#include <xrpl/basics/Blob.h>
-#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/hardened_hash.h>
 #include <xrpl/beast/utility/Journal.h>
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace ripple {
 
-/** A file of recently used post-quantum public keys (featurePQSignatures).
+/** A memory-mapped file of expanded post-quantum public keys
+    (featurePQSignatures).
 
-    The second-level cache behind the expanded keys held in memory. A bound
-    key is 46 KB of ledger state, and state that has been read stays in
-    memory. Most keys are used rarely, so the node keeps the ones it has
-    used lately here, on local storage, and reads the ledger object only for
-    a key that is not here either:
+    A bound key is 46 KB in the ledger and 321 KB in the form verification
+    needs, and expanding one takes three times as long as using it. This
+    file keeps the keys a node has used lately already expanded, on local
+    storage, mapped into the process:
 
-        memory (expanded, a few hundred keys)
-          -> this file (compressed, tens of thousands)
-            -> the ledger
+        verification  ->  a pointer into this file  ->  the ledger
 
-    It is a cache and nothing else. Entries are addressed by the fingerprint
-    of the key (pq::keyHash) and every read is checked against it, so
-    whatever is wrong with the file (a torn write after a crash, a stale
-    index, bit rot, another process's file) is a miss, never a wrong key.
-    Nothing is synced, and deleting the file costs only the misses that
-    refill it.
+    A hit is a pointer straight into the mapping. Nothing is copied or
+    expanded, and the operating system's page cache decides which keys are
+    actually in memory: the ones in use stay resident, the rest cost
+    nothing but disk, and come back with a page fault. Only a key that is
+    not in the file at all is read from the ledger and expanded.
 
-    Layout: a header, an index of `slots` entries (fingerprint, length), and
-    `slots` fixed-size data slots. The index is loaded into memory when the
-    file is opened. A full file replaces the entry the clock hand finds that
-    has not been read since the hand last passed.
+    Entries are addressed by the fingerprint of the key (pq::keyHash) and
+    all have the same size, fixed when the file is created.
 
-    Thread safe. If the file cannot be opened or an I/O call fails, the
-    object turns itself off: get() misses and put() does nothing.
+    What a caller gets (Data) holds its slot in place: a slot is not given
+    to another key while anyone holds a pointer into it. That matters for
+    more than tidiness. If a slot could change under a reader, a signature
+    being checked against one key could end up checked against another.
+
+    It is a cache and nothing else, and it is not trusted blindly:
+
+      - Each entry has a checksum. It is checked the first time the entry is
+        used in the life of the process, so whatever a crash left behind is
+        found before it is used, and again by intact() whenever a
+        verification against the entry fails, so damage can never turn a
+        good signature into a bad one.
+      - Writes go through pwrite(), not through the mapping, so a full disk
+        is an error this class handles (it turns itself off) and not a
+        fault. The mapping is read-only.
+      - Nothing is synced. Deleting the file while the server is stopped
+        costs only the misses that refill it.
+
+    Reading through a mapping does have one failure that cannot be handled:
+    if the file is truncated by something else while the server runs, or
+    the device returns a read error, the process is sent SIGBUS. Do not
+    truncate it under a running server.
+
+    Layout: a header, an index of `slots` entries (fingerprint, checksum),
+    and `slots` data slots. The index is held in memory. A full file
+    replaces the entry the clock hand finds that has not been read since
+    the hand last passed and that nobody holds.
+
+    Thread safe. Linux and macOS.
 */
-class PQKeyFile
+class PQKeyFile : public std::enable_shared_from_this<PQKeyFile>
 {
 public:
-    /// Bytes reserved for each key. The largest key that fits is this size.
-    static constexpr std::uint32_t slotBytes = 49152;
+    /// `entryBytes()` bytes in the mapping, held in place while this lives
+    using Data = std::shared_ptr<std::uint8_t const[]>;
 
     struct Stats
     {
@@ -74,14 +94,20 @@ public:
         std::uint64_t misses = 0;
         std::uint64_t writes = 0;
         std::uint64_t evictions = 0;
-        /// entries whose bytes did not hash to their fingerprint
+        /// entries whose bytes did not match their checksum
         std::uint64_t rejected = 0;
     };
 
-    /** Open, or create, the file at `path` with room for `slots` keys. An
-        existing file with another geometry or an unknown header is
-        replaced. */
-    PQKeyFile(std::string const& path, std::uint32_t slots, beast::Journal j);
+    /** Open, or create, the file at `path` with room for `slots` entries of
+        `entryBytes` each. An existing file with another geometry or an
+        unknown header is replaced. Always returns an object; isOpen() says
+        whether it is usable. */
+    static std::shared_ptr<PQKeyFile>
+    open(
+        std::string const& path,
+        std::uint32_t slots,
+        std::uint32_t entryBytes,
+        beast::Journal j);
 
     ~PQKeyFile();
 
@@ -92,15 +118,21 @@ public:
     bool
     isOpen() const;
 
-    /** The key with this fingerprint, if the file holds it. The bytes
-        returned have been hashed and do have this fingerprint. */
-    std::optional<Blob>
+    /// The entry filed under this fingerprint, or nullptr
+    Data
     get(uint256 const& hash);
 
-    /** Remember `key` under `hash`, which the caller asserts is its
-        fingerprint. Already present: marked as recently used. */
-    void
-    put(uint256 const& hash, Slice const& key);
+    /** File `entryBytes()` bytes at `data` under `hash` and return the
+        file's copy. Already there: that one is returned. nullptr if the
+        file is off, or every slot is held. */
+    Data
+    put(uint256 const& hash, std::uint8_t const* data);
+
+    /** Is the entry filed under this fingerprint what was stored? True if
+        it is, and also if there is no such entry. A damaged entry is
+        discarded and the answer is false. */
+    bool
+    intact(uint256 const& hash);
 
     std::uint32_t
     slots() const
@@ -108,7 +140,17 @@ public:
         return slotCount_;
     }
 
-    /// Number of keys currently held
+    std::uint32_t
+    entryBytes() const
+    {
+        return entryBytes_;
+    }
+
+    /// Bytes of file each slot takes (the entry, rounded up to 4 KiB)
+    static std::uint64_t
+    slotStride(std::uint32_t entryBytes);
+
+    /// Number of entries currently held
     std::uint32_t
     size() const;
 
@@ -121,13 +163,29 @@ public:
         return path_;
     }
 
+    /// Offset in the file of the first data slot. For tests.
+    std::uint64_t
+    dataStart() const;
+
 private:
     struct Slot
     {
         uint256 hash;
-        std::uint32_t length = 0;  // 0: empty
+        std::uint64_t checksum = 0;
+        std::uint32_t pins = 0;
+        bool used = false;
         bool referenced = false;
+        bool verified = false;  // checksum checked by this process
     };
+
+    PQKeyFile(
+        std::string const& path,
+        std::uint32_t slots,
+        std::uint32_t entryBytes,
+        beast::Journal j);
+
+    void
+    init();
 
     void
     fail(char const* what);
@@ -141,15 +199,28 @@ private:
     bool
     writeIndexEntry(std::uint32_t slot);
 
-    std::uint64_t
-    dataOffset(std::uint32_t slot) const;
+    std::uint8_t const*
+    slotData(std::uint32_t slot) const;
+
+    Data
+    lease(std::uint32_t slot);
+
+    void
+    unpin(std::uint32_t slot);
+
+    void
+    discard(std::uint32_t slot, uint256 const& hash);
 
     std::string const path_;
     std::uint32_t const slotCount_;
+    std::uint32_t const entryBytes_;
     beast::Journal const j_;
 
     mutable std::mutex mutex_;
     int fd_ = -1;
+    bool usable_ = false;
+    std::uint8_t const* map_ = nullptr;
+    std::uint64_t mapBytes_ = 0;
     std::vector<Slot> slots_;
     std::unordered_map<uint256, std::uint32_t, hardened_hash<>> index_;
     std::uint32_t hand_ = 0;

@@ -36,6 +36,22 @@ namespace {
 std::mutex keyFileMutex;
 std::shared_ptr<PQKeyFile> theKeyFile;
 
+std::uint32_t
+entryBytes()
+{
+    return static_cast<std::uint32_t>(pq::expandedKeyBytes(pq::KeyType::uovIp));
+}
+
+// The key file, if there is one and it holds entries of the right size.
+std::shared_ptr<PQKeyFile>
+usableFile()
+{
+    std::lock_guard lock(keyFileMutex);
+    if (theKeyFile && theKeyFile->entryBytes() == entryBytes())
+        return theKeyFile;
+    return nullptr;
+}
+
 }  // namespace
 
 std::shared_ptr<PQKeyFile>
@@ -63,7 +79,7 @@ configure(BasicConfig const& config, bool standalone, beast::Journal j)
     set(memoryKeys, "memory_keys", section);
     pq::setExpandedCacheEntries(memoryKeys);
 
-    std::uint64_t fileMb = 1024;
+    std::uint64_t fileMb = 4096;
     set(fileMb, "file_mb", section);
 
     std::string path;
@@ -90,10 +106,12 @@ configure(BasicConfig const& config, bool standalone, beast::Journal j)
     // At least a handful of slots; at most what a 32-bit slot number and
     // any plausible disk allow.
     std::uint64_t const slots = std::clamp<std::uint64_t>(
-        fileMb * 1024 * 1024 / PQKeyFile::slotBytes, 16, 16 * 1024 * 1024);
+        fileMb * 1024 * 1024 / PQKeyFile::slotStride(entryBytes()),
+        16,
+        16 * 1024 * 1024);
 
-    auto file =
-        std::make_shared<PQKeyFile>(path, static_cast<std::uint32_t>(slots), j);
+    auto file = PQKeyFile::open(
+        path, static_cast<std::uint32_t>(slots), entryBytes(), j);
     if (file->isOpen())
         theKeyFile = std::move(file);
 }
@@ -117,15 +135,16 @@ boundHash(ReadView const& view, AccountID const& id)
     return sle->getFieldH256(sfPQKeyHash);
 }
 
-std::optional<Blob>
+pq::ExpandedKey
 loadKey(ReadView const& view, AccountID const& id, uint256 const& hash)
 {
     if (!view.rules().enabled(featurePQSignatures))
-        return std::nullopt;
+        return nullptr;
 
-    auto const file = keyFile();
+    auto const file = usableFile();
 
-    // The file hashes what it returns, so this is the key.
+    // In the file: a pointer into the mapping. Nothing is read from the
+    // ledger, copied, or expanded.
     if (file)
         if (auto key = file->get(hash))
             return key;
@@ -134,19 +153,35 @@ loadKey(ReadView const& view, AccountID const& id, uint256 const& hash)
     // object into memory, where it stays.
     auto const sle = view.read(keylet::pqPublicKeyData(id));
     if (!sle || !sle->isFieldPresent(sfPQPublicKey))
-        return std::nullopt;
+        return nullptr;
 
-    Blob key = sle->getFieldVL(sfPQPublicKey);
+    Blob const key = sle->getFieldVL(sfPQPublicKey);
 
     // The two records are written together and the invariant checks that
     // they agree. Should they ever not, every node must still give the same
     // answer, and "no usable key" is the one they can all reach.
     if (pq::keyHash(makeSlice(key)) != hash)
-        return std::nullopt;
+        return nullptr;
 
+    auto expanded = pq::expand(makeSlice(key));
+    if (!expanded)
+        return nullptr;
+
+    // File it, and use the file's copy if there is one: then this key costs
+    // no heap, and the page cache decides whether it stays in memory.
     if (file)
-        file->put(hash, makeSlice(key));
-    return key;
+        if (auto filed = file->put(hash, expanded.get()))
+            return filed;
+    return expanded;
+}
+
+// A verification against the key with this fingerprint has failed. If the
+// file holds a copy, is that copy what was stored?
+static bool
+keyIntact(uint256 const& hash)
+{
+    auto const file = usableFile();
+    return !file || file->intact(hash);
 }
 
 STTx::PQKeySource
@@ -156,6 +191,9 @@ makeSource(ReadView const& view)
     source.bound = [&view](AccountID const& id) { return boundHash(view, id); };
     source.load = [&view](AccountID const& id, uint256 const& hash) {
         return loadKey(view, id, hash);
+    };
+    source.intact = [](AccountID const&, uint256 const& hash) {
+        return keyIntact(hash);
     };
     return source;
 }
@@ -170,9 +208,12 @@ verifyBound(
     auto const hash = boundHash(view, id);
     if (!hash)
         return std::nullopt;
-    return pq::verifyByHash(*hash, msg, sig, [&] {
-               return loadKey(view, id, *hash);
-           }) == pq::Verdict::good;
+    return pq::verifyByHash(
+               *hash,
+               msg,
+               sig,
+               [&] { return loadKey(view, id, *hash); },
+               [&] { return keyIntact(*hash); }) == pq::Verdict::good;
 }
 
 std::uint64_t
@@ -218,13 +259,20 @@ bind(ApplyView& view, STTx const& tx, beast::Journal j)
         sleData->setFieldVL(sfPQPublicKey, key);
         view.insert(sleData);
 
-        // A key that has just been bound is about to be used. Put it where
-        // the next check will find it without reading the ledger object.
-        // Only for a closing ledger: an open ledger is a guess at what
-        // will be applied.
+        // A key that has just been bound is about to be used. File its
+        // expanded form, which checking this transaction has normally left
+        // in memory, so that later checks find it without reading the
+        // ledger object. Only for a closing ledger: an open ledger is a
+        // guess at what will be applied.
         if (!view.open())
-            if (auto const file = keyFile())
-                file->put(hash, makeSlice(key));
+            if (auto const file = usableFile())
+            {
+                auto expanded = pq::findExpanded(hash);
+                if (!expanded)
+                    expanded = pq::expand(makeSlice(key));
+                if (expanded)
+                    file->put(hash, expanded.get());
+            }
 
         JLOG(j.trace()) << "Post-quantum key bound to " << toBase58(id);
     }

@@ -33,6 +33,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 // pqov shim symbols (external/pqov/pqov_shim.c), one set per SIMD variant.
 extern "C" {
@@ -184,9 +185,10 @@ impl() noexcept
 
     Expanding a compressed UOV key takes about three times as long as
     verifying with the expanded one, so the keys in current use are kept
-    expanded. An entry is 321 KB, which is why this is small and is not the
-    only cache: see the memo below, and pqkey::KeySource for where a key
-    comes from when it is not here.
+    expanded. An entry is 321 KB. On a node with a key file the bytes are
+    pages of that file, mapped, and an entry here only pins them in place;
+    without one they are on the heap. See the memo below, and
+    pqkey::KeySource for where a key comes from when it is not here.
 
     Addressed by the fingerprint of the key, an entry cannot go stale: a
     binding that changes names another fingerprint, and two ledgers that
@@ -196,11 +198,7 @@ impl() noexcept
     replace a pointer, never while expanding or verifying. */
 class ExpandedKeyCache
 {
-public:
-    using Pointer = std::shared_ptr<std::uint8_t const[]>;
-
-private:
-    using Entry = std::pair<uint256, Pointer>;
+    using Entry = std::pair<uint256, ExpandedKey>;
 
     std::mutex mutex_;
     std::size_t limit_ = 128;
@@ -208,20 +206,30 @@ private:
     std::unordered_map<uint256, std::list<Entry>::iterator, hardened_hash<>>
         index_;
 
-public:
+    // Entries are released after the lock is, because releasing one that
+    // lives in a mapped file calls back into the file.
     void
-    setLimit(std::size_t entries)
+    trim(std::vector<ExpandedKey>& released)
     {
-        std::lock_guard lock(mutex_);
-        limit_ = std::max<std::size_t>(entries, 1);
         while (lru_.size() > limit_)
         {
+            released.push_back(std::move(lru_.back().second));
             index_.erase(lru_.back().first);
             lru_.pop_back();
         }
     }
 
-    Pointer
+public:
+    void
+    setLimit(std::size_t entries)
+    {
+        std::vector<ExpandedKey> released;
+        std::lock_guard lock(mutex_);
+        limit_ = std::max<std::size_t>(entries, 1);
+        trim(released);
+    }
+
+    ExpandedKey
     find(uint256 const& hash)
     {
         std::lock_guard lock(mutex_);
@@ -232,31 +240,36 @@ public:
         return it->second->second;
     }
 
-    /// Expand `cpk` (outside the lock) and make it the entry for `hash`.
-    Pointer
-    expandAndInsert(uint256 const& hash, Slice const& cpk)
+    /// Make `pk` the entry for `hash`, unless there already is one.
+    ExpandedKey
+    insert(uint256 const& hash, ExpandedKey pk)
     {
-        std::shared_ptr<std::uint8_t[]> pk(new std::uint8_t[uovIpPkBytes]);
-        if (impl().expand(pk.get(), cpk.data()) != 0)
-            return nullptr;
-        Pointer const result = pk;
-
+        std::vector<ExpandedKey> released;
         std::lock_guard lock(mutex_);
         if (auto const it = index_.find(hash); it != index_.end())
         {
-            // Someone else expanded the same key meanwhile. Theirs is
-            // identical; keep it.
+            // Someone else loaded the same key meanwhile. Keep theirs.
             lru_.splice(lru_.begin(), lru_, it->second);
+            released.push_back(std::move(pk));
             return it->second->second;
         }
-        lru_.emplace_front(hash, result);
+        lru_.emplace_front(hash, pk);
         index_[hash] = lru_.begin();
-        while (lru_.size() > limit_)
+        trim(released);
+        return pk;
+    }
+
+    void
+    erase(uint256 const& hash)
+    {
+        ExpandedKey released;
+        std::lock_guard lock(mutex_);
+        if (auto const it = index_.find(hash); it != index_.end())
         {
-            index_.erase(lru_.back().first);
-            lru_.pop_back();
+            released = std::move(it->second->second);
+            lru_.erase(it->second);
+            index_.erase(it);
         }
-        return result;
     }
 };
 
@@ -514,17 +527,47 @@ keyHash(Slice const& key)
     return sha512Half(key);
 }
 
+std::size_t
+expandedKeyBytes(KeyType type) noexcept
+{
+    switch (type)
+    {
+        case KeyType::uovIp:
+            return uovIpPkBytes;
+    }
+    return 0;  // LCOV_EXCL_LINE
+}
+
+ExpandedKey
+expand(Slice const& key)
+{
+    auto const t = keyTypeOf(key);
+    if (!t || *t != KeyType::uovIp)
+        return nullptr;
+    std::shared_ptr<std::uint8_t[]> pk(new std::uint8_t[uovIpPkBytes]);
+    if (impl().expand(pk.get(), key.data() + 1) != 0)
+        return nullptr;
+    return pk;
+}
+
+ExpandedKey
+findExpanded(uint256 const& hash)
+{
+    return cache().find(hash);
+}
+
 Verdict
 verifyByHash(
     uint256 const& hash,
     Slice const& msg,
     Slice const& sig,
-    KeyLoader const& load) noexcept
+    KeyLoader const& load,
+    KeyRecheck const& intact) noexcept
 {
     try
     {
         // One type today, so the signature's length is known without the
-        // key. With more, the cached entry and the loaded key say which.
+        // key. With more, the binding record will have to say which.
         if (sig.size() != signatureBytes(KeyType::uovIp))
             return Verdict::bad;
 
@@ -535,33 +578,43 @@ verifyByHash(
             return Verdict::good;
         }
 
-        auto pk = cache().find(hash);
-        if (pk)
+        for (int attempt = 0; attempt < 2; ++attempt)
         {
-            ++statExpandedHits;
-        }
-        else
-        {
-            if (!load)
-                return Verdict::unavailable;
-            auto const key = load();
-            if (!key)
-                return Verdict::unavailable;
-            auto const t = keyTypeOf(makeSlice(*key));
-            if (!t || *t != KeyType::uovIp)
-                return Verdict::unavailable;
-            pk = cache().expandAndInsert(
-                hash, Slice{key->data() + 1, key->size() - 1});
-            if (!pk)
-                return Verdict::bad;
-            ++statLoads;
-        }
+            auto pk = cache().find(hash);
+            if (pk)
+            {
+                if (attempt == 0)
+                    ++statExpandedHits;
+            }
+            else
+            {
+                if (!load)
+                    return Verdict::unavailable;
+                pk = load();
+                if (!pk)
+                    return Verdict::unavailable;
+                pk = cache().insert(hash, std::move(pk));
+                ++statLoads;
+            }
 
-        if (impl().verifyPk(msg.data(), msg.size(), sig.data(), pk.get()) != 0)
+            if (impl().verifyPk(msg.data(), msg.size(), sig.data(), pk.get()) ==
+                0)
+            {
+                memo().insert(memoKey);
+                return Verdict::good;
+            }
+
+            // It failed. That is the answer unless the key was damaged
+            // where it is kept, in which case forget it and try once more
+            // with a key loaded afresh.
+            if (attempt == 0 && intact && !intact())
+            {
+                pk.reset();
+                cache().erase(hash);
+                continue;
+            }
             return Verdict::bad;
-
-        memo().insert(memoKey);
-        return Verdict::good;
+        }
     }
     catch (std::exception const&)
     {
@@ -583,8 +636,7 @@ verify(
     {
         if (useCache)
             return verifyByHash(keyHash(key), msg, sig, [&key] {
-                       return std::optional<Blob>{
-                           Blob(key.data(), key.data() + key.size())};
+                       return expand(key);
                    }) == Verdict::good;
 
         switch (*t)

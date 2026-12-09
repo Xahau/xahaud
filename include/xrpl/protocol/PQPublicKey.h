@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 
 namespace ripple {
@@ -183,9 +184,10 @@ signingData(Slice const& classicalData, Slice const& classicalSignature);
 //      ingress, when it enters the open ledger, and again each time
 //      consensus applies it. Only the first costs anything.
 //   2. A cache of expanded keys, in memory, for the keys in current use.
-//   3. A loader, supplied by the caller, that is asked for the key only if
-//      (1) and (2) both miss. The node's loader tries a file of recently
-//      used keys before it reads the ledger (pqkey::KeySource).
+//   3. A loader, supplied by the caller, that is asked for the expanded key
+//      only if (1) and (2) both miss. The node's loader takes it from a
+//      memory-mapped file of expanded keys, and expands the ledger's copy
+//      only for a key that is not there either (pqkey::KeySource).
 //
 // Everything is addressed by the fingerprint of the key (keyHash), so a
 // cached entry can never be stale: another key is another fingerprint.
@@ -197,6 +199,25 @@ signingData(Slice const& classicalData, Slice const& classicalSignature);
 uint256
 keyHash(Slice const& key);
 
+/** A public key in the form verification uses: expandedKeyBytes() bytes.
+    Shared and immutable. Where the bytes live is the owner's business: the
+    heap, or a page of a mapped file that stays put for as long as this is
+    held. */
+using ExpandedKey = std::shared_ptr<std::uint8_t const[]>;
+
+/// Size of the expanded form of a key of this type: 321,300 for uovIp
+std::size_t
+expandedKeyBytes(KeyType type) noexcept;
+
+/// Expand a well-formed encoded key (type | key) on the heap. nullptr if it
+/// is not one.
+ExpandedKey
+expand(Slice const& key);
+
+/// The expanded key with this fingerprint, if it is in memory
+ExpandedKey
+findExpanded(uint256 const& hash);
+
 enum class Verdict {
     good,
     bad,
@@ -204,19 +225,30 @@ enum class Verdict {
     unavailable
 };
 
-/** Supplies the encoded key with the fingerprint being verified against.
-    The loader vouches for it: either it read the key from the ledger object
-    the fingerprint names, or it has hashed what it returns. */
-using KeyLoader = std::function<std::optional<Blob>()>;
+/** Supplies the expanded key whose fingerprint is being verified against.
+    The loader vouches for it: it expanded a key that it read from the
+    ledger object the fingerprint names, or that it hashed, or it kept such
+    an expansion somewhere it trusts. nullptr if it has no such key. */
+using KeyLoader = std::function<ExpandedKey()>;
+
+/** Asked when a verification fails: is the key the loader supplied still
+    what it stored? A loader that keeps expanded keys in a file answers by
+    checking the copy, discards a damaged one, and says false; the
+    verification is then repeated once with a key loaded afresh. This is
+    what makes a failure final: no cache can turn a good signature bad. */
+using KeyRecheck = std::function<bool()>;
 
 /** Verify `sig` over `msg` with the key whose fingerprint is `hash`.
-    `load` is called only if the expanded key is not cached. */
+    `load` is called only if the expanded key is not in memory; without one
+    the answer is `unavailable` in that case, which lets a caller ask "is
+    this cheap to settle now?". */
 Verdict
 verifyByHash(
     uint256 const& hash,
     Slice const& msg,
     Slice const& sig,
-    KeyLoader const& load) noexcept;
+    KeyLoader const& load,
+    KeyRecheck const& intact = {}) noexcept;
 
 /** Verify `sig` over `msg` with a well-formed encoded public key.
 
