@@ -21,9 +21,11 @@
 #define RIPPLE_APP_MISC_VALIDATOR_KEYS_H_INCLUDED
 
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/UintTypes.h>
+#include <optional>
 #include <string>
 
 namespace ripple {
@@ -43,14 +45,22 @@ public:
         PublicKey publicKey;
         SecretKey secretKey;
 
+        /// The secret of the post-quantum key the manifest binds to
+        /// publicKey. With it, everything this validator signs is the
+        /// classical signature followed by a post-quantum one; without it,
+        /// the classical signature alone.
+        std::optional<pq::SecretSeed> pqSecret;
+
         Keys() = delete;
         Keys(
             PublicKey const& masterPublic_,
             PublicKey const& public_,
-            SecretKey const& secret_)
+            SecretKey const& secret_,
+            std::optional<pq::SecretSeed> const& pqSecret_ = std::nullopt)
             : masterPublicKey(masterPublic_)
             , publicKey(public_)
             , secretKey(secret_)
+            , pqSecret(pqSecret_)
         {
         }
     };

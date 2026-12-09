@@ -34,6 +34,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Sign.h>
 #include <xrpl/protocol/XRPAmount.h>
@@ -94,6 +95,70 @@ struct SetManifest_test : public beast::unit_test::suite
             *publicKeyType(master.pk()),
             master.sk(),
             sfMasterSignature);
+
+        Serializer s;
+        st.add(s);
+        return std::string(static_cast<char const*>(s.data()), s.size());
+    }
+
+    /** A post-quantum key pair, made from a fixed seed. */
+    struct Right
+    {
+        pq::SecretSeed secret;
+        Blob key;
+
+        explicit Right(std::uint8_t n)
+            : secret(makeSlice(Blob(32, n)))
+            , key(*pq::derivePublicKey(pq::KeyType::uovIp, secret))
+        {
+        }
+    };
+
+    /** Builds an LR manifest: makeManifest(), with a post-quantum key
+        appended to each key and a post-quantum signature to each signature.
+
+        Each classical key signs the fields as they stand, both post-quantum
+        keys included; each post-quantum key then signs that and its
+        classical key's signature (pq::cosign).
+    */
+    static std::string
+    makeManifestLR(
+        jtx::Account const& master,
+        Right const& masterRight,
+        jtx::Account const& ephemeral,
+        Right const& ephemeralRight,
+        std::uint32_t seq)
+    {
+        bool const revocation =
+            seq == std::numeric_limits<std::uint32_t>::max();
+
+        STObject st(sfGeneric);
+        st[sfSequence] = seq;
+        st.setFieldVL(
+            sfPublicKey,
+            pq::join(master.pk().slice(), makeSlice(masterRight.key)));
+        if (!revocation)
+            st.setFieldVL(
+                sfSigningPubKey,
+                pq::join(
+                    ephemeral.pk().slice(), makeSlice(ephemeralRight.key)));
+
+        Serializer ss;
+        ss.add32(HashPrefix::manifest);
+        st.addWithoutSigningFields(ss);
+
+        auto const both = [&ss](jtx::Account const& left, Right const& right) {
+            auto const l = ripple::sign(left.pk(), left.sk(), ss.slice());
+            return *pq::cosign(
+                pq::KeyType::uovIp,
+                right.secret,
+                ss.slice(),
+                Slice{l.data(), l.size()});
+        };
+
+        if (!revocation)
+            st.setFieldVL(sfSignature, both(ephemeral, ephemeralRight));
+        st.setFieldVL(sfMasterSignature, both(master, masterRight));
 
         Serializer s;
         st.add(s);
@@ -1249,6 +1314,165 @@ struct SetManifest_test : public beast::unit_test::suite
         BEAST_EXPECT(!env.le(keylet::manifest(master.pk())));
     }
 
+    void
+    testLR(FeatureBitset features)
+    {
+        testcase("post-quantum keys (LR manifests)");
+        using namespace jtx;
+
+        constexpr auto revocation = std::numeric_limits<std::uint32_t>::max();
+
+        Right const masterRight{1};
+        Right const otherRight{2};
+        Right const ephRight{3};
+        Right const ephRight2{4};
+
+        auto const master = Account("master", KeyType::ed25519);
+        auto const eph1 = Account("eph1", KeyType::secp256k1);
+        auto const eph2 = Account("eph2", KeyType::secp256k1);
+        auto const eph3 = Account("eph3", KeyType::secp256k1);
+        auto const eph4 = Account("eph4", KeyType::secp256k1);
+
+        auto const lr = makeManifestLR(master, masterRight, eph2, ephRight, 2);
+
+        {
+            Env env{*this, makeConfig(), features};
+
+            // An LR manifest is two keys of 46.6 KB each, and its fee is by
+            // the byte.
+            env.fund(XRP(10000), master);
+            env.close();
+
+            // A classical manifest, at a sequence above the LR one to come.
+            BEAST_EXPECT(
+                engineResult(submit(env, makeManifest(master, eph1, 5))) ==
+                "tesSUCCESS");
+            env.close();
+
+            // The LR manifest replaces it whatever their sequences: a
+            // classical manifest forged with a high sequence cannot keep
+            // the real one out.
+            BEAST_EXPECT(engineResult(submit(env, lr)) == "tesSUCCESS");
+            env.close();
+
+            // Stored as signed: the post-quantum keys are in the key fields
+            // and the objects are still found by the classical keys.
+            auto const byMaster = env.le(keylet::manifest(master.pk()));
+            auto const byEphemeral = env.le(keylet::manifest(eph2.pk()));
+            if (!BEAST_EXPECT(byMaster && byEphemeral))
+                return;
+            BEAST_EXPECT(byMaster->getFieldU32(sfSequence) == 2);
+            BEAST_EXPECT(
+                byMaster->getFieldVL(sfPublicKey) ==
+                pq::join(master.pk().slice(), makeSlice(masterRight.key)));
+            BEAST_EXPECT(
+                byMaster->getFieldVL(sfSigningPubKey) ==
+                pq::join(eph2.pk().slice(), makeSlice(ephRight.key)));
+            BEAST_EXPECT(byMaster->getAccountID(sfAccount) == master.id());
+            BEAST_EXPECT(!env.le(keylet::manifest(eph1.pk())));
+
+            // Replay is still refused on sequence.
+            BEAST_EXPECT(
+                engineResult(submit(env, lr)) == "tefPAST_MANIFEST_SEQ");
+
+            // The master key can no longer sign alone, to rotate or to
+            // revoke, nor take another post-quantum key.
+            BEAST_EXPECT(
+                engineResult(submit(env, makeManifest(master, eph3, 9))) ==
+                "tefBAD_AUTH");
+            BEAST_EXPECT(
+                engineResult(
+                    submit(env, makeManifest(master, eph3, revocation))) ==
+                "tefBAD_AUTH");
+            BEAST_EXPECT(
+                engineResult(submit(
+                    env,
+                    makeManifestLR(master, otherRight, eph3, ephRight2, 9))) ==
+                "tefBAD_AUTH");
+            env.close();
+            BEAST_EXPECT(
+                env.le(keylet::manifest(master.pk()))
+                    ->getFieldU32(sfSequence) == 2);
+
+            // Read back out of the ledger, the manifest verifies with all
+            // four of its signatures and binds the cache as well.
+            {
+                ManifestCache cache;
+                BEAST_EXPECT(
+                    cache.applyLedger(*env.closed(), {master.pk()}) == 1);
+                BEAST_EXPECT(cache.getSigningKey(master.pk()) == eph2.pk());
+                BEAST_EXPECT(
+                    cache.getMasterPQKeyHash(master.pk()) ==
+                    pq::keyHash(makeSlice(masterRight.key)));
+                BEAST_EXPECT(
+                    cache.applyManifest(*deserializeManifest(makeManifest(
+                        master, eph3, 9))) == ManifestDisposition::invalid);
+            }
+
+            // The ephemeral pair rotates under the same master pair.
+            BEAST_EXPECT(
+                engineResult(submit(
+                    env,
+                    makeManifestLR(master, masterRight, eph3, ephRight2, 3))) ==
+                "tesSUCCESS");
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::manifest(eph2.pk())));
+            BEAST_EXPECT(env.le(keylet::manifest(eph3.pk())));
+
+            // And the master pair revokes itself.
+            BEAST_EXPECT(
+                engineResult(submit(
+                    env,
+                    makeManifestLR(
+                        master, masterRight, eph4, ephRight, revocation))) ==
+                "tesSUCCESS");
+            env.close();
+            BEAST_EXPECT(
+                env.le(keylet::manifest(master.pk()))
+                    ->getFieldU32(sfSequence) == revocation);
+        }
+
+        // A classical revocation is final: an LR manifest does not replace
+        // it.
+        {
+            Env env{*this, makeConfig(), features};
+            env.fund(XRP(10000), master);
+            env.close();
+
+            BEAST_EXPECT(
+                engineResult(
+                    submit(env, makeManifest(master, eph1, revocation))) ==
+                "tesSUCCESS");
+            env.close();
+            BEAST_EXPECT(
+                engineResult(submit(env, lr)) == "tefREVOKED_MANIFEST");
+        }
+
+        // Without PQSignatures an LR manifest is what it was before a
+        // server could read one: not a manifest.
+        {
+            Env env{*this, makeConfig(), features - featurePQSignatures};
+            env.fund(XRP(10000), master);
+            env.close();
+
+            auto const result = submit(env, lr);
+            BEAST_EXPECT(result[jss::error].asString() == "invalidManifest");
+            BEAST_EXPECT(!result.isMember(jss::engine_result));
+
+            // Nor does the transactor take one built by hand.
+            BEAST_EXPECT(
+                applyDirect(env, envelope(env, lr, master.id())) ==
+                temMALFORMED);
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::manifest(master.pk())));
+
+            // Classical manifests are untouched by any of this.
+            BEAST_EXPECT(
+                engineResult(submit(env, makeManifest(master, eph1, 1))) ==
+                "tesSUCCESS");
+        }
+    }
+
 public:
     void
     run() override
@@ -1269,6 +1493,7 @@ public:
         testLedgerOutranksGossip(sa);
         testDirectory(sa);
         testDisabled(sa);
+        testLR(sa);
     }
 };
 

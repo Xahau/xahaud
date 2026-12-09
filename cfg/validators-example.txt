@@ -37,8 +37,19 @@
 #   publisher key.
 #   Validator list keys should be hex-encoded.
 #
+#   A publisher that has bound a post-quantum key to its master key
+#   (PQSignatures amendment) can be listed with it: the master key, followed
+#   on the same line, with nothing in between, by the fingerprint of the
+#   post-quantum key (32 bytes: SHA-512Half of the key as it appears in the
+#   publisher's manifest; "validator-keys show_list_key" prints the line).
+#   The publisher is then believed only through a manifest that binds that
+#   key, and its lists only if signed by both kinds of key. The post-quantum
+#   key itself is never listed here; it is in the manifest. Listed by its
+#   master key alone, a publisher may be of either kind.
+#
 #   Examples:
 #    EDA46E9C39B1389894E690E58914DC1029602870370A0993E5B87C4A24EAF4A8E8
+#    <master key, 66 hex digits><fingerprint, 64 hex digits>
 #
 # [import_vl_keys]
 #

@@ -182,8 +182,12 @@ checkValidity(
                                      .getField(sfManifest)
                                      .downcast<STObject>();
 
+        // A manifest that binds post-quantum keys (LR) is one only once
+        // featurePQSignatures is enabled.
         auto man = deserializeManifest(manObj);
-        if (!man.has_value() || !man->verify())
+        if (!man.has_value() ||
+            (man->isLR() && !rules.enabled(featurePQSignatures)) ||
+            !man->verify())
             return {Validity::SigBad, "Manifest signature is bad"};
 
         std::string reason;

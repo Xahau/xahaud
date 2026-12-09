@@ -164,13 +164,26 @@ ValidatorList::load(
 
         auto const ret = strUnHex(key);
 
-        if (!ret || !publicKeyType(makeSlice(*ret)))
+        // L | fingerprint. The master key, alone or followed by the
+        // fingerprint (pq::keyHash) of the post-quantum key its manifest has
+        // to bind to it. Never that key itself: the key is in the manifest,
+        // and this only says which key it must be.
+        constexpr std::size_t classicalBytes = 33;
+        std::optional<uint256> pqKeyHash;
+        bool const valid = ret &&
+            (ret->size() == classicalBytes ||
+             ret->size() == classicalBytes + uint256::bytes) &&
+            publicKeyType(Slice{ret->data(), classicalBytes});
+        if (valid && ret->size() > classicalBytes)
+            pqKeyHash = uint256::fromVoid(ret->data() + classicalBytes);
+
+        if (!valid)
         {
             JLOG(j_.error()) << "Invalid validator list publisher key: " << key;
             return false;
         }
 
-        auto id = PublicKey(makeSlice(*ret));
+        auto id = PublicKey(Slice{ret->data(), classicalBytes});
         auto status = PublisherStatus::unavailable;
 
         if (publisherManifests_.revoked(id))
@@ -189,6 +202,8 @@ ValidatorList::load(
         }
 
         publisherLists_[id].status = status;
+        if (pqKeyHash)
+            publisherPQKeyHashes_[id] = *pqKeyHash;
         ++count;
     }
 
@@ -1366,6 +1381,14 @@ ValidatorList::verify(
     PublicKey masterPubKey = m->masterKey;
     auto const revoked = m->revoked();
 
+    // A publisher configured with a post-quantum key is believed only
+    // through a manifest that binds that key, a revocation included. With
+    // only the classical key to go by, a forged classical manifest would be
+    // as good as the real one on a node that has seen neither.
+    auto const pin = publisherPQKeyHashes_.find(masterPubKey);
+    if (pin != publisherPQKeyHashes_.end() && m->masterPQKeyHash != pin->second)
+        return {ListDisposition::untrusted, masterPubKey};
+
     auto const result = publisherManifests_.applyManifest(std::move(*m));
 
     if (revoked && result == ManifestDisposition::accepted)
@@ -1380,9 +1403,20 @@ ValidatorList::verify(
     if (revoked || !signingKey || result == ManifestDisposition::invalid)
         return {ListDisposition::untrusted, masterPubKey};
 
+    // Nor through a manifest held from before the key was configured (the
+    // wallet keeps publisher manifests across restarts).
+    if (pin != publisherPQKeyHashes_.end() &&
+        publisherManifests_.getMasterPQKeyHash(masterPubKey) != pin->second)
+        return {ListDisposition::untrusted, masterPubKey};
+
+    // The list is signed by the publisher's ephemeral key: classical alone,
+    // or classical then post-quantum (L | R) when its manifest binds a
+    // post-quantum key, in which case nothing less is accepted.
     auto const sig = strUnHex(signature);
     auto const data = base64_decode(blob);
-    if (!sig || !ripple::verify(*signingKey, makeSlice(data), makeSlice(*sig)))
+    if (!sig ||
+        !publisherManifests_.verify(
+            *signingKey, makeSlice(data), makeSlice(*sig)))
         return {ListDisposition::invalid, masterPubKey};
 
     Json::Reader r;

@@ -68,6 +68,22 @@ namespace pq {
     key signed, then the classical signature (signingData()). Covering the
     classical signature means that whoever can forge the classical half
     still cannot re-sign it and keep the post-quantum half valid.
+
+    Validators and validator list publishers sign the same way, and their
+    keys are bound by their manifests instead of by the ledger. In a
+    manifest all four fields are two-part, or none is:
+
+      PublicKey         master L key | master R key
+      SigningPubKey     ephemeral L key | ephemeral R key
+      MasterSignature   L signature | R signature, by the master keys
+      Signature         L signature | R signature, by the ephemeral keys
+
+    and whatever an ephemeral key of such a manifest signs afterwards (a
+    validation, a proposal, a validator list) carries L signature | R
+    signature where it carried the L signature before, with nothing added
+    to the key beside it: the manifest already says what the R key is. For a
+    validation or a proposal, "the bytes the classical key signed" are the
+    32 bytes of its signing hash. See Manifest and ManifestCache.
 */
 
 /** Scheme + parameter set. Values are never reused: a parameter tweak is a
@@ -87,6 +103,9 @@ publicKeyBytes(KeyType t) noexcept;
 /// Size of a signature for a type (135 for uovIp)
 std::size_t
 signatureBytes(KeyType t) noexcept;
+
+/// Size of the longest signature of any known type, for fixed buffers
+constexpr std::size_t maxSignatureBytes = 135;
 
 /** The type of a well-formed encoded public key: a known type byte followed
     by exactly publicKeyBytes(type) bytes. std::nullopt otherwise. */
@@ -347,6 +366,16 @@ derivePublicKey(KeyType t, SecretSeed const& secret);
     std::nullopt on failure. */
 std::optional<Blob>
 sign(KeyType t, SecretSeed const& secret, Slice const& msg);
+
+/** The two-part signature L | R: `classicalSignature` followed by the
+    signature of signingData(classicalData, classicalSignature) by `secret`.
+    std::nullopt on failure, of any kind: this does not throw. */
+std::optional<Blob>
+cosign(
+    KeyType t,
+    SecretSeed const& secret,
+    Slice const& classicalData,
+    Slice const& classicalSignature) noexcept;
 
 /// Name of the SIMD variant in use ("avx2" or "portable")
 char const*

@@ -55,8 +55,45 @@ is gated behind the `PQSignatures` amendment.
   requests like the other secrets.
 - New optional `[pq_key_cache]` stanza for the node's file of expanded
   post-quantum keys; see `cfg/xahaud-example.cfg`.
-- Validator keys, manifests, validations and proposals are unchanged
-  (classical) in this release, as are payment channel claims.
+- Validators and validator list publishers can bind post-quantum keys too,
+  in the same packed form. Nothing is added to a manifest, a validation, a
+  proposal or a validator list; each existing field holds L, or L followed
+  by R.
+  - A manifest is L or LR as a whole. In an LR manifest `PublicKey` is the
+    master key followed by its post-quantum key, `SigningPubKey` the
+    ephemeral key followed by its post-quantum key, and `MasterSignature`
+    and `Signature` each a classical signature followed by a post-quantum
+    one. A revocation has the master's pair only. An LR manifest is about
+    93.7 KB.
+  - The classical keys remain the identities: validators are listed,
+    configured and looked up by their 33-byte keys as before.
+  - Once a master key has an LR manifest it can no longer sign alone: a
+    later manifest for it, a revocation included, must carry the same
+    post-quantum key. An LR manifest replaces a classical one whatever
+    their sequence numbers (a classical revocation is never replaced), and
+    must name a new ephemeral key. A validator has no way to unbind.
+  - What the ephemeral key of an LR manifest signs is two-part as well, and
+    a classical signature alone from it is refused: `Signature` of a
+    validation, `signature` of a `TMProposeSet`, and the `signature` of a
+    validator list. The post-quantum part of a validation or proposal
+    covers its 32-byte signing hash. `SigningPubKey` of a validation stays
+    33 bytes.
+  - `validation_secret_key` in a `[validator_token]` is 32 bytes, or 64:
+    the classical secret followed by the post-quantum secret. The token
+    must match its manifest or the server does not start.
+  - An entry of `[validator_list_keys]` is the publisher's master key,
+    alone or followed by the SHA-512Half of its post-quantum key (65 bytes
+    in all). With the fingerprint, the publisher is believed only through
+    an LR manifest binding that key. The key itself is only ever in the
+    manifest.
+  - `SetManifest` accepts an LR manifest only with `PQSignatures` enabled,
+    and holds the ledger to the same binding rules (`tefBAD_AUTH`). A node
+    does not auto-publish one before then.
+  - `Import` is unchanged: a manifest or validation in an XPOP is classical
+    or it is refused, as before.
+  - Servers without this release cannot read an LR manifest, so a validator
+    or publisher should not switch before the amendment is enabled.
+- Payment channel claims are unchanged (classical) in this release.
 - Builds pqov (`external/pqov`; the upstream sources come from a Conan
   recipe, pinned by hash) in a portable and an AVX2 (x86-64) variant, selected
   at run time. Existing build directories need

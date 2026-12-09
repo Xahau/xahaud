@@ -120,6 +120,8 @@ constexpr std::size_t uovIpPkBytes = 321300;
 constexpr std::size_t uovIpSigBytes = 135;
 constexpr std::size_t seedBytes = 32;
 
+static_assert(uovIpSigBytes <= maxSignatureBytes);
+
 struct Impl
 {
     char const* name;
@@ -628,15 +630,13 @@ verify(
                        return expand(key);
                    }) == Verdict::good;
 
-        switch (*t)
-        {
-            case KeyType::uovIp:
-                return impl().verifyCpk(
-                           msg.data(),
-                           msg.size(),
-                           sig.data(),
-                           key.data() + 1) == 0;
-        }
+        // Expanded here, on the heap, and dropped. pqov's own
+        // expand-and-verify keeps the expanded key, 321 KB of it, on the
+        // stack, which is more than a coroutine's stack can be asked for;
+        // and a manifest or a hook can bring a key to verify with there.
+        auto const pk = expand(key);
+        return pk &&
+            impl().verifyPk(msg.data(), msg.size(), sig.data(), pk.get()) == 0;
     }
     catch (std::exception const&)
     {
@@ -737,6 +737,28 @@ sign(KeyType t, SecretSeed const& secret, Slice const& msg)
     if (result != 0)
         return std::nullopt;
     return sig;
+}
+
+std::optional<Blob>
+cosign(
+    KeyType t,
+    SecretSeed const& secret,
+    Slice const& classicalData,
+    Slice const& classicalSignature) noexcept
+{
+    try
+    {
+        auto const message = signingData(classicalData, classicalSignature);
+        auto const right = sign(t, secret, makeSlice(message));
+        if (!right)
+            return std::nullopt;
+        return join(classicalSignature, makeSlice(*right));
+    }
+    catch (std::exception const&)
+    {
+        // Signing runs on a thread of its own, which may not start.
+        return std::nullopt;
+    }
 }
 
 char const*

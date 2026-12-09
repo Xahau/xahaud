@@ -82,6 +82,7 @@
 #include <exception>
 
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -1270,7 +1271,17 @@ NetworkOPsImp::publishNewerManifests(ReadView const& ledger)
             continue;
 
         auto const held = app_.validatorManifests().getRawManifest(pk);
-        if (!held || held->first <= sleMan->getFieldU32(sfSequence))
+        if (!held)
+            continue;
+
+        // Newer than the ledger's. Or an LR manifest where the ledger's is
+        // classical and not a revocation: that replaces it whatever their
+        // sequences, here as in every manifest cache (SetManifest::preclaim).
+        bool const upgrade = app_.validatorManifests().getMasterPQKeyHash(pk) &&
+            sleMan->getFieldVL(sfPublicKey).size() == pk.size() &&
+            sleMan->getFieldU32(sfSequence) !=
+                std::numeric_limits<std::uint32_t>::max();
+        if (!upgrade && held->first <= sleMan->getFieldU32(sfSequence))
             continue;
 
         auto const hex = makeSetManifestTx(

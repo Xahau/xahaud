@@ -95,7 +95,11 @@ WorkFile::run()
                 strand_, std::bind(&WorkFile::run, shared_from_this())));
 
     error_code ec;
-    auto const fileContents = getFileContents(ec, path_, megabytes(1));
+    // As much as a list fetched over HTTP may be (Beast's default limit on
+    // a response body). A list of validators with post-quantum keys carries
+    // some 125 KB of manifest for each, encoded twice over, and is cached
+    // to a file that is read back through here.
+    auto const fileContents = getFileContents(ec, path_, megabytes(8));
 
     XRPL_ASSERT(cb_, "ripple::detail::WorkFile::run : callback is set");
     cb_(ec, fileContents);
