@@ -3791,6 +3791,13 @@ struct XahauGenesis_test : public beast::unit_test::suite
         return env.current()->info().parentCloseTime;
     }
 
+    // The sfRewardTime a ClaimReward applied to the open ledger will write.
+    NetClock::time_point
+    rewardTime(jtx::Env& env)
+    {
+        return lastClose(env);
+    }
+
     void
     validateTime(NetClock::time_point const& value, std::uint64_t ledgerTime)
     {
@@ -4130,7 +4137,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         STAmount const preDavid = env.balance(david);
         STAmount const preEdward = env.balance(edward);
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -4179,7 +4186,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         STAmount const preDavid1 = env.balance(david);
         STAmount const preEdward1 = env.balance(edward);
         STAmount const preUser1 = env.balance(user);
-        NetClock::time_point const preTime1 = lastClose(env);
+        NetClock::time_point const preTime1 = rewardTime(env);
         std::uint32_t const preLedger1 = env.current()->seq();
         auto const [acct1, acctSle1] = accountKeyAndSle(*env.current(), user);
 
@@ -4309,7 +4316,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         STAmount const preDavid = env.balance(david);
         STAmount const preEdward = env.balance(edward);
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -4444,7 +4451,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
             STAmount const preCarol = env.balance(carol);
             STAmount const preDavid = env.balance(david);
             STAmount const preEdward = env.balance(edward);
-            NetClock::time_point const preTime = lastClose(env);
+            NetClock::time_point const preTime = rewardTime(env);
             std::uint32_t const preLedger = env.current()->seq();
             auto const [acct, acctSle] =
                 accountKeyAndSle(*env.current(), alice);
@@ -4541,7 +4548,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -4574,7 +4581,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // pre claim values
         std::uint32_t const preLedger1 = env.current()->seq();
-        NetClock::time_point const preTime1 = lastClose(env);
+        NetClock::time_point const preTime1 = rewardTime(env);
 
         // opt in for claim rewards
         env(claimReward(user, env.master), fee(feesXRP), ter(tesSUCCESS));
@@ -4655,7 +4662,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -4738,7 +4745,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5092,7 +5099,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
             // define pre close values
             STAmount const preUser = env.balance(user);
-            NetClock::time_point const preTime = lastClose(env);
+            NetClock::time_point const preTime = rewardTime(env);
             std::uint32_t const preLedger = env.current()->seq();
             auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5187,7 +5194,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5281,7 +5288,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5371,7 +5378,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5465,7 +5472,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5553,7 +5560,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5644,7 +5651,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 

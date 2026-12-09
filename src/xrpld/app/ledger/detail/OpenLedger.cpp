@@ -122,28 +122,39 @@ OpenLedger::accept(
     for (auto const& item : locals)
         app.getTxQ().apply(app, *next, item.second, flags, j_);
 
-    // If we didn't relay this transaction recently, relay it to all peers
-    for (auto const& txpair : next->txs)
+    // The transaction is parsed from its serialization on iterator
+    // dereference, so the try must surround the dereference: an unreadable
+    // entry must not stop the accept.
+    for (auto it = next->txs.begin(), end = next->txs.end(); it != end; ++it)
     {
-        auto const& tx = txpair.first;
-        auto const txId = tx->getTransactionID();
-
-        // skip emitted txns
-        if (tx->isFieldPresent(sfEmitDetails))
-            continue;
-
-        if (auto const toSkip = app.getHashRouter().shouldRelay(txId))
+        try
         {
-            JLOG(j_.debug()) << "Relaying recovered tx " << txId;
-            protocol::TMTransaction msg;
-            Serializer s;
+            auto const txpair = *it;
+            auto const& tx = txpair.first;
+            auto const txId = tx->getTransactionID();
 
-            tx->add(s);
-            msg.set_rawtransaction(s.data(), s.size());
-            msg.set_status(protocol::tsNEW);
-            msg.set_receivetimestamp(
-                app.timeKeeper().now().time_since_epoch().count());
-            app.overlay().relay(txId, msg, *toSkip);
+            // skip emitted txns
+            if (tx->isFieldPresent(sfEmitDetails))
+                continue;
+
+            if (auto const toSkip = app.getHashRouter().shouldRelay(txId))
+            {
+                JLOG(j_.debug()) << "Relaying recovered tx " << txId;
+                protocol::TMTransaction msg;
+                Serializer s;
+
+                tx->add(s);
+                msg.set_rawtransaction(s.data(), s.size());
+                msg.set_status(protocol::tsNEW);
+                msg.set_receivetimestamp(
+                    app.timeKeeper().now().time_since_epoch().count());
+                app.overlay().relay(txId, msg, *toSkip);
+            }
+        }
+        catch (std::exception const& ex)
+        {
+            JLOG(j_.debug())
+                << "Cannot relay unreadable recovered tx: " << ex.what();
         }
     }
 
@@ -176,6 +187,12 @@ OpenLedger::apply_one(
 {
     if (retry)
         flags = flags | tapRETRY;
+    // Drop a transaction that fails the local checks (e.g. one whose
+    // serialization does not round-trip): it would otherwise be stored in
+    // the open ledger and break every later iteration of it.
+    if (checkValidity(app.getHashRouter(), *tx, view.rules(), app.config())
+            .first == Validity::SigGoodOnly)
+        return Result::failure;
     // If it's in anybody's proposed set, try to keep it in the ledger
     auto const result = ripple::apply(app, view, *tx, flags, j);
     if (result.applied || result.ter == terQUEUED)
