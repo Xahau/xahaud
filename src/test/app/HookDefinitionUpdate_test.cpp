@@ -80,9 +80,8 @@ class HookDefinitionUpdate_test : public beast::unit_test::suite
     }
 
     // The result of a HookDefinitionUpdate whose stored wasm no longer passes
-    // the guard checker, or makes it throw. This is under discussion, so every
-    // test refers to it by this name.
-    static constexpr TECcodes revalidationFailed = tecINTERNAL;
+    // the guard checker, or makes it throw.
+    static constexpr TECcodes revalidationFailed = tecFAILED_PROCESSING;
 
     // An accept hook like hookWithCbak, with `nops` extra nop instructions in
     // each of its functions, so that the cost of a hook can be told apart from
