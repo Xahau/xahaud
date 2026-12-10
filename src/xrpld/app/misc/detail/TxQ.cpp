@@ -106,17 +106,18 @@ TxQ::FeeMetrics::update(
     TxQ::Setup const& setup)
 {
     std::vector<FeeLevel64> feeLevels;
-    auto const txBegin = view.txs.begin();
-    auto const txEnd = view.txs.end();
-    auto const size = std::distance(txBegin, txEnd);
-    feeLevels.reserve(size);
-    std::for_each(txBegin, txEnd, [&](auto const& tx) {
+    for (auto const& tx : view.txs)
+    {
+        // featureRNG: every proposing validator puts a zero-fee ttENTROPY
+        // into every ledger. These are consensus plumbing, not demand for
+        // ledger space, so they must not raise the expected transaction count
+        // or drag down the median fee level used for escalation.
+        if (tx.first->getTxnType() == ttENTROPY)
+            continue;
         feeLevels.push_back(getFeeLevelPaid(view, *tx.first));
-    });
+    }
     std::sort(feeLevels.begin(), feeLevels.end());
-    XRPL_ASSERT(
-        size == feeLevels.size(),
-        "ripple::TxQ::FeeMetrics::update : fee levels size");
+    std::size_t const size = feeLevels.size();
 
     JLOG((timeLeap ? j_.warn() : j_.debug()))
         << "Ledger " << view.info().seq << " has " << size << " transactions. "
@@ -787,6 +788,13 @@ TxQ::apply(
 
         return {terNO_ACCOUNT, false};
     }
+
+    // The queue is keyed by SeqProxy, and every time-sequenced transaction
+    // has SeqProxy sequence(0): two of them would be taken for replacements
+    // of one another. tryDirectApply already applied it if its fee was high
+    // enough, so the only thing left is to say it cannot wait.
+    if (view.rules().enabled(featureJsonTx) && tx->isTimeSequenced())
+        return {telCAN_NOT_QUEUE, false};
 
     // If the transaction needs a Ticket is that Ticket in the ledger?
     SeqProxy const acctSeqProx = SeqProxy::sequence((*sleAccount)[sfSequence]);
@@ -1658,11 +1666,9 @@ TxQ::accept(Application& app, OpenView& view)
                             [seq, txnHash, emitDetails](auto& obj) {
                                 obj[sfLedgerSequence] = seq;
                                 obj[sfTransactionHash] = txnHash;
-                                obj.emplace_back(emitDetails);
-                                /*std::unique_ptr<STBase> ed =
-                                    std::make_unique<STBase>(emitDetails);
-                                ed->setFName(sfEmitDetails);
-                                obj.set(std::move(ed));*/
+                                // replace the template slot rather than
+                                // appending a duplicate (bytes unchanged)
+                                obj.set(STObject(emitDetails));
                             });
 
                         uint256 txID = efTx.getTransactionID();
@@ -1969,7 +1975,14 @@ TxQ::tryDirectApply(
 
     std::optional<SeqProxy> txSeqProx;
 
-    if (!bypassQueue)
+    // A time-sequenced transaction has no sequence to match, and is never in
+    // the queue (TxQ::apply refuses to queue one), so there is no queued
+    // entry to replace either. Unlike a manifest it still has to pay the
+    // open ledger fee: it can be spammed like any signed transaction.
+    bool const timeSequenced =
+        view.rules().enabled(featureJsonTx) && tx->isTimeSequenced();
+
+    if (!bypassQueue && !timeSequenced)
     {
         SeqProxy const acctSeqProx =
             SeqProxy::sequence((*sleAccount)[sfSequence]);

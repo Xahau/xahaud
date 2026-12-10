@@ -23,6 +23,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/tx/detail/SetHook.h>
 #include <xrpl/hook/Enum.h>
+#include <xrpl/hook/Guard.h>
 #include <xrpl/json/json_reader.h>
 #include <xrpl/json/json_writer.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -74,6 +75,13 @@ using JSSMap =
         ripple::sha512Half_s(ripple::Slice(x##_wasm.data(), x##_wasm.size())); \
     [[maybe_unused]] std::string const x##_hash_str = to_string(x##_hash);     \
     [[maybe_unused]] Keylet const x##_keylet = keylet::hookDefinition(x##_hash);
+
+// Class-scope variant: gcc 11 ignores [[maybe_unused]] on data members
+#define HASH_WASM_MEMBER(x)                                                    \
+    uint256 const x##_hash =                                                   \
+        ripple::sha512Half_s(ripple::Slice(x##_wasm.data(), x##_wasm.size())); \
+    std::string const x##_hash_str = to_string(x##_hash);                      \
+    Keylet const x##_keylet = keylet::hookDefinition(x##_hash);
 
 #define EXPECT_HOOK_FEE(x, fee)                               \
     do                                                        \
@@ -940,7 +948,6 @@ public:
         using namespace jtx;
         Env env{*this, features};
 
-        bool const fixNS = env.current()->rules().enabled(fixNSDelete);
         bool const hasHookCanEmit =
             env.current()->rules().enabled(featureHookCanEmit);
         bool const hasNamedHooks =
@@ -1110,7 +1117,7 @@ public:
 
             // ensure the state object is gone
             BEAST_EXPECT(!env.le(stateKeylet));
-            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == (fixNS ? 1 : 2));
+            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
             BEAST_EXPECT(!(env.le("alice")->isFieldPresent(sfHookStateCount)));
         }
 
@@ -1213,9 +1220,7 @@ public:
             env.close();
 
             // Verify state cleanup
-            BEAST_EXPECT(
-                (*env.le(carol))[sfOwnerCount] == features[fixNSDelete] ? 1
-                                                                        : 26);
+            BEAST_EXPECT((*env.le(carol))[sfOwnerCount] == 1);
             BEAST_EXPECT(!env.le(carol)->isFieldPresent(sfHookStateCount));
         }
     }
@@ -1268,7 +1273,6 @@ public:
             0x6aU, 0x24U, 0x00U, 0x0bU};
 
         Env env{*this, features};
-        bool const fixNS = env.current()->rules().enabled(fixNSDelete);
 
         auto const bob = Account{"bob"};
         auto const alice = Account{"alice"};
@@ -1301,47 +1305,36 @@ public:
             iv[jss::Flags] = hsfNSDELETE;
             iv[jss::HookNamespace] = to_string(uint256{beast::zero});
             jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, HSFEE, ter(fixNS ? tesPARTIAL : tesSUCCESS));
+            env(jv, HSFEE, ter(tesPARTIAL));
             env.close();
 
             // ensure the directory is still there
             auto const dirKeylet = keylet::hookStateDir(
                 Account("alice").id(), uint256{beast::zero});
-            if (fixNS)
-            {
-                BEAST_EXPECT(env.le(dirKeylet));
-                BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 2);
-            }
-            else
-            {
-                BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 258);
-                BEAST_EXPECT(!env.le(dirKeylet));
-            }
+            BEAST_EXPECT(env.le(dirKeylet));
+            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 2);
         }
 
         // delete the namespace pass 2
-        if (fixNS)
-        {
-            Json::Value jv;
-            jv[jss::Account] = alice.human();
-            jv[jss::TransactionType] = jss::SetHook;
-            jv[jss::Flags] = 0;
-            jv[jss::Hooks] = Json::Value{Json::arrayValue};
-            Json::Value iv;
-            iv[jss::Flags] = hsfNSDELETE;
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, HSFEE, ter(tesSUCCESS));
-            env.close();
+        Json::Value jv;
+        jv[jss::Account] = alice.human();
+        jv[jss::TransactionType] = jss::SetHook;
+        jv[jss::Flags] = 0;
+        jv[jss::Hooks] = Json::Value{Json::arrayValue};
+        Json::Value iv;
+        iv[jss::Flags] = hsfNSDELETE;
+        iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+        jv[jss::Hooks][0U][jss::Hook] = iv;
+        env(jv, HSFEE, ter(tesSUCCESS));
+        env.close();
 
-            // ensure the directory is gone
-            auto const dirKeylet = keylet::hookStateDir(
-                Account("alice").id(), uint256{beast::zero});
-            BEAST_EXPECT(!env.le(dirKeylet));
+        // ensure the directory is gone
+        auto const dirKeylet =
+            keylet::hookStateDir(Account("alice").id(), uint256{beast::zero});
+        BEAST_EXPECT(!env.le(dirKeylet));
 
-            // ensure the owner count is 1
-            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
-        }
+        // ensure the owner count is 1
+        BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
     }
 
     void
@@ -1363,8 +1356,6 @@ public:
 
         auto const bob = Account{"bob"};
         env.fund(XRP(10000000), bob);
-
-        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
 
         std::string hook =
             "0061736D01000000012A0660057F7F7F7F7F017E60027F7F017E60027F7F017F60"
@@ -1396,18 +1387,21 @@ public:
             HSFEE);
         env.close();
 
+        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
+        auto const preOwnerCount = (*env.le(alice))[sfOwnerCount];
+
         env(invoke::invoke(alice),
             M("test simple"),
             fee(XRP(1)),
-            ter(tesSUCCESS));
+            ter(hasFix ? TER{tesSUCCESS} : TER{tecHOOK_REJECTED}));
         env.close();
 
         BEAST_EXPECT(
-            (*env.le(alice))[sfHookStateCount] == hasFix ? preHookCount + 200
-                                                         : preHookCount + 64);
+            (*env.le(alice))[sfHookStateCount] ==
+            (hasFix ? preHookCount + 201 : preHookCount));
         BEAST_EXPECT(
-            (*env.le(alice))[sfOwnerCount] == hasFix ? preHookCount + 202
-                                                     : preHookCount + 66);
+            (*env.le(alice))[sfOwnerCount] ==
+            (hasFix ? preOwnerCount + 201 : preOwnerCount));
     }
 
     void
@@ -2240,6 +2234,118 @@ public:
                 BEAST_EXPECT(hooksArray[0].isFieldPresent(sfHookName));
                 BEAST_EXPECT(
                     strHex(hooksArray[0].getFieldVL(sfHookName)) == "41424344");
+            }
+        }
+
+        {
+            /// Rename and remove the HookName with HookName-only updates
+            Env env{*this, features};
+
+            env.fund(XRP(10000), alice);
+            env.close();
+
+            // Create with hook name
+            auto jvh = hso(accept_wasm);
+            jvh[jss::HookName] = "41424344";
+            env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+                M("Create named hook"),
+                HSFEE);
+            env.close();
+
+            auto const hookNameOnlyUpdate = [&](std::string const& name) {
+                Json::Value jv;
+                jv[jss::Account] = alice.human();
+                jv[jss::TransactionType] = jss::SetHook;
+                jv[jss::Flags] = 0;
+                jv[jss::Hooks] = Json::Value{Json::arrayValue};
+                Json::Value iv;
+                iv[jss::HookName] = name;
+                jv[jss::Hooks][0U][jss::Hook] = iv;
+                return jv;
+            };
+
+            // Rename: update carrying only a non-empty sfHookName
+            env(hookNameOnlyUpdate("4142434445"),
+                M("Rename hook with a HookName-only update"),
+                HSFEE);
+            env.close();
+            {
+                auto const hooks = env.le(keylet::hook(alice));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(hooksArray[0].isFieldPresent(sfHookName));
+                BEAST_EXPECT(
+                    strHex(hooksArray[0].getFieldVL(sfHookName)) ==
+                    "4142434445");
+            }
+
+            // Remove: update carrying only an empty sfHookName
+            env(hookNameOnlyUpdate(""),
+                M("Remove hook name with a HookName-only update"),
+                HSFEE);
+
+            // In the same open ledger as the removal: the open view hands
+            // the next transaction the very sfHooks entry the SetHook just
+            // modified, so the fee calculation and the hook chain must
+            // tolerate the removed name. This is the path that crashed the
+            // node at submit, and crashed every validator replaying the
+            // pair while building the ledger.
+            {
+                auto jv = invoke::invoke(alice);
+                auto const expectedFee =
+                    calculateBaseFee(*env.current(), *env.jt(jv).stx);
+                BEAST_EXPECT(expectedFee == drops(19));
+                env(jv,
+                    M("Invoke in the same open ledger as the removal"),
+                    HSFEE);
+            }
+            env.close();
+            {
+                auto const hookExecutions =
+                    env.meta()->getFieldArray(sfHookExecutions);
+                BEAST_EXPECT(hookExecutions.size() == 1);
+                BEAST_EXPECT(
+                    hookExecutions[0].getFieldH256(sfHookHash) == accept_hash);
+            }
+            {
+                auto const hooks = env.le(keylet::hook(alice));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(!hooksArray[0].isFieldPresent(sfHookName));
+            }
+
+            // The now non-named hook must still be charged for and
+            // executed by transactions in later ledgers, where the entry
+            // is re-read from its serialized form.
+            {
+                auto jv = invoke::invoke(alice);
+                auto const expectedFee =
+                    calculateBaseFee(*env.current(), *env.jt(jv).stx);
+                BEAST_EXPECT(expectedFee == drops(19));
+                env(jv, M("Invoke after removing the hook name"), HSFEE);
+                env.close();
+                auto const hookExecutions =
+                    env.meta()->getFieldArray(sfHookExecutions);
+                BEAST_EXPECT(hookExecutions.size() == 1);
+                BEAST_EXPECT(
+                    hookExecutions[0].getFieldH256(sfHookHash) == accept_hash);
+            }
+
+            // Removing the name of a hook that has none must be a no-op,
+            // not a thrown FieldErr (-> tefEXCEPTION): makeFieldAbsent on
+            // the untemplated entry throws when the field is missing.
+            env(hookNameOnlyUpdate(""),
+                M("Remove hook name again (no-op)"),
+                HSFEE);
+            env.close();
+            {
+                auto const hooks = env.le(keylet::hook(alice));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(!hooksArray[0].isFieldPresent(sfHookName));
             }
         }
 
@@ -3611,6 +3717,147 @@ public:
             M("Must only contain hook and cbak"),
             HSFEE,
             ter(temMALFORMED));
+
+        {
+            // No import section at all: hook() calls func1, which calls
+            // itself. Without the _g import requirement the call whitelist
+            // is never armed and this would be accepted.
+            std::vector<uint8_t> wasm = {
+                0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,  // header
+                0x01, 0x06, 0x01, 0x60, 0x01, 0x7F, 0x01, 0x7E,  // type
+                0x03, 0x03, 0x02, 0x00, 0x00,                    // function
+                0x07, 0x08, 0x01, 0x04, 'h',  'o',  'o',  'k',   // export
+                0x00, 0x00, 0x0A, 0x1F, 0x02,              // code: 2 bodies
+                0x06, 0x00, 0x20, 0x00, 0x10, 0x01, 0x0B,  // hook: call 1
+                0x16, 0x00,  // func1: 16 nops, call 1 (itself)
+            };
+            wasm.insert(wasm.end(), 16, 0x01);
+            wasm.insert(wasm.end(), {0x20, 0x00, 0x10, 0x01, 0x0B});
+
+            std::stringstream logStream;
+            BEAST_EXPECT(!validateGuards(
+                wasm,
+                logStream,
+                "",
+                hook_api::getImportWhitelist(env.current()->rules()),
+                hook_api::getGuardRulesVersion(env.current()->rules())));
+            BEAST_EXPECT(
+                logStream.str().find("did not import _g") != std::string::npos);
+
+            env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+                M("Must import guard: no import section"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        {
+            // Imports _g and exports hook (returns 0) but has no usable
+            // memory. _g fails before counting without one, so guards would
+            // never end a loop. Not executed here.
+            auto const build = [](std::vector<uint8_t> const& memorySection) {
+                std::vector<uint8_t> wasm = {
+                    0x00,
+                    0x61,
+                    0x73,
+                    0x6D,
+                    0x01,
+                    0x00,
+                    0x00,
+                    0x00,
+                    // type: (i32,i32)->i32, (i32)->i64
+                    0x01,
+                    0x0C,
+                    0x02,
+                    0x60,
+                    0x02,
+                    0x7F,
+                    0x7F,
+                    0x01,
+                    0x7F,
+                    0x60,
+                    0x01,
+                    0x7F,
+                    0x01,
+                    0x7E,
+                    // import: env._g, type 0
+                    0x02,
+                    0x0A,
+                    0x01,
+                    0x03,
+                    'e',
+                    'n',
+                    'v',
+                    0x02,
+                    '_',
+                    'g',
+                    0x00,
+                    0x00,
+                    // function: one function of type 1
+                    0x03,
+                    0x02,
+                    0x01,
+                    0x01};
+                wasm.insert(
+                    wasm.end(), memorySection.begin(), memorySection.end());
+                wasm.insert(
+                    wasm.end(),
+                    {// export: hook = func 1
+                     0x07,
+                     0x08,
+                     0x01,
+                     0x04,
+                     'h',
+                     'o',
+                     'o',
+                     'k',
+                     0x00,
+                     0x01,
+                     // code: 10 nops, i64.const 0
+                     0x0A,
+                     0x10,
+                     0x01,
+                     0x0E,
+                     0x00});
+                wasm.insert(wasm.end(), 10, 0x01);
+                wasm.insert(wasm.end(), {0x42, 0x00, 0x0B});
+                return wasm;
+            };
+
+            auto const validate = [&](std::vector<uint8_t> const& wasm,
+                                      std::stringstream& log) {
+                return validateGuards(
+                    wasm,
+                    log,
+                    "",
+                    hook_api::getImportWhitelist(env.current()->rules()),
+                    hook_api::getGuardRulesVersion(env.current()->rules()));
+            };
+
+            // control: one page of memory is accepted
+            {
+                std::stringstream log;
+                BEAST_EXPECT(
+                    validate(build({0x05, 0x03, 0x01, 0x00, 0x01}), log));
+            }
+
+            // no memory section, and a memory of zero pages
+            for (auto const& memorySection :
+                 {std::vector<uint8_t>{},
+                  std::vector<uint8_t>{0x05, 0x03, 0x01, 0x00, 0x00}})
+            {
+                auto const wasm = build(memorySection);
+                std::stringstream log;
+                BEAST_EXPECT(!validate(wasm, log));
+                BEAST_EXPECT(
+                    log.str().find("memory of at least one page") !=
+                    std::string::npos);
+
+                env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+                    M("Must declare a memory of at least one page"),
+                    HSFEE,
+                    ter(temMALFORMED));
+            }
+        }
     }
 
     void
@@ -4835,6 +5082,218 @@ public:
                 txcount++;
             BEAST_EXPECT(txcount == 0);
         }
+    }
+
+    void
+    test_emit_failure_callback(FeatureBitset features)
+    {
+        testcase("Test emit failure callback");
+        using namespace jtx;
+
+        // An emitted txn that is never applied expires into a ttEMIT_FAILURE
+        // cleanup pseudo, which removes its ltEMITTED_TXN entry and then
+        // runs the emitting Hook's cbak. Before fix20261005 the callback
+        // re-read that (already erased) entry and dereferenced null, taking
+        // the process down, so only the fixed behaviour can be run here.
+        Env env{*this, features | fix20261005};
+
+        auto const alice = Account{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+
+        TestHook hook_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t emit     (uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr, uint32_t read_len);
+            extern int64_t hook_account (uint32_t write_ptr, uint32_t write_len);
+            extern int64_t etxn_reserve (uint32_t);
+            extern int64_t etxn_fee_base (uint32_t read_ptr, uint32_t read_len);
+            extern int64_t etxn_details (uint32_t write_ptr, uint32_t write_len);
+            extern int64_t ledger_seq (void);
+            extern int64_t otxn_id (uint32_t, uint32_t, uint32_t);
+            extern int64_t otxn_type (void);
+            extern int64_t otxn_field (uint32_t write_ptr, uint32_t write_len, uint32_t field_id);
+            extern int64_t state_set (uint32_t, uint32_t, uint32_t, uint32_t);
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+            #define DOESNT_EXIST (-5)
+            #define ttINVOKE 99
+            #define sfAccount ((8U << 16U) + 1U)
+            #define sfLedgerSequence ((2U << 16U) + 6U)
+
+            uint8_t key[32] = { [31] = 1U };
+
+            // an Invoke from the hook account, emitted with a callback
+            uint8_t txn[229] =
+            {
+                /* size, upto, field name               */
+                /*    3,    0, tt = Invoke              */   0x12U, 0x00U, 0x63U,
+                /*    5,    3, flags                    */   0x22U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    5,    8, sequence                 */   0x24U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    6,   13, firstledgersequence      */   0x20U, 0x1AU, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    6,   19, lastledgersequence       */   0x20U, 0x1BU, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    9,   25, fee                      */   0x68U, 0x40U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*   35,   34, signingpubkey            */   0x73U, 0x21U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /*   22,   69, account                  */   0x81U, 0x14U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /*  138,   91, emit details             */
+                /*    0,  229,                          */
+            };
+            #define FLS_OUT (txn + 15U)
+            #define LLS_OUT (txn + 21U)
+            #define FEE_OUT (txn + 26U)
+            #define ACCOUNT_OUT (txn + 71U)
+            #define EMIT_OUT (txn + 91U)
+            #define SET_UINT32(ptr, value)\
+                {\
+                    uint32_t v = (value);\
+                    (ptr)[0] = v >> 24U; (ptr)[1] = v >> 16U; (ptr)[2] = v >> 8U; (ptr)[3] = v;\
+                }
+            #define SET_NATIVE_AMOUNT(ptr, amount)\
+                {\
+                    uint64_t a = (amount);\
+                    (ptr)[0] = 0x40U + ((a >> 56U) & 0x3FU);\
+                    (ptr)[1] = a >> 48U; (ptr)[2] = a >> 40U; (ptr)[3] = a >> 32U;\
+                    (ptr)[4] = a >> 24U; (ptr)[5] = a >> 16U; (ptr)[6] = a >> 8U; (ptr)[7] = a;\
+                }
+            #define ACC_EQ(a, b)\
+                (*(uint64_t*)(a) == *(uint64_t*)(b) &&\
+                 *(uint64_t*)((a) + 8U) == *(uint64_t*)((b) + 8U) &&\
+                 *(uint32_t*)((a) + 16U) == *(uint32_t*)((b) + 16U))
+
+            int64_t cbak(uint32_t r)
+            {
+                _g(1,1);
+
+                // 1 = the emitted txn failed (ttEMIT_FAILURE)
+                ASSERT(r == 1);
+
+                // the otxn is the original emitted txn, not the pseudo
+                ASSERT(otxn_type() == ttINVOKE);
+
+                uint8_t me[20];
+                ASSERT(hook_account(SBUF(me)) == 20);
+                uint8_t acc[20];
+                ASSERT(otxn_field(SBUF(acc), sfAccount) == 20);
+                ASSERT(ACC_EQ(acc, me));
+
+                // carried by the pseudo but not by the emitted txn
+                ASSERT(otxn_field(0, 0, sfLedgerSequence) == DOESNT_EXIST);
+
+                // record the id of the emitted txn that failed
+                uint8_t id[32];
+                ASSERT(otxn_id(SBUF(id), 0) == 32);
+                ASSERT(state_set(SBUF(id), SBUF(key)) == 32);
+
+                return accept(0,0,0);
+            }
+
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                ASSERT(etxn_reserve(1) == 1);
+
+                // FirstLedgerSequence is the current ledger, so by the time
+                // the emission directory is processed for the next ledger it
+                // has already passed: the txn is never applied and expires
+                // once LastLedgerSequence is behind the ledger
+                uint32_t seq = (uint32_t)ledger_seq();
+                SET_UINT32(FLS_OUT, seq);
+                SET_UINT32(LLS_OUT, seq + 1);
+                ASSERT(hook_account(ACCOUNT_OUT, 20) == 20);
+                ASSERT(etxn_details(EMIT_OUT, 138U) == 138);
+                int64_t fee = etxn_fee_base(SBUF(txn));
+                ASSERT(fee > 0);
+                SET_NATIVE_AMOUNT(FEE_OUT, fee);
+
+                uint8_t emithash[32];
+                ASSERT(emit(SBUF(emithash), SBUF(txn)) == 32);
+
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        HASH_WASM(hook);
+
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+            M("set emit failure callback"),
+            HSFEE);
+        env.close();
+
+        env(invoke::invoke(alice),
+            M("emit failure callback: emit"),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+
+        // the emitted txn, from the ltEMITTED_TXN this created
+        std::optional<uint256> emittedID;
+        {
+            auto const meta = env.meta();  // closes the ledger
+            BEAST_REQUIRE(meta);
+            for (auto const& node : meta->getFieldArray(sfAffectedNodes))
+            {
+                if (node.getFName() != sfCreatedNode ||
+                    node.getFieldU16(sfLedgerEntryType) != ltEMITTED_TXN)
+                    continue;
+                auto const& nf = const_cast<ripple::STObject&>(node)
+                                     .getField(sfNewFields)
+                                     .downcast<STObject>();
+                auto const& et = const_cast<ripple::STObject&>(nf)
+                                     .getField(sfEmittedTxn)
+                                     .downcast<STObject>();
+                Serializer s;
+                et.add(s);
+                SerialIter sit(s.slice());
+                emittedID = STTx(sit).getTransactionID();
+            }
+        }
+        BEAST_REQUIRE(emittedID);
+        auto const emittedKeylet = keylet::emittedTxn(*emittedID);
+        BEAST_REQUIRE(env.le(emittedKeylet));
+
+        // close until the cleanup pseudo has been applied
+        std::shared_ptr<STObject const> failureMeta;
+        for (int i = 0; i < 5 && !failureMeta; ++i)
+        {
+            env.close();
+            for (auto const& [tx, meta] : env.closed()->txs)
+            {
+                // the emitted txn itself never makes it into a ledger
+                BEAST_EXPECT(tx->getTransactionID() != *emittedID);
+                if (tx->getTxnType() == ttEMIT_FAILURE &&
+                    tx->getFieldH256(sfTransactionHash) == *emittedID)
+                    failureMeta = meta;
+            }
+        }
+        BEAST_REQUIRE(failureMeta);
+
+        // the cleanup removed the entry and its directory slot
+        BEAST_EXPECT(!env.le(emittedKeylet));
+        BEAST_EXPECT(!env.le(keylet::emittedDir()));
+
+        // the callback ran to accept() with the original emitted txn
+        BEAST_REQUIRE(failureMeta->isFieldPresent(sfHookExecutions));
+        auto const hookExecutions =
+            failureMeta->getFieldArray(sfHookExecutions);
+        BEAST_REQUIRE(hookExecutions.size() == 1);
+        BEAST_EXPECT(hookExecutions[0].getFieldH256(sfHookHash) == hook_hash);
+        BEAST_EXPECT(
+            hookExecutions[0].getAccountID(sfHookAccount) == alice.id());
+        BEAST_EXPECT(hookExecutions[0].getFieldU64(sfHookReturnCode) == 0);
+        BEAST_EXPECT(hookExecutions[0].getFieldU8(sfHookResult) == 3);
+
+        uint256 key;
+        key.data()[31] = 1;
+        auto const state =
+            env.le(keylet::hookState(alice.id(), key, uint256{beast::zero}));
+        BEAST_REQUIRE(state);
+        BEAST_EXPECT(
+            state->getFieldVL(sfHookStateData) ==
+            Blob(emittedID->begin(), emittedID->end()));
     }
 
     void
@@ -6644,7 +7103,10 @@ public:
     {
         testcase("Test float_set");
         using namespace jtx;
-        Env env{*this, features};
+        // this hook asserts the pre-fix20261005 INVALID_FLOAT result for an
+        // out of range exponent; the amended EXPONENT_UNDERSIZED/OVERSIZED
+        // behaviour is covered in HookAPI_test
+        Env env{*this, features - fix20261005};
 
         auto const alice = Account{"alice"};
         auto const bob = Account{"bob"};
@@ -9655,12 +10117,9 @@ public:
     {
         testcase("Test slot_set");
         using namespace jtx;
-        Env env{*this, features};
 
         Account const alice{"alice"};
         Account const bob{"bob"};
-        env.fund(XRP(10000), alice);
-        env.fund(XRP(10000), bob);
 
         TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
@@ -9734,32 +10193,49 @@ public:
                 for (uint32_t i = 2; GUARD(257), i < 256; ++i)
                     ASSERT(s == slot_size(i));
 
-                // slot a txn
+                // slot a txn by hash. With fix20261005 a 32 byte argument is
+                // rejected outright, without it the otxn is slotted.
+                // The result is reported as the accept code.
 
                 uint8_t txn[32];
                 ASSERT(otxn_id(SBUF(txn), 0) == 32);
-                ASSERT(slot_set(SBUF(txn), 1) == 1);
+                int64_t r = slot_set(SBUF(txn), 1);
 
-                uint32_t s2 = slot_size(1);
-               
-                // ensure it's not the same object that was there before 
-                ASSERT(s != s2 && s2 > 0);
+                // ensure it's not the same object that was there before
+                if (r == 1)
+                    ASSERT(s != slot_size(1) && slot_size(1) > 0);
 
                 // done!
-                accept(0,0,0);
+                accept(0,0,r);
             }
         )[test.hook]"];
         HASH_WASM(hook);
 
-        // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
-            M("set slot_set"),
-            HSFEE);
-        env.close();
-        EXPECT_HOOK_FEE(hook, 11653);
+        for (bool const withFix : {true, false})
+        {
+            Env env{*this, withFix ? features : features - fix20261005};
+            env.fund(XRP(10000), alice, bob);
 
-        // invoke the hook
-        env(pay(bob, alice, XRP(1)), M("test slot_set"), fee(XRP(1)));
+            // install the hook on alice
+            env(ripple::test::jtx::hook(alice, {{hso(hook_wasm)}}, 0),
+                M("set slot_set"),
+                HSFEE);
+            env.close();
+            EXPECT_HOOK_FEE(hook, 11645);
+
+            // invoke the hook
+            env(pay(bob, alice, XRP(1)), M("test slot_set"), fee(XRP(1)));
+            env.close();
+
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta && meta->isFieldPresent(sfHookExecutions));
+            auto const& execs = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(execs.size() == 1);
+            BEAST_EXPECT(
+                execs[0].getFieldU64(sfHookReturnCode) ==
+                (withFix ? 0x8000000000000007ULL /* INVALID_ARGUMENT */
+                         : 1ULL));
+        }
     }
 
     void
@@ -11116,6 +11592,587 @@ public:
                 ter(tecHOOK_REJECTED));
             env.close();
             BEAST_EXPECT((*env.le("eve"))[sfOwnerCount] == 46);
+        }
+    }
+
+    void
+    test_state_foreign_set_touch(FeatureBitset features)
+    {
+        testcase("Test hook state writes touch the state owner");
+        using namespace jtx;
+
+        if (!features[featureTouch])
+            return;
+
+        for (bool const withFix : {false, true})
+        {
+            Env env{
+                *this,
+                withFix ? features | fix20261005 : features - fix20261005};
+
+            auto const alice = Account{"alice"};  // grantor
+            auto const bob = Account{"bob"};      // strong grantee
+            auto const cho = Account{"cho"};      // invoker
+            auto const dan = Account{"dan"};      // weak grantee
+            auto const eve = Account{"eve"};      // callback grantee
+            env.fund(XRP(10000), alice, bob, cho, dan, eve);
+
+            // Same hooks as test_state_foreign_set: bob's hook writes the
+            // current txn id under key 1, namespace 0, of the account named
+            // in the InvoiceID; alice's hook deletes that key whenever alice
+            // sends a txn.
+            TestHook grantee_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            #define sfInvoiceID ((5U << 16U) + 17U)
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t state_foreign (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            extern int64_t state_foreign_set (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            extern int64_t otxn_id(uint32_t, uint32_t, uint32_t);
+            extern int64_t otxn_field(uint32_t, uint32_t, uint32_t);
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+
+            #define TOO_BIG (-3)
+            #define TOO_SMALL (-4)
+            #define OUT_OF_BOUNDS (-1)
+            #define DOESNT_EXIST (-5)
+            #define INVALID_ARGUMENT (-7)
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+            int64_t hook(uint32_t reserved )
+            {
+                _g(1,1);
+
+                // bounds tests
+                int64_t y;
+                ASSERT((y=state_foreign_set(1111111, 32, 1, 32, 1, 32, 1, 20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 1111111, 1, 32, 1, 32, 1,  20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 32, 1111111, 32, 1, 32, 1, 20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 32, 1, 1111111, 1, 32, 1,  20)) == TOO_BIG);
+                ASSERT((y=state_foreign_set(1, 32, 1, 32, 1111111, 32, 1, 20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 32, 1, 32, 1, 1111111, 1,  20)) == INVALID_ARGUMENT);
+                ASSERT((y=state_foreign_set(1, 32, 1, 32, 1, 32, 1111111, 20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 32, 1, 32, 1, 32, 1, 1111111)) == INVALID_ARGUMENT);
+
+                // get this transaction id
+                uint8_t txn[32];
+                ASSERT(otxn_id(SBUF(txn), 0) == 32);
+
+                // get the invoice id, which contains the grantor account
+                uint8_t grantor[32];
+                ASSERT(otxn_field(SBUF(grantor), sfInvoiceID) == 32);
+
+                // set the current txn id on the grantor's state under key 1, namespace 0
+                uint8_t one[32]; one[31] = 1U;
+                uint8_t zero[32];
+                ASSERT(state_foreign_set(SBUF(txn), SBUF(one), SBUF(zero), grantor + 12, 20) == 32);
+               
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+            HASH_WASM(grantee);
+
+            TestHook grantor_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t otxn_field (uint32_t, uint32_t, uint32_t);
+            extern int64_t hook_account(uint32_t write_ptr, uint32_t write_len);
+            extern int64_t state_foreign_set (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            #define DOESNT_EXIST (-5)
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+
+            #define BUFFER_EQUAL_20(buf1, buf2)\
+                (\
+                    *(((uint64_t*)(buf1)) + 0) == *(((uint64_t*)(buf2)) + 0) &&\
+                    *(((uint64_t*)(buf1)) + 1) == *(((uint64_t*)(buf2)) + 1) &&\
+                    *(((uint32_t*)(buf1)) + 4) == *(((uint32_t*)(buf2)) + 4))
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+
+            #define sfAccount ((8U << 16U) + 1U)
+            int64_t hook(uint32_t reserved )
+            {
+                _g(1,1);
+                uint8_t otxnacc[20];
+                ASSERT(otxn_field(SBUF(otxnacc), sfAccount) == 20);
+
+                uint8_t hookacc[20];
+                ASSERT(hook_account(SBUF(hookacc)) == 20);
+
+                if (BUFFER_EQUAL_20(otxnacc, hookacc))
+                {
+                    // outgoin txn, delete the state
+                    uint8_t one[32]; one[31] = 1U;
+                    uint8_t zero[32];
+                    // we can use state_foreign_set to do the deletion, a concise way to test this functionality too
+                    int64_t y = state_foreign_set(0,0, SBUF(one), SBUF(zero), SBUF(hookacc));
+                    ASSERT(y == 0 || y == DOESNT_EXIST);
+                }
+                
+
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+            HASH_WASM(grantor);
+
+            // dan's hook writes nothing when executed strongly, it only asks
+            // to be executed again weakly. Then it writes the txn id under key
+            // 2, namespace 0, of the account named in the InvoiceID or, if the
+            // txn carries the parameter D, deletes key 4 there instead.
+            TestHook weak_grantee_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_again (void);
+            extern int64_t otxn_id (uint32_t, uint32_t, uint32_t);
+            extern int64_t otxn_field (uint32_t, uint32_t, uint32_t);
+            extern int64_t otxn_param (uint32_t, uint32_t, uint32_t, uint32_t);
+            extern int64_t state_foreign_set (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            #define sfInvoiceID ((5U << 16U) + 17U)
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+
+            uint8_t ns[32];
+            uint8_t write_key[32] = { [31] = 2U };
+            uint8_t delete_key[32] = { [31] = 4U };
+
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                // strong execution: write nothing, ask to be executed again weakly
+                if (r == 0)
+                {
+                    ASSERT(hook_again() == 1);
+                    return accept(0,0,0);
+                }
+
+                // the grantor is the account in the low 20 bytes of the InvoiceID
+                uint8_t grantor[32];
+                ASSERT(otxn_field(SBUF(grantor), sfInvoiceID) == 32);
+
+                // with otxn parameter D, delete a key the grantor does not have
+                uint8_t d[1];
+                if (otxn_param(SBUF(d), (uint32_t)"D", 1) == 1)
+                {
+                    ASSERT(state_foreign_set(0, 0, SBUF(delete_key), SBUF(ns), (uint32_t)(grantor + 12), 20) == 0);
+                    return accept(0,0,0);
+                }
+
+                // otherwise write the otxn id under key 2
+                uint8_t txn[32];
+                ASSERT(otxn_id(SBUF(txn), 0) == 32);
+                ASSERT(state_foreign_set(SBUF(txn), SBUF(write_key), SBUF(ns), (uint32_t)(grantor + 12), 20) == 32);
+
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+            HASH_WASM(weak_grantee);
+
+            // eve's hook emits an Invoke. Its callback, which runs when that
+            // Invoke is applied, writes the Invoke's id under key 3, namespace
+            // 0, of the account in the hook parameter G.
+            TestHook cbak_grantee_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t emit     (uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr, uint32_t read_len);
+            extern int64_t hook_account (uint32_t write_ptr, uint32_t write_len);
+            extern int64_t hook_param (uint32_t, uint32_t, uint32_t, uint32_t);
+            extern int64_t etxn_reserve (uint32_t);
+            extern int64_t etxn_fee_base (uint32_t read_ptr, uint32_t read_len);
+            extern int64_t etxn_details (uint32_t write_ptr, uint32_t write_len);
+            extern int64_t ledger_seq (void);
+            extern int64_t otxn_id (uint32_t, uint32_t, uint32_t);
+            extern int64_t state_foreign_set (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+
+            uint8_t ns[32];
+            uint8_t write_key[32] = { [31] = 3U };
+
+            // an Invoke from the hook account, emitted so its callback runs
+            uint8_t txn[229] =
+            {
+                /* size, upto, field name               */
+                /*    3,    0, tt = Invoke              */   0x12U, 0x00U, 0x63U,
+                /*    5,    3, flags                    */   0x22U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    5,    8, sequence                 */   0x24U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    6,   13, firstledgersequence      */   0x20U, 0x1AU, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    6,   19, lastledgersequence       */   0x20U, 0x1BU, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    9,   25, fee                      */   0x68U, 0x40U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*   35,   34, signingpubkey            */   0x73U, 0x21U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /*   22,   69, account                  */   0x81U, 0x14U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /*  138,   91, emit details             */
+                /*    0,  229,                          */
+            };
+            #define FLS_OUT (txn + 15U)
+            #define LLS_OUT (txn + 21U)
+            #define FEE_OUT (txn + 26U)
+            #define ACCOUNT_OUT (txn + 71U)
+            #define EMIT_OUT (txn + 91U)
+            #define SET_UINT32(ptr, value)\
+                {\
+                    uint32_t v = (value);\
+                    (ptr)[0] = v >> 24U; (ptr)[1] = v >> 16U; (ptr)[2] = v >> 8U; (ptr)[3] = v;\
+                }
+            #define SET_NATIVE_AMOUNT(ptr, amount)\
+                {\
+                    uint64_t a = (amount);\
+                    (ptr)[0] = 0x40U + ((a >> 56U) & 0x3FU);\
+                    (ptr)[1] = a >> 48U; (ptr)[2] = a >> 40U; (ptr)[3] = a >> 32U;\
+                    (ptr)[4] = a >> 24U; (ptr)[5] = a >> 16U; (ptr)[6] = a >> 8U; (ptr)[7] = a;\
+                }
+
+            int64_t cbak(uint32_t r)
+            {
+                _g(1,1);
+
+                // the grantor is the hook parameter G
+                uint8_t grantor[20];
+                ASSERT(hook_param(SBUF(grantor), (uint32_t)"G", 1) == 20);
+
+                // in a callback the otxn is the emitted txn: write its id under key 3
+                uint8_t id[32];
+                ASSERT(otxn_id(SBUF(id), 0) == 32);
+                ASSERT(state_foreign_set(SBUF(id), SBUF(write_key), SBUF(ns), SBUF(grantor)) == 32);
+
+                return accept(0,0,0);
+            }
+
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                ASSERT(etxn_reserve(1) == 1);
+                uint32_t fls = (uint32_t)ledger_seq() + 1;
+                SET_UINT32(FLS_OUT, fls);
+                SET_UINT32(LLS_OUT, fls + 4);
+                ASSERT(hook_account(ACCOUNT_OUT, 20) == 20);
+                ASSERT(etxn_details(EMIT_OUT, 138U) == 138);
+                int64_t fee = etxn_fee_base(SBUF(txn));
+                ASSERT(fee > 0);
+                SET_NATIVE_AMOUNT(FEE_OUT, fee);
+
+                uint8_t emithash[32];
+                ASSERT(emit(SBUF(emithash), SBUF(txn)) == 32);
+
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+            HASH_WASM(cbak_grantee);
+
+            // alice grants each grantee hook the right to write her state
+            {
+                Json::Value grants{Json::arrayValue};
+                auto const grant = [&](std::string const& hash,
+                                       Account const& grantee) {
+                    Json::Value g;
+                    g[jss::HookGrant][jss::HookHash] = hash;
+                    g[jss::HookGrant][jss::Authorize] = grantee.human();
+                    grants.append(g);
+                };
+                grant(grantee_hash_str, bob);
+                grant(weak_grantee_hash_str, dan);
+                grant(cbak_grantee_hash_str, eve);
+
+                Json::Value json = ripple::test::jtx::hook(
+                    alice, {{hso(grantor_wasm, overrideFlag)}}, 0);
+                json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
+                env(json, M("touch: set grantor"), HSFEE);
+            }
+            env(ripple::test::jtx::hook(
+                    bob, {{hso(grantee_wasm, overrideFlag)}}, 0),
+                M("touch: set grantee"),
+                HSFEE);
+            env(ripple::test::jtx::hook(
+                    dan, {{hso(weak_grantee_wasm, overrideFlag)}}, 0),
+                M("touch: set weak grantee"),
+                HSFEE);
+            {
+                Json::Value params{Json::arrayValue};
+                params[0U][jss::HookParameter][jss::HookParameterName] =
+                    strHex(std::string("G"));
+                params[0U][jss::HookParameter][jss::HookParameterValue] =
+                    strHex(alice.id());
+
+                Json::Value json = ripple::test::jtx::hook(
+                    eve, {{hso(cbak_grantee_wasm, overrideFlag)}}, 0);
+                json[jss::Hooks][0U][jss::Hook][jss::HookParameters] = params;
+                env(json, M("touch: set callback grantee"), HSFEE);
+            }
+            env.close();
+
+            uint256 const ns{beast::zero};
+            auto const aliceState = [&](std::uint8_t n) {
+                uint256 key;
+                key.data()[31] = n;
+                return env.le(keylet::hookState(alice.id(), key, ns));
+            };
+            auto const stateIs = [&](std::uint8_t n, uint256 const& txid) {
+                auto const sle = aliceState(n);
+                return sle &&
+                    sle->getFieldVL(sfHookStateData) ==
+                    Blob(txid.begin(), txid.end());
+            };
+
+            auto const touchCount = [&]() -> std::uint64_t {
+                auto const sle = env.le(alice);
+                return sle->isFieldPresent(sfTouchCount)
+                    ? sle->getFieldU64(sfTouchCount)
+                    : 0;
+            };
+            auto const prevTxnID = [&]() {
+                return env.le(alice)->getFieldH256(sfPreviousTxnID);
+            };
+
+            auto const aliceKey = keylet::account(alice.id()).key;
+            auto const inMeta =
+                [&](std::shared_ptr<STObject const> const& meta) -> bool {
+                if (!meta)
+                    return false;
+                for (auto const& node : meta->getFieldArray(sfAffectedNodes))
+                    if (node.getFieldH256(sfLedgerIndex) == aliceKey)
+                        return true;
+                return false;
+            };
+            // env.meta() closes the ledger, so call it before reading state
+            auto const aliceInMeta = [&]() -> bool {
+                return inMeta(env.meta());
+            };
+
+            std::string const invid = std::string(24, '0') + strHex(alice.id());
+            auto const payTo = [&](Account const& from,
+                                   Account const& to,
+                                   PrettyAmount const& amount) {
+                Json::Value json = pay(from, to, amount);
+                json[jss::InvoiceID] = invid;
+                return json;
+            };
+
+            // 1. strong pass, first write creates key 1: HookStateCount
+            //    changes, so alice's root is modified either way; only the
+            //    fix also touches it
+            {
+                auto const before = touchCount();
+                env(payTo(cho, bob, XRP(1)),
+                    fee(XRP(1)),
+                    M("touch: create"),
+                    ter(tesSUCCESS));
+                auto const txid = env.tx()->getTransactionID();
+                BEAST_EXPECT(aliceInMeta());
+                BEAST_EXPECT(touchCount() == before + (withFix ? 1 : 0));
+                BEAST_EXPECT(stateIs(1, txid));
+            }
+
+            // 2. overwrite of the existing key: alice is not a stakeholder,
+            //    so without the fix her root is untouched and unthreaded
+            {
+                auto const before = touchCount();
+                auto const prev = prevTxnID();
+                env(payTo(cho, bob, XRP(1)),
+                    fee(XRP(1)),
+                    M("touch: overwrite"),
+                    ter(tesSUCCESS));
+                auto const txid = env.tx()->getTransactionID();
+                BEAST_EXPECT(aliceInMeta() == withFix);
+                BEAST_EXPECT(touchCount() == before + (withFix ? 1 : 0));
+                BEAST_EXPECT(prevTxnID() == (withFix ? txid : prev));
+                BEAST_EXPECT(stateIs(1, txid));
+            }
+
+            // 3. alice is also a strong stakeholder (payment destination) and
+            //    bob's outgoing hook writes her state: touched exactly once
+            {
+                auto const before = touchCount();
+                env(payTo(bob, alice, XRP(1)),
+                    fee(XRP(1)),
+                    M("touch: tsh"),
+                    ter(tesSUCCESS));
+                BEAST_EXPECT(aliceInMeta());
+                BEAST_EXPECT(touchCount() == before + 1);
+            }
+
+            // 4. a rejected invocation writes nothing and touches nothing
+            {
+                auto const before = touchCount();
+                Json::Value json = pay(cho, bob, XRP(1));
+                json[jss::InvoiceID] =
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "000001";
+                env(json,
+                    fee(XRP(1)),
+                    M("touch: rejected"),
+                    ter(tecHOOK_REJECTED));
+                BEAST_EXPECT(!aliceInMeta());
+                BEAST_EXPECT(touchCount() == before);
+            }
+
+            // the otxn account is a weak stakeholder under fixHookAPI20251128
+            bool const senderTouched =
+                env.current()->rules().enabled(fixHookAPI20251128);
+
+            // 5. alice sends to bob: bob's strong hook overwrites her key 1
+            //    before the weak pass touches her as the sender. Under the fix
+            //    that write has already touched her, so the weak pass must
+            //    not touch her again.
+            {
+                auto const before = touchCount();
+                env(payTo(alice, bob, XRP(1)),
+                    fee(XRP(1)),
+                    M("touch: foreign write, then weak tsh"),
+                    ter(tesSUCCESS));
+                auto const txid = env.tx()->getTransactionID();
+                BEAST_EXPECT(aliceInMeta());
+                BEAST_EXPECT(
+                    touchCount() ==
+                    before + ((withFix || senderTouched) ? 1 : 0));
+                BEAST_EXPECT(stateIs(1, txid));
+            }
+
+            // 6. as 5, but the payment fails after the strong pass. The reset
+            //    discards the strong pass' state write and touch, so the weak
+            //    pass must touch alice afresh.
+            {
+                auto const before = touchCount();
+                auto const sle = aliceState(1);
+                BEAST_REQUIRE(sle);
+                auto const value = sle->getFieldVL(sfHookStateData);
+                env(payTo(alice, bob, XRP(100000)),
+                    fee(XRP(1)),
+                    M("touch: reset"),
+                    ter(tecUNFUNDED_PAYMENT));
+                BEAST_EXPECT(aliceInMeta());
+                BEAST_EXPECT(touchCount() == before + (senderTouched ? 1 : 0));
+                auto const after = aliceState(1);
+                BEAST_EXPECT(
+                    after && after->getFieldVL(sfHookStateData) == value);
+            }
+
+            // every execution of the last txn's hooks accepted
+            auto const allAccepted =
+                [&](std::shared_ptr<STObject const> const& meta,
+                    std::size_t count) -> bool {
+                if (!meta || !meta->isFieldPresent(sfHookExecutions))
+                    return false;
+                auto const& executions = meta->getFieldArray(sfHookExecutions);
+                if (executions.size() != count)
+                    return false;
+                for (auto const& execution : executions)
+                    if (execution.getFieldU8(sfHookResult) !=
+                        static_cast<std::uint8_t>(hook_api::ExitType::ACCEPT))
+                        return false;
+                return true;
+            };
+
+            // 7. weak pass: dan's hook writes key 2 only when it is executed
+            //    again as weak, after the payment has applied. The first
+            //    write creates the key and so modifies alice's root either
+            //    way; the second only overwrites it.
+            for (bool const create : {true, false})
+            {
+                auto const before = touchCount();
+                auto const prev = prevTxnID();
+                env(payTo(cho, dan, XRP(1)),
+                    fee(XRP(1)),
+                    M(create ? "touch: weak create" : "touch: weak overwrite"),
+                    ter(tesSUCCESS));
+                auto const txid = env.tx()->getTransactionID();
+                auto const meta = env.meta();
+                BEAST_EXPECT(allAccepted(meta, 2));
+                BEAST_EXPECT(inMeta(meta) == (create || withFix));
+                BEAST_EXPECT(touchCount() == before + (withFix ? 1 : 0));
+                BEAST_EXPECT(
+                    prevTxnID() == ((create || withFix) ? txid : prev));
+                BEAST_EXPECT(stateIs(2, txid));
+            }
+
+            // 8. dan's weak execution deletes key 4, which alice never had.
+            //    Nothing of hers changes, so nothing touches her.
+            {
+                auto const before = touchCount();
+                auto const prev = prevTxnID();
+                Json::Value params{Json::arrayValue};
+                params[0U][jss::HookParameter][jss::HookParameterName] =
+                    strHex(std::string("D"));
+                params[0U][jss::HookParameter][jss::HookParameterValue] = "01";
+                Json::Value json = payTo(cho, dan, XRP(1));
+                json[jss::HookParameters] = params;
+                env(json,
+                    fee(XRP(1)),
+                    M("touch: weak delete of a missing key"),
+                    ter(tesSUCCESS));
+                auto const meta = env.meta();
+                BEAST_EXPECT(allAccepted(meta, 2));
+                BEAST_EXPECT(!inMeta(meta));
+                BEAST_EXPECT(touchCount() == before);
+                BEAST_EXPECT(prevTxnID() == prev);
+                BEAST_EXPECT(!aliceState(4));
+            }
+
+            // 9. callback: eve's hook emits an Invoke, whose callback writes
+            //    key 3 when the Invoke is applied in the following ledger.
+            //    Again the first write creates the key, the second overwrites.
+            for (bool const create : {true, false})
+            {
+                auto const before = touchCount();
+                auto const prev = prevTxnID();
+                env(invoke::invoke(eve),
+                    fee(XRP(1)),
+                    M(create ? "touch: callback create"
+                             : "touch: callback overwrite"),
+                    ter(tesSUCCESS));
+                env.close();
+
+                auto const meta = env.meta();
+                BEAST_REQUIRE(meta && meta->isFieldPresent(sfHookEmissions));
+                auto const etxn =
+                    meta->getFieldArray(sfHookEmissions)[0u].getFieldH256(
+                        sfEmittedTxnID);
+
+                // the emitted txn, and with it the callback, applies here
+                env.close();
+                auto const emitted = env.closed()->txRead(etxn);
+                BEAST_REQUIRE(emitted.first && emitted.second);
+                BEAST_EXPECT(allAccepted(emitted.second, 1));
+                BEAST_EXPECT(inMeta(emitted.second) == (create || withFix));
+                BEAST_EXPECT(touchCount() == before + (withFix ? 1 : 0));
+                BEAST_EXPECT(
+                    prevTxnID() == ((create || withFix) ? etxn : prev));
+                BEAST_EXPECT(stateIs(3, etxn));
+            }
         }
     }
 
@@ -12829,7 +13886,9 @@ public:
         testcase("Test sto_validate");
         using namespace jtx;
 
-        Env env{*this, features};
+        // this hook asserts the pre-fix20261005 TOO_SMALL result for a short
+        // buffer; the amended behaviour is covered by the param hook below
+        Env env{*this, features - fix20261005};
 
         auto const bob = Account{"bob"};
         auto const alice = Account{"alice"};
@@ -13084,6 +14143,45 @@ public:
                 // STI_CURRENCY
                 testSTI(
                     "011A0000000000000000000000005553440000000000", hasEnabled);
+            }
+
+            // a buffer shorter than two bytes can't be a valid STObject:
+            // fix20261005 returns 0 (invalid) instead of TOO_SMALL
+            for (bool const withFix : {true, false})
+            {
+                Env env{
+                    *this,
+                    withFix ? features | fix20261005 : features - fix20261005};
+
+                env.fund(XRP(10000), alice, bob);
+                env.close();
+
+                // install the hook on alice
+                env(ripple::test::jtx::hook(
+                        alice, {{hso(hook, overrideFlag)}}, 0),
+                    M("set sto_validate"),
+                    HSFEE);
+                env.close();
+
+                auto payJv = pay(bob, alice, XRP(1));
+                Json::Value params{Json::arrayValue};
+                auto& param = params[0U][jss::HookParameter];
+                param[jss::HookParameterName] = strHex(std::string("V"));
+                param[jss::HookParameterValue] = "E1";
+                payJv[jss::HookParameters] = params;
+
+                env(payJv, M("test sto_validate short buffer"), fee(XRP(1)));
+                env.close();
+
+                auto const result =
+                    env.meta()->getFieldArray(sfHookExecutions)[0].getFieldU64(
+                        sfHookReturnCode);
+
+                // negative exit codes are recorded with the MSB set
+                BEAST_EXPECT(
+                    result ==
+                    (withFix ? 0ULL
+                             : 0x8000000000000000ULL + 4ULL /*TOO_SMALL*/));
             }
         }
     }
@@ -15716,6 +16814,7 @@ public:
         testGuards(features);
 
         test_emit(features);  //
+        test_emit_failure_callback(features);
         test_prepare(features);
         // test_etxn_burden(features);       // tested above
         // test_etxn_generation(features);   // tested above
@@ -15779,11 +16878,12 @@ public:
         test_slot_subfield(features);  //
         test_slot_type(features);      //
 
-        test_state(features);                  //
-        test_state_foreign(features);          //
-        test_state_foreign_set(features);      //
-        test_state_foreign_set_max(features);  //
-        test_state_set(features);              //
+        test_state(features);                    //
+        test_state_foreign(features);            //
+        test_state_foreign_set(features);        //
+        test_state_foreign_set_max(features);    //
+        test_state_foreign_set_touch(features);  //
+        test_state_set(features);                //
 
         test_sto_emplace(features);   //
         test_sto_erase(features);     //
@@ -15809,12 +16909,11 @@ public:
         using namespace test::jtx;
         static FeatureBitset const all{supported_amendments()};
 
-        static std::array<FeatureBitset, 6> const feats{
+        static std::array<FeatureBitset, 5> const feats{
             all,
-            all - fixNSDelete,
-            all - fixNSDelete - fixPageCap,
-            all - fixNSDelete - fixPageCap - featureHookCanEmit,
-            all - fixNSDelete - fixPageCap - featureExtendedHookState,
+            all - fixPageCap,
+            all - fixPageCap - featureHookCanEmit,
+            all - fixPageCap - featureExtendedHookState,
             all - featureNamedHooks,
         };
 
@@ -15831,7 +16930,10 @@ public:
         run(0);
     }
 
-private:
+    // protected rather than private: some of the HASH_WASM_MEMBER names below
+    // are unused, and clang -Wunused-private-field only fires for private
+    // members.
+protected:
     TestHook accept_wasm =  // WASM: 0
         wasm[
             R"[test.hook](
@@ -15845,7 +16947,7 @@ private:
             }
         )[test.hook]"];
 
-    HASH_WASM(accept);
+    HASH_WASM_MEMBER(accept);
 
     TestHook rollback_wasm =  // WASM: 1
         wasm[
@@ -15861,7 +16963,7 @@ private:
             }
         )[test.hook]"];
 
-    HASH_WASM(rollback);
+    HASH_WASM_MEMBER(rollback);
 
     TestHook noguard_wasm =  // WASM: 2
         wasm[
@@ -15950,7 +17052,7 @@ private:
             }
         )[test.hook]"];
 
-    HASH_WASM(makestate);
+    HASH_WASM_MEMBER(makestate);
 
     // this is just used as a second small hook with a unique hash
     TestHook accept2_wasm =  // WASM: 6
@@ -15966,7 +17068,7 @@ private:
             }
         )[test.hook]"];
 
-    HASH_WASM(accept2);
+    HASH_WASM_MEMBER(accept2);
 
     // This hook is used to test Callback
     TestHook emit_invoke_wasm =  // WASM: 7
@@ -16058,7 +17160,112 @@ private:
                     }
         )[test.hook]"];
 
-    HASH_WASM(emit_invoke);
+    HASH_WASM_MEMBER(emit_invoke);
+
+    // This hook is used in HookEmitTxn_test.cpp
+    TestHook emit_tx_wasm = wasm[
+        R"[test.hook](
+          #include <stdint.h>
+          extern int32_t _g(uint32_t id, uint32_t maxiter);
+          extern int64_t accept(uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+          extern int64_t rollback(uint32_t read_ptr, uint32_t read_len,
+                                  int64_t error_code);
+          extern int64_t emit(uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr,
+                              uint32_t read_len);
+          extern int64_t hook_account(uint32_t write_ptr, uint32_t write_len);
+          extern int64_t etxn_reserve(uint32_t);
+          extern int64_t etxn_fee_base(uint32_t read_ptr, uint32_t read_len);
+          extern int64_t etxn_details(uint32_t write_ptr, uint32_t write_len);
+          extern int64_t ledger_seq(void);
+          extern int64_t otxn_field(uint32_t write_ptr, uint32_t write_len,
+                                    uint32_t field_id);
+          extern int64_t trace(uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr,
+                               uint32_t read_len, int32_t as_hex);
+          #define sfBlob ((7U << 16U) + 26U)
+          
+          #define SBUF(x) (uint32_t) x, sizeof(x)
+          
+          uint8_t blob[1000];
+          
+          #define FLIP_ENDIAN_32(value)                                                  \
+            (uint32_t)(((value & 0xFFU) << 24) | ((value & 0xFF00U) << 8) |              \
+                       ((value & 0xFF0000U) >> 8) | ((value & 0xFF000000U) >> 24))
+          
+          #define SET_UINT32(ptr, value) *((uint32_t *)(ptr)) = FLIP_ENDIAN_32(value);
+          
+          #define SET_NATIVE_AMOUNT(ptr, amount)                                         \
+            do {                                                                         \
+              uint8_t *b = (ptr);                                                        \
+              *b++ = 0b01000000 + ((amount >> 56) & 0b00111111);                         \
+              *b++ = (amount >> 48) & 0xFFU;                                             \
+              *b++ = (amount >> 40) & 0xFFU;                                             \
+              *b++ = (amount >> 32) & 0xFFU;                                             \
+              *b++ = (amount >> 24) & 0xFFU;                                             \
+              *b++ = (amount >> 16) & 0xFFU;                                             \
+              *b++ = (amount >> 8) & 0xFFU;                                              \
+              *b++ = (amount >> 0) & 0xFFU;                                              \
+            } while (0)
+          
+          #define PREPARE_TXN(ptr, len)                                                  \
+            do {                                                                         \
+              uint8_t *nextPtr = (uint8_t *)(ptr);                                       \
+              nextPtr += len;                                                            \
+              etxn_reserve(1);                                                           \
+              uint32_t fls = (uint32_t)ledger_seq() + 1;                                 \
+              /** firstledgersequence = ledger_seq + 1 */                                \
+              *nextPtr++ = 0x20U;                                                        \
+              *nextPtr++ = 0x1AU;                                                        \
+              txn_len += 2;                                                              \
+              SET_UINT32((uint32_t)nextPtr, fls);                                        \
+              nextPtr += 4;                                                              \
+              txn_len += 4;                                                              \
+              /** lastledgersequence = ledger_seq + 5 */                                 \
+              *nextPtr++ = 0x20U;                                                        \
+              *nextPtr++ = 0x1BU;                                                        \
+              txn_len += 2;                                                              \
+              SET_UINT32((uint32_t)nextPtr, fls + 4);                                    \
+              nextPtr += 4;                                                              \
+              txn_len += 4;                                                              \
+              /** account = hook_account */                                              \
+              *nextPtr++ = 0x81U;                                                        \
+              *nextPtr++ = 0x14U;                                                        \
+              txn_len += 2;                                                              \
+              hook_account((uint32_t)nextPtr, 20);                                       \
+              nextPtr += 20;                                                             \
+              txn_len += 20;                                                             \
+              /** emit details */                                                        \
+              etxn_details((uint32_t)nextPtr, 116U);                                     \
+              nextPtr += 116;                                                            \
+              txn_len += 116;                                                            \
+              /** fee */                                                                 \
+              *nextPtr++ = 0x68U;                                                        \
+              *nextPtr++ = 0x40U;                                                        \
+              txn_len += 1;                                                              \
+              SET_NATIVE_AMOUNT((uint32_t)--nextPtr, 0);                                 \
+              txn_len += 8;                                                              \
+              int64_t fee = etxn_fee_base((uint32_t)ptr, txn_len);                       \
+              SET_NATIVE_AMOUNT((uint32_t)nextPtr, fee);                                 \
+            } while (0)
+          
+          int64_t hook(uint32_t reserved) {
+            _g(1, 1);
+          
+            int64_t blob_len = otxn_field(SBUF(blob), sfBlob);
+            uint64_t prefix_len = (blob[0] < 193) ? 1 : (blob[0] < 241) ? 2 : 3;
+          
+          #define txn_ptr (blob + prefix_len)
+            uint32_t txn_len = blob_len - prefix_len;
+          
+            PREPARE_TXN(txn_ptr, txn_len);
+            uint8_t emithash[32];
+            int64_t emit_result = emit(SBUF(emithash), txn_ptr, txn_len);
+            if (emit_result < 0)
+              return rollback(SBUF("Emit failed."), __LINE__);
+            return accept(SBUF("Emit succeeded."), __LINE__);
+          }
+        )[test.hook]"];
+
+    HASH_WASM_MEMBER(emit_tx);
 };
 
 #define SETHOOK_TEST(i, last)                      \
@@ -16074,15 +17281,13 @@ private:
 SETHOOK_TEST(1, false)
 SETHOOK_TEST(2, false)
 SETHOOK_TEST(3, false)
-SETHOOK_TEST(4, false)
-SETHOOK_TEST(5, true)
+SETHOOK_TEST(4, true)
 
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook0, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook1, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook2, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook3, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook4, app, ripple, 2);
-BEAST_DEFINE_TESTSUITE_PRIO(SetHook5, app, ripple, 2);
 }  // namespace test
 }  // namespace ripple
 #undef M

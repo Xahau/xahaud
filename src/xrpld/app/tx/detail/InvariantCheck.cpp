@@ -29,6 +29,7 @@
 #include <xrpld/ledger/ReadView.h>
 #include <xrpld/ledger/View.h>
 #include <xrpl/basics/Log.h>
+#include <xrpl/protocol/AppLoader.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/FeeUnits.h>
 #include <xrpl/protocol/STArray.h>
@@ -577,48 +578,23 @@ LedgerEntryTypesMatch::visitEntry(
 
     if (after)
     {
+#pragma push_macro("LEDGER_ENTRY")
+#undef LEDGER_ENTRY
+
+#define LEDGER_ENTRY(tag, ...) case tag:
+
         switch (after->getType())
         {
-            case ltACCOUNT_ROOT:
-            case ltDIR_NODE:
-            case ltRIPPLE_STATE:
-            case ltTICKET:
-            case ltSIGNER_LIST:
-            case ltOFFER:
-            case ltLEDGER_HASHES:
-            case ltAMENDMENTS:
-            case ltFEE_SETTINGS:
-            case ltESCROW:
-            case ltPAYCHAN:
-            case ltCHECK:
-            case ltDEPOSIT_PREAUTH:
-            case ltNEGATIVE_UNL:
-            case ltHOOK:
-            case ltHOOK_DEFINITION:
-            case ltHOOK_STATE:
-            case ltEMITTED_TXN:
-            case ltNFTOKEN_PAGE:
-            case ltNFTOKEN_OFFER:
-            case ltURI_TOKEN:
-            case ltCRON:
-            case ltIMPORT_VLSEQ:
-            case ltUNL_REPORT:
-            case ltAMM:
-            case ltBRIDGE:
-            case ltXCHAIN_OWNED_CLAIM_ID:
-            case ltXCHAIN_OWNED_CREATE_ACCOUNT_CLAIM_ID:
-            case ltDID:
-            case ltORACLE:
-            case ltMPTOKEN_ISSUANCE:
-            case ltMPTOKEN:
-            case ltCREDENTIAL:
-            case ltPERMISSIONED_DOMAIN:
-            case ltMANIFEST:
-                break;
+#include <xrpl/protocol/detail/ledger_entries.macro>
+
+            break;
             default:
                 invalidTypeAdded_ = true;
                 break;
         }
+
+#undef LEDGER_ENTRY
+#pragma pop_macro("LEDGER_ENTRY")
     }
 }
 
@@ -2020,4 +1996,61 @@ ValidLockedBalance::finalize(
 
     return true;
 }
+
+//------------------------------------------------------------------------------
+
+void
+ValidAppLoader::visitEntry(
+    bool isDelete,
+    std::shared_ptr<SLE const> const& before,
+    std::shared_ptr<SLE const> const& after)
+{
+    auto const& sle = after ? after : before;
+    if (!sle || sle->getType() != ltAPP_LOADER)
+        return;
+    touched_ = true;
+    if (!isDelete)
+        live_.push_back(after);
+}
+
+bool
+ValidAppLoader::finalize(
+    STTx const& tx,
+    TER const,
+    XRPAmount const,
+    ReadView const& view,
+    beast::Journal const& j)
+{
+    if (!touched_)
+        return true;
+
+    auto fail = [&](char const* why) {
+        JLOG(j.fatal()) << "Invariant failed: AppLoader " << why;
+        return false;
+    };
+
+    if (!view.rules().enabled(featurePWALoader))
+        return fail("changed before featurePWALoader was enabled");
+    if (tx.getTxnType() != ttACCOUNT_SET && tx.getTxnType() != ttACCOUNT_DELETE)
+        return fail(
+            "changed by a transaction other than AccountSet or "
+            "AccountDelete");
+
+    for (auto const& sle : live_)
+    {
+        auto const owner = sle->getAccountID(sfOwner);
+        if (sle->key() != keylet::appLoader(owner).key)
+            return fail("is not keyed at its owner's keylet");
+        auto const blob = sle->getFieldVL(sfAppLoader);
+        if (appLoader::validate(blob.data(), blob.size()) !=
+            appLoader::Result::ok)
+            return fail("blob does not validate");
+        auto const root = view.read(keylet::account(owner));
+        if (!root ||
+            (*root)[~sfAppLoaderSequence] != (*sle)[sfAppLoaderSequence])
+            return fail("sequence does not match its owner's");
+    }
+    return true;
+}
+
 }  // namespace ripple

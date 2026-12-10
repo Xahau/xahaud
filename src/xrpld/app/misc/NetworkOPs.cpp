@@ -25,6 +25,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/LedgerToJson.h>
 #include <xrpld/app/ledger/LocalTxs.h>
+#include <xrpld/app/ledger/ManifestSync.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/ledger/OrderBookDB.h>
 #include <xrpld/app/ledger/TransactionMaster.h>
@@ -300,6 +301,17 @@ public:
     bool
     processTrustedProposal(RCLCxPeerPos proposal) override;
 
+    /**
+     * Handles a validation that a peer sent.
+     *
+     * Adds it to this node's validations and publishes it to subscribers.
+     *
+     * @param val The validation. The caller must have checked its signature.
+     * @param source The peer it came from, for logging
+     *
+     * @return true when the caller should relay the validation to peers, as
+     *         shouldRelayValidation decides
+     */
     bool
     recvValidation(
         std::shared_ptr<STValidation> const& val,
@@ -318,6 +330,13 @@ private:
     checkLastClosedLedger(const Overlay::PeerSequence&, uint256& networkClosed);
     void
     publishNewerManifests(ReadView const& ledger);
+
+    /** Read manifests from ledgers peers report, while too few of this node's
+        validators can be resolved to trust any ledger. See
+        [early_manifest_sync].
+    */
+    void
+    bootstrapManifests();
 
 public:
     bool
@@ -546,6 +565,33 @@ public:
     stateAccounting(Json::Value& obj) override;
 
 private:
+    /**
+     * Decides whether to relay a validation that recvValidation has handled.
+     *
+     * A trusted validation is always relayed. Under `[relay_validations]`
+     * "all", an untrusted one is relayed when the outcome is `Current`, when
+     * it is `Conflicting` or `Multiple` and its signer is listed, or when its
+     * signer is not listed, so it was not added. Any other validation gets
+     * false.
+     *
+     * `PeerImp::checkValidation`, which calls recvValidation, relays a
+     * validation from a cluster peer regardless of this result, even when
+     * handling it threw.
+     *
+     * @param val The validation, with its trust status as handleNewValidation
+     *        left it
+     * @param handled false if handling the validation threw
+     * @param outcome What adding it to this node's validations returned, or
+     *        unset if its signer is neither trusted nor listed
+     *
+     * @return true to relay the validation to peers
+     */
+    [[nodiscard]] bool
+    shouldRelayValidation(
+        STValidation const& val,
+        bool handled,
+        std::optional<ValStatus> outcome) const;
+
     void
     setTimer(
         boost::asio::steady_timer& timer,
@@ -667,6 +713,12 @@ private:
     std::atomic<OperatingMode> mMode;
 
     std::atomic<bool> needNetworkLedger_{false};
+
+    /** State of bootstrapManifests(), which only the heartbeat calls. */
+    std::mutex manifestBootstrapMutex_;
+    hash_set<uint256> manifestBootstrapTried_;
+    std::chrono::steady_clock::time_point manifestBootstrapNext_{};
+
     std::atomic<bool> amendmentBlocked_{false};
     std::atomic<bool> amendmentWarned_{false};
     std::atomic<bool> unlBlocked_{false};
@@ -704,7 +756,10 @@ private:
 
     std::array<SubMapType, SubTypes::sLastEntry> mStreamMaps;
 
-    ServerFeeSummary mLastFeeSummary;
+    ServerFeeSummary mLastFeeSummary;  ///< Guarded by mFeeSummaryMutex_.
+    std::mutex mFeeSummaryMutex_;      ///< Guards mLastFeeSummary only. Kept
+                                       ///< separate from mSubLock to avoid
+    ///< lock-ordering hazards with masterMutex.
 
     JobQueue& m_job_queue;
 
@@ -1024,6 +1079,8 @@ NetworkOPsImp::processHeartbeatTimer()
     }
     CLOG(clog.ss()) << ". ";
 
+    bootstrapManifests();
+
     setHeartbeatTimer();
 }
 
@@ -1118,8 +1175,20 @@ NetworkOPsImp::submitTransaction(std::shared_ptr<STTx const> const& iTrans)
         return;
     }
 
-    // this is an asynchronous interface
-    auto const trans = sterilize(*iTrans);
+    // this is an asynchronous interface. iTrans can come from tx-set node
+    // data we did not vet, and sterilize() throws if its serialization
+    // does not read back; an exception escaping this job aborts the server.
+    std::shared_ptr<STTx const> trans;
+    try
+    {
+        trans = sterilize(*iTrans);
+    }
+    catch (std::exception const& ex)
+    {
+        JLOG(m_journal.warn())
+            << "Submitted transaction unreadable: " << ex.what();
+        return;
+    }
 
     auto const txid = trans->getTransactionID();
     auto const flags = app_.getHashRouter().getFlags(txid);
@@ -1136,6 +1205,16 @@ NetworkOPsImp::submitTransaction(std::shared_ptr<STTx const> const& iTrans)
 
     try
     {
+        // Not a bad signature: this server may not have reached the fee
+        // setting the transaction was built for. Drop without marking it bad.
+        if (auto const [fee, feeReason] = checkManifestIngressFee(app_, *trans);
+            fee == ManifestIngressFee::Refused)
+        {
+            JLOG(m_journal.debug())
+                << "Submitted manifest-authorized tx dropped: " << feeReason;
+            return;
+        }
+
         auto const [validity, reason] = checkValidity(
             app_.getHashRouter(),
             *trans,
@@ -1233,6 +1312,105 @@ NetworkOPsImp::publishNewerManifests(ReadView const& ledger)
     }
 }
 
+namespace {
+
+/** How often a node that cannot resolve enough of its validators looks for
+    ledgers to read their manifests from. */
+constexpr std::chrono::seconds manifestBootstrapInterval{15};
+
+/** Most ledgers it starts reading at each look. */
+constexpr std::size_t manifestBootstrapWidth = 3;
+
+/** Ledgers remembered as read, past which the record starts over. */
+constexpr std::size_t manifestBootstrapMemory = 256;
+
+}  // namespace
+
+void
+NetworkOPsImp::bootstrapManifests()
+{
+    // Only until a ledger has been validated: from then on the manifests are
+    // kept current from each ledger as it closes, in beginConsensus().
+    if (!app_.config().EARLY_MANIFEST_SYNC || m_ledgerMaster.haveValidated())
+        return;
+
+    std::vector<uint256> picked;
+    {
+        auto const now = std::chrono::steady_clock::now();
+        std::lock_guard lock(manifestBootstrapMutex_);
+        if (now < manifestBootstrapNext_)
+            return;
+        manifestBootstrapNext_ = now + manifestBootstrapInterval;
+
+        // The validators whose manifests matter: the trusted ones once the
+        // trusted set has been worked out, every listed one before that.
+        auto keys = app_.validators().getTrustedMasterKeys();
+        bool const trusted = !keys.empty();
+        if (!trusted)
+            app_.validators().for_each_listed(
+                [&keys](PublicKey const& pk, bool) { keys.insert(pk); });
+        if (keys.empty())
+            return;
+
+        // Enough of them to make a quorum.
+        std::size_t const needed =
+            manifestQuorum(keys.size(), trusted, app_.validators().quorum());
+
+        auto const& manifests = app_.validatorManifests();
+        std::size_t resolved = 0;
+        for (auto const& pk : keys)
+            if (manifests.getManifest(pk))
+                ++resolved;
+
+        if (resolved >= needed)
+            return;
+
+        std::vector<uint256> reported;
+        for (auto const& peer : app_.overlay().getActivePeers())
+            reported.push_back(peer->getClosedLedgerHash());
+
+        if (manifestBootstrapTried_.size() > manifestBootstrapMemory)
+            manifestBootstrapTried_.clear();
+
+        picked = pickManifestCandidates(
+            reported, manifestBootstrapTried_, manifestBootstrapWidth);
+        if (picked.empty())
+            return;
+
+        manifestBootstrapTried_.insert(picked.begin(), picked.end());
+
+        JLOG(m_journal.info())
+            << "Manifests held for " << resolved << " of " << keys.size()
+            << " validators, " << needed << " needed: reading manifests from "
+            << picked.size() << " ledger(s) reported by " << reported.size()
+            << " peer(s)";
+    }
+
+    // Each is acquired as consensus would acquire it. Before a ledger has
+    // been validated, InboundLedger reads the manifests first, by key and from
+    // the directory, and only then fetches the rest. The first pick is
+    // usually the ledger checkLastClosedLedger() is already acquiring. Ledgers
+    // of the same network share nearly all their nodes, so each further one
+    // costs little more than what changed; one that only a peer has fails and
+    // costs nothing more.
+    //
+    // Runs on the heartbeat, ahead of re-arming it, so nothing here may throw.
+    for (auto const& hash : picked)
+    {
+        JLOG(m_journal.debug()) << "Reading manifests from ledger " << hash;
+        try
+        {
+            app_.getInboundLedgers().acquire(
+                hash, 0, InboundLedger::Reason::CONSENSUS);
+        }
+        catch (std::exception const& e)
+        {
+            JLOG(m_journal.warn()) << "Could not start reading manifests from "
+                                   << "ledger " << hash << ": " << e.what();
+        }
+    }
+}
+
 void
 NetworkOPsImp::processTransaction(
     std::shared_ptr<Transaction>& transaction,
@@ -1273,11 +1451,31 @@ NetworkOPsImp::processTransaction(
     // NOTE eahennis - I think this check is redundant,
     // but I'm not 100% sure yet.
     // If so, only cost is looking up HashRouter flags.
+    // Before checkValidity(), which verifies the manifest: a fee miss is local
+    // and must not mark the transaction bad.
+    if (auto const [fee, feeReason] =
+            checkManifestIngressFee(app_, *transaction->getSTransaction());
+        fee == ManifestIngressFee::Refused)
+    {
+        JLOG(m_journal.debug())
+            << "Manifest-authorized tx dropped: " << feeReason;
+        transaction->setStatus(INVALID);
+        transaction->setResult(telMANIFEST_FEE_MISMATCH);
+        return;
+    }
+
     auto const [validity, reason] = checkValidity(
         app_.getHashRouter(),
         *transaction->getSTransaction(),
         view->rules(),
         app_.config());
+    if (validity == Validity::Refused)
+    {
+        JLOG(m_journal.debug()) << "Transaction refused: " << reason;
+        transaction->setStatus(INVALID);
+        transaction->setResult(temDISABLED);
+        return;
+    }
     XRPL_ASSERT(
         validity == Validity::Valid,
         "ripple::NetworkOPsImp::processTransaction : valid validity");
@@ -1480,12 +1678,10 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 #ifdef DEBUG
             if (!isTesSuccess(e.result))
             {
-                std::string token, human;
-
-                if (transResultInfo(e.result, token, human))
+                if (std::string token = transToken(e.result); token != "-")
                 {
-                    JLOG(m_journal.info())
-                        << "TransactionResult: " << token << ": " << human;
+                    JLOG(m_journal.debug()) << "Tx " << e.transaction->getID()
+                                            << ", result: " << token;
                 }
             }
 #endif
@@ -1502,11 +1698,20 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 auto const txNext = m_ledgerMaster.popAcctTransaction(txCur);
                 if (txNext)
                 {
-                    std::string reason;
-                    auto const trans = sterilize(*txNext);
-                    auto t = std::make_shared<Transaction>(trans, reason, app_);
-                    submit_held.emplace_back(t, false, false, FailHard::no);
-                    t->setApplying();
+                    try
+                    {
+                        std::string reason;
+                        auto const trans = sterilize(*txNext);
+                        auto t =
+                            std::make_shared<Transaction>(trans, reason, app_);
+                        submit_held.emplace_back(t, false, false, FailHard::no);
+                        t->setApplying();
+                    }
+                    catch (std::exception const& ex)
+                    {
+                        JLOG(m_journal.warn())
+                            << "Held transaction unreadable: " << ex.what();
+                    }
                 }
             }
             else if (e.result == tefPAST_SEQ)
@@ -1584,6 +1789,12 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                     tx.set_deferred(e.result == terQUEUED);
                     // FIXME: This should be when we received it
                     app_.overlay().relay(e.transaction->getID(), tx, *toSkip);
+
+                    // Also fan it out over the UDP Superhighway, if enabled.
+                    // shouldRelay() above ensures we do this at most once.
+                    app_.overlay().publishTxXUSH(
+                        s.slice(), e.transaction->getID());
+
                     e.transaction->setBroadcast();
                 }
             }
@@ -2055,13 +2266,13 @@ NetworkOPsImp::beginConsensus(
         app_.validators().setNegativeUNL(prevLedger->negativeUNL());
     // Pull in any manifests published on-ledger before the trusted set is
     // recomputed, so a validator that rotated its ephemeral key on-chain is
-    // resolved to the new signing key in this same round. The master keys come
-    // from the published lists, so this needs no bootstrap: only the ephemeral
-    // half of the mapping ever comes from a manifest.
+    // resolved to the new signing key in this same round. Every master key the
+    // cache holds or pins is probed, not only the trusted ones: a revocation is
+    // published on-ledger by master key alone, and a master key whose ephemeral
+    // key the cache already resolves would otherwise never be looked up again.
     if (prevLedger->rules().enabled(featureOnChainManifests))
     {
-        app_.validatorManifests().applyLedger(
-            *prevLedger, app_.validators().getTrustedMasterKeys());
+        app_.validatorManifests().applyLedger(*prevLedger);
 
         // The reverse of applyLedger above. Manifests reach us by peer gossip
         // and in published validator lists, both of which can arrive before
@@ -2077,8 +2288,8 @@ NetworkOPsImp::beginConsensus(
         app_.overlay(),
         app_.getHashRouter());
 
-    // Pin the trusted master keys so they are always offered to a new peer and
-    // cannot be crowded out of the gossip set by more recently used manifests.
+    // Pin the trusted master keys: their manifests are retained in the list
+    // tier and offered to every new peer, whichever source delivered them.
     app_.validatorManifests().pin(app_.validators().getTrustedMasterKeys());
 
     if (!changes.added.empty() || !changes.removed.empty())
@@ -2325,7 +2536,10 @@ NetworkOPsImp::pubServer()
         else
             jvObj[jss::load_factor] = f.loadFactorServer;
 
-        mLastFeeSummary = f;
+        {
+            std::lock_guard fsl(mFeeSummaryMutex_);
+            mLastFeeSummary = f;
+        }
 
         for (auto i = mStreamMaps[sServer].begin();
              i != mStreamMaps[sServer].end();)
@@ -2555,6 +2769,8 @@ NetworkOPsImp::recvValidation(
     // https://github.com/XRPLF/rippled/commit/fbbea9e6e25795a8a6bd1bf64b780771933a9579
     std::unique_lock lock(validationsMutex_);
     BypassAccept bypassAccept = BypassAccept::no;
+    bool handled = false;
+    std::optional<ValStatus> outcome;
     try
     {
         if (pendingValidations_.contains(val->getLedgerHash()))
@@ -2562,13 +2778,15 @@ NetworkOPsImp::recvValidation(
         else
             pendingValidations_.insert(val->getLedgerHash());
         scope_unlock unlock(lock);
-        handleNewValidation(app_, val, source, bypassAccept, m_journal);
+        outcome =
+            handleNewValidation(app_, val, source, bypassAccept, m_journal);
+        handled = true;
     }
-    catch (std::exception const& e)
+    catch (std::exception const& ex)
     {
         JLOG(m_journal.warn())
             << "Exception thrown for handling new validation "
-            << val->getLedgerHash() << ": " << e.what();
+            << val->getLedgerHash() << ": " << ex.what();
     }
     catch (...)
     {
@@ -2599,9 +2817,43 @@ NetworkOPsImp::recvValidation(
         return ss.str();
     }();
 
-    // We will always relay trusted validations; if configured, we will
-    // also relay all untrusted validations.
-    return app_.config().RELAY_UNTRUSTED_VALIDATIONS == 1 || val->isTrusted();
+    return shouldRelayValidation(*val, handled, outcome);
+}
+
+bool
+NetworkOPsImp::shouldRelayValidation(
+    STValidation const& val,
+    bool handled,
+    std::optional<ValStatus> outcome) const
+{
+    // The values of Config::RELAY_UNTRUSTED_VALIDATIONS
+    enum class RelayUntrustedValidations : int {
+        DropUntrusted = -1,
+        Trusted = 0,
+        All = 1
+    };
+
+    if (val.isTrusted())
+        return true;
+
+    if (app_.config().RELAY_UNTRUSTED_VALIDATIONS !=
+            static_cast<int>(RelayUntrustedValidations::All) ||
+        !handled)
+        return false;
+
+    // Its signer is neither trusted nor listed, so it was not added
+    if (!outcome)
+        return true;
+
+    if (outcome == ValStatus::current)
+        return true;
+
+    if (outcome == ValStatus::conflicting || outcome == ValStatus::multiple)
+        return app_.validators()
+            .getListedKey(val.getSignerPublic())
+            .has_value();
+
+    return false;
 }
 
 Json::Value
@@ -3210,14 +3462,23 @@ NetworkOPsImp::reportFeeChange()
         app_.getTxQ().getMetrics(*app_.openLedger().current()),
         app_.getFeeTrack()};
 
-    // only schedule the job if something has changed
-    if (f != mLastFeeSummary)
-    {
-        m_job_queue.addJob(
-            jtCLIENT_FEE_CHANGE, "reportFeeChange->pubServer", [this]() {
-                pubServer();
-            });
-    }
+    // Guard mLastFeeSummary under mFeeSummaryMutex_ to prevent concurrent
+    // threads from simultaneously passing the check and queuing duplicate
+    // jtCLIENT_FEE_CHANGE jobs (data race fix).
+    // Also fixes the no-subscriber case where mLastFeeSummary was
+    // never updated by pubServer(), causing endless job queuing.
+    // mFeeSummaryMutex_ is used instead of mSubLock to avoid a
+    // lock-ordering hazard: reportFeeChange() is called with masterMutex
+    // held, and pubServer() holds mSubLock across the subscriber fan-out.
+    if (std::lock_guard sl(mFeeSummaryMutex_); f != mLastFeeSummary)
+        mLastFeeSummary = f;
+    else
+        return;
+
+    m_job_queue.addJob(
+        jtCLIENT_FEE_CHANGE, "reportFeeChange->pubServer", [this]() {
+            pubServer();
+        });
 }
 
 void
@@ -4267,10 +4528,26 @@ NetworkOPsImp::subServer(
     jvResult[jss::pubkey_node] =
         toBase58(TokenType::NodePublic, app_.nodeIdentity().first);
 
-    std::lock_guard sl(mSubLock);
-    return mStreamMaps[sServer]
-        .emplace(isrListener->getSeq(), isrListener)
-        .second;
+    bool added;
+    bool isFirstSubscriber = false;
+    {
+        std::lock_guard sl(mSubLock);
+        added = mStreamMaps[sServer]
+                    .emplace(isrListener->getSeq(), isrListener)
+                    .second;
+        isFirstSubscriber = added && mStreamMaps[sServer].size() == 1;
+    }
+    if (isFirstSubscriber)
+    {
+        // First subscriber on an otherwise-quiet node: reset mLastFeeSummary
+        // so the next reportFeeChange() tick publishes a full serverStatus
+        // with base_fee and load_factor_* fields. Skip if a PubFee job is
+        // already queued — it will publish to the new subscriber anyway,
+        // and resetting here would cause a duplicate notification.
+        std::lock_guard fsl(mFeeSummaryMutex_);
+        mLastFeeSummary = {};
+    }
+    return added;
 }
 
 // <-- bool: true=erased, false=was not there

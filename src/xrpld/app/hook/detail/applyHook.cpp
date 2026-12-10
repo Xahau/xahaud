@@ -382,9 +382,16 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
             AccountID const src = escrow->getAccountID(sfAccount);
             AccountID const dst = escrow->getAccountID(sfDestination);
 
-            // the source account is a strong transacitonal stakeholder for
-            // fin and can
-            ADD_TSH(src, tshSTRONG);
+            // featureEscrowDestinationCancel: an account can always cancel an
+            // escrow destined for it, so when the destination cancels, the
+            // source is only a weak tsh and its hooks cannot roll back.
+            bool const destinationCancel = tt == ttESCROW_CANCEL &&
+                rv.rules().enabled(featureEscrowDestinationCancel) &&
+                *otxnAcc == dst && src != dst;
+
+            // otherwise the source account is a strong transactional
+            // stakeholder for fin and can
+            ADD_TSH(src, destinationCancel ? tshWEAK : tshSTRONG);
 
             // the dest acc is a strong tsh for fin and weak for can
             if (src != dst)
@@ -551,7 +558,8 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
         case ttFEE:
         case ttUNL_MODIFY:
         case ttEMIT_FAILURE:
-        case ttUNL_REPORT: {
+        case ttUNL_REPORT:
+        case ttENTROPY: {
             break;
         }
         default: {
@@ -806,7 +814,7 @@ bool
 hook::canHook(
     STTx const& tx,
     ripple::uint256 hookOn,
-    std::optional<ripple::Slice> hookName)
+    std::optional<ripple::Blob> hookName)
 {
     if (!canHookTT(tx.getTxnType(), hookOn))
         return false;
@@ -820,7 +828,7 @@ hook::canHook(
         // transaction, so we can't hook without the hook name
         return false;
 
-    return tx[sfHookName] == *hookName;
+    return tx.getFieldVL(sfHookName) == *hookName;
 }
 
 ripple::uint256
@@ -1034,8 +1042,29 @@ hook::apply(
     bool isStrong,
     uint32_t wasmParam,
     uint8_t hookChainPosition,
-    std::shared_ptr<STObject const> const& provisionalMeta)
+    std::shared_ptr<STObject const> const& provisionalMeta,
+    std::optional<ripple::STObject> const& emitFailureTxn)
 {
+    std::optional<ripple::STObject> emitFailure;
+    if (isCallback && (wasmParam & 1))
+    {
+        if (applyCtx.view().rules().enabled(fix20261005))
+        {
+            // fix20261005: by the time the callback runs the ttEMIT_FAILURE
+            // pseudo has already erased the ltEMITTED_TXN entry from this
+            // view, so it can't be read back here. The caller captures the
+            // original emitted transaction before base application.
+            emitFailure = emitFailureTxn;
+        }
+        else
+        {
+            // pre-fix: reads the entry the pseudo has already erased
+            emitFailure = (*(applyCtx.view().peek(keylet::emittedTxn(
+                               applyCtx.tx.getFieldH256(sfTransactionHash)))))
+                              .downcast<STObject>();
+        }
+    }
+
     HookContext hookCtx = {
         .applyCtx = applyCtx,
         // we will return this context object (RVO / move constructed)
@@ -1065,13 +1094,11 @@ hook::apply(
              .wasmParam = wasmParam,
              .hookChainPosition = hookChainPosition,
              .foreignStateSetDisabled = false,
-             .provisionalMeta = provisionalMeta},
-        .emitFailure = isCallback && wasmParam & 1
-            ? std::optional<ripple::STObject>(
-                  (*(applyCtx.view().peek(keylet::emittedTxn(
-                       applyCtx.tx.getFieldH256(sfTransactionHash)))))
-                      .downcast<STObject>())
-            : std::optional<ripple::STObject>()};
+             .provisionalMeta = provisionalMeta,
+             .foreignStateGrantCache = {}},
+        .emitFailure = std::move(emitFailure),
+        .module = nullptr,
+        .api_ = nullptr};
 
     auto const& j = applyCtx.app.journal("View");
 
@@ -1314,14 +1341,20 @@ DEFINE_HOOK_FUNCTION(
         (aread_len && NOT_IN_BOUNDS(aread_ptr, aread_len, memory_length)))
         return OUT_OF_BOUNDS;
 
-    auto const sleAccount = view.peek(hookCtx.result.accountKeylet);
-    if (!sleAccount && view.rules().enabled(featureExtendedHookState))
-        // should return hook_api::hook_return_code
-        return static_cast<hook_api::hook_return_code>(tefINTERNAL);
-
-    uint16_t const hookStateScale = sleAccount->isFieldPresent(sfHookStateScale)
-        ? sleAccount->getFieldU16(sfHookStateScale)
-        : 1;
+    // The size limit that applies is that of the account the state is
+    // written to, which is what the ledger enforces when the write is
+    // committed. Checking the executing hook's account instead let a write
+    // through that was then refused at commit, after the hook had been told
+    // it succeeded, and refused writes the target would take.
+    uint16_t hookStateScale = 1;
+    {
+        AccountID const target = aread_len == 20
+            ? AccountID::fromVoid(memory + aread_ptr)
+            : hookCtx.result.account;
+        if (auto const sleTarget = view.read(keylet::account(target));
+            sleTarget && sleTarget->isFieldPresent(sfHookStateScale))
+            hookStateScale = sleTarget->getFieldU16(sfHookStateScale);
+    }
 
     uint32_t maxSize = hook::maxHookStateDataSize(hookStateScale);
     if (read_len > maxSize)
@@ -1358,7 +1391,8 @@ ripple::TER
 hook::finalizeHookState(
     HookStateMap const& stateMap,
     ripple::ApplyContext& applyCtx,
-    ripple::uint256 const& txnID)
+    ripple::uint256 const& txnID,
+    std::set<ripple::AccountID>* written)
 {
     auto const& j = applyCtx.app.journal("View");
     uint16_t changeCount = 0;
@@ -1390,6 +1424,12 @@ hook::finalizeHookState(
                     // this entry isn't just cached, it was actually modified
                     auto slice = Slice(blob.data(), blob.size());
 
+                    // deleting an entry that does not exist leaves the
+                    // ledger unchanged, so it does not count as a write
+                    bool const changesLedger = !written || !blob.empty() ||
+                        applyCtx.view().exists(
+                            ripple::keylet::hookState(acc, key, ns));
+
                     TER result = setHookState(applyCtx, acc, ns, key, slice);
 
                     if (!isTesSuccess(result))
@@ -1401,6 +1441,9 @@ hook::finalizeHookState(
                         return result;
                     }
                     // ^ should not fail... checks were done before map insert
+
+                    if (written && changesLedger)
+                        written->insert(acc);
                 }
             }
         }
@@ -1526,7 +1569,20 @@ hook::finalizeHookResult(
                 ptr->add(s);
                 SerialIter sit(s.slice());
 
-                sleEmitted->emplace_back(ripple::STObject(sit, sfEmittedTxn));
+                ripple::STObject emittedTxn(sit, sfEmittedTxn);
+
+                // ltEMITTED_TXN has an SOTemplate, so the new SLE already
+                // holds a non-present sfEmittedTxn slot. emplace_back()
+                // appends a second entry behind it, and lookups (which go
+                // through the template index) keep reporting the field as
+                // absent until the SLE is serialized and re-read. set()
+                // replaces the template slot. The serialized entry is the
+                // same either way, but a hook slotting the entry later in
+                // the same ledger can observe the difference, so gate it.
+                if (applyCtx.view().rules().enabled(fix20261005))
+                    sleEmitted->set(std::move(emittedTxn));
+                else
+                    sleEmitted->emplace_back(std::move(emittedTxn));
                 auto page = applyCtx.view().dirInsert(
                     keylet::emittedDir(), emittedId, [&](SLE::ref sle) {
                         (*sle)[sfFlags] = lsfEmittedDir;
@@ -2833,6 +2889,49 @@ DEFINE_HOOK_FUNCTION(
     HOOK_TEARDOWN();
 }
 
+// featureRNG: a uniform integer in [0, sides)
+DEFINE_HOOK_FUNCTION(int64_t, dice, uint32_t sides)
+{
+    HOOK_SETUP();
+
+    auto const result = api.dice(sides);
+    if (!result)
+        return result.error();
+
+    return result.value();
+
+    HOOK_TEARDOWN();
+}
+
+// featureRNG: write_len (1 to 512) random bytes
+DEFINE_HOOK_FUNCTION(
+    int64_t,
+    util_random,
+    uint32_t write_ptr,
+    uint32_t write_len)
+{
+    HOOK_SETUP();
+
+    if (NOT_IN_BOUNDS(write_ptr, write_len, memory_length))
+        return OUT_OF_BOUNDS;
+
+    auto const result = api.util_random(write_len);
+    if (!result)
+        return result.error();
+
+    auto const& bytes = result.value();
+
+    WRITE_WASM_MEMORY_AND_RETURN(
+        write_ptr,
+        write_len,
+        bytes.data(),
+        bytes.size(),
+        memory,
+        memory_length);
+
+    HOOK_TEARDOWN();
+}
+
 DEFINE_HOOK_FUNCTION(
     int64_t,
     ledger_keylet,
@@ -3057,7 +3156,12 @@ DEFINE_HOOK_FUNCTION(
     auto const& accountID = result.value();
 
     WRITE_WASM_MEMORY_AND_RETURN(
-        write_ptr, write_len, accountID.data(), 20, memory, memory_length);
+        write_ptr,
+        write_len,
+        accountID.data(),
+        accountID.size(),
+        memory,
+        memory_length);
 
     HOOK_TEARDOWN();
 }
@@ -3353,6 +3457,25 @@ DEFINE_HOOK_FUNCTION(int32_t, _g, uint32_t id, uint32_t maxitr)
 {
     HOOK_SETUP();  // populates memory_ctx, memory, memory_length, applyCtx,
                    // hookCtx on current stack
+
+    // A ceiling on guards that does not depend on the bounds a hook passes
+    // in. The guard checker refuses any hook whose worst case execution
+    // reaches max_guard_iterations instructions, and each call to _g accounts
+    // for at least one of those instructions, so a hook the checker passed
+    // correctly cannot reach either limit below. One that does was set while
+    // the checker misread a negative loop bound as a small positive one, and
+    // is ended here as for any other guard violation.
+    if (maxitr > hook_api::max_guard_iterations)
+        maxitr = hook_api::max_guard_iterations;
+
+    if (++hookCtx.guard_calls > hook_api::max_guard_iterations)
+    {
+        JLOG(j.trace()) << "HookInfo[" << HC_ACC() << "]: Guard violation. "
+                        << "Too many guard calls: " << hookCtx.guard_calls;
+        hookCtx.result.exitType = hook_api::ExitType::ROLLBACK;
+        hookCtx.result.exitCode = (int64_t)GUARD_VIOLATION;
+        return RC_ROLLBACK;
+    }
 
     if (hookCtx.guard_map.find(id) == hookCtx.guard_map.end())
         hookCtx.guard_map[id] = 1;

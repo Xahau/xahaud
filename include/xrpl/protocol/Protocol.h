@@ -24,6 +24,7 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/partitioned_unordered_map.h>
 #include <cstdint>
+#include <string_view>
 
 namespace ripple {
 
@@ -84,6 +85,9 @@ std::uint16_t constexpr maxTransferFee = 50000;
 /** The maximum length of a URI inside an NFT */
 std::size_t constexpr maxTokenURILength = 256;
 
+/** The maximum length of a URI inside an URIToken */
+std::size_t constexpr maxURITokenURILength = 256;
+
 /** The maximum length of a Data element inside a DID */
 std::size_t constexpr maxDIDDocumentLength = 256;
 
@@ -95,6 +99,43 @@ std::size_t constexpr maxDIDAttestationLength = 256;
 
 /** The maximum length of a domain */
 std::size_t constexpr maxDomainLength = 256;
+
+/** The maximum length of an AppLoader document.
+
+    The AppLoader holds the bootstrap document of a Progressive Web App
+    served from an account. It is deliberately capped: the blob lives in a
+    ledger object that carries no owner reserve at all, so the only things
+    standing between it and unbounded ledger growth are this limit and the
+    per-byte transaction fee below.
+*/
+std::size_t constexpr maxAppLoaderLength = 4096;
+
+/** Drops of transaction fee charged per byte of AppLoader document.
+
+    Storage is paid for through the fee rather than through an owner
+    reserve, so that a loader can be published by an account sitting at its
+    reserve floor. The fee is charged on every AccountSet that carries the
+    field, including overwrites.
+*/
+std::uint64_t constexpr appLoaderFeeDropsPerByte = 1;
+
+/** Hook state namespace of PWA allow/block list providers.
+
+    This is deliberately not a SHA-256 digest, which is what a hook
+    namespace usually is: it is the ASCII text "PWA_ALLOW_BLOCK_LIST"
+    padded on the right with zeros, so that it is the same for every
+    provider and can be recognised on sight.
+
+    Key: the listed AccountID, zero padded on the left as state_set does.
+    Data: the first byte decides. 0x00 blocks and any other value allows
+    (providers should write 0x01). Bytes after the first are the provider's
+    own, say for a reason code, and are not interpreted.
+
+    A convention between provider hooks and the nodes reading them, not
+    consensus.
+*/
+uint256 constexpr pwaListNamespace(std::string_view(
+    "5057415F414C4C4F575F424C4F434B5F4C495354000000000000000000000000"));
 
 /** The maximum length of a URI inside a Credential */
 std::size_t constexpr maxCredentialURILength = 256;
@@ -153,6 +194,21 @@ std::size_t constexpr maxPriceScale = 20;
 /** The maximum percentage of outliers to trim
  */
 std::size_t constexpr maxTrim = 25;
+
+/** sfTime validity window (featureJsonTx).
+
+    A transaction carrying sfTime (milliseconds since the ripple epoch) is
+    accepted only while the parent ledger's close time lies within
+    [Time - txTimeMaxFuture, Time + txTimeMaxAge]. The upper bound is the
+    stand-in for LastLedgerSequence: once a validated ledger closes later
+    than Time + txTimeMaxAge the transaction can never apply. The lower bound
+    keeps the validity period of a signed transaction short and limits how
+    far ahead of the network a fast client clock can push sfLastTxnTime.
+
+    Both are consensus rules once featureJsonTx activates.
+*/
+std::uint64_t constexpr txTimeMaxAgeMs = 300'000;
+std::uint64_t constexpr txTimeMaxFutureMs = 120'000;
 
 }  // namespace ripple
 

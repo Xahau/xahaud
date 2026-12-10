@@ -198,6 +198,13 @@ STTx::getSeqProxy() const
     return SeqProxy{SeqProxy::ticket, *ticketSeq};
 }
 
+bool
+STTx::isTimeSequenced() const
+{
+    return isFieldPresent(sfTime) && getFieldU32(sfSequence) == 0 &&
+        !isFieldPresent(sfTicketSequence);
+}
+
 void
 STTx::sign(PublicKey const& publicKey, SecretKey const& secretKey)
 {
@@ -214,6 +221,15 @@ STTx::checkSign(
     RequireFullyCanonicalSig requireCanonicalSig,
     Rules const& rules) const
 {
+    // sfJsonTxDelta is a non-signing field, so the binary signing hash does
+    // not cover it: a binary signature stays valid with any delta appended.
+    // Were that accepted, anyone relaying a binary-signed transaction could
+    // mint as many new transaction ids for it as there are deltas. A delta
+    // means the signature is over the JSON preimage, which jsontx_verify
+    // checks; a binary signature never authorises one.
+    if (isFieldPresent(sfJsonTxDelta))
+        return Unexpected("Binary signature cannot authorise a JsonTx.");
+
     try
     {
         // Determine whether we're single- or multi-signing by looking
@@ -640,6 +656,25 @@ invalidMPTAmountInTx(STObject const& tx)
 }
 
 bool
+roundTripsSerialization(STObject const& st)
+{
+    try
+    {
+        Serializer s1;
+        st.add(s1);
+        SerialIter sit1(s1.slice());
+        STTx const rt{sit1};
+        Serializer s2;
+        rt.add(s2);
+        return s1.peekData() == s2.peekData();
+    }
+    catch (std::exception const&)
+    {
+        return false;
+    }
+}
+
+bool
 passesLocalChecks(STObject const& st, std::string& reason)
 {
     if (!isMemoOkay(st, reason))
@@ -660,6 +695,18 @@ passesLocalChecks(STObject const& st, std::string& reason)
     if (invalidMPTAmountInTx(st))
     {
         reason = "Amount can not be MPT.";
+        return false;
+    }
+
+    // Local policy only (checkValidity maps this to SigGoodOnly, which
+    // preflight2 accepts): refuse a transaction whose serialization does
+    // not read back to the same bytes. Open ledgers store the canonical
+    // re-serialization and re-parse it on every iteration, so one that
+    // throws (e.g. an all-zero account step in Paths) breaks them.
+    bool const ok = roundTripsSerialization(st);
+    if (!ok)
+    {
+        reason = "Transaction does not round-trip its serialization.";
         return false;
     }
 
@@ -684,7 +731,8 @@ isPseudoTx(STObject const& tx)
 
     auto tt = safe_cast<TxType>(*t);
     return tt == ttAMENDMENT || tt == ttFEE || tt == ttUNL_MODIFY ||
-        tt == ttEMIT_FAILURE || tt == ttUNL_REPORT || tt == ttCRON;
+        tt == ttEMIT_FAILURE || tt == ttUNL_REPORT || tt == ttCRON ||
+        tt == ttENTROPY;
 }
 
 }  // namespace ripple

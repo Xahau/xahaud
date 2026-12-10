@@ -37,37 +37,46 @@
 
 namespace ripple {
 
-NotTEC
-DeleteAccount::preflight(PreflightContext const& ctx)
+bool
+DeleteAccount::checkExtraFeatures(PreflightContext const& ctx)
 {
     if (!ctx.rules.enabled(featureDeletableAccounts))
-        return temDISABLED;
+        return false;
 
     if (ctx.tx.isFieldPresent(sfCredentialIDs) &&
         !ctx.rules.enabled(featureCredentials))
-        return temDISABLED;
+        return false;
 
-    if (ctx.tx.getFlags() & tfUniversalMask)
-        return temINVALID_FLAG;
+    return true;
+}
 
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
+NotTEC
+DeleteAccount::preflight(PreflightContext const& ctx)
+{
     if (ctx.tx[sfAccount] == ctx.tx[sfDestination])
         // An account cannot be deleted and give itself the resulting XRP.
         return temDST_IS_SRC;
 
+    // Deleting an account also deletes its sfLastTxnTime, which is the only
+    // thing standing between a time-sequenced transaction and a replay. For
+    // earlier transactions preclaim waits out their window; this one is
+    // necessarily still inside its own, so once the account is re-created it
+    // could be applied again. A Sequence or Ticket is not lost that way: a
+    // re-created account starts its Sequence at the current ledger index.
+    if (ctx.tx.isTimeSequenced())
+        return temBAD_SEQUENCE;
+
     if (auto const err = credentials::checkFields(ctx); !isTesSuccess(err))
         return err;
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 XRPAmount
 DeleteAccount::calculateBaseFee(ReadView const& view, STTx const& tx)
 {
     // The fee required for AccountDelete is one owner reserve.
-    return view.fees().increment;
+    return calculateOwnerReserveFee(view, tx);
 }
 
 namespace {
@@ -292,6 +301,15 @@ DeleteAccount::preclaim(PreclaimContext const& ctx)
     if (sleAccount->getFlags() & lsfURITokenIssuer)
         return tecHAS_OBLIGATIONS;
 
+    // An on-ledger manifest outlives its account. Neither copy is in the owner
+    // directory, and the master copy stays listed in keylet::manifestDir() for
+    // good, so deleting the account would orphan both. A re-funded account
+    // could then never publish again: its first SetManifest would find the old
+    // master copy in the way, with no sfManifestID to say it is its own.
+    if (ctx.view.rules().enabled(featureOnChainManifests) &&
+        sleAccount->isFieldPresent(sfManifestID))
+        return tecHAS_OBLIGATIONS;
+
     if (ctx.view.rules().enabled(featureNonFungibleTokensV1))
     {
         // If an issuer has any issued NFTs resident in the ledger then it
@@ -320,6 +338,24 @@ DeleteAccount::preclaim(PreclaimContext const& ctx)
     constexpr std::uint32_t seqDelta{255};
     if ((*sleAccount)[sfSequence] + seqDelta > ctx.view.seq())
         return tecTOO_SOON;
+
+    // The same protection for sfTime. A re-created account has no
+    // sfLastTxnTime, so any time-sequenced transaction whose Time is still
+    // inside the validity window could be applied to it a second time. Every
+    // one this account has applied had a Time at most sfLastTxnTime, so once
+    // that is older than txTimeMaxAgeMs none of them can ever apply again.
+    // (A Time on a transaction sequenced by a Sequence or a Ticket is never
+    // recorded and needs no such care: the Sequence restarts and the Tickets
+    // are gone.)
+    if (auto const last = (*sleAccount)[~sfLastTxnTime])
+    {
+        std::uint64_t const close =
+            static_cast<std::uint64_t>(
+                ctx.view.parentCloseTime().time_since_epoch().count()) *
+            1000;
+        if (close <= *last || close - *last <= txTimeMaxAgeMs)
+            return tecTOO_SOON;
+    }
 
     // do not allow the account to be removed if there are hooks installed or
     // one or more hook states when these fields are completely empty the field
@@ -427,6 +463,13 @@ DeleteAccount::doApply()
     // populated unless hooks is enabled so the rules do not need to be checked
     if (src->isFieldPresent(sfHookNamespaces) || src->isFieldPresent(sfHooks))
         return tecHAS_OBLIGATIONS;
+
+    // The AppLoader is in no owner directory, so the cleanup walk below never
+    // visits it; erase it here or AccountRootsDeletedClean fires on the
+    // orphan. Not gated on featurePWALoader: without it no such object can
+    // exist, and gating could only ever leave one behind.
+    if (auto sleLoader = view().peek(keylet::appLoader(account_)))
+        view().erase(sleLoader);
 
     // Delete all of the entries in the account directory.
     Keylet const ownerDirKeylet{keylet::ownerDir(account_)};

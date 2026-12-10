@@ -559,6 +559,12 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
         }
 
         case hsoINSTALL: {
+            // the name is stored as given, so it needs the same length and
+            // encoding check here as when a hook is created
+            if (hookSetObj.isFieldPresent(sfHookName) &&
+                !validateHookName(hookSetObj.getFieldVL(sfHookName), ctx.j))
+                return false;
+
             // api version not allowed in update
             if (hookSetObj.isFieldPresent(sfHookApiVersion))
             {
@@ -579,6 +585,12 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
         }
 
         case hsoUPDATE: {
+            // the name is stored as given, so it needs the same length and
+            // encoding check here as when a hook is created
+            if (hookSetObj.isFieldPresent(sfHookName) &&
+                !validateHookName(hookSetObj.getFieldVL(sfHookName), ctx.j))
+                return false;
+
             // must not specify override flag
             if ((flags & hsfOVERRIDE) ||
                 ((flags & hsfNSDELETE) &&
@@ -788,28 +800,16 @@ SetHook::preclaim(ripple::PreclaimContext const& ctx)
     return tesSUCCESS;
 }
 
+std::uint32_t
+SetHook::getFlagsMask(PreflightContext const& ctx)
+{
+    // 0 means "Allow any flags"
+    return ctx.rules.enabled(fixInvalidTxFlags) ? tfUniversalMask : 0;
+}
+
 NotTEC
 SetHook::preflight(PreflightContext const& ctx)
 {
-    if (!ctx.rules.enabled(featureHooks))
-    {
-        JLOG(ctx.j.warn()) << "HookSet(" << hook::log::AMENDMENT_DISABLED
-                           << ")[" << HS_ACC()
-                           << "]: Hooks Amendment not enabled!";
-        return temDISABLED;
-    }
-
-    auto const ret = preflight1(ctx);
-    if (!isTesSuccess(ret))
-        return ret;
-
-    if (ctx.rules.enabled(fixInvalidTxFlags) &&
-        ctx.tx.getFlags() & tfUniversalMask)
-    {
-        JLOG(ctx.j.trace()) << "SetHook: Invalid flags set.";
-        return temINVALID_FLAG;
-    }
-
     if (!ctx.tx.isFieldPresent(sfHooks))
     {
         JLOG(ctx.j.trace())
@@ -912,7 +912,7 @@ SetHook::preflight(PreflightContext const& ctx)
         return temMALFORMED;
     }
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
@@ -986,7 +986,6 @@ SetHook::destroyNamespace(
         return tefINTERNAL;
     }
 
-    bool const fixEnabled = ctx.rules.enabled(fixNSDelete);
     bool partialDelete = false;
     uint32_t oldStateCount = sleAccount->getFieldU32(sfHookStateCount);
     uint16_t scale = sleAccount->isFieldPresent(sfHookStateScale)
@@ -997,7 +996,7 @@ SetHook::destroyNamespace(
     toDelete.reserve(sleDir->getFieldV256(sfIndexes).size());
     do
     {
-        if (fixEnabled && toDelete.size() >= hook::maxNamespaceDelete())
+        if (toDelete.size() >= hook::maxNamespaceDelete())
         {
             partialDelete = true;
             break;
@@ -1087,19 +1086,16 @@ SetHook::destroyNamespace(
     else
         sleAccount->setFieldU32(sfHookStateCount, stateCount);
 
-    if (ctx.rules.enabled(fixNSDelete))
+    auto const ownerCount = sleAccount->getFieldU32(sfOwnerCount);
+    if (view.rules().enabled(featureExtendedHookState) &&
+        ownerCount < toDelete.size() * scale)
     {
-        auto const ownerCount = sleAccount->getFieldU32(sfOwnerCount);
-        if (view.rules().enabled(featureExtendedHookState) &&
-            ownerCount < toDelete.size() * scale)
-        {
-            JLOG(ctx.j.fatal()) << "HookSet(" << hook::log::NSDELETE_COUNT
-                                << ")[" << HS_ACC() << "]: DeleteState "
-                                << "OwnerCount less than zero (overflow)";
-            return tefBAD_LEDGER;
-        }
-        adjustOwnerCount(view, sleAccount, -toDelete.size() * scale, ctx.j);
+        JLOG(ctx.j.fatal()) << "HookSet(" << hook::log::NSDELETE_COUNT << ")["
+                            << HS_ACC() << "]: DeleteState "
+                            << "OwnerCount less than zero (overflow)";
+        return tefBAD_LEDGER;
     }
+    adjustOwnerCount(view, sleAccount, -toDelete.size() * scale, ctx.j);
 
     if (!partialDelete && sleAccount->isFieldPresent(sfHookNamespaces))
         hook::removeHookNamespaceEntry(*sleAccount, ns);
@@ -1763,7 +1759,15 @@ SetHook::setHook()
                 {
                     if (newHookName->size() == 0)
                     {
-                        newHook.makeFieldAbsent(sfHookName);
+                        // Erase the field outright rather than
+                        // makeFieldAbsent: newHook carries no template, so
+                        // makeFieldAbsent leaves an STI_NOTPRESENT
+                        // placeholder in the in-memory entry that every
+                        // reader must then special-case, and it throws
+                        // (-> tefEXCEPTION) when the hook has no name to
+                        // remove. delField matches the serialized form of
+                        // the entry and is a no-op on a nameless hook.
+                        newHook.delField(sfHookName);
                     }
                     else
                     {

@@ -23,17 +23,22 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
+#include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/Manifest.h>
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/app/misc/ValidatorList.h>
+#include <xrpld/app/rdb/Wallet.h>
 #include <xrpld/consensus/LedgerTiming.h>
 #include <xrpld/core/JobQueue.h>
 #include <xrpld/core/TimeKeeper.h>
+#include <xrpld/overlay/Overlay.h>
+#include <xrpld/overlay/predicates.h>
 #include <xrpld/perflog/PerfLog.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/messages.h>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -167,13 +172,47 @@ RCLValidationsAdaptor::acquire(LedgerHash const& hash)
     return RCLValidatedLedger(std::move(ledger), j_);
 }
 
+namespace {
+
+/** Announce a manifest the cache accepted other than from peer gossip.
+
+    Not to the peers it was held back from: OverlayImpl::onManifests records
+    each of them against the manifest's hash.
+*/
 void
+relayManifest(Application& app, Manifest const& manifest)
+{
+    app.getOPs().pubManifest(manifest);
+
+    // As OverlayImpl::onManifests does for gossip it accepts directly.
+    if (app.validators().listed(manifest.masterKey))
+    {
+        auto db = app.getWalletDB().checkoutDb();
+        addValidatorManifest(*db, manifest.serialized);
+    }
+
+    auto const toSkip = app.getHashRouter().shouldRelay(manifest.hash());
+    if (!toSkip)
+        return;
+
+    protocol::TMManifests tm;
+    tm.add_list()->set_stobject(
+        manifest.serialized.data(), manifest.serialized.size());
+
+    app.overlay().foreach(send_if_not(
+        std::make_shared<Message>(tm, protocol::mtMANIFESTS),
+        peer_in_set(*toSkip)));
+}
+
+}  // namespace
+
+std::optional<ValStatus>
 handleNewValidation(
     Application& app,
     std::shared_ptr<STValidation> const& val,
     std::string const& source,
     BypassAccept const bypassAccept,
-    std::optional<beast::Journal> j)
+    beast::Journal journal)
 {
     auto const& signingKey = val->getSignerPublic();
     auto const& hash = val->getLedgerHash();
@@ -191,12 +230,28 @@ handleNewValidation(
     // Resolving now also means this validation is classified in the round it
     // arrived in rather than written off along with every other one until the
     // trusted set is next recomputed.
-    if (app.validatorManifests().getMasterKey(signingKey) == signingKey)
+    auto& manifests = app.validatorManifests();
+
+    std::shared_ptr<ReadView const> view;
+    if (manifests.getMasterKey(signingKey) == signingKey)
     {
-        if (auto const view = app.openLedger().current();
-            view && view->rules().enabled(featureOnChainManifests))
-            app.validatorManifests().applyLedgerSigningKey(*view, signingKey);
+        view = app.openLedger().current();
+        if (view && !view->rules().enabled(featureOnChainManifests))
+            view.reset();
     }
+
+    // Every caller has verified this validation's signature and found it
+    // current, so its ephemeral key is live. That is what admits a manifest
+    // gossiped for the key, and what keeps the manifest it belongs to from
+    // being evicted. A manifest that arrived before the key was ever seen is
+    // released here, and relayed: the peers that held it back are waiting on
+    // the same validation.
+    if (auto const released = manifests.noteValidation(signingKey, view.get()))
+        relayManifest(app, *released);
+
+    // The ledger tier's miss path.
+    if (view && manifests.getMasterKey(signingKey) == signingKey)
+        manifests.applyLedgerSigningKey(*view, signingKey);
 
     // Ensure validation is marked as trusted if signer currently trusted
     auto masterKey = app.validators().getTrustedKey(signingKey);
@@ -208,11 +263,13 @@ handleNewValidation(
     if (!masterKey)
         masterKey = app.validators().getListedKey(signingKey);
 
+    // masterKey is set only if the validator is trusted or listed.
+    if (!masterKey)
+        return std::nullopt;
+
     auto& validations = app.getValidations();
 
-    // masterKey is seated only if validator is trusted or listed
-    auto const outcome =
-        validations.add(calcNodeID(masterKey.value_or(signingKey)), val);
+    auto const outcome = validations.add(calcNodeID(*masterKey), val);
 
     if (outcome == ValStatus::current)
     {
@@ -222,30 +279,24 @@ handleNewValidation(
             // https://github.com/XRPLF/rippled/commit/fbbea9e6e25795a8a6bd1bf64b780771933a9579
             if (bypassAccept == BypassAccept::yes)
             {
-                XRPL_ASSERT(
-                    j, "ripple::handleNewValidation : journal is available");
-                if (j.has_value())
-                {
-                    JLOG(j->trace()) << "Bypassing checkAccept for validation "
-                                     << val->getLedgerHash();
-                }
+                JLOG(journal.trace()) << "Bypassing checkAccept for validation "
+                                      << val->getLedgerHash();
             }
             else
             {
                 app.getLedgerMaster().checkAccept(hash, seq);
             }
         }
-        return;
+        return outcome;
     }
 
-    // Ensure that problematic validations from validators we trust are
-    // logged at the highest possible level.
+    // Log conflicting and multiple validations, at error level when the
+    // validator is trusted and at info level otherwise.
     //
-    // One might think that we should more than just log: we ought to also
-    // not relay validations that fail these checks. Alas, and somewhat
-    // counterintuitively, we *especially* want to forward such validations,
-    // so that our peers will also observe them and take independent notice of
-    // such validators, informing their operators.
+    // NetworkOPsImp::recvValidation asks for them to be relayed, so that
+    // peers observe them too and can alert the validators' operators: always
+    // when the validator is trusted, and otherwise when [relay_validations]
+    // is "all" and the signer is listed.
     if (auto const ls = val->isTrusted()
             ? validations.adaptor().journal().error()
             : validations.adaptor().journal().info();
@@ -272,6 +323,8 @@ handleNewValidation(
                << ": Multiple validations for " << seq << "/" << hash << "!\n["
                << val->getSerializer().slice() << "]";
     }
+
+    return outcome;
 }
 
 }  // namespace ripple

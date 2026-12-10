@@ -37,17 +37,20 @@
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/JSONTxSignatures.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STAccount.h>
+#include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <limits>
 #include <set>
+#include <tuple>
 
 namespace ripple {
 
 /** Performs early sanity checks on the txid */
 NotTEC
-preflight0(PreflightContext const& ctx)
+preflight0(PreflightContext const& ctx, std::uint32_t flagMask)
 {
     if (ctx.tx.isFieldPresent(sfEmitDetails) || isPseudoTx(ctx.tx))
     {
@@ -87,12 +90,84 @@ preflight0(PreflightContext const& ctx)
         return temINVALID;
     }
 
+    if (ctx.tx.getFlags() & flagMask)
+    {
+        JLOG(ctx.j.debug())
+            << ctx.tx.peekAtField(sfTransactionType).getFullText()
+            << ": invalid flags.";
+        return temINVALID_FLAG;
+    }
+
     return tesSUCCESS;
 }
 
+namespace detail {
+
+/** Checks the validity of the transactor signing key.
+ *
+ * Normally called from preflight1.
+ */
+NotTEC
+preflightCheckSigningKey(STObject const& sigObject, beast::Journal j)
+{
+    if (auto const spk = sigObject.getFieldVL(sfSigningPubKey);
+        !spk.empty() && !publicKeyType(makeSlice(spk)))
+    {
+        JLOG(j.debug()) << "preflightCheckSigningKey: invalid signing key";
+        return temBAD_SIGNATURE;
+    }
+    return tesSUCCESS;
+}
+
+std::optional<NotTEC>
+preflightCheckSimulateKeys(
+    ApplyFlags flags,
+    STObject const& sigObject,
+    beast::Journal j)
+{
+    if (flags & tapDRY_RUN)  // simulation
+    {
+        std::optional<Slice> const signature = sigObject[~sfTxnSignature];
+        if (signature && !signature->empty())
+        {
+            // NOTE: This code should never be hit because it's checked in the
+            // `simulate` RPC
+            return temINVALID;  // LCOV_EXCL_LINE
+        }
+
+        if (!sigObject.isFieldPresent(sfSigners))
+        {
+            // no signers, no signature - a valid simulation
+            return tesSUCCESS;
+        }
+
+        for (auto const& signer : sigObject.getFieldArray(sfSigners))
+        {
+            if (signer.isFieldPresent(sfTxnSignature) &&
+                !signer[sfTxnSignature].empty())
+            {
+                // NOTE: This code should never be hit because it's
+                // checked in the `simulate` RPC
+                return temINVALID;  // LCOV_EXCL_LINE
+            }
+        }
+
+        Slice const signingPubKey = sigObject[sfSigningPubKey];
+        if (!signingPubKey.empty())
+        {
+            // trying to single-sign _and_ multi-sign a transaction
+            return temINVALID;
+        }
+        return tesSUCCESS;
+    }
+    return {};
+}
+
+}  // namespace detail
+
 /** Performs early sanity checks on the account and fee fields */
 NotTEC
-preflight1(PreflightContext const& ctx)
+Transactor::preflight1(PreflightContext const& ctx, std::uint32_t flagMask)
 {
     // This is inappropriate in preflight0, because only Change transactions
     // skip this function, and those do not allow an sfTicketSequence field.
@@ -102,8 +177,38 @@ preflight1(PreflightContext const& ctx)
         return temMALFORMED;
     }
 
-    auto const ret = preflight0(ctx);
-    if (!isTesSuccess(ret))
+    // sfTime and sfJsonTxDelta are common fields, so every transaction type
+    // can carry them the moment this binary ships. A node on an older build
+    // cannot parse them, so accepting one into a ledger before the amendment
+    // activates would split consensus.
+    if (ctx.tx.isFieldPresent(sfTime) || ctx.tx.isFieldPresent(sfJsonTxDelta))
+    {
+        if (!ctx.rules.enabled(featureJsonTx))
+            return temDISABLED;
+
+        // unsanitize_jsontx refuses anything larger, so a bigger delta is
+        // only ever ledger weight that can never verify
+        if (ctx.tx.isFieldPresent(sfJsonTxDelta) &&
+            ctx.tx.getFieldVL(sfJsonTxDelta).size() > jsontx_max_diff)
+            return temMALFORMED;
+
+        // Emitted transactions carry their own replay protection
+        // (sfEmitDetails) and never a signature, so neither field has a
+        // meaning on one.
+        if (ctx.tx.isFieldPresent(sfEmitDetails))
+            return temMALFORMED;
+    }
+
+    if (auto const time = ctx.tx[~sfTime])
+    {
+        // Past this sfTime has no preimage spelling, and nothing in the
+        // validity window is anywhere near it; refusing it here keeps an
+        // absurd Time from being held and retried as terPRE_SEQ.
+        if (*time > jsontx_max_time)
+            return temMALFORMED;
+    }
+
+    if (auto const ret = preflight0(ctx, flagMask))
         return ret;
 
     auto const id = ctx.tx.getAccountID(sfAccount);
@@ -163,13 +268,8 @@ preflight1(PreflightContext const& ctx)
             return temMALFORMED;
     }
 
-    auto const spk = ctx.tx.getSigningPubKey();
-
-    if (!spk.empty() && !publicKeyType(makeSlice(spk)))
-    {
-        JLOG(ctx.j.debug()) << "preflight1: invalid signing key";
-        return temBAD_SIGNATURE;
-    }
+    if (auto const ret = detail::preflightCheckSigningKey(ctx.tx, ctx.j))
+        return ret;
 
     // An AccountTxnID field constrains transaction ordering more than the
     // Sequence field.  Tickets, on the other hand, reduce ordering
@@ -186,35 +286,13 @@ preflight1(PreflightContext const& ctx)
 
 /** Checks whether the signature appears valid */
 NotTEC
-preflight2(PreflightContext const& ctx)
+Transactor::preflight2(PreflightContext const& ctx)
 {
-    if (ctx.flags & tapDRY_RUN)  // simulation
-    {
-        if (!ctx.tx.getSignature().empty())
-        {
-            // NOTE: This code should never be hit because it's checked in the
-            // `simulate` RPC
-            return temINVALID;  // LCOV_EXCL_LINE
-        }
-
-        if (!ctx.tx.isFieldPresent(sfSigners))
-        {
-            // no signers, no signature - a valid simulation
-            return tesSUCCESS;
-        }
-
-        for (auto const& signer : ctx.tx.getFieldArray(sfSigners))
-        {
-            if (signer.isFieldPresent(sfTxnSignature) &&
-                !signer[sfTxnSignature].empty())
-            {
-                // NOTE: This code should never be hit because it's
-                // checked in the `simulate` RPC
-                return temINVALID;  // LCOV_EXCL_LINE
-            }
-        }
-        return tesSUCCESS;
-    }
+    if (auto const ret =
+            detail::preflightCheckSimulateKeys(ctx.flags, ctx.tx, ctx.j))
+        // Skips following checks if the transaction is being simulated,
+        // regardless of success or failure
+        return *ret;
 
     auto const sigValid = checkValidity(
         ctx.app.getHashRouter(),
@@ -222,6 +300,8 @@ preflight2(PreflightContext const& ctx)
         ctx.rules,
         ctx.app.config(),
         ctx.flags);
+    if (sigValid.first == Validity::Refused)
+        return temDISABLED;
     if (sigValid.first == Validity::SigBad)
     {
         JLOG(ctx.j.debug()) << "preflight2: bad signature. " << sigValid.second;
@@ -287,7 +367,9 @@ Transactor::calculateHookChainFee(
             // LCOV_EXCL_STOP
         }
 
-        auto const hookName = hookObj[~sfHookName];
+        std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
+            ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
+            : std::nullopt;
 
         uint32_t flags = 0;
         if (hookObj.isFieldPresent(sfFlags))
@@ -315,6 +397,28 @@ Transactor::calculateHookChainFee(
     }
 
     return fee;
+}
+
+bool
+Transactor::validDataLength(
+    std::optional<Slice> const& slice,
+    std::size_t maxLength)
+{
+    if (!slice)
+        return true;
+    return !slice->empty() && slice->length() <= maxLength;
+}
+
+std::uint32_t
+Transactor::getFlagsMask(PreflightContext const& ctx)
+{
+    return tfUniversalMask;
+}
+
+NotTEC
+Transactor::preflightSigValidated(PreflightContext const& ctx)
+{
+    return tesSUCCESS;
 }
 
 XRPAmount
@@ -446,26 +550,61 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
     // negatives we will do each operation with an overflow check between and if
     // there is a problem then return the highest possible fee to fail to the
     // transaction.
-    do
-    {
-        if (accumulator * burden < accumulator)
-            break;
+    //
+    // The arithmetic is done unsigned and checked by division: comparing a
+    // product with one of its factors does not detect every overflow, and a
+    // signed overflow is undefined behaviour besides. No fee above the total
+    // supply can be paid, so that is the ceiling at every step.
+    std::uint64_t const ceiling =
+        static_cast<std::uint64_t>(INITIAL_XRP.drops());
+    XRPAmount const unpayable{INITIAL_XRP.drops()};
 
-        accumulator *= burden;
+    if (accumulator.drops() < 0 || baseFee.drops() < 0 ||
+        hookExecutionFee.drops() < 0 || burden == 0)
+        return unpayable;
 
-        if (accumulator + (signerCount * baseFee) < accumulator)
-            break;
+    std::uint64_t total = static_cast<std::uint64_t>(accumulator.drops());
+    if (total > ceiling / burden)
+        return unpayable;
+    total *= burden;
 
-        accumulator += signerCount * baseFee;
+    std::uint64_t const base = static_cast<std::uint64_t>(baseFee.drops());
+    if (signerCount != 0 && base > ceiling / signerCount)
+        return unpayable;
+    total += signerCount * base;
+    if (total > ceiling)
+        return unpayable;
 
-        if (accumulator + hookExecutionFee < accumulator)
-            break;
+    std::uint64_t const hookFee =
+        static_cast<std::uint64_t>(hookExecutionFee.drops());
+    if (hookFee > ceiling)
+        return unpayable;
+    total += hookFee;
+    if (total > ceiling)
+        return unpayable;
 
-        accumulator += hookExecutionFee;
+    return XRPAmount{static_cast<XRPAmount::value_type>(total)};
+}
 
-        return accumulator;
-    } while (0);
-    return XRPAmount{INITIAL_XRP.drops()};
+// Returns the fee in fee units, not scaled for load.
+XRPAmount
+Transactor::calculateOwnerReserveFee(ReadView const& view, STTx const& tx)
+{
+    // Assumption: One reserve increment is typically much greater than one base
+    // fee.
+    // This check is in an assert so that it will come to the attention of
+    // developers if that assumption is not correct. If the owner reserve is not
+    // significantly larger than the base fee (or even worse, smaller), we will
+    // need to rethink charging an owner reserve as a transaction fee.
+    // TODO: This function is static, and I don't want to add more parameters.
+    // When it is finally refactored to be in a context that has access to the
+    // Application, include "app().overlay().networkID() > 2 ||" in the
+    // condition.
+    XRPL_ASSERT(
+        view.fees().increment > view.fees().base * 100,
+        "ripple::Transactor::calculateOwnerReserveFee : Owner reserve is "
+        "reasonable");
+    return view.fees().increment;
 }
 
 XRPAmount
@@ -619,6 +758,12 @@ Transactor::checkSeqProxy(
     if (tx.isFieldPresent(sfFirstLedgerSequence))
         return tefINTERNAL;
 
+    // Replay protection comes from sfTime against sfLastTxnTime, which
+    // checkPriorTxAndLastLedger enforces; the account Sequence is neither
+    // checked here nor consumed.
+    if (view.rules().enabled(featureJsonTx) && tx.isTimeSequenced())
+        return tesSUCCESS;
+
     if (t_seqProx.isSeq())
     {
         if (tx.isFieldPresent(sfTicketSequence) &&
@@ -701,6 +846,46 @@ Transactor::checkPriorTxAndLastLedger(PreclaimContext const& ctx)
         (ctx.view.seq() > ctx.tx.getFieldU32(sfLastLedgerSequence)))
         return tefMAX_LEDGER;
 
+    // sfTime stands in for LastLedgerSequence on every transaction carrying
+    // it and, on a time-sequenced one, for the account Sequence too.
+    if (auto const time = ctx.tx[~sfTime])
+    {
+        // milliseconds since the ripple epoch, like sfTime
+        std::uint64_t const close =
+            static_cast<std::uint64_t>(
+                ctx.view.parentCloseTime().time_since_epoch().count()) *
+            1000;
+
+        // Expired: from here on this transaction can never apply, exactly as
+        // for a LastLedgerSequence in the past. Written without adding to
+        // *time, which arrives off the wire and could overflow.
+        if (close > *time && close - *time > txTimeMaxAgeMs)
+            return tefMAX_LEDGER;
+
+        // Not valid yet. Retriable, as for a future sequence: a client clock
+        // a little ahead of the network's is the common case.
+        if (*time > close && *time - close > txTimeMaxFutureMs)
+            return terPRE_SEQ;
+
+        // Replay, for a time-sequenced transaction only. Strictly greater, so
+        // no two of them share a Time, and the Time of every one ever applied
+        // is at most sfLastTxnTime. With the window above, each is applied at
+        // most once.
+        //
+        // A Sequence or a Ticket is replay protection already, so a
+        // transaction sequenced by one is neither checked here nor recorded
+        // in consumeSeqProxy: its Time is only a validity window. Were it
+        // checked, it would have to apply in Time order among the account's
+        // time-sequenced transactions as well as in Sequence order, and no
+        // CanonicalTXSet order satisfies both for every set the open ledger
+        // can accept, so consensus would drop transactions the open ledger
+        // took.
+        if (ctx.tx.isTimeSequenced() && sle &&
+            sle->isFieldPresent(sfLastTxnTime) &&
+            *time <= sle->getFieldU64(sfLastTxnTime))
+            return tefPAST_SEQ;
+    }
+
     if (ctx.view.txExists(ctx.tx.getTransactionID()))
         return tefALREADY;
 
@@ -763,6 +948,18 @@ Transactor::consumeSeqProxy(SLE::pointer const& sleAccount)
     if (view().rules().enabled(featureOnChainManifests) &&
         ctx_.tx.getTxnType() == ttMANIFEST_SET)
         return tesSUCCESS;
+
+    // A time-sequenced transaction records its Time, which is what
+    // checkPriorTxAndLastLedger's replay check reads; nothing else does (see
+    // there). This runs in apply() and again in reset(), so a tec result is
+    // covered too. It has Sequence 0 and no Ticket, so falling through would
+    // write Sequence = 0 + 1 and make every sequence this account ever used
+    // replayable.
+    if (ctx_.tx.isTimeSequenced())
+    {
+        sleAccount->setFieldU64(sfLastTxnTime, ctx_.tx.getFieldU64(sfTime));
+        return tesSUCCESS;
+    }
 
     SeqProxy const seqProx = ctx_.tx.getSeqProxy();
     if (seqProx.isSeq())
@@ -853,9 +1050,9 @@ Transactor::apply()
     // that allow zero account. (and ttIMPORT)
     XRPL_ASSERT(
         sle != nullptr || account_ == beast::zero ||
-            view().rules().enabled(featureImport) &&
-                ctx_.tx.getTxnType() == ttIMPORT &&
-                !ctx_.tx.isFieldPresent(sfIssuer),
+            (view().rules().enabled(featureImport) &&
+             ctx_.tx.getTxnType() == ttIMPORT &&
+             !ctx_.tx.isFieldPresent(sfIssuer)),
         "ripple::Transactor::apply : non-null SLE or zero account");
 
     if (sle)
@@ -1198,6 +1395,46 @@ touchAccount(ApplyView& view, AccountID const& id)
     view.update(sle);
 }
 
+void
+Transactor::touchOnce(AccountID const& id)
+{
+    auto& view = ctx_.view();
+
+    // before fix20261005 every request touches, and touched_ stays empty
+    if (!view.rules().enabled(fix20261005))
+    {
+        touchAccount(view, id);
+        return;
+    }
+
+    if (touched_.insert(id).second)
+        touchAccount(view, id);
+}
+
+void
+Transactor::touchHookStateOwners(std::set<AccountID> const& written)
+{
+    if (!view().rules().enabled(fix20261005))
+        return;
+
+    // A hook may write into another account's namespace (state_foreign_set
+    // under a HookGrant) without that account being a transactional
+    // stakeholder. Touch it so the transaction threads to its AccountRoot.
+    for (auto const& acc : written)
+        touchOnce(acc);
+}
+
+void
+Transactor::discardView()
+{
+    ctx_.discard();
+
+    // The touches touched_ records were discarded with the view. touched_ is
+    // only populated under fix20261005, so before the fix this is a no-op and
+    // needs no amendment guard.
+    touched_.clear();
+}
+
 static void
 removeUnfundedOffers(
     ApplyView& view,
@@ -1284,7 +1521,7 @@ Transactor::reset(XRPAmount fee)
     std::vector<STObject> executions;
     std::vector<STObject> emissions;
     avi.copyHookMetaData(executions, emissions);
-    ctx_.discard();
+    discardView();
     ApplyViewImpl& avi2 = dynamic_cast<ApplyViewImpl&>(ctx_.view());
     avi2.setHookMetaData(std::move(executions), std::move(emissions));
 
@@ -1322,6 +1559,23 @@ Transactor::reset(XRPAmount fee)
         view().update(txnAcct);
 
     return {ter, fee};
+}
+
+std::pair<TER, XRPAmount>
+Transactor::resetToFeeClaim(TER result, XRPAmount fee)
+{
+    auto const [resetResult, resetFee] = reset(fee);
+    if (!isTesSuccess(resetResult))
+        return {resetResult, resetFee};
+
+    // Re-check invariants against the post-reset (fee-claim only) state.
+    // The transaction's effects are gone, so the invariants are re-run
+    // against the fee claim alone. A failure here excludes the tx from the
+    // ledger, whatever the result being claimed was.
+    if (ctx_.checkInvariants(result, resetFee) != result)
+        return {tefINVARIANT_FAILED, resetFee};
+
+    return {result, resetFee};
 }
 
 TER
@@ -1369,7 +1623,9 @@ Transactor::executeHookChain(
             // LCOV_EXCL_STOP
         }
 
-        auto const hookName = hookObj[~sfHookName];
+        std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
+            ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
+            : std::nullopt;
 
         // check if the hook can fire
         uint256 hookOn = hook::getHookOn(
@@ -1409,6 +1665,16 @@ Transactor::executeHookChain(
         }
 
         bool hasCallback = hookDef->isFieldPresent(sfHookCallbackFee);
+
+        // A weakly executed hook cannot reject the transaction,
+        // so nothing downstream looks at how it exited, and whatever it wrote
+        // to the shared state map before calling rollback (or trapping) was
+        // committed with everything else. Keep a copy of the map to put back
+        // if this execution does not end in accept. A strong execution that
+        // fails needs none: it fails the transaction and the map is dropped.
+        std::optional<hook::HookStateMap> weakSnapshot;
+        if (!strong)
+            weakSnapshot.emplace(stateMap);
 
         try
         {
@@ -1451,6 +1717,8 @@ Transactor::executeHookChain(
                         << "]: Execution failure (no exit type specified) "
                         << "HookHash: " << hookHash;
                 }
+                if (weakSnapshot)
+                    stateMap = std::move(*weakSnapshot);
                 return tecHOOK_REJECTED;
             }
 
@@ -1479,6 +1747,8 @@ Transactor::executeHookChain(
                 << "]: Execution failure (exceptional) "
                 << "Exception: " << e.what() << " HookHash: " << hookHash;
 
+            if (weakSnapshot)
+                stateMap = std::move(*weakSnapshot);
             return tecHOOK_REJECTED;
         }
     }
@@ -1500,6 +1770,21 @@ Transactor::doHookCallback(
     // callbacks are optional so if there isn't a callback then skip
     if (!emitDetails.isFieldPresent(sfEmitCallback))
         return;
+
+    bool const isEmitFailure = ctx_.tx.getTxnType() == ttEMIT_FAILURE;
+
+    // fix20261005: an emit failure callback is only meaningful with the
+    // original emitted transaction. If it wasn't in the ledger when this
+    // pseudo was applied there is nothing to report on, so skip rather than
+    // read the (already removed) entry.
+    if (isEmitFailure && view().rules().enabled(fix20261005) &&
+        !emitFailureTxn_)
+    {
+        JLOG(j_.warn()) << "HookError["
+                        << ctx_.tx.getFieldH256(sfTransactionHash)
+                        << "]: emitted txn missing on emit failure callback";
+        return;
+    }
 
     AccountID const& callbackAccountID =
         emitDetails.getAccountID(sfEmitCallback);
@@ -1584,9 +1869,10 @@ Transactor::doHookCallback(
                 true,
                 true,
                 false,
-                ctx_.tx.getTxnType() == ttEMIT_FAILURE ? 1UL : 0UL,
+                isEmitFailure ? 1UL : 0UL,
                 hook_no - 1,
-                provisionalMeta);
+                provisionalMeta,
+                emitFailureTxn_);
 
             executedHookCount_++;
 
@@ -1595,8 +1881,12 @@ Transactor::doHookCallback(
 
             // write any state changes if cbak resulted in accept()
             if (success)
+            {
+                std::set<AccountID> written;
                 hook::finalizeHookState(
-                    stateMap, ctx_, ctx_.tx.getTransactionID());
+                    stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
+                touchHookStateOwners(written);
+            }
 
             // write the final result
             ripple::TER result =
@@ -1707,7 +1997,10 @@ Transactor::doTSH(
         if ((!canRollback && strong) || (canRollback && !strong))
             continue;
 
-        touchAccount(view, tshAccountID);
+        // under fix20261005 an account is touched at most once per
+        // transaction (a foreign state write in the strong pass or a callback
+        // may already have touched an account that is a weak TSH)
+        touchOnce(tshAccountID);
 
         if (view.rules().enabled(fixHookAPI20251128))
         {
@@ -1875,6 +2168,10 @@ Transactor::doAgainAsWeak(
             return;
         }
 
+        // as for a weak execution in executeHookChain: put the state map
+        // back if this execution does not end in accept
+        hook::HookStateMap weakSnapshot = stateMap;
+
         try
         {
             hook::HookResult aawResult = hook::apply(
@@ -1902,12 +2199,16 @@ Transactor::doAgainAsWeak(
             JLOG(j_.trace()) << "HookInfo[" << hookAccountID << "-"
                              << ctx_.tx.getAccountID(sfAccount)
                              << "]: aaw Hook ExitCode = " << aawResult.exitCode;
+
+            if (aawResult.exitType != hook_api::ExitType::ACCEPT)
+                stateMap = std::move(weakSnapshot);
         }
         catch (std::exception& e)
         {
             JLOG(j_.fatal()) << "HookError[" << hookAccountID << "-"
                              << ctx_.tx.getAccountID(sfAccount)
                              << "]: aaw failure " << e.what();
+            stateMap = std::move(weakSnapshot);
         }
     }
 }
@@ -2017,7 +2318,20 @@ Transactor::operator()()
 
         // write state if all chains executed successfully
         if (isTesSuccess(result))
-            hook::finalizeHookState(stateMap, ctx_, ctx_.tx.getTransactionID());
+        {
+            std::set<AccountID> written;
+            TER const finalizeResult = hook::finalizeHookState(
+                stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
+            touchHookStateOwners(written);
+
+            // finalizeHookState stops at the first entry the
+            // ledger refuses, leaving the entries after it unwritten. The
+            // hooks were told those writes succeeded, so do not let the
+            // transaction go ahead on half of them. Nothing has been applied
+            // yet, and a tec result discards what was written above.
+            if (!isTesSuccess(finalizeResult))
+                result = tecHOOK_REJECTED;
+        }
 
         // write hook results
         // this happens irrespective of whether final result was a tesSUCCESS
@@ -2034,6 +2348,24 @@ Transactor::operator()()
                 else
                     aawMap[hookResult.account].emplace(hookResult.hookHash);
             }
+        }
+    }
+
+    // fix20261005: a ttEMIT_FAILURE erases the expired ltEMITTED_TXN entry in
+    // doApply, but the Hook callback that runs afterwards (finishApply ->
+    // doHookCallback) needs the original emitted transaction. Capture it
+    // before base application mutates the view.
+    if (hooksEnabled && isTesSuccess(result) &&
+        ctx_.tx.getTxnType() == ttEMIT_FAILURE &&
+        view().rules().enabled(fix20261005))
+    {
+        if (auto const sle = view().read(
+                keylet::emittedTxn(ctx_.tx.getFieldH256(sfTransactionHash)));
+            sle && sle->isFieldPresent(sfEmittedTxn))
+        {
+            if (auto const inner = dynamic_cast<STObject const*>(
+                    sle->peekAtPField(sfEmittedTxn)))
+                emitFailureTxn_.emplace(*inner);
         }
     }
 
@@ -2067,17 +2399,29 @@ Transactor::finishApply(
     if (ctx_.size() > oversizeMetaDataCap)
         result = tecOVERSIZE;
 
+    // featureRNG: a transaction whose Hooks drew from the RNG is never
+    // retried on a tec. Under tapRETRY (the first closed-ledger pass, and
+    // open-ledger retries) a tec would otherwise drop the view without going
+    // through reset(), so the RNG state would not be rolled forward: a Hook
+    // that rolled back (tecHOOK_REJECTED) would leave the state it drew from
+    // in place for the next transaction in the pass, and would draw again on
+    // the final pass against a different state. Draws only exist when the
+    // amendment is enabled, so this needs no separate gate.
+    bool const rngDrawn =
+        dynamic_cast<ApplyViewImpl&>(ctx_.view()).getRandomData().has_value();
+
     if (isTecClaim(result) && (view().flags() & tapFAIL_HARD))
     {
         // If the tapFAIL_HARD flag is set, a tec result
         // must not do anything
-        ctx_.discard();
+        discardView();
         applied = false;
     }
     else if (
         (result == tecOVERSIZE) || (result == tecKILLED) ||
         (result == tecINCOMPLETE) || (result == tecEXPIRED) ||
-        (isTecClaimHardFail(result, view().flags())))
+        (isTecClaimHardFail(result, view().flags())) ||
+        (rngDrawn && isTecClaim(result)))
     {
         JLOG(j_.trace()) << "reapplying because of " << transToken(result);
 
@@ -2179,18 +2523,9 @@ Transactor::finishApply(
 
         if (result == tecINVARIANT_FAILED)
         {
-            // if invariants checking failed again, reset the context and
-            // attempt to only claim a fee.
-            auto const resetResult = reset(fee);
-            if (!isTesSuccess(resetResult.first))
-                result = resetResult.first;
-
-            fee = resetResult.second;
-
-            // Check invariants again to ensure the fee claiming doesn't
-            // violate invariants.
-            if (isTesSuccess(result) || isTecClaim(result))
-                result = ctx_.checkInvariants(result, fee);
+            // Fee-claim reset: roll the transaction's effects back so that
+            // only the fee deduction remains.
+            std::tie(result, fee) = resetToFeeClaim(result, fee);
         }
 
         // We ran through the invariant checker, which can, in some cases,
@@ -2207,12 +2542,8 @@ Transactor::finishApply(
 
         uint32_t lgrCur = view().seq();
 
-        bool const has240819 = view().rules().enabled(fix240819);
-        bool const has240911 = view().rules().enabled(fix240911);
         bool const hasIOURewardClaim =
             view().rules().enabled(featureIOURewardClaim);
-        auto const& sfRewardFields =
-            *(ripple::SField::knownCodeToField.at(917511 - has240819));
 
         // iterate all affected balances
         for (auto const& node : meta.getFieldArray(sfAffectedNodes))
@@ -2306,7 +2637,7 @@ Transactor::finishApply(
             }
 
             // ltAccountRoot
-            if (!node.isFieldPresent(sfRewardFields) ||
+            if (!node.isFieldPresent(sfPreviousFields) ||
                 !node.isFieldPresent(sfLedgerIndex))
                 continue;
 
@@ -2322,16 +2653,18 @@ Transactor::finishApply(
                 continue;
 
             STObject& finalFields = (const_cast<STObject&>(node))
-                                        .getField(sfRewardFields)
+                                        .getField(sfPreviousFields)
                                         .downcast<STObject>();
 
             if (!finalFields.isFieldPresent(sfBalance))
                 continue;
 
+            bool const has20261005 = view().rules().enabled(fix20261005);
+
             uint64_t bal =
                 finalFields.getFieldAmount(sfBalance).xrp().drops() / 1'000'000;
 
-            if (bal == 0)
+            if (!has20261005 && bal == 0)
                 continue;
 
             uint32_t lgrLast = sle->getFieldU32(sfRewardLgrLast);
@@ -2339,19 +2672,33 @@ Transactor::finishApply(
             uint32_t lgrElapsed = lgrCur - lgrLast;
 
             // overflow safety
-            if (!has240911 &&
-                (lgrElapsed > lgrCur || lgrElapsed > lgrLast ||
-                 lgrElapsed == 0))
+            if (lgrElapsed > lgrCur || lgrElapsed == 0)
+            {
+                if (has20261005)
+                {
+                    sle->setFieldU32(sfRewardLgrLast, lgrCur);
+                    view().update(sle);
+                }
                 continue;
-            if (has240911 && (lgrElapsed > lgrCur || lgrElapsed == 0))
-                continue;
+            }
 
             uint64_t accum = sle->getFieldU64(sfRewardAccumulator);
+
+            // When bal == 0 there is no accumulator contribution to add, but
+            // the marker must still advance (handled below) so the stale span
+            // cannot be reused. accumNew == accum in that case.
             uint64_t accumNew = accum + bal * ((uint64_t)lgrElapsed);
 
             // check for overflow
             if (accumNew < accum)
+            {
+                if (has20261005)
+                {
+                    sle->setFieldU32(sfRewardLgrLast, lgrCur);
+                    view().update(sle);
+                }
                 continue;
+            }
 
             sle->setFieldU64(sfRewardAccumulator, accumNew);
             sle->setFieldU32(sfRewardLgrLast, lgrCur);
@@ -2407,9 +2754,20 @@ Transactor::finishApply(
             doAgainAsWeak(accID, hookHashes, stateMap, weakResults, proMeta);
 
         // write hook results
-        hook::finalizeHookState(stateMap, ctx_, ctx_.tx.getTransactionID());
+        {
+            std::set<AccountID> written;
+            hook::finalizeHookState(
+                stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
+            touchHookStateOwners(written);
+        }
+        // as with its state, a weakly executed hook that did not end in
+        // accept does not get to emit
         for (auto& weakResult : weakResults)
-            hook::finalizeHookResult(weakResult, ctx_, isTesSuccess(result));
+            hook::finalizeHookResult(
+                weakResult,
+                ctx_,
+                isTesSuccess(result) &&
+                    weakResult.exitType == hook_api::ExitType::ACCEPT);
 
         if (ctx_.size() > oversizeMetaDataCap)
             result = tecOVERSIZE;
@@ -2435,7 +2793,47 @@ Transactor::finishApply(
             ctx_.destroyXRP(fee);
 
         // Once we call apply, we will no longer be able to look at view()
-        metadata = ctx_.apply(result);
+        auto outcome = ctx_.apply(result);
+
+        if (outcome.metaDataTooLarge)
+        {
+            // The metadata does not fit in a transaction entry, so nothing was
+            // written. Replace the result with a tecOVERSIZE fee claim from a
+            // plain reset.
+            //
+            // tapFAIL_HARD is not re-checked here. It is only ever set on the
+            // open-ledger submission path, and metadata is only built on a
+            // closed ledger or in a dry run, so this branch cannot run with
+            // it.
+            std::tie(result, fee) = resetToFeeClaim(tecOVERSIZE, fee);
+            if (result != tecOVERSIZE)
+            {
+                JLOG(j_.trace()) << "not applied " << transToken(result);
+                return {result, false};
+            }
+
+            // The reset discarded the removal of the emission entry along
+            // with the view. An emitted transaction that only claims a fee
+            // still has to leave the emission directory.
+            if (hooksEnabled)
+                hook::removeEmissionEntry(ctx_);
+
+            // The reset discarded the fee destroyed above along with the view.
+            if (!view().open() && fee != beast::zero)
+                ctx_.destroyXRP(fee);
+
+            outcome = ctx_.apply(result);
+            if (outcome.metaDataTooLarge)
+            {
+                // Fee claims also consume the Ticket. If that metadata cannot
+                // fit, reject without charging or applying anything.
+                discardView();
+                JLOG(j_.trace()) << "not applied " << transToken(tefTOO_BIG);
+                return {tefTOO_BIG, false};
+            }
+        }
+
+        metadata = std::move(outcome.metadata);
     }
 
     if (ctx_.flags() & tapDRY_RUN)
