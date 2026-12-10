@@ -41,6 +41,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_set>
 
 namespace ripple {
 namespace test {
@@ -252,7 +253,11 @@ struct JsonTx_test : public beast::unit_test::suite
         // answer must not be cached - PeerImp checks against the validated
         // ledger's rules and consensus against the open ledger's, so across
         // activation the same id is asked both ways.
-        Rules const before{std::unordered_set<uint256, beast::uhash<>>{}};
+        //
+        // Rules keeps a reference to the set it is given, so the set is a
+        // named one that outlives it.
+        std::unordered_set<uint256, beast::uhash<>> const noFeatures{};
+        Rules const before{noFeatures};
         auto& router = env.app().getHashRouter();
         BEAST_EXPECT(
             checkValidity(router, tx, before, env.app().config()).first ==
