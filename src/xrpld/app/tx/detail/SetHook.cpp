@@ -489,7 +489,7 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
 
         case hsoNSDELETE: {
             // namespace delete operation
-            auto presentCount = std::count_if(
+            auto const presentCount = std::count_if(
                 hookSetObj.begin(), hookSetObj.end(), [](STBase const& b) {
                     return b.getSType() != STI_NOTPRESENT;
                 });
@@ -518,7 +518,7 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
         }
 
         case hsoDELETE: {
-            auto presentCount = std::count_if(
+            auto const presentCount = std::count_if(
                 hookSetObj.begin(), hookSetObj.end(), [](STBase const& b) {
                     return b.getSType() != STI_NOTPRESENT;
                 });
