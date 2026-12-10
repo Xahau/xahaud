@@ -703,7 +703,7 @@ class RNG_test : public beast::unit_test::suite
                 BEAST_EXPECT(!isRandom(node));
 
             auto const finalMeta =
-                avi.apply(view, tx, tesSUCCESS, false, env.journal);
+                avi.apply(view, tx, tesSUCCESS, false, env.journal).metadata;
             if (BEAST_EXPECT(finalMeta))
             {
                 bool found = false;

@@ -24,6 +24,8 @@
 #include <xrpld/ledger/ReadView.h>
 #include <xrpl/basics/safe_cast.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/protocol/TxMeta.h>
+#include <optional>
 
 namespace ripple {
 
@@ -73,6 +75,25 @@ operator&(ApplyFlags const& lhs, ApplyFlags const& rhs)
 }
 
 static_assert((tapFAIL_HARD & tapRETRY) == tapNONE, "ApplyFlags operator &");
+
+/**
+ * What applying a transaction to the base view left behind.
+ */
+struct [[nodiscard]] ApplyOutcome
+{
+    /**
+     * The metadata recorded for the transaction. It is built only on a
+     * closed ledger or in a dry run, so it is empty on an open ledger.
+     */
+    std::optional<TxMeta> metadata;
+
+    /**
+     * True when nothing was written because the serialized metadata is
+     * larger than a transaction entry can hold. The caller decides what
+     * to record instead.
+     */
+    bool metaDataTooLarge = false;
+};
 static_assert((tapRETRY & tapFAIL_HARD) == tapNONE, "ApplyFlags operator &");
 
 constexpr ApplyFlags

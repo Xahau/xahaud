@@ -124,6 +124,19 @@ Import::getInnerTxn(
     }
 }
 
+uint32_t
+Import::getFlagsMask(PreflightContext const& ctx)
+{
+    return 0;
+}
+
+bool
+Import::checkExtraFeatures(PreflightContext const& ctx)
+{
+    return ctx.rules.enabled(featureHooksUpdate1) ||
+        !ctx.tx.isFieldPresent(sfIssuer);
+}
+
 NotTEC
 Import::preflight(PreflightContext const& ctx)
 {
@@ -135,23 +148,12 @@ Import::preflight(PreflightContext const& ctx)
         return temMALFORMED;
     }
 
-    if (!ctx.rules.enabled(featureImport))
-        return temDISABLED;
-
-    if (!ctx.rules.enabled(featureHooksUpdate1) &&
-        ctx.tx.isFieldPresent(sfIssuer))
-        return temDISABLED;
-
     if (ctx.tx.isFieldPresent(sfIssuer) &&
         ctx.tx.getAccountID(sfIssuer) == ctx.tx.getAccountID(sfAccount))
     {
         JLOG(ctx.j.warn()) << "Import: Issuer cannot be the source account.";
         return temMALFORMED;
     }
-
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
     auto& tx = ctx.tx;
 
     if (!tx.isFieldPresent(sfBlob))
@@ -739,7 +741,10 @@ Import::preflight(PreflightContext const& ctx)
 
     JLOG(ctx.j.trace()) << "totalValidatorCount: " << totalValidatorCount;
 
-    uint64_t quorum = totalValidatorCount * 0.8;
+    // 80% rounded up, as the validator quorum itself is. Rounding down
+    // accepts fewer than 80% whenever the list size is not a multiple of
+    // five, e.g. 4 of 6.
+    uint64_t quorum = (static_cast<uint64_t>(totalValidatorCount) * 4 + 4) / 5;
 
     if (quorum == 0)
     {
@@ -890,15 +895,12 @@ Import::preflight(PreflightContext const& ctx)
         return temBAD_FEE;
     }
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
 Import::preclaim(PreclaimContext const& ctx)
 {
-    if (!ctx.view.rules().enabled(featureImport))
-        return temDISABLED;
-
     if (!ctx.tx.isFieldPresent(sfBlob))
         return tefINTERNAL;
 
@@ -1221,9 +1223,6 @@ Import::doRegularKey(std::shared_ptr<SLE>& sle, STTx const& stpTrans)
 TER
 Import::doApply()
 {
-    if (!view().rules().enabled(featureImport))
-        return temDISABLED;
-
     if (!ctx_.tx.isFieldPresent(sfBlob))
         return tefINTERNAL;
 
