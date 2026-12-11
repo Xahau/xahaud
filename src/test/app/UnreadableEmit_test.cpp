@@ -341,7 +341,7 @@ class UnreadableEmit_test : public beast::unit_test::suite
     {
         testcase(name);
         using namespace jtx;
-        Env env{*this, supported_amendments()};
+        Env env{*this, testable_amendments()};
         Account const alice{"alice"}, bob{"bob"}, carol{"carol"};
         env.fund(XRP(10000), alice, bob);
         env.close();
@@ -384,7 +384,7 @@ class UnreadableEmit_test : public beast::unit_test::suite
     {
         testcase("healthy emit still works");
         using namespace jtx;
-        Env env{*this, supported_amendments()};
+        Env env{*this, testable_amendments()};
         Account const alice{"alice"}, bob{"bob"}, carol{"carol"};
         env.fund(XRP(10000), alice, bob);
         env.close();
