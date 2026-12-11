@@ -63,6 +63,13 @@ public:
         Section testSection;
         testSection.set("type", backendType);
         testSection.set("path", "SHAMap_test");
+        if (backendType == "none")
+        {
+            // Without these the node store keeps what it was given in its
+            // own cache (DatabaseNodeImp makes one unless both are 0).
+            testSection.set("cache_size", "0");
+            testSection.set("cache_age", "0");
+        }
         db_ = NodeStore::Manager::instance().make_Database(
             megabytes(4), scheduler_, 1, testSection, j);
     }
