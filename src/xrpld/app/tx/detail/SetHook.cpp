@@ -58,6 +58,16 @@ namespace ripple {
 
 using GrantKey = std::pair<uint256, std::optional<AccountID>>;
 
+// number of fields actually present in the object: a templated inner object
+// also iterates the placeholders of its absent optional fields
+std::size_t
+presentFieldCount(STObject const& obj)
+{
+    return std::count_if(obj.begin(), obj.end(), [](STBase const& b) {
+        return b.getSType() != STI_NOTPRESENT;
+    });
+}
+
 bool
 isHookOnFieldsPresent(STObject const& hookSetObj)
 {
@@ -450,17 +460,20 @@ SetHook::inferOperation(SetHookCtx& ctx, STObject const& hookSetObj)
         return hsoINSTALL;
     else if (hasCode)  // CreateCode only: either delete or create
         return wasmByteCount > 0 ? hsoCREATE : hsoDELETE;
-    else if (
-        !hasHash && !hasCode && !hookSetObj.isFieldPresent(sfHookGrants) &&
-        !hookSetObj.isFieldPresent(sfHookNamespace) &&
-        !hookSetObj.isFieldPresent(sfHookParameters) &&
-        !(hookSetObj.isFieldPresent(sfHookOn) ||
-          (hookSetObj.isFieldPresent(sfHookOnOutgoing) &&
-           hookSetObj.isFieldPresent(sfHookOnIncoming))) &&
-        !hookSetObj.isFieldPresent(sfHookCanEmit) &&
-        !hookSetObj.isFieldPresent(sfHookApiVersion) &&
-        !hookSetObj.isFieldPresent(sfHookName) &&
-        !hookSetObj.isFieldPresent(sfFlags))
+
+    auto const presentCount = presentFieldCount(hookSetObj);
+
+    // An entry whose only field is sfHookOnOutgoing or sfHookOnIncoming (one
+    // without the other) is a no-op. This is only reachable while
+    // featureHookOnV2_1 is not enabled: with it such an entry is hsoINVALID
+    // above. In practice that is featureHookOnV2 without featureHookOnV2_1,
+    // but the two fields are not gated on featureHookOnV2 here, so the same
+    // holds when neither amendment is enabled.
+    bool const loneHookOn = presentCount == 1 &&
+        hookSetObj.isFieldPresent(sfHookOnOutgoing) !=
+            hookSetObj.isFieldPresent(sfHookOnIncoming);
+
+    if (presentCount == 0 || loneHookOn)
         return hsoNOOP;
 
     return hookSetObj.isFieldPresent(sfHookNamespace) &&
@@ -489,10 +502,7 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
 
         case hsoNSDELETE: {
             // namespace delete operation
-            auto const presentCount = std::count_if(
-                hookSetObj.begin(), hookSetObj.end(), [](STBase const& b) {
-                    return b.getSType() != STI_NOTPRESENT;
-                });
+            auto const presentCount = presentFieldCount(hookSetObj);
             if (presentCount != 2 || !hookSetObj.isFieldPresent(sfFlags) ||
                 !hookSetObj.isFieldPresent(sfHookNamespace))
             {
@@ -518,10 +528,7 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
         }
 
         case hsoDELETE: {
-            auto const presentCount = std::count_if(
-                hookSetObj.begin(), hookSetObj.end(), [](STBase const& b) {
-                    return b.getSType() != STI_NOTPRESENT;
-                });
+            auto const presentCount = presentFieldCount(hookSetObj);
             // inferOperation guarantees sfCreateCode is present and empty
             // here, so the only other field allowed is sfFlags
             if (presentCount != 2 || !hookSetObj.isFieldPresent(sfFlags) ||
