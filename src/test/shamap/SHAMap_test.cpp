@@ -242,10 +242,12 @@ public:
             BEAST_EXPECT(m->delItem(h5));
             BEAST_EXPECT(m->delItem(h1));
         }
-        BEAST_EXPECT(mut->getHash() == ref2->getHash());
+        // Flush before getHash(): getHash() unshares the map and flushDirty
+        // then has nothing to write.
         BEAST_EXPECT(mut->flushDirty(hotACCOUNT_NODE) > 0);
         mut->invariants();
         BEAST_EXPECT(mut->getHash() == ref2->getHash());
+        BEAST_EXPECT(!linked(*mut, h3));
         BEAST_EXPECT(imm->getHash() == ref.getHash());
         f.reset();
         auto const i3 = mut->peekItem(h3);
