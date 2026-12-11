@@ -19,8 +19,10 @@
 
 #include <test/jtx/Env.h>
 #include <test/jtx/TestHelpers.h>
+
 #include <xrpld/perflog/PerfLog.h>
 #include <xrpld/rpc/detail/Handler.h>
+
 #include <xrpl/basics/random.h>
 #include <xrpl/beast/unit_test.h>
 #include <xrpl/beast/utility/Journal.h>
@@ -33,7 +35,6 @@
 #include <cmath>
 #include <fstream>
 #include <iterator>
-#include <random>
 #include <string>
 #include <thread>
 
@@ -778,7 +779,7 @@ public:
 
             // Verify values in jss::total are what we expect.
             Json::Value const& total{jobQueue[jss::total]};
-            const int finished = jobs.size() * 2;
+            int const finished = jobs.size() * 2;
             BEAST_EXPECT(jsonToUint64(total[jss::queued]) == jobs.size());
             BEAST_EXPECT(jsonToUint64(total[jss::started]) == finished);
             BEAST_EXPECT(jsonToUint64(total[jss::finished]) == finished);

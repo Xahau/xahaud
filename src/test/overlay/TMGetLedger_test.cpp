@@ -1,4 +1,5 @@
 #include <test/jtx.h>
+
 #include <xrpld/overlay/Compression.h>
 #include <xrpld/overlay/Message.h>
 #include <xrpld/overlay/PeerRequests.h>
@@ -8,6 +9,7 @@
 #include <xrpld/overlay/detail/RepeatFilter.h>
 #include <xrpld/overlay/detail/Tuning.h>
 #include <xrpld/shamap/SHAMapNodeID.h>
+
 #include <xrpl/basics/chrono.h>
 #include <xrpl/basics/make_SSLContext.h>
 #include <xrpl/beast/unit_test.h>
