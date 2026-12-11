@@ -415,9 +415,9 @@ PQKeyFile::release(std::uint32_t slot) const
             static_cast<std::size_t>(last - first),
             MADV_DONTNEED);
 
-    dropCached(
-        dataStart() + std::uint64_t{slot} * slotStride(entryBytes_),
-        entryBytes_);
+    // The page cache is left alone: a key used again soon (a hot signer
+    // whose expanded key left the memory cache) faults back in from memory,
+    // not from disk. The kernel reclaims those clean pages under pressure.
 }
 
 void
