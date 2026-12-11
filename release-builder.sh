@@ -70,28 +70,18 @@ FROM --platform=linux/amd64 almalinux:8
 ARG BUILD_CORES=8
 
 # AlmaLinux 8 keeps the glibc 2.28 baseline (same as holy-build-box 4).
-# The devel repo (disabled by default, like in holy-build-box) provides ncurses-static.
-# gcc-toolset-13 builds everything: Boost/LLD/WasmEdge below, Conan deps and xahaud.
+# gcc-toolset-13 builds everything: WasmEdge below, Conan deps and xahaud.
+# Libraries (zlib, lz4, snappy, sqlite, ...) come from Conan, not from dnf.
 RUN dnf install -y dnf-plugins-core epel-release && \
     dnf config-manager --set-enabled powertools && \
-    printf "%s\n" "[devel]" "name=AlmaLinux 8 - Devel" \
-        "baseurl=https://repo.almalinux.org/almalinux/8/devel/\$basearch/os/" \
-        "gpgcheck=1" "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux" "enabled=0" \
-        > /etc/yum.repos.d/almalinux-devel.repo && \
-    dnf install -y --enablerepo=devel \
+    dnf install -y \
         wget git unzip xz perl hostname make \
         gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils gcc-toolset-13-libatomic-devel \
-        lz4 lz4-devel \
-        ncurses-static ncurses-devel \
-        snappy snappy-devel \
-        zlib zlib-devel zlib-static \
-        sqlite-devel \
         python3.11 python3.11-pip \
         ccache \
         mold \
         patch \
-        glibc-devel glibc-static \
-        libxml2-devel \
+        glibc-devel \
         autoconf \
         automake \
         texinfo \
@@ -132,7 +122,6 @@ RUN cd /tmp && \
     ( mkdir -p build; echo "" ) && \
     cd build && \
     source /opt/rh/gcc-toolset-13/enable && \
-    export CXXFLAGS="-include cstdint" && \
     ln -sf /opt/rh/gcc-toolset-13/root/usr/bin/ar /usr/bin/ar && \
     ln -sf /opt/rh/gcc-toolset-13/root/usr/bin/ranlib /usr/bin/ranlib && \
     echo '=== Binutils version check ===' && \
