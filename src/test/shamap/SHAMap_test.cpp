@@ -256,6 +256,29 @@ public:
         // An unbacked map keeps everything attached.
         BEAST_EXPECT(ref.flushDirty(hotACCOUNT_NODE) >= 0);
         BEAST_EXPECT(linked(ref, h3) && linked(ref, h5));
+
+        // So does a backed map over [node_db] type=rwdb (null backend),
+        // through flush, a snapshot and a changed copy.
+        {
+            tests::TestNodeFamily nf(journal);
+            nf.setNullBackend(true);
+            SHAMap rw{SHAMapType::STATE, nf};
+            fill(rw);
+            BEAST_EXPECT(rw.flushDirty(hotACCOUNT_NODE) > 0);
+            rw.invariants();
+            BEAST_EXPECT(rw.getHash() == ref.getHash());
+            BEAST_EXPECT(linked(rw, h3) && linked(rw, h5));
+            auto rwMut = rw.snapShot(false)->snapShot(true);
+            auto const b3 = filled(big + 7, 9);
+            BEAST_EXPECT(
+                rwMut->updateGiveItem(nm, make_shamapitem(h3, makeSlice(b3))));
+            BEAST_EXPECT(rwMut->flushDirty(hotACCOUNT_NODE) > 0);
+            BEAST_EXPECT(linked(*rwMut, h3) && linked(*rwMut, h5));
+            nf.reset();
+            BEAST_EXPECT(linked(rw, h3) && linked(rw, h5));
+            auto const i5 = rw.peekItem(h5);
+            BEAST_EXPECT(i5 && i5->size() == 46665);
+        }
     }
 
     void

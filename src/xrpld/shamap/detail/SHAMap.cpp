@@ -42,7 +42,8 @@ std::atomic<std::uint64_t> canonicalInnerBranchesHarvested_{0};
 void
 mergeCanonicalInner(
     std::shared_ptr<SHAMapTreeNode> const& canonical,
-    std::shared_ptr<SHAMapTreeNode> const& incoming)
+    std::shared_ptr<SHAMapTreeNode> const& incoming,
+    bool detachLargeLeaves)
 {
     // Same hash implies same node type, so checking one side suffices.
     if (!canonical->isInner())
@@ -58,8 +59,9 @@ mergeCanonicalInner(
         auto child = other->getChild(branch);
         if (!child)
             continue;
-        // Large leaves are not kept attached (SHAMap::residentLeafBytes).
-        if (child->isLeaf() &&
+        // Large leaves are not kept attached (SHAMap::residentLeafBytes),
+        // unless the node store does not keep nodes (type=rwdb).
+        if (detachLargeLeaves && child->isLeaf() &&
             static_cast<SHAMapLeafNode const&>(*child).peekItem()->size() >
                 SHAMap::residentLeafBytes)
             continue;
@@ -210,7 +212,10 @@ SHAMap::findKey(uint256 const& id) const
 bool
 SHAMap::keepAttached(SHAMapTreeNode const& node) const
 {
-    if (!backed_ || !node.isLeaf())
+    // With [node_db] type=rwdb (Family::isNullBackend()) the node store is
+    // not a place to read a node back from: online delete clears it, and the
+    // tree itself is what keeps the state. Keep everything attached there.
+    if (!backed_ || f_.isNullBackend() || !node.isLeaf())
         return true;
     return static_cast<SHAMapLeafNode const&>(node).peekItem()->size() <=
         residentLeafBytes;
@@ -1470,7 +1475,7 @@ SHAMap::canonicalize(
     auto incoming = node;
     f_.getTreeNodeCache()->canonicalize_replace_client(hash.as_uint256(), node);
     if (node != incoming)
-        mergeCanonicalInner(node, incoming);
+        mergeCanonicalInner(node, incoming, !f_.isNullBackend());
 }
 
 std::uint64_t

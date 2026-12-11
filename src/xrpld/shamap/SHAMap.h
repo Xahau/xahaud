@@ -246,7 +246,9 @@ public:
         full size in memory on every node from the moment it is written or
         read. Detached leaves are read back from the node store (or the
         TreeNodeCache, while they are in it) when needed. Node-local: the
-        ledger, its hashes and what is sent to peers are unchanged.
+        ledger, its hashes and what is sent to peers are unchanged. Not with
+        [node_db] type=rwdb (Family::isNullBackend()), whose node store
+        does not keep nodes: there every leaf stays attached.
     */
     static constexpr std::size_t residentLeafBytes = 4096;
 
@@ -492,7 +494,8 @@ private:
 
     /** Should `node`, just read from the node store, be attached to its
         parent? False only for a leaf larger than residentLeafBytes in a
-        backed map. See residentLeafBytes. */
+        backed map whose node store keeps nodes (not rwdb). See
+        residentLeafBytes. */
     bool
     keepAttached(SHAMapTreeNode const& node) const;
 
