@@ -499,6 +499,17 @@ private:
     bool
     keepAttached(SHAMapTreeNode const& node) const;
 
+    /** May `node`, which is not attached to its parent, be left so? True
+        for a large leaf that can be read back: with a node store that
+        keeps nodes, when `inNodeStore`; with a null backend, once it is
+        in the spill file (written here if it is not yet). */
+    bool
+    detachable(SHAMapTreeNode const& node, bool inNodeStore) const;
+
+    /** Put a large leaf in the hot-key cache, if there is one. */
+    void
+    rememberLarge(std::shared_ptr<SHAMapTreeNode> const& node) const;
+
     /** Unshare the node, allowing it to be modified */
     template <class Node>
     std::shared_ptr<Node>
@@ -544,16 +555,13 @@ private:
 
     // Simple descent
     // Get a child of the specified node
-    SHAMapTreeNode*
-    descend(SHAMapInnerNode*, int branch) const;
-    SHAMapTreeNode*
-    descendThrow(SHAMapInnerNode*, int branch) const;
     std::shared_ptr<SHAMapTreeNode>
     descend(std::shared_ptr<SHAMapInnerNode> const&, int branch) const;
     std::shared_ptr<SHAMapTreeNode>
     descendThrow(std::shared_ptr<SHAMapInnerNode> const&, int branch) const;
-    // As descend(SHAMapInnerNode*, int), but the caller holds the child, so
-    // a large leaf need not be attached to the parent (keepAttached()).
+    // For a parent held by raw pointer (inner nodes always stay attached).
+    // The caller holds the child, so a large leaf need not be attached to
+    // the parent (detachable()).
     std::shared_ptr<SHAMapTreeNode>
     descendShared(SHAMapInnerNode*, int branch) const;
     std::shared_ptr<SHAMapTreeNode>
@@ -571,7 +579,7 @@ private:
         bool& pending,
         descendCallback&&) const;
 
-    std::pair<SHAMapTreeNode*, SHAMapNodeID>
+    std::pair<std::shared_ptr<SHAMapTreeNode>, SHAMapNodeID>
     descend(
         SHAMapInnerNode* parent,
         SHAMapNodeID const& parentID,
@@ -584,8 +592,8 @@ private:
     descendNoStore(std::shared_ptr<SHAMapInnerNode> const&, int branch) const;
 
     /** If there is only one leaf below this node, get its contents */
-    boost::intrusive_ptr<SHAMapItem const> const&
-    onlyBelow(SHAMapTreeNode*) const;
+    boost::intrusive_ptr<SHAMapItem const>
+    onlyBelow(std::shared_ptr<SHAMapTreeNode> node) const;
 
     bool
     hasInnerNode(SHAMapNodeID const& nodeID, SHAMapHash const& hash) const;
@@ -598,7 +606,7 @@ private:
     peekNextItem(uint256 const& id, SharedPtrNodeStack& stack) const;
     bool
     walkBranch(
-        SHAMapTreeNode* node,
+        std::shared_ptr<SHAMapTreeNode> node,
         boost::intrusive_ptr<SHAMapItem const> const& otherMapItem,
         bool isFirstMap,
         Delta& differences,

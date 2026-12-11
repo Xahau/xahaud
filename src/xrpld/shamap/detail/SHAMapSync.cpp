@@ -295,7 +295,7 @@ SHAMap::gmn_ProcessDeferredReads(MissingNodes& mn)
 
         if (nodePtr)
         {  // Got the node
-            if (keepAttached(*nodePtr))
+            if (!detachable(*nodePtr, true))
                 nodePtr = parent->canonicalizeChild(branch, std::move(nodePtr));
 
             // When we finish this stack, we need to restart
@@ -601,15 +601,17 @@ SHAMap::addKnownNode(
 
     auto const generation = f_.getFullBelowCache()->getGeneration();
     SHAMapNodeID iNodeID;
-    auto iNode = root_.get();
+    // Held here, as a large leaf may not stay attached to its parent.
+    std::shared_ptr<SHAMapTreeNode> iNode = root_;
 
-    while (iNode->isInner() &&
-           !static_cast<SHAMapInnerNode*>(iNode)->isFullBelow(generation) &&
-           (iNodeID.getDepth() < node.getDepth()))
+    while (
+        iNode->isInner() &&
+        !static_cast<SHAMapInnerNode*>(iNode.get())->isFullBelow(generation) &&
+        (iNodeID.getDepth() < node.getDepth()))
     {
         int branch = selectBranch(iNodeID, node.getNodeID());
         XRPL_ASSERT(branch >= 0, "ripple::SHAMap::addKnownNode : valid branch");
-        auto inner = static_cast<SHAMapInnerNode*>(iNode);
+        auto inner = static_cast<SHAMapInnerNode*>(iNode.get());
         if (inner->isEmptyBranch(branch))
         {
             JLOG(journal_.warn()) << "Add known node for empty branch" << node;
@@ -660,8 +662,6 @@ SHAMap::addKnownNode(
             if (backed_)
                 canonicalize(childHash, newNode);
 
-            newNode = prevNode->canonicalizeChild(branch, std::move(newNode));
-
             if (filter)
             {
                 Serializer s;
@@ -673,6 +673,15 @@ SHAMap::addKnownNode(
                     std::move(s.modData()),
                     newNode->getType());
             }
+
+            // A large leaf the filter has put in the node store (or, with a
+            // null backend, that is now in the spill file) need not stay
+            // attached; anything else must.
+            if (!detachable(*newNode, filter != nullptr))
+                newNode =
+                    prevNode->canonicalizeChild(branch, std::move(newNode));
+            else
+                rememberLarge(newNode);
 
             return SHAMapAddNode::useful();
         }
@@ -686,9 +695,13 @@ bool
 SHAMap::deepCompare(SHAMap& other) const
 {
     // Intended for debug/test only
-    std::stack<std::pair<SHAMapTreeNode*, SHAMapTreeNode*>> stack;
+    // Held here, as a large leaf may not stay attached to its parent.
+    std::stack<std::pair<
+        std::shared_ptr<SHAMapTreeNode>,
+        std::shared_ptr<SHAMapTreeNode>>>
+        stack;
 
-    stack.push({root_.get(), other.root_.get()});
+    stack.push({root_, other.root_});
 
     while (!stack.empty())
     {
@@ -710,9 +723,10 @@ SHAMap::deepCompare(SHAMap& other) const
         {
             if (!otherNode->isLeaf())
                 return false;
-            auto& nodePeek = static_cast<SHAMapLeafNode*>(node)->peekItem();
+            auto& nodePeek =
+                static_cast<SHAMapLeafNode*>(node.get())->peekItem();
             auto& otherNodePeek =
-                static_cast<SHAMapLeafNode*>(otherNode)->peekItem();
+                static_cast<SHAMapLeafNode*>(otherNode.get())->peekItem();
             if (nodePeek->key() != otherNodePeek->key())
                 return false;
             if (nodePeek->slice() != otherNodePeek->slice())
@@ -722,8 +736,8 @@ SHAMap::deepCompare(SHAMap& other) const
         {
             if (!otherNode->isInner())
                 return false;
-            auto node_inner = static_cast<SHAMapInnerNode*>(node);
-            auto other_inner = static_cast<SHAMapInnerNode*>(otherNode);
+            auto node_inner = static_cast<SHAMapInnerNode*>(node.get());
+            auto other_inner = static_cast<SHAMapInnerNode*>(otherNode.get());
             for (int i = 0; i < 16; ++i)
             {
                 if (node_inner->isEmptyBranch(i))
@@ -736,8 +750,8 @@ SHAMap::deepCompare(SHAMap& other) const
                     if (other_inner->isEmptyBranch(i))
                         return false;
 
-                    auto next = descend(node_inner, i);
-                    auto otherNext = other.descend(other_inner, i);
+                    auto next = descendShared(node_inner, i);
+                    auto otherNext = other.descendShared(other_inner, i);
                     if (!next || !otherNext)
                     {
                         JLOG(journal_.warn()) << "unable to fetch inner node";
