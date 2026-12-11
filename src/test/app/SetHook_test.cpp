@@ -23,6 +23,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/tx/detail/SetHook.h>
 #include <xrpl/hook/Enum.h>
+#include <xrpl/hook/Guard.h>
 #include <xrpl/json/json_reader.h>
 #include <xrpl/json/json_writer.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -904,7 +905,6 @@ public:
         using namespace jtx;
         Env env{*this, features};
 
-        bool const fixNS = env.current()->rules().enabled(fixNSDelete);
         bool const hasHookCanEmit =
             env.current()->rules().enabled(featureHookCanEmit);
         bool const hasNamedHooks =
@@ -1042,7 +1042,7 @@ public:
 
             // ensure the state object is gone
             BEAST_EXPECT(!env.le(stateKeylet));
-            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == (fixNS ? 1 : 2));
+            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
             BEAST_EXPECT(!(env.le("alice")->isFieldPresent(sfHookStateCount)));
         }
 
@@ -1145,9 +1145,7 @@ public:
             env.close();
 
             // Verify state cleanup
-            BEAST_EXPECT(
-                (*env.le(carol))[sfOwnerCount] == features[fixNSDelete] ? 1
-                                                                        : 26);
+            BEAST_EXPECT((*env.le(carol))[sfOwnerCount] == 1);
             BEAST_EXPECT(!env.le(carol)->isFieldPresent(sfHookStateCount));
         }
     }
@@ -1200,7 +1198,6 @@ public:
             0x6aU, 0x24U, 0x00U, 0x0bU};
 
         Env env{*this, features};
-        bool const fixNS = env.current()->rules().enabled(fixNSDelete);
 
         auto const bob = Account{"bob"};
         auto const alice = Account{"alice"};
@@ -1233,47 +1230,36 @@ public:
             iv[jss::Flags] = hsfNSDELETE;
             iv[jss::HookNamespace] = to_string(uint256{beast::zero});
             jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, HSFEE, ter(fixNS ? tesPARTIAL : tesSUCCESS));
+            env(jv, HSFEE, ter(tesPARTIAL));
             env.close();
 
             // ensure the directory is still there
             auto const dirKeylet = keylet::hookStateDir(
                 Account("alice").id(), uint256{beast::zero});
-            if (fixNS)
-            {
-                BEAST_EXPECT(env.le(dirKeylet));
-                BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 2);
-            }
-            else
-            {
-                BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 258);
-                BEAST_EXPECT(!env.le(dirKeylet));
-            }
+            BEAST_EXPECT(env.le(dirKeylet));
+            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 2);
         }
 
         // delete the namespace pass 2
-        if (fixNS)
-        {
-            Json::Value jv;
-            jv[jss::Account] = alice.human();
-            jv[jss::TransactionType] = jss::SetHook;
-            jv[jss::Flags] = 0;
-            jv[jss::Hooks] = Json::Value{Json::arrayValue};
-            Json::Value iv;
-            iv[jss::Flags] = hsfNSDELETE;
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, HSFEE, ter(tesSUCCESS));
-            env.close();
+        Json::Value jv;
+        jv[jss::Account] = alice.human();
+        jv[jss::TransactionType] = jss::SetHook;
+        jv[jss::Flags] = 0;
+        jv[jss::Hooks] = Json::Value{Json::arrayValue};
+        Json::Value iv;
+        iv[jss::Flags] = hsfNSDELETE;
+        iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+        jv[jss::Hooks][0U][jss::Hook] = iv;
+        env(jv, HSFEE, ter(tesSUCCESS));
+        env.close();
 
-            // ensure the directory is gone
-            auto const dirKeylet = keylet::hookStateDir(
-                Account("alice").id(), uint256{beast::zero});
-            BEAST_EXPECT(!env.le(dirKeylet));
+        // ensure the directory is gone
+        auto const dirKeylet =
+            keylet::hookStateDir(Account("alice").id(), uint256{beast::zero});
+        BEAST_EXPECT(!env.le(dirKeylet));
 
-            // ensure the owner count is 1
-            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
-        }
+        // ensure the owner count is 1
+        BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
     }
 
     void
@@ -1295,8 +1281,6 @@ public:
 
         auto const bob = Account{"bob"};
         env.fund(XRP(10000000), bob);
-
-        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
 
         std::string hook =
             "0061736D01000000012A0660057F7F7F7F7F017E60027F7F017E60027F7F017F60"
@@ -1328,18 +1312,21 @@ public:
             HSFEE);
         env.close();
 
+        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
+        auto const preOwnerCount = (*env.le(alice))[sfOwnerCount];
+
         env(invoke::invoke(alice),
             M("test simple"),
             fee(XRP(1)),
-            ter(tesSUCCESS));
+            ter(hasFix ? TER{tesSUCCESS} : TER{tecHOOK_REJECTED}));
         env.close();
 
         BEAST_EXPECT(
-            (*env.le(alice))[sfHookStateCount] == hasFix ? preHookCount + 200
-                                                         : preHookCount + 64);
+            (*env.le(alice))[sfHookStateCount] ==
+            (hasFix ? preHookCount + 201 : preHookCount));
         BEAST_EXPECT(
-            (*env.le(alice))[sfOwnerCount] == hasFix ? preHookCount + 202
-                                                     : preHookCount + 66);
+            (*env.le(alice))[sfOwnerCount] ==
+            (hasFix ? preOwnerCount + 201 : preOwnerCount));
     }
 
     void
@@ -3561,6 +3548,147 @@ public:
             M("Must only contain hook and cbak"),
             HSFEE,
             ter(temMALFORMED));
+
+        {
+            // No import section at all: hook() calls func1, which calls
+            // itself. Without the _g import requirement the call whitelist
+            // is never armed and this would be accepted.
+            std::vector<uint8_t> wasm = {
+                0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,  // header
+                0x01, 0x06, 0x01, 0x60, 0x01, 0x7F, 0x01, 0x7E,  // type
+                0x03, 0x03, 0x02, 0x00, 0x00,                    // function
+                0x07, 0x08, 0x01, 0x04, 'h',  'o',  'o',  'k',   // export
+                0x00, 0x00, 0x0A, 0x1F, 0x02,              // code: 2 bodies
+                0x06, 0x00, 0x20, 0x00, 0x10, 0x01, 0x0B,  // hook: call 1
+                0x16, 0x00,  // func1: 16 nops, call 1 (itself)
+            };
+            wasm.insert(wasm.end(), 16, 0x01);
+            wasm.insert(wasm.end(), {0x20, 0x00, 0x10, 0x01, 0x0B});
+
+            std::stringstream logStream;
+            BEAST_EXPECT(!validateGuards(
+                wasm,
+                logStream,
+                "",
+                hook_api::getImportWhitelist(env.current()->rules()),
+                hook_api::getGuardRulesVersion(env.current()->rules())));
+            BEAST_EXPECT(
+                logStream.str().find("did not import _g") != std::string::npos);
+
+            env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+                M("Must import guard: no import section"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        {
+            // Imports _g and exports hook (returns 0) but has no usable
+            // memory. _g fails before counting without one, so guards would
+            // never end a loop. Not executed here.
+            auto const build = [](std::vector<uint8_t> const& memorySection) {
+                std::vector<uint8_t> wasm = {
+                    0x00,
+                    0x61,
+                    0x73,
+                    0x6D,
+                    0x01,
+                    0x00,
+                    0x00,
+                    0x00,
+                    // type: (i32,i32)->i32, (i32)->i64
+                    0x01,
+                    0x0C,
+                    0x02,
+                    0x60,
+                    0x02,
+                    0x7F,
+                    0x7F,
+                    0x01,
+                    0x7F,
+                    0x60,
+                    0x01,
+                    0x7F,
+                    0x01,
+                    0x7E,
+                    // import: env._g, type 0
+                    0x02,
+                    0x0A,
+                    0x01,
+                    0x03,
+                    'e',
+                    'n',
+                    'v',
+                    0x02,
+                    '_',
+                    'g',
+                    0x00,
+                    0x00,
+                    // function: one function of type 1
+                    0x03,
+                    0x02,
+                    0x01,
+                    0x01};
+                wasm.insert(
+                    wasm.end(), memorySection.begin(), memorySection.end());
+                wasm.insert(
+                    wasm.end(),
+                    {// export: hook = func 1
+                     0x07,
+                     0x08,
+                     0x01,
+                     0x04,
+                     'h',
+                     'o',
+                     'o',
+                     'k',
+                     0x00,
+                     0x01,
+                     // code: 10 nops, i64.const 0
+                     0x0A,
+                     0x10,
+                     0x01,
+                     0x0E,
+                     0x00});
+                wasm.insert(wasm.end(), 10, 0x01);
+                wasm.insert(wasm.end(), {0x42, 0x00, 0x0B});
+                return wasm;
+            };
+
+            auto const validate = [&](std::vector<uint8_t> const& wasm,
+                                      std::stringstream& log) {
+                return validateGuards(
+                    wasm,
+                    log,
+                    "",
+                    hook_api::getImportWhitelist(env.current()->rules()),
+                    hook_api::getGuardRulesVersion(env.current()->rules()));
+            };
+
+            // control: one page of memory is accepted
+            {
+                std::stringstream log;
+                BEAST_EXPECT(
+                    validate(build({0x05, 0x03, 0x01, 0x00, 0x01}), log));
+            }
+
+            // no memory section, and a memory of zero pages
+            for (auto const& memorySection :
+                 {std::vector<uint8_t>{},
+                  std::vector<uint8_t>{0x05, 0x03, 0x01, 0x00, 0x00}})
+            {
+                auto const wasm = build(memorySection);
+                std::stringstream log;
+                BEAST_EXPECT(!validate(wasm, log));
+                BEAST_EXPECT(
+                    log.str().find("memory of at least one page") !=
+                    std::string::npos);
+
+                env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+                    M("Must declare a memory of at least one page"),
+                    HSFEE,
+                    ter(temMALFORMED));
+            }
+        }
     }
 
     void
@@ -16611,12 +16739,11 @@ public:
         using namespace test::jtx;
         static FeatureBitset const all{supported_amendments()};
 
-        static std::array<FeatureBitset, 6> const feats{
+        static std::array<FeatureBitset, 5> const feats{
             all,
-            all - fixNSDelete,
-            all - fixNSDelete - fixPageCap,
-            all - fixNSDelete - fixPageCap - featureHookCanEmit,
-            all - fixNSDelete - fixPageCap - featureExtendedHookState,
+            all - fixPageCap,
+            all - fixPageCap - featureHookCanEmit,
+            all - fixPageCap - featureExtendedHookState,
             all - featureNamedHooks,
         };
 
@@ -16984,15 +17111,13 @@ protected:
 SETHOOK_TEST(1, false)
 SETHOOK_TEST(2, false)
 SETHOOK_TEST(3, false)
-SETHOOK_TEST(4, false)
-SETHOOK_TEST(5, true)
+SETHOOK_TEST(4, true)
 
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook0, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook1, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook2, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook3, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook4, app, ripple, 2);
-BEAST_DEFINE_TESTSUITE_PRIO(SetHook5, app, ripple, 2);
 }  // namespace test
 }  // namespace ripple
 #undef M
