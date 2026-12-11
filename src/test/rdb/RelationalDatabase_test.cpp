@@ -739,6 +739,10 @@ public:
         // }
 
         // Test database closure operations (should not throw)
+        // The ledger close above leaves an advance job that still reads the
+        // ledger database. Nothing synchronises the close calls with it, so
+        // let it finish first.
+        env.app().getJobQueue().rendezvous();
         try
         {
             sqliteDb->closeLedgerDB();
