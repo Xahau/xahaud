@@ -107,8 +107,11 @@ function(setup_target_for_coverage_llvm)
   # Pick llvm-cov subcommand + output file for the requested format. Each
   # branch builds a single shell command string that we'll hand to bash -c.
   if(Cov_FORMAT STREQUAL "lcov")
+    # llvm-cov does not read the LCOV_EXCL_* markers in the sources, so the
+    # lines they exclude are dropped from its export afterwards.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(_output "${PROJECT_BINARY_DIR}/coverage.lcov")
-    set(_report_sh "${LLVM_COV_PATH} export -instr-profile='${_profdata}' -format=lcov ${_filter} '${_binary}' > '${_output}'")
+    set(_report_sh "${LLVM_COV_PATH} export -instr-profile='${_profdata}' -format=lcov ${_filter} '${_binary}' > '${_output}.raw' && '${Python3_EXECUTABLE}' '${PROJECT_SOURCE_DIR}/cmake/lcov_exclude_markers.py' '${_output}.raw' > '${_output}'")
   elseif(Cov_FORMAT STREQUAL "json")
     set(_output "${PROJECT_BINARY_DIR}/coverage.json")
     set(_report_sh "${LLVM_COV_PATH} export -instr-profile='${_profdata}' -format=text ${_filter} '${_binary}' > '${_output}'")
