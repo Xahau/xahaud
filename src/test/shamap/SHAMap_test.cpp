@@ -134,6 +134,128 @@ public:
         testCanonicalizeSharesDuplicateContent(journal);
         testGetLinkedNode(journal);
         testUpsertAndFlushToSink(journal);
+        testLargeLeavesNotKeptAttached(journal);
+    }
+
+    static Blob
+    filled(std::size_t size, std::uint8_t v)
+    {
+        return Blob(size, v);
+    }
+
+    void
+    testLargeLeavesNotKeptAttached(beast::Journal const& journal)
+    {
+        testcase("large leaves are not kept attached once stored");
+
+        using namespace std::string_literals;
+        constexpr uint256 h1(
+            "092891fe4ef6cee585fdc6fda0e09eb4d386363158ec3321b8123e5a772c6ca7");
+        constexpr uint256 h2(
+            "436ccbac3347baa1f1e53baeef1f43334da88f1f6d70d963b833afd6dfa289fe");
+        constexpr uint256 h3(
+            "b92891fe4ef6cee585fdc6fda1e09eb4d386363158ec3321b8123e5a772c6ca8");
+        constexpr uint256 h4(
+            "c92891fe4ef6cee585fdc6fda2e09eb4d386363158ec3321b8123e5a772c6ca8");
+        constexpr uint256 h5(
+            "c12891fe4ef6cee585fdc6fda2e09eb4d386363158ec3321b8123e5a772c6ca8");
+        auto const big = SHAMap::residentLeafBytes + 1;
+        auto const nm = SHAMapNodeType::tnACCOUNT_STATE;
+
+        auto fill = [&](SHAMap& m) {
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h1, IntToVUC(1))));
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h2, IntToVUC(2))));
+            auto const b3 = filled(big, 3);
+            auto const b4 = filled(SHAMap::residentLeafBytes, 4);
+            auto const b5 = filled(46665, 5);
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h3, makeSlice(b3))));
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h4, makeSlice(b4))));
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h5, makeSlice(b5))));
+        };
+
+        tests::TestNodeFamily f(journal);
+        SHAMap map{SHAMapType::STATE, f};
+        fill(map);
+
+        tests::TestNodeFamily rf(journal);
+        SHAMap ref{SHAMapType::STATE, rf};
+        ref.setUnbacked();
+        fill(ref);
+
+        // The root before flushing still holds all its children.
+        BEAST_EXPECT(map.getLinkedNode(SHAMapNodeID{}.getChildNodeID(0xb)));
+
+        BEAST_EXPECT(map.flushDirty(hotACCOUNT_NODE) > 0);
+        map.invariants();
+        BEAST_EXPECT(map.getHash() == ref.getHash());
+
+        auto const root = SHAMapNodeID{};
+        auto linked = [&](SHAMap const& m, uint256 const& key) {
+            // Depth of h1..h3: one below the root. h4, h5 share 'c' and sit
+            // under an inner node at depth 1.
+            auto id = root.getChildNodeID(selectBranch(root, key));
+            if (key == h4 || key == h5)
+                id = id.getChildNodeID(selectBranch(id, key));
+            return m.getLinkedNode(id) != nullptr;
+        };
+        BEAST_EXPECT(linked(map, h1));
+        BEAST_EXPECT(linked(map, h2));
+        BEAST_EXPECT(!linked(map, h3));  // larger than residentLeafBytes
+        BEAST_EXPECT(linked(map, h4));   // exactly residentLeafBytes
+        BEAST_EXPECT(!linked(map, h5));
+
+        // Reads still find them, with the right bytes, and leave them
+        // detached; and still after the caches are emptied (node store).
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            if (pass == 1)
+                f.reset();
+            auto const i3 = map.peekItem(h3);
+            auto const i5 = map.peekItem(h5);
+            BEAST_EXPECT(i3 && i3->size() == big && i3->slice()[0] == 3);
+            BEAST_EXPECT(i5 && i5->size() == 46665 && i5->slice()[46664] == 5);
+            SHAMapHash hash;
+            BEAST_EXPECT(map.peekItem(h5, hash) && hash.isNonZero());
+            BEAST_EXPECT(map.hasItem(h3));
+            BEAST_EXPECT(!linked(map, h3));
+            BEAST_EXPECT(!linked(map, h5));
+            int n = 0;
+            for (auto const& item : map)
+            {
+                (void)item;
+                ++n;
+            }
+            BEAST_EXPECT(n == 5);
+            BEAST_EXPECT(!linked(map, h3));
+        }
+
+        // An immutable copy and a mutable copy of it: change, delete and
+        // add large items, and the hashes still agree with the reference.
+        auto imm = map.snapShot(false);
+        auto mut = imm->snapShot(true);
+        auto ref2 = ref.snapShot(true);
+        for (auto* m : {mut.get(), ref2.get()})
+        {
+            auto const b3 = filled(big + 7, 9);
+            BEAST_EXPECT(
+                m->updateGiveItem(nm, make_shamapitem(h3, makeSlice(b3))));
+            BEAST_EXPECT(m->delItem(h5));
+            BEAST_EXPECT(m->delItem(h1));
+        }
+        BEAST_EXPECT(mut->getHash() == ref2->getHash());
+        BEAST_EXPECT(mut->flushDirty(hotACCOUNT_NODE) > 0);
+        mut->invariants();
+        BEAST_EXPECT(mut->getHash() == ref2->getHash());
+        BEAST_EXPECT(imm->getHash() == ref.getHash());
+        f.reset();
+        auto const i3 = mut->peekItem(h3);
+        BEAST_EXPECT(i3 && i3->size() == big + 7 && i3->slice()[0] == 9);
+        BEAST_EXPECT(!mut->hasItem(h5) && !mut->hasItem(h1));
+        BEAST_EXPECT(imm->peekItem(h5) && imm->peekItem(h1));
+
+        // An unbacked map keeps everything attached.
+        BEAST_EXPECT(ref.flushDirty(hotACCOUNT_NODE) >= 0);
+        BEAST_EXPECT(linked(ref, h3) && linked(ref, h5));
     }
 
     void

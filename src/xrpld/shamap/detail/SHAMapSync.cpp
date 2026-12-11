@@ -142,18 +142,23 @@ SHAMap::visitDifferences(
             {
                 auto const& childHash = node->getChildHash(i);
                 SHAMapNodeID childID = nodeID.getChildNodeID(i);
-                auto next = descendThrow(node, i);
+                // Held here: a large leaf may not stay attached.
+                auto const next = descendSharedThrow(node, i);
 
                 if (next->isInner())
                 {
+                    // Inner nodes always stay attached to their parent.
                     if (!have || !have->hasInnerNode(childID, childHash))
                         stack.push(
-                            {static_cast<SHAMapInnerNode*>(next), childID});
+                            {static_cast<SHAMapInnerNode*>(next.get()),
+                             childID});
                 }
                 else if (
                     !have ||
                     !have->hasLeafNode(
-                        static_cast<SHAMapLeafNode*>(next)->peekItem()->key(),
+                        static_cast<SHAMapLeafNode*>(next.get())
+                            ->peekItem()
+                            ->key(),
                         childHash))
                 {
                     if (!function(*next))
@@ -228,12 +233,14 @@ SHAMap::gmn_ProcessNodes(MissingNodes& mn, MissingNodes::StackEntry& se)
             }
             else if (
                 d->isInner() &&
-                !static_cast<SHAMapInnerNode*>(d)->isFullBelow(mn.generation_))
+                !static_cast<SHAMapInnerNode*>(d.get())->isFullBelow(
+                    mn.generation_))
             {
                 mn.stack_.push(se);
 
-                // Switch to processing the child node
-                node = static_cast<SHAMapInnerNode*>(d);
+                // Switch to processing the child node (attached to `node`,
+                // as inner nodes always are)
+                node = static_cast<SHAMapInnerNode*>(d.get());
                 nodeID = nodeID.getChildNodeID(branch);
                 firstChild = rand_int(255);
                 currentChild = 0;
@@ -288,7 +295,8 @@ SHAMap::gmn_ProcessDeferredReads(MissingNodes& mn)
 
         if (nodePtr)
         {  // Got the node
-            nodePtr = parent->canonicalizeChild(branch, std::move(nodePtr));
+            if (keepAttached(*nodePtr))
+                nodePtr = parent->canonicalizeChild(branch, std::move(nodePtr));
 
             // When we finish this stack, we need to restart
             // with the parent of this node
@@ -437,6 +445,9 @@ SHAMap::getNodeFat(
     // Gets a node and some of its children
     // to a specified depth
 
+    // Holds the node reached if it is a large leaf, which may not stay
+    // attached to its parent; inner nodes always do.
+    std::shared_ptr<SHAMapTreeNode> held;
     auto node = root_.get();
     SHAMapNodeID nodeID;
 
@@ -446,7 +457,8 @@ SHAMap::getNodeFat(
         auto inner = static_cast<SHAMapInnerNode*>(node);
         if (inner->isEmptyBranch(branch))
             return false;
-        node = descendThrow(inner, branch);
+        held = descendSharedThrow(inner, branch);
+        node = held.get();
         nodeID = nodeID.getChildNodeID(branch);
     }
 
@@ -493,7 +505,7 @@ SHAMap::getNodeFat(
                 {
                     if (!inner->isEmptyBranch(i))
                     {
-                        auto const childNode = descendThrow(inner, i);
+                        auto const childNode = descendSharedThrow(inner, i);
                         auto const childID = nodeID.getChildNodeID(i);
 
                         if (childNode->isInner() && ((depth > 1) || (bc == 1)))
@@ -501,7 +513,7 @@ SHAMap::getNodeFat(
                             // If there's more than one child, reduce the depth
                             // If only one child, follow the chain
                             stack.emplace(
-                                childNode,
+                                childNode.get(),
                                 childID,
                                 (bc > 1) ? (depth - 1) : depth);
                         }
@@ -747,6 +759,7 @@ SHAMap::hasInnerNode(
     SHAMapNodeID const& targetNodeID,
     SHAMapHash const& targetNodeHash) const
 {
+    std::shared_ptr<SHAMapTreeNode> held;  // a large leaf may not stay attached
     auto node = root_.get();
     SHAMapNodeID nodeID;
 
@@ -757,7 +770,8 @@ SHAMap::hasInnerNode(
         if (inner->isEmptyBranch(branch))
             return false;
 
-        node = descendThrow(inner, branch);
+        held = descendSharedThrow(inner, branch);
+        node = held.get();
         nodeID = nodeID.getChildNodeID(branch);
     }
 
@@ -769,6 +783,7 @@ SHAMap::hasInnerNode(
 bool
 SHAMap::hasLeafNode(uint256 const& tag, SHAMapHash const& targetNodeHash) const
 {
+    std::shared_ptr<SHAMapTreeNode> held;  // a large leaf may not stay attached
     auto node = root_.get();
     SHAMapNodeID nodeID;
 
@@ -786,7 +801,8 @@ SHAMap::hasLeafNode(uint256 const& tag, SHAMapHash const& targetNodeHash) const
             targetNodeHash)  // Matching leaf, no need to retrieve it
             return true;
 
-        node = descendThrow(inner, branch);
+        held = descendSharedThrow(inner, branch);
+        node = held.get();
         nodeID = nodeID.getChildNodeID(branch);
     } while (node->isInner());
 
