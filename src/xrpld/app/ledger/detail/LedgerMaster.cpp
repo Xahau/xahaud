@@ -734,6 +734,22 @@ LedgerMaster::getEarliestFetch()
 void
 LedgerMaster::tryFill(std::shared_ptr<Ledger const> ledger)
 {
+    if (app_.config().flatBackend())
+    {
+        // [node_db] type=flat: the relational database and the history
+        // segments keep headers and transactions of ledgers whose state was
+        // never persisted, so they must not be reported as complete. Only
+        // the acquired ledger is.
+        {
+            std::lock_guard ml(mCompleteLock);
+            mCompleteLedgers.insert(ledger->info().seq);
+        }
+        std::lock_guard ml(m_mutex);
+        mFillInProgress = 0;
+        tryAdvance();
+        return;
+    }
+
     std::uint32_t seq = ledger->info().seq;
     uint256 prevHash = ledger->info().parentHash;
 

@@ -1156,6 +1156,24 @@ Ledger::invariants() const
 std::shared_ptr<Ledger>
 loadLedgerHelper(LedgerInfo const& info, Application& app, bool acquire)
 {
+    if (app.config().flatBackend())
+    {
+        // [node_db] type=flat keeps no state tree nodes, and the
+        // transaction trees of ledgers validated after its last flush may
+        // not survive a crash. The ledgers it holds are the resident ones,
+        // found in the ledger history cache. Building one from its
+        // relational database header would give a ledger whose trees are
+        // read lazily from nodes that are only in memory for as long as some
+        // other ledger, or an acquisition still in progress, holds them; it
+        // could be marked full and then miss nodes. Nor is its absence a
+        // missing node to acquire: callers acquire the ledgers they need,
+        // and this also runs at startup, before there is an overlay to ask.
+        JLOG(app.journal("Ledger").debug())
+            << "flat: not loading ledger " << info.seq
+            << " from the relational database";
+        return {};
+    }
+
     bool loaded;
     auto ledger = std::make_shared<Ledger>(
         info,

@@ -1159,6 +1159,19 @@ private:
     void
     startGenesisLedger();
 
+    /** [node_db] type=flat: the ledger the flat state store holds, its
+        state tree rebuilt in memory and checked against its header.
+
+        @return nullptr if the node store is not flat, holds no ledger or
+                the ledger fails verification.
+    */
+    std::shared_ptr<Ledger>
+    rebuildFlatStateLedger();
+
+    /** Make a rebuilt flat state ledger the last closed, validated one. */
+    void
+    resumeFromFlatStateLedger(std::shared_ptr<Ledger> const& ledger);
+
     /** [node_db] type=flat: resume from the ledger the flat state store
         holds, rebuilding its state tree in memory.
 
@@ -1166,6 +1179,19 @@ private:
     */
     bool
     loadFlatStateLedger();
+
+    /** --load and --replay with [node_db] type=flat.
+
+        The flat store keeps state for one ledger only, and ledgers read
+        back from the relational database have no state tree, so
+        loadOldLedger() cannot be used. No ledger or "latest" resumes from
+        the flat state ledger (or acquires one from the network if there is
+        none yet); a sequence or hash must name that ledger.
+
+        @return false if the request cannot be met.
+    */
+    bool
+    loadFlatStartLedger(std::string const& ledgerID, bool replay);
 
     std::shared_ptr<Ledger>
     getLastFullLedger();
@@ -1317,12 +1343,20 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
     {
         JLOG(m_journal.info()) << "Loading specified Ledger";
 
-        if (!loadOldLedger(
-                config_->START_LEDGER,
-                startUp == Config::REPLAY,
-                startUp == Config::LOAD_FILE,
-                startUp == Config::LOAD_JSON,
-                config_->TRAP_TX_HASH))
+        // type=flat keeps no state tree nodes: loadOldLedger() would read
+        // ledgers from the relational database whose state it cannot load.
+        bool const flatLoad = config_->flatBackend() &&
+            (startUp == Config::LOAD || startUp == Config::REPLAY);
+        bool const loaded = flatLoad
+            ? loadFlatStartLedger(
+                  config_->START_LEDGER, startUp == Config::REPLAY)
+            : loadOldLedger(
+                  config_->START_LEDGER,
+                  startUp == Config::REPLAY,
+                  startUp == Config::LOAD_FILE,
+                  startUp == Config::LOAD_JSON,
+                  config_->TRAP_TX_HASH);
+        if (!loaded)
         {
             JLOG(m_journal.error())
                 << "The specified ledger could not be loaded.";
@@ -1764,18 +1798,19 @@ ApplicationImp::fdRequired() const
 
 //------------------------------------------------------------------------------
 
-bool
-ApplicationImp::loadFlatStateLedger()
+std::shared_ptr<Ledger>
+ApplicationImp::rebuildFlatStateLedger()
 {
     auto* const flat =
         dynamic_cast<NodeStore::DatabaseFlatImp*>(m_nodeStore.get());
     if (!flat)
-        return false;
+        return {};
+    return flat->rebuildLedger(*config_, nodeFamily_);
+}
 
-    auto const ledger = flat->rebuildLedger(*config_, nodeFamily_);
-    if (!ledger)
-        return false;
-
+void
+ApplicationImp::resumeFromFlatStateLedger(std::shared_ptr<Ledger> const& ledger)
+{
     JLOG(m_journal.info()) << "Resuming from flat state ledger "
                            << ledger->info().seq << " " << ledger->info().hash;
 
@@ -1788,6 +1823,75 @@ ApplicationImp::loadFlatStateLedger()
     ledger->setValidated();
     m_ledgerMaster->setFullLedger(ledger, true, false);
     openLedger_.emplace(ledger, cachedSLEs_, logs_->journal("OpenLedger"));
+}
+
+bool
+ApplicationImp::loadFlatStateLedger()
+{
+    auto const ledger = rebuildFlatStateLedger();
+    if (!ledger)
+        return false;
+    resumeFromFlatStateLedger(ledger);
+    return true;
+}
+
+bool
+ApplicationImp::loadFlatStartLedger(std::string const& ledgerID, bool replay)
+{
+    if (replay)
+    {
+        JLOG(m_journal.fatal())
+            << "--replay is not supported with [node_db] type=flat: it keeps "
+               "no state tree for the parent ledger";
+        return false;
+    }
+
+    bool const latest = ledgerID.empty() || boost::iequals(ledgerID, "latest");
+    auto const ledger = rebuildFlatStateLedger();
+    if (!ledger)
+    {
+        if (!latest)
+        {
+            JLOG(m_journal.fatal()) << "Cannot load ledger " << ledgerID
+                                    << ": the flat state store holds none";
+            return false;
+        }
+        // Nothing persisted yet: start as a network start would rather than
+        // load relational database ledgers whose state was never kept.
+        JLOG(m_journal.warn()) << "--load: the flat state store holds no "
+                                  "ledger, acquiring one from the network";
+        if (!config_->standalone())
+            m_networkOPs->setNeedNetworkLedger();
+        startGenesisLedger();
+        return true;
+    }
+
+    if (!latest)
+    {
+        auto const& info = ledger->info();
+        bool matches = false;
+        if (ledgerID.length() == 64)
+        {
+            uint256 hash;
+            matches = hash.parseHex(ledgerID) && hash == info.hash;
+        }
+        else
+        {
+            std::uint32_t seq = 0;
+            matches =
+                beast::lexicalCastChecked(seq, ledgerID) && seq == info.seq;
+        }
+        if (!matches)
+        {
+            JLOG(m_journal.fatal())
+                << "Cannot load ledger " << ledgerID
+                << ": [node_db] type=flat keeps state only for ledger "
+                << info.seq << " " << info.hash;
+            return false;
+        }
+    }
+
+    resumeFromFlatStateLedger(ledger);
     return true;
 }
 

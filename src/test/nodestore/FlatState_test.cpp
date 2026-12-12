@@ -18,12 +18,14 @@
 //==============================================================================
 
 #include <test/jtx.h>
+#include <test/jtx/CaptureLogs.h>
 #include <test/shamap/common.h>
 #include <test/unit_test/SuiteJournal.h>
 #include <xrpld/app/ledger/Ledger.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/misc/SHAMapStore.h>
 #include <xrpld/app/misc/detail/DatabaseFlatImp.h>
+#include <xrpld/app/rdb/RelationalDatabase.h>
 #include <xrpld/core/ConfigSections.h>
 #include <xrpld/nodestore/Manager.h>
 #include <xrpld/nodestore/detail/FlatStateStore.h>
@@ -756,6 +758,177 @@ class FlatState_test : public beast::unit_test::suite
         }
     }
 
+    static void
+    copyTree(
+        boost::filesystem::path const& from,
+        boost::filesystem::path const& to)
+    {
+        namespace fs = boost::filesystem;
+        fs::create_directories(to);
+        for (fs::recursive_directory_iterator it(from), end; it != end; ++it)
+        {
+            auto const dest = to / fs::relative(it->path(), from);
+            if (fs::is_directory(it->status()))
+                fs::create_directories(dest);
+            else
+                fs::copy_file(it->path(), dest);
+        }
+    }
+
+    void
+    testLoad()
+    {
+        testcase("type=flat --load after a crash left SQL ahead of the store");
+        using namespace test::jtx;
+        namespace fs = boost::filesystem;
+        beast::temp_dir dir;
+        auto const path = dir.file("flatdb");
+        auto const saved = dir.file("flatdb-saved");
+        auto const dbPath = dir.file("sqldb");
+        fs::create_directories(dbPath);
+
+        auto const config = [&](std::string const& ledgerID,
+                                Config::StartUpType type) {
+            auto cfg = flatConfig(envconfig(), path);
+            cfg->legacy("database_path", dbPath);
+            cfg->overwrite(SECTION_RELATIONAL_DB, "backend", "sqlite");
+            cfg->START_UP = type;
+            cfg->START_LEDGER = ledgerID;
+            return cfg;
+        };
+        auto const quiet = beast::severities::kDisabled;
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        LedgerInfo flushed;
+        {
+            // Standalone keeps the relational database on disk only for
+            // --load. With nothing in the flat store it starts afresh.
+            Env env(*this, config("", Config::LOAD), nullptr, quiet);
+            BEAST_EXPECT(env.closed()->info().seq < 4);
+            env.fund(XRP(10000), alice, bob);
+            env.close();
+            for (int i = 0; i < 10; ++i)
+            {
+                env(pay(alice, bob, XRP(1)));
+                env.close();
+                env.app().getSHAMapStore().rendezvous();
+            }
+            flushed = env.closed()->info();
+        }
+        // The flat store as a SIGKILL would leave it: later ledgers reach
+        // the relational database but not the flat store.
+        copyTree(path, saved);
+        std::uint32_t sqlNewest = 0;
+        {
+            Env env(*this, config("", Config::LOAD), nullptr, quiet);
+            env.memoize(alice);
+            env.memoize(bob);
+            BEAST_EXPECT(env.closed()->info().hash == flushed.hash);
+            for (int i = 0; i < 6; ++i)
+            {
+                env(pay(bob, alice, XRP(1)));
+                env.close();
+                env.app().getSHAMapStore().rendezvous();
+            }
+            sqlNewest = env.closed()->info().seq;
+        }
+        fs::remove_all(path);
+        copyTree(saved, path);
+        BEAST_EXPECT(sqlNewest == flushed.seq + 6);
+
+        // Bare --load (what the container entrypoint passes) resumes from
+        // the flat state ledger, not the newest relational database one.
+        std::string logs;
+        {
+            Env env(
+                *this,
+                config("", Config::LOAD),
+                std::make_unique<test::CaptureLogs>(&logs),
+                beast::severities::kWarning);
+            env.memoize(alice);
+            env.memoize(bob);
+            auto& app = env.app();
+            auto const closed = app.getLedgerMaster().getClosedLedger();
+            if (BEAST_EXPECT(closed))
+            {
+                BEAST_EXPECT(closed->info().seq == flushed.seq);
+                BEAST_EXPECT(closed->info().hash == flushed.hash);
+                BEAST_EXPECT(closed->info().accountHash == flushed.accountHash);
+            }
+            auto const newest =
+                app.getRelationalDatabase().getNewestLedgerInfo();
+            BEAST_EXPECTS(
+                newest && newest->seq == sqlNewest,
+                std::to_string(newest ? newest->seq : 0) + " vs " +
+                    std::to_string(sqlNewest) + " flushed " +
+                    std::to_string(flushed.seq));
+            BEAST_EXPECT(
+                app.getLedgerMaster().getCompleteLedgers() ==
+                std::to_string(flushed.seq));
+
+            // Ledgers only the relational database has, and older ones
+            // whose state was never persisted, are simply not available:
+            // no missing node acquisition, no crash. Even the resident
+            // ledger is never rebuilt from its relational database header;
+            // it is served from the ledger history cache.
+            BEAST_EXPECT(!loadByIndex(flushed.seq + 3, app));
+            BEAST_EXPECT(!loadByIndex(flushed.seq, app));
+            BEAST_EXPECT(!loadByIndex(flushed.seq - 3, app));
+            BEAST_EXPECT(!loadByHash(newest->hash, app));
+            BEAST_EXPECT(!app.getLedgerMaster().getLedgerBySeq(sqlNewest));
+            BEAST_EXPECT(app.getLedgerMaster().getLedgerBySeq(flushed.seq));
+
+            for (int i = 0; i < 8; ++i)
+            {
+                env(pay(alice, bob, XRP(2)));
+                env.close();
+                app.getSHAMapStore().rendezvous();
+            }
+            BEAST_EXPECT(env.closed()->info().seq == flushed.seq + 8);
+            flushed = env.closed()->info();
+        }
+        BEAST_EXPECT(logs.find("Missing node") == std::string::npos);
+        BEAST_EXPECT(logs.find("state data root") == std::string::npos);
+        BEAST_EXPECT(logs.find("transaction root") == std::string::npos);
+
+        // --load latest, by sequence and by hash name the flat ledger.
+        for (auto const& id :
+             {std::string("latest"),
+              std::to_string(flushed.seq),
+              to_string(flushed.hash)})
+        {
+            Env env(*this, config(id, Config::LOAD), nullptr, quiet);
+            BEAST_EXPECT(env.closed()->info().hash == flushed.hash);
+        }
+
+        // Any other ledger, and --replay, cannot be loaded: refuse cleanly.
+        auto const fails = [&](std::string const& id,
+                               Config::StartUpType type) {
+            try
+            {
+                Env env(*this, config(id, type), nullptr, quiet);
+            }
+            catch (std::exception const&)
+            {
+                return true;
+            }
+            return false;
+        };
+        BEAST_EXPECT(fails(std::to_string(flushed.seq - 1), Config::LOAD));
+        BEAST_EXPECT(fails(to_string(flushed.parentHash), Config::LOAD));
+        BEAST_EXPECT(fails(std::to_string(flushed.seq), Config::REPLAY));
+
+        // With nothing in the flat store, bare --load starts afresh instead
+        // of loading relational database ledgers it has no state for.
+        fs::remove_all(path);
+        {
+            Env env(*this, config("", Config::LOAD), nullptr, quiet);
+            BEAST_EXPECT(env.closed()->info().seq < flushed.seq);
+        }
+        BEAST_EXPECT(fails("7", Config::LOAD));
+    }
+
 public:
     void
     run() override
@@ -765,6 +938,7 @@ public:
         testRebuild();
         testHistorySegments();
         testLedgerLifecycle();
+        testLoad();
     }
 };
 
