@@ -83,14 +83,70 @@ using JSSMap =
     std::string const x##_hash_str = to_string(x##_hash);                      \
     Keylet const x##_keylet = keylet::hookDefinition(x##_hash);
 
-#define EXPECT_HOOK_FEE(x, fee)                               \
-    do                                                        \
-    {                                                         \
-        auto const hookSLE = env.le(x##_keylet);              \
-        BEAST_EXPECTS(                                        \
-            hookSLE->getFieldAmount(sfFee) == XRPAmount{fee}, \
-            "Hook fee mismatch: expected " #fee " got " +     \
-                to_string(hookSLE->getFieldAmount(sfFee)));   \
+#define EXPECT_HOOK_FEE(x, fee)                                             \
+    do                                                                      \
+    {                                                                       \
+        auto const hookSLE = env.le(x##_keylet);                            \
+        if (env.current()->rules().enabled(featureHookFeeV2))               \
+        {                                                                   \
+            BEAST_EXPECTS(                                                  \
+                !hookSLE->isFieldPresent(sfFee),                            \
+                "Hook fee should not be present after featureHookFeeV2 is " \
+                "enabled");                                                 \
+        }                                                                   \
+        else                                                                \
+        {                                                                   \
+            BEAST_EXPECTS(                                                  \
+                hookSLE->getFieldAmount(sfFee) == XRPAmount{fee},           \
+                "Hook fee mismatch: expected " #fee " got " +               \
+                    to_string(hookSLE->getFieldAmount(sfFee)));             \
+        }                                                                   \
+    } while (false)
+
+#define EXPECT_HOOK_COST(x, cost, fee)                                        \
+    do                                                                        \
+    {                                                                         \
+        auto const hookSLE = env.le(x##_keylet);                              \
+        if (env.current()->rules().enabled(featureHookFeeV2))                 \
+        {                                                                     \
+            auto const actualCost = hookSLE->getFieldU64(sfHookCost);         \
+            auto const calculatedFee = hook::hookCostToFee(actualCost);       \
+            BEAST_EXPECTS(                                                    \
+                calculatedFee == XRPAmount{fee},                              \
+                "Hook fee(v2) mismatch: expected " #fee " got " +             \
+                    to_string(calculatedFee));                                \
+            BEAST_EXPECTS(                                                    \
+                actualCost == cost,                                           \
+                "Hook cost mismatch: expected " #cost " got " +               \
+                    to_string(actualCost));                                   \
+        }                                                                     \
+        else                                                                  \
+        {                                                                     \
+            BEAST_EXPECTS(                                                    \
+                !hookSLE->isFieldPresent(sfHookCost),                         \
+                "Hook cost should not be present before featureHookFeeV2 is " \
+                "enabled");                                                   \
+        }                                                                     \
+    } while (false)
+
+// Checks which callback fee field a hook definition carries: sfHookCallbackCost
+// (> 0, no sfHookCallbackFee) under featureHookFeeV2, otherwise
+// sfHookCallbackFee (no sfHookCallbackCost).
+#define EXPECT_HOOK_CALLBACK_COST(x)                                    \
+    do                                                                  \
+    {                                                                   \
+        auto const hookSLE = env.le(x##_keylet);                        \
+        if (env.current()->rules().enabled(featureHookFeeV2))           \
+        {                                                               \
+            BEAST_EXPECT(hookSLE->isFieldPresent(sfHookCallbackCost));  \
+            BEAST_EXPECT(hookSLE->getFieldU64(sfHookCallbackCost) > 0); \
+            BEAST_EXPECT(!hookSLE->isFieldPresent(sfHookCallbackFee));  \
+        }                                                               \
+        else                                                            \
+        {                                                               \
+            BEAST_EXPECT(hookSLE->isFieldPresent(sfHookCallbackFee));   \
+            BEAST_EXPECT(!hookSLE->isFieldPresent(sfHookCallbackCost)); \
+        }                                                               \
     } while (false)
 
 class SetHook0_test : public beast::unit_test::suite
@@ -1366,7 +1422,7 @@ public:
     {
         testcase("Test hook on v2");
         using namespace jtx;
-        Env env{*this, features};
+        Env env{*this, features - featureHookFeeV2};
 
         bool const hookOnV2 = env.current()->rules().enabled(featureHookOnV2) ||
             env.current()->rules().enabled(featureHookOnV2_1);
@@ -2179,7 +2235,12 @@ public:
                 auto jv = invoke::invoke(alice);
                 auto const expectedFee =
                     calculateBaseFee(*env.current(), *env.jt(jv).stx);
-                BEAST_EXPECT(expectedFee == drops(19));
+                // 10 base + hook fee (v1: 9, v2: ceil(209 / 10) = 21)
+                BEAST_EXPECT(
+                    expectedFee ==
+                    drops(
+                        env.current()->rules().enabled(featureHookFeeV2) ? 31
+                                                                         : 19));
                 env(jv,
                     M("Invoke in the same open ledger as the removal"),
                     HSFEE);
@@ -2207,7 +2268,12 @@ public:
                 auto jv = invoke::invoke(alice);
                 auto const expectedFee =
                     calculateBaseFee(*env.current(), *env.jt(jv).stx);
-                BEAST_EXPECT(expectedFee == drops(19));
+                // 10 base + hook fee (v1: 9, v2: ceil(209 / 10) = 21)
+                BEAST_EXPECT(
+                    expectedFee ==
+                    drops(
+                        env.current()->rules().enabled(featureHookFeeV2) ? 31
+                                                                         : 19));
                 env(jv, M("Invoke after removing the hook name"), HSFEE);
                 env.close();
                 auto const hookExecutions =
@@ -2244,6 +2310,12 @@ public:
             HSFEE);
         env.close();
 
+        // v2: the costs of every hook that runs are summed, then rounded
+        auto const hookCost = [&](uint256 const& hash) {
+            return env.le(keylet::hookDefinition(hash))
+                ->getFieldU64(sfHookCost);
+        };
+
         //
         // Test Strong
         //
@@ -2252,7 +2324,14 @@ public:
             auto jv = invoke::invoke(alice);
             auto expectedFee =
                 calculateBaseFee(*env.current(), *env.jt(jv).stx);
-            BEAST_EXPECT(expectedFee == drops(19));
+
+            if (env.current()->rules().enabled(featureHookFeeV2))
+                BEAST_EXPECT(
+                    expectedFee ==
+                    env.current()->fees().base +
+                        hook::hookCostToFee(hookCost(accept2_hash)));
+            else
+                BEAST_EXPECT(expectedFee == drops(19));
             env(jv,
                 M("Call named hook without specifying the hook name"),
                 HSFEE);
@@ -2271,7 +2350,13 @@ public:
             jv[jss::HookName] = "41424345";
             auto expectedFee =
                 calculateBaseFee(*env.current(), *env.jt(jv).stx);
-            BEAST_EXPECT(expectedFee == drops(19));
+            if (env.current()->rules().enabled(featureHookFeeV2))
+                BEAST_EXPECT(
+                    expectedFee ==
+                    env.current()->fees().base +
+                        hook::hookCostToFee(hookCost(accept2_hash)));
+            else
+                BEAST_EXPECT(expectedFee == drops(19));
             env(jv, M("Call named hook with the wrong hook name"), HSFEE);
             env.close();
             // execute only non-named hook
@@ -2288,7 +2373,14 @@ public:
             jv[jss::HookName] = "41424344";
             auto expectedFee =
                 calculateBaseFee(*env.current(), *env.jt(jv).stx);
-            BEAST_EXPECT(expectedFee == drops(28));
+            if (env.current()->rules().enabled(featureHookFeeV2))
+                BEAST_EXPECT(
+                    expectedFee ==
+                    env.current()->fees().base +
+                        hook::hookCostToFee(
+                            hookCost(accept_hash) + hookCost(accept2_hash)));
+            else
+                BEAST_EXPECT(expectedFee == drops(28));
             env(jv, M("Call named hook with the correct hook name"), HSFEE);
             env.close();
             // execute both named and non-named hooks
@@ -3570,6 +3662,7 @@ public:
                 wasm,
                 logStream,
                 "",
+                env.current()->rules().enabled(featureHookFeeV2),
                 hook_api::getImportWhitelist(env.current()->rules()),
                 hook_api::getGuardRulesVersion(env.current()->rules())));
             BEAST_EXPECT(
@@ -3660,6 +3753,7 @@ public:
                     wasm,
                     log,
                     "",
+                    env.current()->rules().enabled(featureHookFeeV2),
                     hook_api::getImportWhitelist(env.current()->rules()),
                     hook_api::getGuardRulesVersion(env.current()->rules()));
             };
@@ -3708,6 +3802,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(accept, 9);
+        EXPECT_HOOK_COST(accept, 209, 21);
 
         env(pay(bob, alice, XRP(1)), M("Test Accept Hook"), fee(XRP(1)));
         env.close();
@@ -3730,6 +3825,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(rollback, 9);
+        EXPECT_HOOK_COST(rollback, 209, 21);
 
         env(pay(bob, alice, XRP(1)),
             M("Test Rollback Hook"),
@@ -3906,6 +4002,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 14);
+            EXPECT_HOOK_COST(hook, 320, 32);
         }
 
         // simple looping, c
@@ -3934,6 +4031,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 100);
+            EXPECT_HOOK_COST(hook, 2300, 230);
 
             env(pay(bob, alice, XRP(1)), M("Test Loop 2"), fee(XRP(1)));
             env.close();
@@ -3981,6 +4079,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 1944);
+            EXPECT_HOOK_COST(hook, 49480, 4948);
 
             env(pay(bob, alice, XRP(1)), M("Test Loop 3"), fee(XRP(1)));
             env.close();
@@ -4029,6 +4128,203 @@ public:
                 ter(temMALFORMED));
             env.close();
         }
+    }
+
+    void
+    testGuardCost(FeatureBitset features)
+    {
+        testcase("Test guard cost");
+        using namespace jtx;
+
+        auto const alice = Account{"alice"};
+        auto const bob = Account{"bob"};
+
+        Env env{*this, features};
+        bool const withCost = env.current()->rules().enabled(featureHookFeeV2);
+        env.fund(XRP(10000), alice);
+        env.fund(XRP(10000), bob);
+
+        // Regression pair: both hooks run a 101 iteration loop. In A the
+        // only `_g` is the loop-head guard, in B there is one more `_g`
+        // call in the loop body. The loop-head guard runs on every
+        // iteration, so it must be charged per iteration (loop
+        // multiplier applied) exactly like the explicit body guard: B
+        // costs A plus 101 * (3 instructions + drop + 100 api cost).
+        // Each hook also carries one extra guard sequence (103 units) for
+        // the guard call that goes over the bound and ends the execution,
+        // charged once per function that contains a loop.
+        TestHook guardA_wasm = wasm[R"[test.hook](
+            (module
+              (type (func (param i32 i32) (result i32)))
+              (type (func (param i32 i32 i64) (result i64)))
+              (type (func (param i32) (result i64)))
+              (import "env" "_g" (func $_g (type 0)))
+              (import "env" "accept" (func $accept (type 1)))
+              (memory 1)
+              (export "memory" (memory 0))
+              (func $hook (type 2) (param i32) (result i64)
+                (local i32)
+                (block
+                  (loop
+                    i32.const 1
+                    i32.const 101
+                    call $_g
+                    drop
+                    local.get 1
+                    i32.const 1
+                    i32.add
+                    local.tee 1
+                    i32.const 100
+                    i32.lt_u
+                    br_if 0
+                  )
+                )
+                i32.const 0
+                i32.const 0
+                i64.const 0
+                call $accept
+              )
+              (export "hook" (func $hook))
+            )
+                )[test.hook]"];
+        TestHook guardB_wasm = wasm[R"[test.hook](
+            (module
+              (type (func (param i32 i32) (result i32)))
+              (type (func (param i32 i32 i64) (result i64)))
+              (type (func (param i32) (result i64)))
+              (import "env" "_g" (func $_g (type 0)))
+              (import "env" "accept" (func $accept (type 1)))
+              (memory 1)
+              (export "memory" (memory 0))
+              (func $hook (type 2) (param i32) (result i64)
+                (local i32)
+                (block
+                  (loop
+                    i32.const 1
+                    i32.const 101
+                    call $_g
+                    drop
+                    i32.const 2
+                    i32.const 101
+                    call $_g
+                    drop
+                    local.get 1
+                    i32.const 1
+                    i32.add
+                    local.tee 1
+                    i32.const 100
+                    i32.lt_u
+                    br_if 0
+                  )
+                )
+                i32.const 0
+                i32.const 0
+                i64.const 0
+                call $accept
+              )
+              (export "hook" (func $hook))
+            )
+                )[test.hook]"];
+        HASH_WASM(guardA);
+        HASH_WASM(guardB);
+
+        env(ripple::test::jtx::hook(
+                alice, {{hso(guardA_wasm, overrideFlag)}}, 0),
+            M("guard pair A"),
+            HSFEE);
+        env.close();
+        env(ripple::test::jtx::hook(bob, {{hso(guardB_wasm, overrideFlag)}}, 0),
+            M("guard pair B"),
+            HSFEE);
+        env.close();
+
+        auto const defA = env.le(guardA_keylet);
+        auto const defB = env.le(guardB_keylet);
+        BEAST_REQUIRE(defA);
+        BEAST_REQUIRE(defB);
+        if (withCost)
+        {
+            BEAST_EXPECT(defA->getFieldU64(sfHookCost) == 11523);
+            BEAST_EXPECT(defB->getFieldU64(sfHookCost) == 22027);
+            BEAST_EXPECT(
+                defB->getFieldU64(sfHookCost) - defA->getFieldU64(sfHookCost) ==
+                101 * 104);
+            BEAST_EXPECT(!defA->isFieldPresent(sfFee));
+            BEAST_EXPECT(!defB->isFieldPresent(sfFee));
+        }
+        else
+        {
+            // V1 fee: counted instructions, loop multiplied; the
+            // loop-head guard (3 instructions) is not counted in V1
+            BEAST_EXPECT(defA->getFieldAmount(sfFee) == XRPAmount{917});
+            BEAST_EXPECT(defB->getFieldAmount(sfFee) == XRPAmount{1321});
+            // the explicit body guard adds 4 counted instructions
+            // (i32.const, i32.const, call, drop) per iteration
+            BEAST_EXPECT(
+                defB->getFieldAmount(sfFee) - defA->getFieldAmount(sfFee) ==
+                XRPAmount{101 * 4});
+            BEAST_EXPECT(!defA->isFieldPresent(sfHookCost));
+            BEAST_EXPECT(!defB->isFieldPresent(sfHookCost));
+        }
+
+        // A loop inside a loop: the inner loop may run 5 times in all, the
+        // outer one 3 times, so the checker scales the inner block by 5/3
+        // and then everything in the outer block by 3. The cost is rounded
+        // up at the first step; rounded down, the 3 would turn the lost
+        // fraction into whole units that are never charged.
+        //   inner block: guard 103 + drop, nop, end = 106
+        //   outer block: guard 103 + drop, loop, end = 106
+        //   function:    loop, 3 consts, call, end + api 100 = 106
+        // inner: ceil(106 * 5 / 3) = 177, outer: (106 + 177) * 3 = 849,
+        // total: 106 + 849 + 103 for the guard call that ends a run = 1058.
+        // What can really run is 106 + 106 * 3 + 106 * 5 + 103 = 1057;
+        // rounding down gave 1055.
+        TestHook nested_wasm = wasm[R"[test.hook](
+            (module
+              (type (func (param i32 i32) (result i32)))
+              (type (func (param i32 i32 i64) (result i64)))
+              (type (func (param i32) (result i64)))
+              (import "env" "_g" (func $_g (type 0)))
+              (import "env" "accept" (func $accept (type 1)))
+              (memory 1)
+              (export "memory" (memory 0))
+              (func $hook (type 2) (param i32) (result i64)
+                (loop
+                  i32.const 1
+                  i32.const 3
+                  call $_g
+                  drop
+                  (loop
+                    i32.const 2
+                    i32.const 5
+                    call $_g
+                    drop
+                    nop
+                  )
+                )
+                i32.const 0
+                i32.const 0
+                i64.const 0
+                call $accept
+              )
+              (export "hook" (func $hook))
+            )
+                )[test.hook]"];
+        HASH_WASM(nested);
+
+        env(ripple::test::jtx::hook(
+                alice, {{hso(nested_wasm, overrideFlag)}}, 0),
+            M("nested loops"),
+            HSFEE);
+        env.close();
+
+        auto const defNested = env.le(nested_keylet);
+        BEAST_REQUIRE(defNested);
+        if (withCost)
+            BEAST_EXPECT(defNested->getFieldU64(sfHookCost) == 1058);
+        else
+            // inner: 3 * 5 / 3 = 5, outer: (3 + 5) * 3 = 24, function: 6
+            BEAST_EXPECT(defNested->getFieldAmount(sfFee) == XRPAmount{30});
     }
 
     void
@@ -4371,6 +4667,8 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 342);
+        EXPECT_HOOK_COST(hook, 2542, 255);
+        EXPECT_HOOK_CALLBACK_COST(hook);
 
         Json::Value invoke;
         invoke[jss::TransactionType] = "Invoke";
@@ -4387,6 +4685,7 @@ public:
         env(invoke, M("test emit"), fee(XRP(1)));
 
         std::optional<uint256> emithash;
+        std::optional<STAmount> emitFee;
         {
             auto meta = env.meta();  // meta can close
 
@@ -4436,6 +4735,7 @@ public:
                     auto const tx = std::make_unique<STTx>(
                         Slice{txBlob.data(), txBlob.size()});
                     emithash = tx->getTransactionID();
+                    emitFee = tx->getFieldAmount(sfFee);
 
                     break;
                 }
@@ -4444,6 +4744,16 @@ public:
             BEAST_REQUIRE(emithash);
             BEAST_EXPECT(
                 emithash == hookEmissions[0u].getFieldH256(sfEmittedTxnID));
+
+            // the emitted txn must pay for its callback execution
+            BEAST_REQUIRE(emitFee);
+            if (env.current()->rules().enabled(featureHookFeeV2))
+            {
+                auto const callbackCost =
+                    env.le(hook_keylet)->getFieldU64(sfHookCallbackCost);
+                BEAST_EXPECT(
+                    emitFee->xrp() >= hook::hookCostToFee(callbackCost));
+            }
         }
 
         {
@@ -4528,6 +4838,9 @@ public:
                 txcount++;
             BEAST_EXPECT(txcount == 0);
         }
+
+        // the same hook, across the migration of its definition
+        test_emit_migration(features, hook_wasm);
     }
 
     void
@@ -4915,6 +5228,212 @@ public:
         }
     }
 
+    // Hook definitions created before featureHookFeeV2 carry their execution
+    // fee in drops (sfFee, sfHookCallbackFee). Emitting from one, and the
+    // callback of the emitted transaction, across the migration to cost units
+    // done by HookDefinitionUpdate.
+    void
+    test_emit_migration(FeatureBitset features, TestHook const& hook_wasm)
+    {
+        testcase("Test emit and callback after a definition migration");
+        using namespace jtx;
+
+        // the amendment is enabled in the middle of the test
+        if (!features[featureHookFeeV2])
+        {
+            BEAST_EXPECT(true);
+            return;
+        }
+
+        HASH_WASM(hook);
+
+        auto const alice = Account{"alice"};
+        auto const bob = Account{"bob"};
+        auto const carol = Account{"carol"};
+
+        auto const update = [&](Env& env) {
+            Json::Value jv;
+            jv[jss::TransactionType] = jss::HookDefinitionUpdate;
+            jv[jss::Account] = carol.human();
+            jv[jss::HookHash] = hook_hash_str;
+            jv[jss::Flags] = tfValidateGuards;
+            env(jv, HSFEE, ter(tesSUCCESS));
+        };
+
+        // an Invoke that runs alice's hook: from alice herself, or from
+        // another account that names her as the destination
+        auto const invoke = [&](Env& env, Account const& from) {
+            Json::Value jv;
+            jv[jss::TransactionType] = "Invoke";
+            jv[jss::Account] = from.human();
+            if (from.id() != alice.id())
+                jv[jss::Destination] = alice.human();
+            Json::Value params{Json::arrayValue};
+            params[0U][jss::HookParameter][jss::HookParameterName] =
+                strHex(std::string("bob"));
+            params[0U][jss::HookParameter][jss::HookParameterValue] =
+                strHex(bob.id());
+            jv[jss::HookParameters] = params;
+            env(jv, fee(XRP(1)));
+            return env.tx()->getTransactionID();
+        };
+
+        // the emitted txn of a validated Invoke: its id and fee
+        auto const emitted = [&](Env& env, uint256 const& invokeId)
+            -> std::optional<std::pair<uint256, XRPAmount>> {
+            auto const meta = env.closed()->txRead(invokeId).second;
+            if (!BEAST_EXPECT(meta && meta->isFieldPresent(sfHookEmissions)))
+                return std::nullopt;
+            auto const emissions = meta->getFieldArray(sfHookEmissions);
+            BEAST_EXPECT(emissions.size() == 1);
+            auto const id = emissions[0].getFieldH256(sfEmittedTxnID);
+            for (auto const& node : meta->getFieldArray(sfAffectedNodes))
+            {
+                if (node.getFName() != sfCreatedNode ||
+                    node.getFieldU16(sfLedgerEntryType) != ltEMITTED_TXN)
+                    continue;
+                auto const& nf = const_cast<ripple::STObject&>(node)
+                                     .getField(sfNewFields)
+                                     .downcast<STObject>();
+                auto const& et = const_cast<ripple::STObject&>(nf)
+                                     .getField(sfEmittedTxn)
+                                     .downcast<STObject>();
+                Blob const txBlob = et.getSerializer().getData();
+                STTx const tx(Slice{txBlob.data(), txBlob.size()});
+                BEAST_EXPECT(tx.getTransactionID() == id);
+                return std::make_pair(id, tx.getFieldAmount(sfFee).xrp());
+            }
+            BEAST_EXPECT(false);
+            return std::nullopt;
+        };
+
+        // the emitted txn was applied, successfully, and its callback ran
+        auto const expectAppliedWithCallback = [&](Env& env,
+                                                   uint256 const& id,
+                                                   std::int64_t bobBefore) {
+            auto const [tx, meta] = env.closed()->txRead(id);
+            if (!BEAST_EXPECT(tx && meta))
+                return;
+            BEAST_EXPECT(meta->getFieldU8(sfTransactionResult) == tesSUCCESS);
+            BEAST_EXPECT(
+                env.balance(bob).value().xrp().drops() - bobBefore == 1000);
+            if (!BEAST_EXPECT(meta->isFieldPresent(sfHookExecutions)))
+                return;
+            auto const executions = meta->getFieldArray(sfHookExecutions);
+            if (!BEAST_EXPECT(executions.size() == 1))
+                return;
+            BEAST_EXPECT(executions[0].getFieldU32(sfFlags) == hefCALLBACK);
+            BEAST_EXPECT(executions[0].getFieldU8(sfHookResult) == 3);
+            // the cbak emitted the two payments of its own
+            BEAST_EXPECT(executions[0].getFieldU16(sfHookEmitCount) == 2);
+        };
+
+        // created as V1, migrated, then emits: the emitted txn pays the
+        // callback cost of the migrated definition
+        {
+            Env env{*this, features - featureHookFeeV2};
+            env.fund(XRP(10000), alice, bob, carol);
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+                M("set emit"),
+                HSFEE);
+            env.close();
+            {
+                auto const def = env.le(hook_keylet);
+                if (!BEAST_EXPECT(def))
+                    return;
+                BEAST_EXPECT(def->isFieldPresent(sfFee));
+                BEAST_EXPECT(def->isFieldPresent(sfHookCallbackFee));
+            }
+
+            env.enableFeature(featureHookFeeV2);
+            env.close();
+            update(env);
+            env.close();
+
+            auto const def = env.le(hook_keylet);
+            if (!BEAST_EXPECT(def))
+                return;
+            BEAST_EXPECT(!def->isFieldPresent(sfFee));
+            BEAST_EXPECT(!def->isFieldPresent(sfHookCallbackFee));
+            BEAST_EXPECT(def->isFieldPresent(sfHookCost));
+            BEAST_EXPECT(def->isFieldPresent(sfHookCallbackCost));
+
+            auto const base = env.current()->fees().base;
+            auto const bobBefore = env.balance(bob).value().xrp().drops();
+
+            // ledger 1: the Invoke, which emits
+            auto const invokeId = invoke(env, alice);
+            env.close();
+            auto const emit = emitted(env, invokeId);
+            if (!emit)
+                return;
+
+            // the emitted txn pays exactly the base fee and the callback
+            // cost
+            BEAST_EXPECT(
+                emit->second ==
+                base +
+                    hook::hookCostToFee(def->getFieldU64(sfHookCallbackCost)));
+
+            // ledger 2: the emitted txn
+            env.close();
+            expectAppliedWithCallback(env, emit->first, bobBefore);
+        }
+
+        // emitted by a V1 definition, which is migrated before the emitted
+        // txn is applied: the emitted txn still applies and its callback
+        // still runs
+        {
+            Env env{*this, features - featureHookFeeV2};
+            env.fund(XRP(10000), alice, bob, carol);
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+                M("set emit"),
+                HSFEE);
+            env.close();
+
+            // the amendment is enabled, the definition is still V1
+            env.enableFeature(featureHookFeeV2);
+            env.close();
+            auto const callbackFee = [&] {
+                auto const def = env.le(hook_keylet);
+                BEAST_EXPECT(def && def->isFieldPresent(sfHookCallbackFee));
+                return def ? def->getFieldAmount(sfHookCallbackFee).xrp()
+                           : XRPAmount{0};
+            }();
+            auto const base = env.current()->fees().base;
+            auto const bobBefore = env.balance(bob).value().xrp().drops();
+
+            // Ledger 1 holds the Invoke, which emits under the V1
+            // definition, and the update that migrates the definition.
+            // Ledger 2 holds the emitted txn, so it is applied against the
+            // migrated definition. Both are sent by carol, so the closed
+            // ledger keeps them in order of their sequence numbers (a
+            // ledger orders the transactions of different accounts by a
+            // salted hash, which would let the update come first).
+            auto const invokeId = invoke(env, carol);
+            update(env);
+            {
+                auto const def = env.le(hook_keylet);
+                if (!BEAST_EXPECT(def))
+                    return;
+                BEAST_EXPECT(!def->isFieldPresent(sfFee));
+                BEAST_EXPECT(!def->isFieldPresent(sfHookCallbackFee));
+                BEAST_EXPECT(def->isFieldPresent(sfHookCost));
+                BEAST_EXPECT(def->isFieldPresent(sfHookCallbackCost));
+            }
+            env.close();
+            auto const emit = emitted(env, invokeId);
+            if (!emit)
+                return;
+            BEAST_EXPECT(emit->second == base + callbackFee);
+
+            env.close();
+            expectAppliedWithCallback(env, emit->first, bobBefore);
+        }
+    }
+
     void
     test_emit_failure_callback(FeatureBitset features)
     {
@@ -5150,6 +5669,7 @@ public:
             extern int64_t etxn_details (uint32_t, uint32_t);
             extern int64_t etxn_reserve(uint32_t);
             extern int64_t hook_hash (uint32_t, uint32_t, int32_t);
+            extern int64_t otxn_id (uint32_t, uint32_t, uint32_t);
             #define TOO_SMALL -4
             #define OUT_OF_BOUNDS -1
             #define PREREQUISITE_NOT_MET -9
@@ -5172,13 +5692,15 @@ public:
                 etxn_reserve(1);
                 ASSERT(etxn_details((uint32_t)det, 116) == 116);
 
-                uint8_t expected1[49] = {
+                // EmitGeneration, EmitBurden
+                uint8_t expected1[16] = {
                     0xEDU, 0x20U, 0x2EU, 0x00U, 0x00U, 0x00U, 0x01U, 0x3DU, 0x00U, 0x00U,
-                    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U, 0x5BU, 0xBCU, 0x09U, 0x95U,
-                    0xFDU, 0x03U, 0x0FU, 0xF1U, 0x85U, 0xF4U, 0xECU, 0xACU, 0x94U, 0xDBU,
-                    0x02U, 0x19U, 0x26U, 0xFEU, 0x58U, 0xD4U, 0x8DU, 0x48U, 0x21U, 0xCCU,
-                    0x82U, 0x2EU, 0x4AU, 0x6AU, 0xC9U, 0xC8U, 0xC6U, 0x7CU, 0x88U
+                    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U
                 };
+                // 0x5B
+                // EmitParentTxnID 32bytes: the id of the originating txn
+                uint8_t expected_emit_parent_txn_id[32];
+                ASSERT(otxn_id((uint32_t)expected_emit_parent_txn_id, 32, 0) == 32);
                 // 0x5CU
                 // EmitNonce 32bytes
                 uint8_t expected_emit_nonce[32] = {
@@ -5200,10 +5722,13 @@ public:
                 // current hook hash
                 ASSERT(hook_hash((uint32_t)expected_hook_hash, 32, -1) == 32);
 
-                for (int i = 0; GUARD(49), i < sizeof(expected1); ++i)
+                for (int i = 0; GUARD(16), i < sizeof(expected1); ++i)
                     ASSERT(det[i] == expected1[i]);
+                ASSERT(det[16] == 0x5BU);
+                for (int i = 0; GUARD(32), i < sizeof(expected_emit_parent_txn_id); ++i)
+                    ASSERT(det[17 + i] == expected_emit_parent_txn_id[i]);
                 ASSERT(det[49] == 0x5CU);
-                // TODO: need to test this
+                // TODO: need to test EmitNonce
                 // for (int i = 0; GUARD(32), i < sizeof(expected_emit_nonce); ++i)
                 //     ASSERT(det[50 + i] == expected_emit_nonce[i]);
                 ASSERT(det[82] == 0x5DU);
@@ -5221,7 +5746,8 @@ public:
             M("set etxn_details"),
             HSFEE);
         env.close();
-        EXPECT_HOOK_FEE(hook, 2436);
+        EXPECT_HOOK_FEE(hook, 2475);
+        EXPECT_HOOK_COST(hook, 21827, 2183);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test etxn_details"), fee(XRP(1)));
@@ -5309,6 +5835,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 77);
+            EXPECT_HOOK_COST(hook, 1277, 128);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test etxn_fee_base"), fee(XRP(1)));
@@ -5392,6 +5919,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 11657);
+        EXPECT_HOOK_COST(hook, 116631, 11664);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test etxn_nonce"), fee(XRP(1)));
@@ -5444,6 +5972,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 69);
+        EXPECT_HOOK_COST(hook, 1269, 127);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test etxn_reserve"), fee(XRP(1)));
@@ -5487,6 +6016,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 20);
+        EXPECT_HOOK_COST(hook, 420, 42);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test fee_base"), fee(XRP(1)));
@@ -5622,8 +6152,9 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 583);
+            EXPECT_HOOK_COST(hook, 9683, 969);
 
-            env(pay(bob, alice, XRP(1)), M("test float_compare"), fee(XRP(1)));
+            env(pay(bob, alice, XRP(1)), M("test float_compare"), HSFEE);
             env.close();
         }
     }
@@ -5824,6 +6355,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 1799);
+            EXPECT_HOOK_COST(hook, 15499, 1550);
 
             env(pay(bob, alice, XRP(1)), M("test float_divide"), fee(XRP(1)));
             env.close();
@@ -5956,8 +6488,9 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 1178);
+            EXPECT_HOOK_COST(hook, 19729, 1973);
 
-            env(pay(bob, alice, XRP(1)), M("test float_int"), fee(XRP(1)));
+            env(pay(bob, alice, XRP(1)), M("test float_int"), HSFEE);
             env.close();
         }
     }
@@ -6047,6 +6580,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 329);
+            EXPECT_HOOK_COST(hook, 2929, 293);
 
             env(pay(bob, alice, XRP(1)), M("test float_invert"), fee(XRP(1)));
             env.close();
@@ -6133,6 +6667,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 388);
+            EXPECT_HOOK_COST(hook, 2988, 299);
 
             env(pay(bob, alice, XRP(1)), M("test float_log"), fee(XRP(1)));
             env.close();
@@ -6265,6 +6800,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 309);
+            EXPECT_HOOK_COST(hook, 5809, 581);
 
             env(pay(bob, alice, XRP(1)), M("test float_mantissa"), fee(XRP(1)));
             env.close();
@@ -6423,6 +6959,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 1683);
+            EXPECT_HOOK_COST(hook, 12583, 1259);
 
             env(pay(bob, alice, XRP(1)), M("test float_mulratio"), fee(XRP(1)));
             env.close();
@@ -6725,6 +7262,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 3180);
+            EXPECT_HOOK_COST(hook, 24680, 2468);
             env(pay(bob, alice, XRP(1)), M("test float_multiply"), fee(XRP(1)));
             env.close();
         }
@@ -6798,6 +7336,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 105);
+            EXPECT_HOOK_COST(hook, 2505, 251);
 
             env(pay(bob, alice, XRP(1)), M("test float_negate"), fee(XRP(1)));
             env.close();
@@ -6842,6 +7381,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 20);
+            EXPECT_HOOK_COST(hook, 420, 42);
 
             env(pay(bob, alice, XRP(1)), M("test float_one"), fee(XRP(1)));
             env.close();
@@ -6923,6 +7463,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 257);
+            EXPECT_HOOK_COST(hook, 2257, 226);
 
             env(pay(bob, alice, XRP(1)), M("test float_root"), fee(XRP(1)));
             env.close();
@@ -7002,6 +7543,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 343);
+            EXPECT_HOOK_COST(hook, 5743, 575);
 
             env(pay(bob, alice, XRP(1)), M("test float_set"), fee(XRP(1)));
             env.close();
@@ -7118,6 +7660,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 296);
+            EXPECT_HOOK_COST(hook, 5796, 580);
 
             env(pay(bob, alice, XRP(1)), M("test float_sign"), fee(XRP(1)));
             env.close();
@@ -7326,6 +7869,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 920);
+            EXPECT_HOOK_COST(hook, 10320, 1032);
 
             env(pay(bob, alice, XRP(1)), M("test float_sto"), fee(XRP(1)));
             env.close();
@@ -7471,6 +8015,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 187);
+            EXPECT_HOOK_COST(hook, 3187, 319);
 
             env(pay(bob, alice, XRP(1)), M("test float_sto_set"), fee(XRP(1)));
             env.close();
@@ -7654,6 +8199,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 1735);
+            EXPECT_HOOK_COST(hook, 12035, 1204);
 
             env(pay(bob, alice, XRP(1)), M("test float_sum"), fee(XRP(1)));
             env.close();
@@ -7709,6 +8255,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 72);
+            EXPECT_HOOK_COST(hook, 1072, 108);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test hook_account"), fee(XRP(1)));
@@ -7836,6 +8383,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 54);
+        EXPECT_HOOK_COST(hook, 854, 86);
 
         env(pay(bob, alice, XRP(1)), M("test hook_again"), fee(XRP(1)));
         env.close();
@@ -7909,6 +8457,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 62);
+            EXPECT_HOOK_COST(hook, 862, 87);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test hook_hash"), fee(XRP(1)));
@@ -7971,6 +8520,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook2, 62);
+            EXPECT_HOOK_COST(hook2, 862, 87);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test hook_hash 2"), fee(XRP(1)));
@@ -8148,6 +8698,7 @@ public:
         env(jv, M("set hook_param"), HSFEE, ter(tesSUCCESS));
         env.close();
         EXPECT_HOOK_FEE(hook, 2412);
+        EXPECT_HOOK_COST(hook, 14466, 1447);
 
         // invoke
         env(pay(bob, alice, XRP(1)), M("test hook_param"), fee(XRP(1)));
@@ -8360,6 +8911,8 @@ public:
         env.close();
         EXPECT_HOOK_FEE(checker, 475);
         EXPECT_HOOK_FEE(setter, 759);
+        EXPECT_HOOK_COST(checker, 3393, 340);
+        EXPECT_HOOK_COST(setter, 7477, 748);
 
         // invoke
         env(pay(bob, alice, XRP(1)), M("test hook_param_set"), fee(XRP(1)));
@@ -8405,6 +8958,7 @@ public:
             ter(tesSUCCESS));
         env.close();
         EXPECT_HOOK_FEE(hook, 11);
+        EXPECT_HOOK_COST(hook, 311, 32);
 
         // invoke the hooks
         env(pay(bob, alice, XRP(1)), M("test hook_pos"), fee(XRP(1)));
@@ -8528,6 +9082,8 @@ public:
         env.close();
         EXPECT_HOOK_FEE(skip, 263);
         EXPECT_HOOK_FEE(pos, 11);
+        EXPECT_HOOK_COST(skip, 4063, 407);
+        EXPECT_HOOK_COST(pos, 211, 22);
 
         // invoke the hooks
         {
@@ -8650,6 +9206,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 415);
+        EXPECT_HOOK_COST(hook, 4015, 402);
 
         env(pay(bob, alice, XRP(1)), M("test ledger_keylet"), fee(XRP(1)));
         env.close();
@@ -8701,6 +9258,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 59);
+        EXPECT_HOOK_COST(hook, 859, 86);
 
         for (uint32_t i = 0; i < 3; ++i)
         {
@@ -8764,6 +9322,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 11);
+        EXPECT_HOOK_COST(hook, 311, 32);
 
         // invoke the hook a few times
         for (uint32_t i = 0; i < 3; ++i)
@@ -8849,6 +9408,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 74);
+        EXPECT_HOOK_COST(hook, 1074, 108);
 
         // invoke the hook
         auto const seq =
@@ -8934,6 +9494,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 11);
+        EXPECT_HOOK_COST(hook, 311, 32);
 
         // invoke the hook a few times
         for (uint32_t i = 0; i < 3; ++i)
@@ -9033,6 +9594,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 139);
+        EXPECT_HOOK_COST(hook, 2039, 204);
 
         env(pay(bob, alice, XRP(1)), M("test meta_slot"), fee(XRP(1)));
         env.close();
@@ -9158,6 +9720,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 3245);
+        EXPECT_HOOK_COST(hook, 57916, 5792);
 
         auto checkResult =
             [this](auto const& meta, uint64_t expectedCode) -> void {
@@ -9252,6 +9815,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 732);
+        EXPECT_HOOK_COST(hook, 6998, 700);
 
         // invoke the hook
         env(pay(alice, bob, XRP(1)), M("test otxn_field"), fee(XRP(1)));
@@ -9337,6 +9901,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 1077);
+        EXPECT_HOOK_COST(hook, 9779, 978);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test otxn_id"), fee(XRP(1)));
@@ -9421,6 +9986,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 6442);
+        EXPECT_HOOK_COST(hook, 92612, 9262);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test otxn_slot"), fee(XRP(1)));
@@ -9483,6 +10049,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 51);
+        EXPECT_HOOK_COST(hook, 951, 96);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test otxn_type"), fee(XRP(1)));
@@ -9601,6 +10168,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 2412);
+        EXPECT_HOOK_COST(hook, 14466, 1447);
 
         // invoke
         Json::Value invoke;
@@ -9734,6 +10302,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 232);
+        EXPECT_HOOK_COST(hook, 3232, 324);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot"), fee(XRP(1)));
@@ -9794,6 +10363,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 83);
+        EXPECT_HOOK_COST(hook, 1483, 149);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_clear"), fee(XRP(1)));
@@ -9861,6 +10431,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 97);
+        EXPECT_HOOK_COST(hook, 1697, 170);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_count"), fee(XRP(1)));
@@ -9938,6 +10509,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 112);
+        EXPECT_HOOK_COST(hook, 1912, 192);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_float"), fee(XRP(1)));
@@ -10053,6 +10625,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 11645);
+            EXPECT_HOOK_COST(hook, 171996, 17200);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test slot_set"), fee(XRP(1)));
@@ -10127,7 +10700,7 @@ public:
                 ASSERT(s > 0);
 
                 // pull the object out into a buffer, check the number of bytes written is correct
-                uint8_t buf[4096];
+                uint8_t buf[8210]; // ltSkip(3)+FLS(6)+LLS(6)+ Hashes(3+8,192(32*256)) 
                 ASSERT(slot(SBUF(buf), 1) == s);
 
                 // check the object is valid
@@ -10145,6 +10718,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 114);
+        EXPECT_HOOK_COST(hook, 1814, 182);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_size"), fee(XRP(1)));
@@ -10268,6 +10842,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 6212);
+        EXPECT_HOOK_COST(hook, 87583, 8759);
 
         // generate an array of memos to attach
         Json::Value jv;
@@ -10390,6 +10965,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 6109);
+        EXPECT_HOOK_COST(hook, 87380, 8738);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_subfield"), fee(XRP(1)));
@@ -10531,6 +11107,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 284);
+        EXPECT_HOOK_COST(hook, 4384, 439);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_type"), fee(XRP(1)));
@@ -10618,6 +11195,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 2254);
+            EXPECT_HOOK_COST(hook, 18155, 1816);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test state"), fee(XRP(1)));
@@ -10677,6 +11255,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 2134);
+            EXPECT_HOOK_COST(hook, 16435, 1644);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test state 2"), fee(XRP(1)));
@@ -10746,6 +11325,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 72);
+            EXPECT_HOOK_COST(hook, 872, 88);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test state_foreign"), fee(XRP(1)));
@@ -10839,6 +11419,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 2408);
+            EXPECT_HOOK_COST(hook, 18709, 1871);
 
             // invoke the hook
 
@@ -10930,6 +11511,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(ns_maxHook, 103);
+        EXPECT_HOOK_COST(ns_maxHook, 1003, 101);
 
         // invoke the hook
         for (uint32_t i = 0; i < 255; ++i)
@@ -10964,7 +11546,10 @@ public:
         testcase("Test state_foreign_set");
         using namespace jtx;
 
-        Env env{*this, features};
+        Env env{
+            *this,
+            network::makeNetworkConfig(21137, "10", "200000000", "50000000"),
+            features};
 
         auto const david = Account("david");  // grantee generic
         auto const cho = Account{"cho"};      // invoker
@@ -11104,6 +11689,7 @@ public:
             env(json, M("set state_foreign_set"), HSFEE);
             env.close();
             EXPECT_HOOK_FEE(grantor, 103);
+            EXPECT_HOOK_COST(grantor, 903, 91);
         }
 
         // install the grantee hook on bob
@@ -11114,6 +11700,7 @@ public:
             env(json, M("set state_foreign_set 2"), HSFEE);
             env.close();
             EXPECT_HOOK_FEE(grantee, 234);
+            EXPECT_HOOK_COST(grantee, 2634, 264);
         }
 
         auto const aliceid = Account("alice").id();
@@ -11376,6 +11963,7 @@ public:
             env(json, M("set state_foreign_set 12"), HSFEE);
             env.close();
             EXPECT_HOOK_FEE(exhaustion, 10582);
+            EXPECT_HOOK_COST(exhaustion, 114753, 11476);
         }
 
         // now invoke repeatedly until exhaustion is reached
@@ -12013,7 +12601,10 @@ public:
         testcase("Test state_set");
         using namespace jtx;
 
-        Env env{*this, features};
+        Env env{
+            *this,
+            network::makeNetworkConfig(21137, "10", "200000000", "50000000"),
+            features};
 
         auto const bob = Account{"bob"};
         auto const alice = Account{"alice"};
@@ -12109,6 +12700,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 143);
+            EXPECT_HOOK_COST(hook, 1943, 195);
 
             BEAST_EXPECT((*env.le("alice"))[sfOwnerCount] == 1);
 
@@ -12236,6 +12828,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 85);
+            EXPECT_HOOK_COST(hook, 685, 69);
 
             BEAST_EXPECT((*env.le("alice"))[sfOwnerCount] == 1);
 
@@ -12437,6 +13030,8 @@ public:
             env.close();
             EXPECT_HOOK_FEE(hook, 82);
             EXPECT_HOOK_FEE(hook2, 525);
+            EXPECT_HOOK_COST(hook, 682, 69);
+            EXPECT_HOOK_COST(hook2, 4579, 458);
 
             // two hooks + two state objects = 4
             BEAST_EXPECT((*env.le("alice"))[sfOwnerCount] == 4);
@@ -12514,6 +13109,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook3, 560);
+            EXPECT_HOOK_COST(hook3, 4914, 492);
 
             // invoke the hook with cho (rollback after alice's hooks have
             // executed)
@@ -12621,6 +13217,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 52);
+            EXPECT_HOOK_COST(hook, 552, 56);
 
             // invoke from alice to cho, this will cause a rollback, however the
             // hook state should still be updated because the hook specified
@@ -12734,6 +13331,7 @@ public:
             env(json, M("set state_set 6"), HSFEE);
             env.close();
             EXPECT_HOOK_FEE(exhaustion, 54114);
+            EXPECT_HOOK_COST(exhaustion, 509820, 50982);
         }
 
         // now invoke repeatedly until exhaustion is reached
@@ -12887,6 +13485,7 @@ public:
             env(jv, M("Create scaled state hook"), HSFEE, ter(tesSUCCESS));
             env.close();
             EXPECT_HOOK_FEE(scaled_state, 227);
+            EXPECT_HOOK_COST(scaled_state, 2927, 293);
 
             BEAST_EXPECT((*env.le(gary))[sfOwnerCount] == 1);
             BEAST_EXPECT(!env.le(gary)->isFieldPresent(sfHookStateCount));
@@ -12993,6 +13592,7 @@ public:
                 env(ripple::test::jtx::hook(hank, {{jv}}, 0), HSFEE);
                 env.close();
                 EXPECT_HOOK_FEE(extended_state_reserve_hook, 95);
+                EXPECT_HOOK_COST(extended_state_reserve_hook, 1495, 150);
 
                 Json::Value jv1 = noop(hank);
                 jv1[sfHookStateScale.fieldName] = 8;
@@ -13214,6 +13814,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 15024);
+            EXPECT_HOOK_COST(hook, 126160, 12616);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test sto_emplace"), fee(XRP(1)));
@@ -13275,6 +13876,7 @@ public:
                     HSFEE);
                 env.close();
                 EXPECT_HOOK_FEE(hook, 36);
+                EXPECT_HOOK_COST(hook, 536, 54);
 
                 // invoke the hook
                 env(pay(bob, alice, XRP(1)),
@@ -13433,6 +14035,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 10021);
+        EXPECT_HOOK_COST(hook, 81226, 8123);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test sto_erase"), fee(XRP(1)));
@@ -13511,6 +14114,7 @@ public:
                 HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 95);
+            EXPECT_HOOK_COST(hook, 1495, 150);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test sto_subarray"), fee(XRP(1)));
@@ -13577,6 +14181,8 @@ public:
                         M("test sto_subarray"),
                         fee(XRP(1)));
                     env.close();
+                    EXPECT_HOOK_FEE(hook, 19);
+                    EXPECT_HOOK_COST(hook, 419, 42);
 
                     auto const meta = env.meta();
                     BEAST_REQUIRE(meta);
@@ -13706,6 +14312,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 123);
+        EXPECT_HOOK_COST(hook, 1923, 193);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test sto_subfield"), fee(XRP(1)));
@@ -13793,6 +14400,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 130);
+        EXPECT_HOOK_COST(hook, 1730, 173);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test sto_validate"), fee(XRP(1)));
@@ -14064,6 +14672,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 103);
+        EXPECT_HOOK_COST(hook, 1503, 151);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test trace"), fee(XRP(1)));
@@ -14110,6 +14719,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 37);
+        EXPECT_HOOK_COST(hook, 637, 64);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test trace_float"), fee(XRP(1)));
@@ -14156,6 +14766,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 37);
+        EXPECT_HOOK_COST(hook, 637, 64);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test trace_num"), fee(XRP(1)));
@@ -14426,6 +15037,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 3101);
+        EXPECT_HOOK_COST(hook, 9901, 991);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_accid"), fee(XRP(1)));
@@ -15109,6 +15721,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 1786);
+        EXPECT_HOOK_COST(hook, 14286, 1429);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_keylet"), fee(XRP(1)));
@@ -15564,6 +16177,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 4279);
+        EXPECT_HOOK_COST(hook, 11079, 1108);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_raddr"), fee(XRP(1)));
@@ -15939,6 +16553,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 2875);
+        EXPECT_HOOK_COST(hook, 9675, 968);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_sha512h"), fee(XRP(1)));
@@ -16055,6 +16670,7 @@ public:
             HSFEE);
         env.close();
         EXPECT_HOOK_FEE(hook, 230);
+        EXPECT_HOOK_COST(hook, 3030, 303);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_verify"), fee(XRP(1)));
@@ -16450,6 +17066,7 @@ public:
                     HSFEE);
                 env.close();
                 EXPECT_HOOK_FEE(hook, 755);
+                EXPECT_HOOK_COST(hook, 4655, 466);
             }
             else if (i == 2)
             {
@@ -16584,7 +17201,7 @@ public:
                 // invoke the hook
                 env(pay(caller, acc, XRP(1)),
                     M("test hookcanemit 3"),
-                    fee(XRP(1)));
+                    fee(XRP(10)));
                 env.close();
 
                 auto meta = env.meta();
@@ -16642,6 +17259,7 @@ public:
         test_exit_out_of_bounds(features);
 
         testGuards(features);
+        testGuardCost(features);
 
         test_emit(features);  //
         test_emit_failure_callback(features);
@@ -16739,12 +17357,13 @@ public:
         using namespace test::jtx;
         static FeatureBitset const all{supported_amendments()};
 
-        static std::array<FeatureBitset, 5> const feats{
+        static std::array<FeatureBitset, 6> const feats{
             all,
-            all - fixPageCap,
-            all - fixPageCap - featureHookCanEmit,
-            all - fixPageCap - featureExtendedHookState,
-            all - featureNamedHooks,
+            all - featureHookFeeV2,
+            all - fixPageCap - featureHookFeeV2,
+            all - fixPageCap - featureHookCanEmit - featureHookFeeV2,
+            all - fixPageCap - featureExtendedHookState - featureHookFeeV2,
+            all - featureNamedHooks - featureHookFeeV2,
         };
 
         if (BEAST_EXPECT(instance < feats.size()))
@@ -17111,13 +17730,15 @@ protected:
 SETHOOK_TEST(1, false)
 SETHOOK_TEST(2, false)
 SETHOOK_TEST(3, false)
-SETHOOK_TEST(4, true)
+SETHOOK_TEST(4, false)
+SETHOOK_TEST(5, true)
 
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook0, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook1, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook2, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook3, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook4, app, ripple, 2);
+BEAST_DEFINE_TESTSUITE_PRIO(SetHook5, app, ripple, 2);
 }  // namespace test
 }  // namespace ripple
 #undef M

@@ -66,10 +66,12 @@ class MetaSizeLimit_test : public beast::unit_test::suite
     // parameters (32 B name + 256 B value). Created nodes carry NewFields only
     // (HookApiVersion 0 is a default value and dropped); Deleted and Modified
     // carry FinalFields and PreviousFields.ReferenceCount (Deleted also has
-    // PreviousTxnID/LgrSeq). All three match the analytic model exactly.
-    static constexpr std::size_t defCreated = 70588;
-    static constexpr std::size_t defDeleted = 70642;
-    static constexpr std::size_t defModified = 70642;
+    // PreviousTxnID/LgrSeq). All three are the analytic model plus one byte
+    // for HookFeeV2: HookCost and HookCallbackCost (UINT64 with code >= 16,
+    // 2+8 bytes each) take the place of Fee (1+8) and HookCallbackFee (2+8).
+    static constexpr std::size_t defCreated = 70589;
+    static constexpr std::size_t defDeleted = 70643;
+    static constexpr std::size_t defModified = 70643;
 
     // Scenario A, ltHOOK node: CreatedNode, 6 CREATE + 4 full entries (model
     // 25,421; OwnerNode 0 is a default value and not in NewFields: -9).
@@ -84,8 +86,9 @@ class MetaSizeLimit_test : public beast::unit_test::suite
     static constexpr std::size_t dirA = 95;
 
     // Total serialized metadata size of A: model 731,811 = -9 (ltHOOK) +
-    // 30 (AccountRoot) - 43 (directory).
-    static constexpr std::size_t totalA = 731789;
+    // 30 (AccountRoot) - 43 (directory) + 10 (HookFeeV2, one byte for each of
+    // the ten HookDefinitions).
+    static constexpr std::size_t totalA = 731799;
 
     // Hand-assembled hook wasm of exactly maxHookWasmSize bytes; `id` is
     // stored in the (otherwise zero) data segment so every id hashes

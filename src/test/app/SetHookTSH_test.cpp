@@ -23,9 +23,11 @@
 #include <test/jtx/AMM.h>
 #include <test/jtx/Oracle.h>
 #include <test/jtx/TestHelpers.h>
+#include <xrpld/app/hook/applyHook.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/tx/apply.h>
+#include <xrpld/app/tx/applySteps.h>
 #include <xrpld/app/tx/detail/NFTokenUtils.h>
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/hook/Enum.h>
@@ -4913,9 +4915,11 @@ private:
             env.close(std::chrono::seconds(300));
             Oracle oracle(
                 env,
-                {.owner = account,
-                 .series = {{"XRP", "USD", 740, 1}},
-                 .fee = 10000});
+                {
+                    .owner = account,
+                    .series = {{"XRP", "USD", 740, 1}},
+                    .fee = 1'000'000,
+                });
 
             // verify tsh hook triggered
             testTSHStrongWeak(env, tshSTRONG, __LINE__);
@@ -4952,6 +4956,7 @@ private:
                 {
                     .owner = account,
                     .series = {{"XRP", "USD", 740, 1}},
+                    .fee = 1'000'000,
                 });
 
             // set tsh collect
@@ -4964,7 +4969,7 @@ private:
             // delete oracle
             oracle.remove(oracle::RemoveArg{
                 .documentID = oracle.documentID(),
-                .fee = 10000,
+                .fee = 1'000'000,
             });
 
             // verify tsh hook triggered
@@ -8257,6 +8262,155 @@ private:
             testTSHStrongWeak(env, tx->getTransactionID(), expected, __LINE__);
         }
     }
+
+    void
+    testHookDefinitionUpdateTSH(FeatureBitset features)
+    {
+        testcase("hook definition update tsh");
+
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        // only meaningful when the hook definition is created before
+        // featureHookFeeV2 and migrated afterwards
+        if (features[featureHookFeeV2])
+        {
+            BEAST_EXPECT(true);
+            return;
+        }
+
+        test::jtx::Env env{
+            *this,
+            network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+            features - featureHookFeeV2};
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const carol = Account("carol");
+        env.fund(XRP(1000), alice, bob, carol);
+        env.close();
+
+        // bob is the tsh (payment destination) with a strong hook created
+        // under v1
+        setTSHHook(env, bob, true);
+
+        uint256 const hash =
+            ripple::sha512Half_s(ripple::Slice(TshHook.data(), TshHook.size()));
+        auto const defKeylet = keylet::hookDefinition(hash);
+
+        // base fee plus the execution fee of bob's strong tsh chain
+        auto const paymentFee = [&]() {
+            auto const jv = pay(alice, bob, XRP(1));
+            return calculateBaseFee(*env.current(), *env.jt(jv).stx);
+        };
+        auto const base = env.current()->fees().base;
+
+        // before: charged from sfFee
+        {
+            auto const def = env.le(defKeylet);
+            if (!BEAST_EXPECT(def))
+                return;
+            BEAST_EXPECT(def->isFieldPresent(sfFee));
+            BEAST_EXPECT(!def->isFieldPresent(sfHookCost));
+            BEAST_EXPECT(
+                paymentFee() == base + def->getFieldAmount(sfFee).xrp());
+        }
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)), ter(tesSUCCESS));
+        env.close();
+        testTSHStrongWeak(env, tshSTRONG, __LINE__);
+
+        env.enableFeature(featureHookFeeV2);
+        env.close();
+
+        // carol, who has nothing to do with the hook, migrates the definition
+        {
+            Json::Value jv;
+            jv[jss::TransactionType] = jss::HookDefinitionUpdate;
+            jv[jss::Account] = carol.human();
+            jv[jss::HookHash] = to_string(hash);
+            jv[jss::Flags] = tfValidateGuards;
+            env(jv, fee(XRP(1)), ter(tesSUCCESS));
+            env.close();
+        }
+
+        // after: charged from sfHookCost, tsh hook still fires
+        {
+            auto const def = env.le(defKeylet);
+            if (!BEAST_EXPECT(def))
+                return;
+            BEAST_EXPECT(!def->isFieldPresent(sfFee));
+            BEAST_EXPECT(def->isFieldPresent(sfHookCost));
+            BEAST_EXPECT(
+                paymentFee() ==
+                base + hook::hookCostToFee(def->getFieldU64(sfHookCost)));
+        }
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)), ter(tesSUCCESS));
+        env.close();
+        testTSHStrongWeak(env, tshSTRONG, __LINE__);
+    }
+
+    // The weak tsh pays for its own hook chain, the sender does not
+    void
+    testWeakTSHFee(FeatureBitset features)
+    {
+        testcase("weak tsh fee");
+
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        test::jtx::Env env{
+            *this,
+            network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+            features};
+
+        auto const account = Account("alice");
+        auto const cross = Account("bob");
+        auto const dest = Account("carol");
+        auto const gw = Account{"gateway"};
+        env.fund(XRP(1000), account, cross, dest, gw);
+        env.close();
+
+        // setup rippling: alice -> bob -> carol
+        auto const USDA = account["USD"];
+        auto const USDB = cross["USD"];
+        env.trust(USDA(10), cross);
+        env.trust(USDB(10), dest);
+
+        // bob collects with a hook
+        addWeakTSH(env, cross);
+        setTSHHook(env, cross, false);
+
+        auto const def = env.le(keylet::hookDefinition(ripple::sha512Half_s(
+            ripple::Slice(TshHook.data(), TshHook.size()))));
+        if (!BEAST_EXPECT(def))
+            return;
+        auto const hookFee = def->isFieldPresent(sfHookCost)
+            ? hook::hookCostToFee(def->getFieldU64(sfHookCost))
+            : def->getFieldAmount(sfFee).xrp();
+        BEAST_EXPECT(hookFee > beast::zero);
+        BEAST_EXPECT(
+            def->isFieldPresent(sfHookCost) == features[featureHookFeeV2]);
+
+        auto const base = env.current()->fees().base;
+        auto const aliceBefore = env.balance(account);
+        auto const bobBefore = env.balance(cross);
+
+        // the weak tsh is not among those the sender pays for: the base fee
+        // is enough
+        env(pay(account, dest, USDB(10)),
+            paths(USDA),
+            fee(base),
+            ter(tesSUCCESS));
+        env.close();
+
+        // it ran
+        testTSHStrongWeak(env, tshWEAK, __LINE__);
+
+        // alice paid the fee she set, bob paid for his hook
+        BEAST_EXPECT(env.balance(account) == aliceBefore - base);
+        BEAST_EXPECT(env.balance(cross) == bobBefore - hookFee);
+    }
+
     void
     testEmissionOrdering(FeatureBitset features)
     {
@@ -8542,15 +8696,17 @@ public:
         using namespace test::jtx;
         static FeatureBitset const all{supported_amendments()};
 
-        static std::array<FeatureBitset, 3> const feats{
+        static std::array<FeatureBitset, 4> const feats{
             all,
             all - featureEscrowDestinationCancel,
+            all - featureHookFeeV2,
             all - featureIOUIssuerWeakTSH,
         };
 
         if (BEAST_EXPECT(instance < feats.size()))
         {
             testTSH(feats[instance]);
+            testWeakTSHFee(feats[instance]);
         }
         if (instance == 0)
         {
@@ -8575,11 +8731,13 @@ public:
     };
 
 SETHOOKTSH_TEST(1, false)
-SETHOOKTSH_TEST(2, true)
+SETHOOKTSH_TEST(2, false)
+SETHOOKTSH_TEST(3, true)
 
 BEAST_DEFINE_TESTSUITE_PRIO(SetHookTSH0, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHookTSH1, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHookTSH2, app, ripple, 2);
+BEAST_DEFINE_TESTSUITE_PRIO(SetHookTSH3, app, ripple, 2);
 
 }  // namespace test
 }  // namespace ripple

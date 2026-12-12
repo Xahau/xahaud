@@ -331,7 +331,7 @@ Transactor::Transactor(ApplyContext& ctx)
 
 // RH NOTE: this only computes one chain at a time, so if there is a receiving
 // side to a txn then it must seperately be computed by a second call here
-XRPAmount
+std::pair<XRPAmount, uint64_t>
 Transactor::calculateHookChainFee(
     ReadView const& view,
     STTx const& tx,
@@ -341,9 +341,10 @@ Transactor::calculateHookChainFee(
 {
     std::shared_ptr<SLE const> hookSLE = view.read(hookKeylet);
     if (!hookSLE)
-        return XRPAmount{0};
+        return std::make_pair(XRPAmount{0}, 0);
 
     XRPAmount fee{0};
+    uint64_t hookCost{0};
 
     auto const& hooks = hookSLE->getFieldArray(sfHooks);
 
@@ -384,19 +385,43 @@ Transactor::calculateHookChainFee(
         if (hook::canHook(tx, hookOn, hookName) &&
             (!collectCallsOnly || (flags & hook::hsfCOLLECT)))
         {
-            XRPAmount const toAdd{hookDef->getFieldAmount(sfFee).xrp().drops()};
+            if (hookDef->isFieldPresent(sfFee))
+            {
+                XRPAmount const toAdd{
+                    hookDef->getFieldAmount(sfFee).xrp().drops()};
 
-            // this overflow should never happen, if somehow it does
-            // fee is set to the largest possible valid xrp value to force
-            // fail the transaction
-            if (fee + toAdd < fee)
-                fee = XRPAmount{INITIAL_XRP.drops()};
+                // this overflow should never happen, if somehow it does
+                // fee is set to the largest possible valid xrp value to force
+                // fail the transaction
+                if (fee + toAdd < fee)
+                    fee = XRPAmount{INITIAL_XRP.drops()};  // LCOV_EXCL_LINE
+                else
+                    fee += toAdd;
+            }
+            else if (!hookDef->isFieldPresent(sfHookCost))
+            {
+                // a hook definition always carries exactly one of sfFee and
+                // sfHookCost. Should neither be present, force-fail the
+                // transaction rather than execute the hook for free.
+                fee = XRPAmount{INITIAL_XRP.drops()};  // LCOV_EXCL_LINE
+            }
             else
-                fee += toAdd;
+            {
+                uint64_t const toAdd{hookDef->getFieldU64(sfHookCost)};
+
+                // this overflow should never happen, if somehow it does
+                // fee is set to the largest possible valid xrp value to force
+                // fail the transaction
+                if (hookCost + toAdd < hookCost)
+                    hookCost =
+                        std::numeric_limits<uint64_t>::max();  // LCOV_EXCL_LINE
+                else
+                    hookCost += toAdd;
+            }
         }
     }
 
-    return fee;
+    return std::make_pair(fee, hookCost);
 }
 
 bool
@@ -444,7 +469,16 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
         tx.isFieldPresent(sfSigners) ? tx.getFieldArray(sfSigners).size() : 0;
 
     XRPAmount hookExecutionFee{0};
+    uint64_t hookCost{0};
     uint64_t burden{1};
+
+    // Saturating: a sum that wrapped would undercharge, and the maximum is
+    // more than can ever be paid, so it fails the transaction.
+    auto const addHookCost = [&hookCost](uint64_t toAdd) {
+        if (toAdd > std::numeric_limits<uint64_t>::max() - hookCost)
+            return std::numeric_limits<uint64_t>::max();  // LCOV_EXCL_LINE
+        return hookCost + toAdd;
+    };
     if (view.rules().enabled(featureHooks))
     {
         // if this is a "cleanup" txn we regard it as already paid up
@@ -466,18 +500,26 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
             std::shared_ptr<SLE const> hookDef =
                 view.read(keylet::hookDefinition(callbackHookHash));
 
-            if (hookDef && hookDef->isFieldPresent(sfHookCallbackFee))
+            if (hookDef)
             {
-                XRPAmount const toAdd{
-                    hookDef->getFieldAmount(sfHookCallbackFee).xrp().drops()};
+                if (hookDef->isFieldPresent(sfHookCallbackFee))
+                {
+                    XRPAmount const toAdd{
+                        hookDef->getFieldAmount(sfHookCallbackFee)
+                            .xrp()
+                            .drops()};
 
-                // this overflow should never happen, if somehow it does
-                // fee is set to the largest possible valid xrp value to force
-                // fail the transaction
-                if (hookExecutionFee + toAdd < hookExecutionFee)
-                    hookExecutionFee = XRPAmount{INITIAL_XRP.drops()};
-                else
-                    hookExecutionFee += toAdd;
+                    // this overflow should never happen, if somehow it does
+                    // fee is set to the largest possible valid xrp value to
+                    // force fail the transaction
+                    if (hookExecutionFee + toAdd < hookExecutionFee)
+                        hookExecutionFee =
+                            XRPAmount{INITIAL_XRP.drops()};  // LCOV_EXCL_LINE
+                    else
+                        hookExecutionFee += toAdd;
+                }
+                if (hookDef->isFieldPresent(sfHookCallbackCost))
+                    addHookCost(hookDef->getFieldU64(sfHookCallbackCost));
             }
 
             XRPL_ASSERT(
@@ -487,8 +529,12 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
             burden = emitDetails.getFieldU64(sfEmitBurden);
         }
         else
-            hookExecutionFee += calculateHookChainFee(
+        {
+            auto const hookChainFee = calculateHookChainFee(
                 view, tx, keylet::hook(tx.getAccountID(sfAccount)), true);
+            hookExecutionFee += hookChainFee.first;
+            addHookCost(hookChainFee.second);
+        }
 
         // find any additional stakeholders whose hooks will be executed and
         // charged to this transaction
@@ -497,8 +543,12 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
 
         for (auto& [tshAcc, canRollback] : tsh)
             if (canRollback)
-                hookExecutionFee += calculateHookChainFee(
+            {
+                auto const hookChainFee = calculateHookChainFee(
                     view, tx, keylet::hook(tshAcc), false);
+                hookExecutionFee += hookChainFee.first;
+                addHookCost(hookChainFee.second);
+            }
     }
 
     XRPAmount accumulator = baseFee;
@@ -535,8 +585,7 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
 
                 // handle overflow (should be impossible)
                 if (accumulator + charCount < accumulator)
-
-                    return XRPAmount{INITIAL_XRP.drops()};
+                    return XRPAmount{INITIAL_XRP.drops()};  // LCOV_EXCL_LINE
 
                 accumulator += charCount;
             }
@@ -555,33 +604,47 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
     // product with one of its factors does not detect every overflow, and a
     // signed overflow is undefined behaviour besides. No fee above the total
     // supply can be paid, so that is the ceiling at every step.
+    //
+    // hookExecutionFee holds the hooks priced in drops (sfFee), hookCost the
+    // ones priced in cost units (sfHookCost). The latter is converted to drops
+    // and added as a step of its own.
     std::uint64_t const ceiling =
         static_cast<std::uint64_t>(INITIAL_XRP.drops());
     XRPAmount const unpayable{INITIAL_XRP.drops()};
 
     if (accumulator.drops() < 0 || baseFee.drops() < 0 ||
         hookExecutionFee.drops() < 0 || burden == 0)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
 
     std::uint64_t total = static_cast<std::uint64_t>(accumulator.drops());
     if (total > ceiling / burden)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
     total *= burden;
 
     std::uint64_t const base = static_cast<std::uint64_t>(baseFee.drops());
     if (signerCount != 0 && base > ceiling / signerCount)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
     total += signerCount * base;
     if (total > ceiling)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
 
     std::uint64_t const hookFee =
         static_cast<std::uint64_t>(hookExecutionFee.drops());
     if (hookFee > ceiling)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
     total += hookFee;
     if (total > ceiling)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
+
+    // hookCostToFee never returns a negative amount: a uint64 divided by the
+    // cost units per drop always fits in an int64.
+    std::uint64_t const hookCostFee =
+        static_cast<std::uint64_t>(hook::hookCostToFee(hookCost).drops());
+    if (hookCostFee > ceiling)
+        return unpayable;  // LCOV_EXCL_LINE
+    total += hookCostFee;
+    if (total > ceiling)
+        return unpayable;  // LCOV_EXCL_LINE
 
     return XRPAmount{static_cast<XRPAmount::value_type>(total)};
 }
@@ -1664,7 +1727,8 @@ Transactor::executeHookChain(
             return tecINTERNAL;
         }
 
-        bool hasCallback = hookDef->isFieldPresent(sfHookCallbackFee);
+        bool hasCallback = hookDef->isFieldPresent(sfHookCallbackFee) ||
+            hookDef->isFieldPresent(sfHookCallbackCost);
 
         // A weakly executed hook cannot reject the transaction,
         // so nothing downstream looks at how it exited, and whatever it wrote
@@ -1798,7 +1862,8 @@ Transactor::doHookCallback(
         return;
     }
 
-    if (!hookDef->isFieldPresent(sfHookCallbackFee))
+    if (!hookDef->isFieldPresent(sfHookCallbackFee) &&
+        !hookDef->isFieldPresent(sfHookCallbackCost))
     {
         JLOG(j_.trace()) << "HookInfo[" << callbackAccountID
                          << "]: Callback specified by emitted txn "
@@ -2025,8 +2090,11 @@ Transactor::doTSH(
                 continue;
 
             // compute and deduct fees for the TSH if applicable
-            XRPAmount tshFeeDrops = calculateHookChainFee(
+            auto const tshFee = calculateHookChainFee(
                 view, ctx_.tx, klTshHook, false, !canRollback);
+            XRPAmount tshFeeDrops{tshFee.first};
+
+            tshFeeDrops += hook::hookCostToFee(tshFee.second);
 
             // no hooks to execute, skip tsh
             if (tshFeeDrops == 0)
@@ -2185,7 +2253,8 @@ Transactor::doAgainAsWeak(
                 stateMap,
                 ctx_,
                 hookAccountID,
-                hookDef->isFieldPresent(sfHookCallbackFee),
+                hookDef->isFieldPresent(sfHookCallbackFee) ||
+                    hookDef->isFieldPresent(sfHookCallbackCost),
                 false,
                 false,
                 2UL,  // param 2 = aaw
