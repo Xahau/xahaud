@@ -142,6 +142,42 @@ LEDGER_ENTRY(ltIMPORT_VLSEQ, 0x0049, ImportVLSequence, import_vlseq, ({
     {sfPreviousTxnLgrSeq,    soeOPTIONAL},
 }))
 
+/** featurePQSignatures: the post-quantum public key bound to a classical
+    signing key. One binding is two objects of this type, both named after
+    the AccountID (r-address) of the classical key, which each stores in
+    sfAccount. That address need not be a funded account: a regular key or a
+    multi-signer has one too.
+
+      keylet::pqPublicKey(id)      the binding record: sfPQKeyHash, the
+                                   SHA-512Half of the key. Under 100 bytes.
+      keylet::pqPublicKeyData(id)  the key record: sfPQPublicKey, one type
+                                   byte followed by the raw key
+                                   (pq::KeyType). 46 KB.
+
+    The key is kept apart from the record that says it exists because every
+    signature by a bound key must be checked against the binding, and a
+    ledger read copies the object it reads. A check reads the binding
+    record, and the key only if no cache holds it (pqkey::KeySource).
+
+    Once the binding exists, a signature by that classical key is only
+    accepted with a signature by the bound key appended to it.
+
+    Both are created by the first applied transaction in which the classical
+    key signs with the post-quantum key appended to its SigningPubKey, and
+    paid for by that transaction at one drop per byte of key. They are in no
+    owner directory and take no reserve. They are removed, together, only by
+    an AccountSet with SetFlag asfRemovePQKey, signed by both keys.
+
+    \sa keylet::pqPublicKey, keylet::pqPublicKeyData
+ */
+LEDGER_ENTRY(ltPUBLIC_KEY, 0x004B, PublicKey, pq_public_key, ({
+    {sfAccount,              soeREQUIRED},
+    {sfPQKeyHash,            soeOPTIONAL},
+    {sfPQPublicKey,          soeOPTIONAL},
+    {sfPreviousTxnID,        soeREQUIRED},
+    {sfPreviousTxnLgrSeq,    soeREQUIRED},
+}))
+
 /** The bootstrap document of a Progressive Web App (featurePWALoader).
 
     At most one per account, keyed on the owner alone (keylet::appLoader).

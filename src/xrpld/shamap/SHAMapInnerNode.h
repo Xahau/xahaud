@@ -153,6 +153,13 @@ public:
     void
     shareChild(int m, std::shared_ptr<SHAMapTreeNode> const& child);
 
+    /** Let go of the child on branch `m`, keeping its hash. Only for a node
+        this map owns (non-zero cowid) while it is being flushed, after the
+        child has been written to the node store: it is read back from there
+        when needed. */
+    void
+    releaseChild(int m);
+
     SHAMapTreeNode*
     getChildPointer(int branch);
 

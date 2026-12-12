@@ -364,7 +364,9 @@ Import::preflight(PreflightContext const& ctx)
     //
 
     // check it was used to sign over the manifest
-    auto const m = deserializeManifest(base64_decode(
+    // The network an XPOP comes from has no post-quantum keys: a manifest
+    // that binds one stays what it always was here, unreadable.
+    auto const m = deserializeClassicalManifest(base64_decode(
         (*xpop)[jss::validation][jss::unl][jss::manifest].asString()));
 
     if (!m)
@@ -704,8 +706,8 @@ Import::preflight(PreflightContext const& ctx)
             continue;
         }
 
-        auto const m =
-            deserializeManifest(base64_decode(val[jss::manifest].asString()));
+        auto const m = deserializeClassicalManifest(
+            base64_decode(val[jss::manifest].asString()));
 
         if (!m || !m->signingKey)
         {

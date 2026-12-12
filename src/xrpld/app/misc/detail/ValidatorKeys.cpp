@@ -47,7 +47,22 @@ ValidatorKeys::ValidatorKeys(Config const& config, beast::Journal j)
                 derivePublicKey(KeyType::secp256k1, token->validationSecret);
             auto const m = deserializeManifest(base64_decode(token->manifest));
 
-            if (!m || pk != m->signingKey)
+            // The token holds a post-quantum secret exactly when its manifest
+            // binds a post-quantum key to the ephemeral key, and then it has
+            // to be the secret of that key. A validator that signed with
+            // less than its manifest promises would be ignored by everyone.
+            auto const pqMatches = [&]() {
+                if (!m->signingPQKeyHash)
+                    return !token->pqSecret;
+                if (!token->pqSecret)
+                    return false;
+                auto const key =
+                    pq::derivePublicKey(pq::KeyType::uovIp, *token->pqSecret);
+                return key &&
+                    pq::keyHash(makeSlice(*key)) == *m->signingPQKeyHash;
+            };
+
+            if (!m || pk != m->signingKey || !pqMatches())
             {
                 configInvalid_ = true;
                 JLOG(j.fatal())
@@ -56,7 +71,8 @@ ValidatorKeys::ValidatorKeys(Config const& config, beast::Journal j)
             }
             else
             {
-                keys.emplace(m->masterKey, pk, token->validationSecret);
+                keys.emplace(
+                    m->masterKey, pk, token->validationSecret, token->pqSecret);
                 nodeID = calcNodeID(m->masterKey);
                 sequence = m->sequence;
                 manifest = std::move(token->manifest);

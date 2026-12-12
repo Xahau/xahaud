@@ -226,12 +226,31 @@ public:
         SHAMapNodeType type,
         boost::intrusive_ptr<SHAMapItem const> item);
 
-    // Save a copy if you need to extend the life
-    // of the SHAMapItem beyond this SHAMap
-    boost::intrusive_ptr<SHAMapItem const> const&
+    /** The item with this key, or null.
+
+        Returned by value: a leaf larger than residentLeafBytes is not kept
+        attached to its parent in a backed map, so the leaf may live no
+        longer than this call. The item it holds is reference counted and
+        lives as long as the returned pointer.
+    */
+    boost::intrusive_ptr<SHAMapItem const>
     peekItem(uint256 const& id) const;
-    boost::intrusive_ptr<SHAMapItem const> const&
+    boost::intrusive_ptr<SHAMapItem const>
     peekItem(uint256 const& id, SHAMapHash& hash) const;
+
+    /** Leaves whose item is larger than this many bytes are not kept
+        attached to their parent inner node in a backed map once they are in
+        the node store. Every node keeps the state of the ledgers it holds in
+        memory, node for node, for as long as it runs: without this a 46 KB
+        post-quantum key record (ltPUBLIC_KEY, sfPQPublicKey) would cost its
+        full size in memory on every node from the moment it is written or
+        read. Detached leaves are read back from the node store (or the
+        TreeNodeCache, while they are in it) when needed. Node-local: the
+        ledger, its hashes and what is sent to peers are unchanged. Not with
+        [node_db] type=rwdb (Family::isNullBackend()), whose node store
+        does not keep nodes: there every leaf stays attached.
+    */
+    static constexpr std::size_t residentLeafBytes = 4096;
 
     /** Look up an item in a map that may not hold every node.
 
@@ -466,12 +485,30 @@ private:
     /** Walk towards the specified id, returning the node.  Caller must check
         if the return is nullptr, and if not, if the node->peekItem()->key() ==
        id */
-    SHAMapLeafNode*
+    std::shared_ptr<SHAMapLeafNode>
     walkTowardsKey(uint256 const& id, SharedPtrNodeStack* stack = nullptr)
         const;
     /** Return nullptr if key not found */
-    SHAMapLeafNode*
+    std::shared_ptr<SHAMapLeafNode>
     findKey(uint256 const& id) const;
+
+    /** Should `node`, just read from the node store, be attached to its
+        parent? False only for a leaf larger than residentLeafBytes in a
+        backed map whose node store keeps nodes (not rwdb). See
+        residentLeafBytes. */
+    bool
+    keepAttached(SHAMapTreeNode const& node) const;
+
+    /** May `node`, which is not attached to its parent, be left so? True
+        for a large leaf that can be read back: with a node store that
+        keeps nodes, when `inNodeStore`; with a null backend, once it is
+        in the spill file (written here if it is not yet). */
+    bool
+    detachable(SHAMapTreeNode const& node, bool inNodeStore) const;
+
+    /** Put a large leaf in the hot-key cache, if there is one. */
+    void
+    rememberLarge(std::shared_ptr<SHAMapTreeNode> const& node) const;
 
     /** Unshare the node, allowing it to be modified */
     template <class Node>
@@ -518,20 +555,23 @@ private:
 
     // Simple descent
     // Get a child of the specified node
-    SHAMapTreeNode*
-    descend(SHAMapInnerNode*, int branch) const;
-    SHAMapTreeNode*
-    descendThrow(SHAMapInnerNode*, int branch) const;
     std::shared_ptr<SHAMapTreeNode>
     descend(std::shared_ptr<SHAMapInnerNode> const&, int branch) const;
     std::shared_ptr<SHAMapTreeNode>
     descendThrow(std::shared_ptr<SHAMapInnerNode> const&, int branch) const;
+    // For a parent held by raw pointer (inner nodes always stay attached).
+    // The caller holds the child, so a large leaf need not be attached to
+    // the parent (detachable()).
+    std::shared_ptr<SHAMapTreeNode>
+    descendShared(SHAMapInnerNode*, int branch) const;
+    std::shared_ptr<SHAMapTreeNode>
+    descendSharedThrow(SHAMapInnerNode*, int branch) const;
 
     // Descend with filter
     // If pending, callback is called as if it called fetchNodeNT
     using descendCallback =
         std::function<void(std::shared_ptr<SHAMapTreeNode>, SHAMapHash const&)>;
-    SHAMapTreeNode*
+    std::shared_ptr<SHAMapTreeNode>
     descendAsync(
         SHAMapInnerNode* parent,
         int branch,
@@ -539,7 +579,7 @@ private:
         bool& pending,
         descendCallback&&) const;
 
-    std::pair<SHAMapTreeNode*, SHAMapNodeID>
+    std::pair<std::shared_ptr<SHAMapTreeNode>, SHAMapNodeID>
     descend(
         SHAMapInnerNode* parent,
         SHAMapNodeID const& parentID,
@@ -552,8 +592,8 @@ private:
     descendNoStore(std::shared_ptr<SHAMapInnerNode> const&, int branch) const;
 
     /** If there is only one leaf below this node, get its contents */
-    boost::intrusive_ptr<SHAMapItem const> const&
-    onlyBelow(SHAMapTreeNode*) const;
+    boost::intrusive_ptr<SHAMapItem const>
+    onlyBelow(std::shared_ptr<SHAMapTreeNode> node) const;
 
     bool
     hasInnerNode(SHAMapNodeID const& nodeID, SHAMapHash const& hash) const;
@@ -566,7 +606,7 @@ private:
     peekNextItem(uint256 const& id, SharedPtrNodeStack& stack) const;
     bool
     walkBranch(
-        SHAMapTreeNode* node,
+        std::shared_ptr<SHAMapTreeNode> node,
         boost::intrusive_ptr<SHAMapItem const> const& otherMapItem,
         bool isFirstMap,
         Delta& differences,

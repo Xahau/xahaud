@@ -17,6 +17,7 @@
 */
 //==============================================================================
 
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/app/tx/detail/SetAccount.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/ledger/View.h>
@@ -24,6 +25,7 @@
 #include <xrpl/protocol/AppLoader.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Quality.h>
 #include <xrpl/protocol/st.h>
@@ -351,12 +353,16 @@ SetAccount::doApply()
     bool const bClearDisallowXRP{
         (uTxFlags & tfAllowXRP) || (uClearFlag == asfDisallowXRP)};
 
-    bool const sigWithMaster{[&tx, &acct = account_]() {
-        auto const spk = tx.getSigningPubKey();
+    bool const sigWithMaster{[&tx, &acct = account_, this]() {
+        // featurePQSignatures: the classical key, which is all of the field
+        // unless a post-quantum key is appended to it.
+        auto const field = tx.getSigningPubKey();
+        Slice const spk = pq::classicalSigningKey(
+            view().rules().enabled(featurePQSignatures), makeSlice(field));
 
-        if (publicKeyType(makeSlice(spk)))
+        if (publicKeyType(spk))
         {
-            PublicKey const signingPubKey(makeSlice(spk));
+            PublicKey const signingPubKey(spk);
 
             if (calcAccountID(signingPubKey) == acct)
                 return true;
@@ -778,6 +784,26 @@ SetAccount::doApply()
             sle->setFieldU16(sfHookStateScale, newScale);
         }
     }
+
+    // featurePQSignatures: SetFlag asfRemovePQKey removes the post-quantum
+    // key bound to the classical key that signed this transaction, after
+    // which that key signs alone again. This is the only way back. Preclaim
+    // has held the signature to the binding, so both keys signed for it. It
+    // acts on the signing key, not on the account: a regular key removes its
+    // own binding, and only the master key can remove the master key's. A
+    // multi-signed AccountSet names no one key, and removes nothing.
+    //
+    // Without the amendment the value is an unknown SetFlag and does
+    // nothing, as before.
+    if (uSetFlag == asfRemovePQKey &&
+        view().rules().enabled(featurePQSignatures))
+    {
+        if (tx.isFieldPresent(sfSigners))
+            return tecNO_PERMISSION;
+        if (TER const ter = pqkey::unbind(view(), tx, j_); !isTesSuccess(ter))
+            return ter;
+    }
+
     ctx_.view().update(sle);
 
     return tesSUCCESS;

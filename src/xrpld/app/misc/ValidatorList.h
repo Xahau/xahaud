@@ -236,6 +236,11 @@ class ValidatorList
     // Published lists stored by publisher master public key
     hash_map<PublicKey, PublisherListCollection> publisherLists_;
 
+    // The fingerprint (pq::keyHash) of the post-quantum key each publisher
+    // master key was configured with, for those configured with one. Such a
+    // publisher is believed only through an LR manifest carrying that key.
+    hash_map<PublicKey, uint256> publisherPQKeyHashes_;
+
     // Listed master public keys with the number of lists they appear on
     hash_map<PublicKey, std::size_t> keyListings_;
 
@@ -334,7 +339,13 @@ public:
         by a comment.
 
         @param publisherKeys List of trusted publisher public keys. Each
-        entry contains a base58 encoded account public key.
+        entry is a hex encoded master public key (33 bytes), alone or
+        followed by the fingerprint (pq::keyHash, 32 bytes) of the
+        post-quantum key its manifest binds to it. With a fingerprint, the
+        publisher's manifest must be an LR manifest carrying that
+        post-quantum key, so its lists must be signed by both kinds of key.
+        The post-quantum key itself is never configured: it is in the
+        manifest.
 
         @par Thread Safety
 

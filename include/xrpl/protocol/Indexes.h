@@ -71,6 +71,19 @@ hook(AccountID const& id) noexcept;
 Keylet
 hookState(AccountID const& id, uint256 const& key, uint256 const& ns) noexcept;
 
+/** The binding record of the classical signing key whose AccountID is `id`
+    (featurePQSignatures): a small ltPUBLIC_KEY object holding the
+    fingerprint (sfPQKeyHash) of the post-quantum key bound to it. This is
+    what every signature check reads. */
+Keylet
+pqPublicKey(AccountID const& id) noexcept;
+
+/** The key record of the classical signing key whose AccountID is `id`: the
+    ltPUBLIC_KEY object holding the 46 KB post-quantum key itself
+    (sfPQPublicKey). It is read only when the key is in no cache. */
+Keylet
+pqPublicKeyData(AccountID const& id) noexcept;
+
 Keylet
 hookStateDir(AccountID const& id, uint256 const& ns) noexcept;
 

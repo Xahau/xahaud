@@ -335,6 +335,29 @@ SHAMapInnerNode::shareChild(int m, std::shared_ptr<SHAMapTreeNode> const& child)
     hashesAndChildren_.getChildren()[*getChildIndex(m)] = child;
 }
 
+void
+SHAMapInnerNode::releaseChild(int m)
+{
+    XRPL_ASSERT(
+        (m >= 0) && (m < branchFactor),
+        "ripple::SHAMapInnerNode::releaseChild : valid branch input");
+    XRPL_ASSERT(
+        cowid_, "ripple::SHAMapInnerNode::releaseChild : nonzero cowid");
+    XRPL_ASSERT(
+        !isEmptyBranch(m),
+        "ripple::SHAMapInnerNode::releaseChild : non-empty branch input");
+    auto const index = *getChildIndex(m);
+    auto* const hashes = hashesAndChildren_.getHashes();
+    auto* const children = hashesAndChildren_.getChildren();
+    packed_spinlock sl(lock_, index);
+    std::lock_guard lock(sl);
+    XRPL_ASSERT(
+        children[index] != nullptr,
+        "ripple::SHAMapInnerNode::releaseChild : child present");
+    hashes[index] = children[index]->getHash();
+    children[index].reset();
+}
+
 SHAMapTreeNode*
 SHAMapInnerNode::getChildPointer(int branch)
 {

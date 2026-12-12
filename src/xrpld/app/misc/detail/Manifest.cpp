@@ -100,15 +100,22 @@ deserializeManifest(Slice s, beast::Journal journal)
 
         auto const pk = st.getFieldVL(sfPublicKey);
 
-        if (!publicKeyType(makeSlice(pk)))
+        // The master key, alone or followed by a post-quantum key.
+        auto const masterParts = pq::splitSigningKey(makeSlice(pk));
+        if (!masterParts)
             return std::nullopt;
 
-        PublicKey const masterKey = PublicKey(makeSlice(pk));
+        PublicKey const masterKey = PublicKey(masterParts->classical);
         std::uint32_t const seq = st.getFieldU32(sfSequence);
+
+        std::optional<uint256> masterPQKeyHash;
+        if (!masterParts->pq.empty())
+            masterPQKeyHash = pq::keyHash(masterParts->pq);
 
         std::string domain;
 
         std::optional<PublicKey> signingKey;
+        std::optional<uint256> signingPQKeyHash;
 
         if (st.isFieldPresent(sfDomain))
         {
@@ -145,21 +152,43 @@ deserializeManifest(Slice s, beast::Journal journal)
 
             auto const spk = st.getFieldVL(sfSigningPubKey);
 
-            if (!publicKeyType(makeSlice(spk)))
+            auto const signingParts = pq::splitSigningKey(makeSlice(spk));
+            if (!signingParts)
                 return std::nullopt;
 
-            signingKey.emplace(makeSlice(spk));
+            signingKey.emplace(signingParts->classical);
 
             // The signing and master keys can't be the same
             if (*signingKey == masterKey)
                 return std::nullopt;
+
+            // Both keys are bound to a post-quantum key or neither is: a
+            // manifest is L or LR, never half of each.
+            if (signingParts->pq.empty() != masterParts->pq.empty())
+                return std::nullopt;
+
+            if (!signingParts->pq.empty())
+            {
+                signingPQKeyHash = pq::keyHash(signingParts->pq);
+
+                // Nor can the two post-quantum keys be the same
+                if (*signingPQKeyHash == *masterPQKeyHash)
+                    return std::nullopt;
+            }
         }
 
         std::string const serialized(
             reinterpret_cast<char const*>(s.data()), s.size());
 
         // If the manifest is revoked, then the signingKey will be unseated
-        return Manifest(serialized, masterKey, signingKey, seq, domain);
+        return Manifest(
+            serialized,
+            masterKey,
+            signingKey,
+            seq,
+            domain,
+            masterPQKeyHash,
+            signingPQKeyHash);
     }
     catch (std::exception const& ex)
     {
@@ -186,6 +215,29 @@ deserializeManifest(Slice s, beast::Journal journal)
                      << ";Seq: " << seq << ";OldSeq: " << oldSeq << ";"; \
     } while (0)
 
+namespace {
+
+/** The post-quantum key appended to a key field of a serialized manifest. */
+Blob
+appendedPQKey(std::string const& serialized, SF_VL const& field)
+{
+    STObject st(sfGeneric);
+    SerialIter sit(serialized.data(), serialized.size());
+    st.set(sit);
+
+    if (!st.isFieldPresent(field))
+        return {};
+
+    auto const key = st.getFieldVL(field);
+    auto const parts = pq::splitSigningKey(makeSlice(key));
+    if (!parts || parts->pq.empty())
+        return {};
+
+    return Blob(parts->pq.begin(), parts->pq.end());
+}
+
+}  // namespace
+
 bool
 Manifest::verify() const
 {
@@ -198,13 +250,107 @@ Manifest::verify() const
     if (!revoked() && !signingKey)
         return false;
 
-    // Signing key and signature are not required for
-    // master key revocations
-    if (!revoked() && !ripple::verify(st, HashPrefix::manifest, *signingKey))
+    if (!isLR())
+    {
+        // Signing key and signature are not required for
+        // master key revocations
+        if (!revoked() &&
+            !ripple::verify(st, HashPrefix::manifest, *signingKey))
+            return false;
+
+        return ripple::verify(
+            st, HashPrefix::manifest, masterKey, sfMasterSignature);
+    }
+
+    // An LR manifest. Each signature field is a classical signature followed
+    // by a post-quantum one, and the key fields carry the keys to check the
+    // second parts with. A revocation has only the master's.
+    if (!revoked() && !signingPQKeyHash)
         return false;
 
-    return ripple::verify(
-        st, HashPrefix::manifest, masterKey, sfMasterSignature);
+    // What both classical keys signed: ripple::verify(STObject) does the same.
+    Serializer ss;
+    ss.add32(HashPrefix::manifest);
+    st.addWithoutSigningFields(ss);
+    Slice const data = ss.slice();
+
+    auto const split = [&st](PublicKey const& pk, SF_VL const& field)
+        -> std::optional<std::pair<Blob, pq::SignatureParts>> {
+        if (!st.isFieldPresent(field))
+            return std::nullopt;
+        std::pair<Blob, pq::SignatureParts> r;
+        r.first = st.getFieldVL(field);
+        r.second = pq::splitSignature(*publicKeyType(pk), makeSlice(r.first));
+        if (r.second.pq.empty())
+            return std::nullopt;
+        return r;
+    };
+
+    // The classical halves first: they are the cheap ones to refuse.
+    auto const masterSig = split(masterKey, sfMasterSignature);
+    if (!masterSig ||
+        !ripple::verify(masterKey, data, masterSig->second.classical))
+        return false;
+
+    std::optional<std::pair<Blob, pq::SignatureParts>> signingSig;
+    if (!revoked())
+    {
+        signingSig = split(*signingKey, sfSignature);
+        if (!signingSig ||
+            !ripple::verify(*signingKey, data, signingSig->second.classical))
+            return false;
+    }
+
+    // The keys are read from the signed bytes, and have to be the ones this
+    // manifest is known by.
+    auto const pk = st.getFieldVL(sfPublicKey);
+    auto const masterParts = pq::splitSigningKey(makeSlice(pk));
+    if (!masterParts || masterParts->pq.empty() ||
+        pq::keyHash(masterParts->pq) != *masterPQKeyHash)
+        return false;
+
+    // The master's post-quantum key verifies manifests and nothing else, so
+    // it is expanded for this and dropped.
+    if (!pq::verify(
+            masterParts->pq,
+            makeSlice(pq::signingData(data, masterSig->second.classical)),
+            masterSig->second.pq,
+            false))
+        return false;
+
+    if (revoked())
+        return true;
+
+    auto const spk = st.getFieldVL(sfSigningPubKey);
+    auto const signingParts = pq::splitSigningKey(makeSlice(spk));
+    if (!signingParts || signingParts->pq.empty() ||
+        pq::keyHash(signingParts->pq) != *signingPQKeyHash)
+        return false;
+
+    // The ephemeral one is about to verify validations: expand it once, into
+    // the cache they will find it in.
+    return pq::verifyByHash(
+               *signingPQKeyHash,
+               makeSlice(pq::signingData(data, signingSig->second.classical)),
+               signingSig->second.pq,
+               [&signingParts] { return pq::expand(signingParts->pq); }) ==
+        pq::Verdict::good;
+}
+
+Blob
+Manifest::getMasterPQKey() const
+{
+    if (!masterPQKeyHash)
+        return {};
+    return appendedPQKey(serialized, sfPublicKey);
+}
+
+Blob
+Manifest::getSigningPQKey() const
+{
+    if (!signingPQKeyHash)
+        return {};
+    return appendedPQKey(serialized, sfSigningPubKey);
 }
 
 uint256
@@ -287,7 +433,16 @@ loadValidatorToken(std::vector<std::string> const& blob, beast::Journal journal)
                 auto const key = strUnHex(k.asString());
 
                 if (key && key->size() == 32)
-                    return ValidatorToken{m.asString(), makeSlice(*key)};
+                    return ValidatorToken{
+                        m.asString(), SecretKey{makeSlice(*key)}, std::nullopt};
+
+                // L | R: the classical secret, then the secret of the
+                // post-quantum key the manifest binds to the ephemeral key.
+                if (key && key->size() == 64)
+                    return ValidatorToken{
+                        m.asString(),
+                        SecretKey{Slice{key->data(), 32}},
+                        pq::SecretSeed{Slice{key->data() + 32, 32}}};
             }
         }
 
@@ -335,7 +490,13 @@ Manifest
 duplicate(Manifest const& m)
 {
     return Manifest{
-        m.serialized, m.masterKey, m.signingKey, m.sequence, m.domain};
+        m.serialized,
+        m.masterKey,
+        m.signingKey,
+        m.sequence,
+        m.domain,
+        m.masterPQKeyHash,
+        m.signingPQKeyHash};
 }
 
 void
@@ -371,6 +532,37 @@ manifestFromSLE(SLE const& sle, beast::Journal j)
         st.setFieldU16(sfVersion, sle.getFieldU16(sfVersion));
 
     return deserializeManifest(st, j);
+}
+
+/** Whether the manifest in a ledger object is worth rebuilding and offering
+    to applyManifest(), given the one held for the same master key.
+
+    A cheap reject: the signature check is the expensive part, and most
+    rounds nothing has changed. It follows applyManifest()'s rules without
+    replacing them. Newer is wanted. An equal sequence is still wanted if the
+    copy held came by gossip: it may be the same manifest, which then belongs
+    in the lookup cache instead. And an LR manifest is wanted over a
+    classical one whatever their sequences, while a classical one is of no
+    use to a master key held with a post-quantum key.
+*/
+bool
+ledgerCouldReplace(
+    Manifest const& held,
+    ManifestSource heldSource,
+    SLE const& sle)
+{
+    bool const ledgerLR =
+        sle.getFieldVL(sfPublicKey).size() > held.masterKey.size();
+
+    if (held.isLR() && !ledgerLR)
+        return false;
+
+    if (!held.isLR() && ledgerLR && !held.revoked())
+        return true;
+
+    auto const onLedger = sle.getFieldU32(sfSequence);
+    return held.sequence < onLedger ||
+        (held.sequence == onLedger && heldSource == ManifestSource::gossip);
 }
 
 }  // namespace
@@ -461,6 +653,95 @@ ManifestCache::getTier(PublicKey const& pk) const
         return iter->second.tier;
 
     return std::nullopt;
+}
+
+std::optional<uint256>
+ManifestCache::getMasterPQKeyHash(PublicKey const& pk) const
+{
+    std::shared_lock lock{mutex_};
+
+    if (auto const iter = map_.find(pk); iter != map_.end())
+        return iter->second.masterPQKeyHash;
+
+    return std::nullopt;
+}
+
+bool
+ManifestCache::checkRight(
+    PublicKey const& signingKey,
+    Slice const& classicalData,
+    pq::SignatureParts const& parts) const
+{
+    // Once without copying the key out of the manifest, on the expectation
+    // that it is expanded in memory already, as it is for a validator that
+    // is validating. If it turns out not to be, once more with the key.
+    for (bool withKey : {false, true})
+    {
+        uint256 hash;
+        Blob key;
+        {
+            std::shared_lock lock{mutex_};
+
+            auto const master = signingToMasterKeys_.find(signingKey);
+            if (master == signingToMasterKeys_.end())
+                return true;
+
+            auto const& held = map_.find(master->second)->second;
+            if (!held.signingPQKeyHash)
+                return parts.pq.empty();
+            if (parts.pq.empty())
+                return false;
+
+            hash = *held.signingPQKeyHash;
+            if (withKey)
+                key = held.getSigningPQKey();
+        }
+
+        pq::KeyLoader load;
+        if (withKey)
+            load = [&key] { return pq::expand(makeSlice(key)); };
+
+        auto const verdict = pq::verifyByHash(
+            hash,
+            makeSlice(pq::signingData(classicalData, parts.classical)),
+            parts.pq,
+            load);
+        if (verdict != pq::Verdict::unavailable)
+            return verdict == pq::Verdict::good;
+    }
+
+    return false;
+}
+
+bool
+ManifestCache::verify(
+    PublicKey const& signingKey,
+    Slice const& data,
+    Slice const& signature) const
+{
+    auto const type = publicKeyType(signingKey);
+    if (!type)
+        return false;
+
+    auto const parts = pq::splitSignature(*type, signature);
+    return ripple::verify(signingKey, data, parts.classical) &&
+        checkRight(signingKey, data, parts);
+}
+
+bool
+ManifestCache::verifyDigest(
+    PublicKey const& signingKey,
+    uint256 const& digest,
+    Slice const& signature,
+    bool mustBeFullyCanonical) const
+{
+    if (publicKeyType(signingKey) != KeyType::secp256k1)
+        return false;
+
+    auto const parts = pq::splitSignature(KeyType::secp256k1, signature);
+    return ripple::verifyDigest(
+               signingKey, digest, parts.classical, mustBeFullyCanonical) &&
+        checkRight(signingKey, Slice{digest.data(), digest.size()}, parts);
 }
 
 std::optional<std::pair<std::uint32_t, std::string>>
@@ -834,19 +1115,14 @@ ManifestCache::applyLedger(
         if (!sle)
             continue;
 
-        // Cheap reject before rebuilding: the signature check is the expensive
-        // part, and most rounds nothing has changed. An equal sequence is
-        // still wanted if the copy held came by gossip: it may be the same
-        // manifest, which then belongs in the lookup cache instead.
+        // Cheap reject before rebuilding; see ledgerCouldReplace().
         auto const wanted = [&]() {
             std::shared_lock lock{mutex_};
             auto const iter = map_.find(pk);
             if (iter == map_.end())
                 return true;
-            auto const onLedger = sle->getFieldU32(sfSequence);
-            return iter->second.sequence < onLedger ||
-                (iter->second.sequence == onLedger &&
-                 slots_.find(pk)->second.source == ManifestSource::gossip);
+            return ledgerCouldReplace(
+                iter->second, slots_.find(pk)->second.source, *sle);
         }();
 
         if (!wanted)
@@ -951,29 +1227,26 @@ ManifestCache::applyLedgerDirectory(
     std::size_t accepted = 0;
 
     auto const visit = [&](std::shared_ptr<SLE const> const& sle) {
+        // The master key, alone or followed by a post-quantum key.
         auto const raw = sle->getFieldVL(sfPublicKey);
-        if (!publicKeyType(makeSlice(raw)))
+        auto const rawParts = pq::splitSigningKey(makeSlice(raw));
+        if (!rawParts)
             return;
 
-        PublicKey const master{makeSlice(raw)};
+        PublicKey const master{rawParts->classical};
 
         // The directory lists master objects. Anything else listed there is
         // not this function's to interpret.
         if (sle->key() != keylet::manifest(master).key)
             return;
 
-        auto const onLedger = sle->getFieldU32(sfSequence);
-
         bool const wanted = [&]() {
             std::shared_lock lock{mutex_};
 
-            // As in applyLedger(): newer, or the same manifest held from
-            // gossip, which then belongs in the lookup cache instead.
+            // As in applyLedger().
             if (auto const iter = map_.find(master); iter != map_.end())
-                return iter->second.sequence < onLedger ||
-                    (iter->second.sequence == onLedger &&
-                     slots_.find(master)->second.source ==
-                         ManifestSource::gossip);
+                return ledgerCouldReplace(
+                    iter->second, slots_.find(master)->second.source, *sle);
 
             if (pinned_.contains(master) || configured_.contains(master))
                 return true;
@@ -1056,7 +1329,23 @@ ManifestCache::applyManifest(
         Slot const* const slot =
             iter == map_.end() ? nullptr : &slots_.find(m.masterKey)->second;
 
-        if (slot && m.sequence <= iter->second.sequence)
+        // The post-quantum half of the master key. A master key that has
+        // signed LR can no longer sign alone, and that has to hold whatever
+        // order manifests arrive in, so an LR manifest replaces a classical
+        // one whatever their sequences. A second post-quantum key for a
+        // master key that has one is believed only from a better source
+        // than the first. In neither case is a revocation ever replaced.
+        bool supersedes = false;
+        if (slot && !iter->second.revoked())
+        {
+            auto const& held = iter->second.masterPQKeyHash;
+            if (!held)
+                supersedes = m.masterPQKeyHash.has_value();
+            else if (m.masterPQKeyHash && *m.masterPQKeyHash != *held)
+                supersedes = tierIndex(slot->source) < tierIndex(source);
+        }
+
+        if (slot && !supersedes && m.sequence <= iter->second.sequence)
         {
             // We received a manifest whose sequence number is not strictly
             // greater than the one we already know about. This can happen in
@@ -1070,6 +1359,24 @@ ManifestCache::applyManifest(
                     m.sequence,
                     iter->second.sequence);
             return ManifestDisposition::stale;
+        }
+
+        if (slot && !supersedes && iter->second.masterPQKeyHash &&
+            m.masterPQKeyHash != iter->second.masterPQKeyHash)
+        {
+            // Newer, and without the post-quantum key this master key is
+            // held with, or with another. However good its classical
+            // signature, it is not one this master key can make any more.
+            // The ledger offers the same object again each time it is read.
+            if (auto stream =
+                    source == ManifestSource::ledger ? j_.debug() : j_.warn())
+                LOG_MANIFEST_ACTION_WITH_OLD(
+                    stream,
+                    "Unbound",
+                    m.masterKey,
+                    m.sequence,
+                    iter->second.sequence);
+            return ManifestDisposition::invalid;
         }
 
         bool const revoked = m.revoked();
@@ -1259,8 +1566,12 @@ ManifestCache::applyManifest(
     // ignored rather than allowed to block gossip.
     if (source == ManifestSource::gossip && view)
     {
-        if (auto const sle = readLedger(*view, m.masterKey);
-            sle && sle->getFieldU32(sfSequence) >= m.sequence)
+        // Unless the ledger's is classical and this one is not: then this
+        // one replaces it whatever their sequences, as it would in the cache.
+        if (auto const sle = readLedger(*view, m.masterKey); sle &&
+            sle->getFieldU32(sfSequence) >= m.sequence &&
+            !(m.isLR() &&
+              sle->getFieldVL(sfPublicKey).size() == m.masterKey.size()))
         {
             if (auto mo = manifestFromSLE(*sle, j_))
             {

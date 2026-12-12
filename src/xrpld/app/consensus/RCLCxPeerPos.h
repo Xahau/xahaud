@@ -26,6 +26,7 @@
 #include <xrpl/beast/hash/hash_append.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
 #include <boost/container/static_vector.hpp>
@@ -34,6 +35,8 @@
 #include <string>
 
 namespace ripple {
+
+class ManifestCache;
 
 /** A peer's signed, proposed position for use in RCLConsensus.
 
@@ -62,9 +65,20 @@ public:
         uint256 const& suppress,
         Proposal&& proposal);
 
-    //! Verify the signing hash of the proposal
+    //! Verify the signing hash of the proposal, for a classical signature
+    //! alone. A two-part signature fails this.
     bool
     checkSign() const;
+
+    /** Verify the signing hash of the proposal, in the form its signing key
+        has to sign in.
+
+        A signing key that a manifest in `manifests` binds to a post-quantum
+        key must have signed classical then post-quantum, and both are
+        checked; see ManifestCache::verifyDigest.
+    */
+    bool
+    checkSign(ManifestCache const& manifests) const;
 
     //! Signature of the proposal (not necessarily verified)
     Slice
@@ -107,7 +121,10 @@ private:
     PublicKey publicKey_;
     uint256 suppression_;
     Proposal proposal_;
-    boost::container::static_vector<std::uint8_t, 72> signature_;
+    // A DER signature is at most 72 bytes; a post-quantum signature may
+    // follow it.
+    boost::container::static_vector<std::uint8_t, 72 + pq::maxSignatureBytes>
+        signature_;
 
     template <class Hasher>
     void

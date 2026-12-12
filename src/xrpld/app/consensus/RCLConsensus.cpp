@@ -238,8 +238,29 @@ RCLConsensus::Adaptor::propose(RCLCxPeerPos::Proposal const& proposal)
 
     prop.set_nodepubkey(keys.publicKey.data(), keys.publicKey.size());
 
-    auto sig =
-        signDigest(keys.publicKey, keys.secretKey, proposal.signingHash());
+    auto const signingHash = proposal.signingHash();
+    auto const classical =
+        signDigest(keys.publicKey, keys.secretKey, signingHash);
+
+    Blob sig(classical.data(), classical.data() + classical.size());
+
+    if (keys.pqSecret)
+    {
+        // The signing key is bound to a post-quantum key by our manifest:
+        // peers accept nothing from it without that key's signature too.
+        auto both = pq::cosign(
+            pq::KeyType::uovIp,
+            *keys.pqSecret,
+            Slice{signingHash.data(), signingHash.size()},
+            makeSlice(sig));
+        if (!both)
+        {
+            JLOG(j_.error()) << "RCLConsensus::Adaptor::propose: unable to "
+                                "make the post-quantum signature";
+            return;
+        }
+        sig = std::move(*both);
+    }
 
     prop.set_signature(sig.data(), sig.size());
 
@@ -249,7 +270,7 @@ RCLConsensus::Adaptor::propose(RCLCxPeerPos::Proposal const& proposal)
         proposal.proposeSeq(),
         proposal.closeTime(),
         keys.publicKey,
-        sig);
+        makeSlice(sig));
 
     app_.getHashRouter().addSuppression(suppression);
 
@@ -1039,6 +1060,15 @@ RCLConsensus::Adaptor::validate(
                         sfAmendments, STVector256(sfAmendments, amendments));
             }
         });
+
+    // The signing key is bound to a post-quantum key by our manifest: peers
+    // accept nothing from it without that key's signature too.
+    if (keys.pqSecret && !v->cosign(*keys.pqSecret))
+    {
+        JLOG(j_.error()) << "RCLConsensus::Adaptor::validate: unable to make "
+                            "the post-quantum signature";
+        return;
+    }
 
     auto const serialized = v->getSerialized();
 
