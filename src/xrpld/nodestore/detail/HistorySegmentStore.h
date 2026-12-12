@@ -52,6 +52,11 @@ namespace NodeStore {
     which writes each segment's buffer with one write and syncs it once.
     Expiring history unlinks whole segment files: nothing is ever copied
     or rewritten.
+
+    At most maxOpenFiles segment files are open at once; the least recently
+    used are closed (after a sync, if they need one) and reopened on use.
+    The segment width is recorded in the directory and cannot change once
+    history has been written.
 */
 class HistorySegmentStore
 {
@@ -63,6 +68,8 @@ public:
         flat::SyncMode syncMode = flat::SyncMode::data;
         /** Write buffered records out (without syncing) past this size. */
         std::size_t maxPendingBytes = std::size_t{16} << 20;
+        /** Segment files kept open at once. */
+        std::uint32_t maxOpenFiles = 32;
     };
 
     struct Stats
@@ -78,6 +85,7 @@ public:
         std::uint64_t bytesUnlinked = 0;
         std::uint64_t liveSegments = 0;
         std::uint64_t indexedObjects = 0;
+        std::uint64_t openFiles = 0;
         std::uint64_t allocatedBytes = 0;
     };
 
@@ -152,6 +160,12 @@ public:
         return options_.segmentLedgers;
     }
 
+    std::uint32_t
+    maxOpenFiles() const
+    {
+        return options_.maxOpenFiles;
+    }
+
     static constexpr std::size_t recordHeaderSize = 56;
 
 private:
@@ -169,19 +183,25 @@ private:
         std::string pending;        // appended, not yet written
         std::vector<uint256> keys;
         bool needsSync = false;
+        std::uint64_t lastUse = 0;
     };
 
     Options const options_;
     beast::Journal const j_;
     mutable std::mutex mutex_;
 
-    std::map<std::uint32_t, Segment> segments_;
+    // Mutable: reads open (and evict) file handles.
+    mutable std::map<std::uint32_t, Segment> segments_;
     std::unordered_map<uint256, Loc, hardened_hash<>> index_;
     std::size_t pendingBytes_ = 0;
     std::uint32_t maxSeq_ = 0;
     bool open_ = false;
+    // A segment file was created since the directory was last synced.
+    bool dirNeedsSync_ = false;
+    mutable std::size_t openFiles_ = 0;
+    mutable std::uint64_t useClock_ = 0;
 
-    flat::IoCounters io_;
+    mutable flat::IoCounters io_;
     Stats counts_;
 
     std::string
@@ -190,11 +210,29 @@ private:
     Segment&
     segmentFor(std::uint32_t first);
 
+    /** The segment's file, opened (closing others if needed). */
+    flat::File&
+    handle(std::uint32_t first, Segment& seg) const;
+
+    /** Close least recently used files until one more may open. */
+    void
+    evict(std::uint32_t keep) const;
+
+    void
+    closeHandle(Segment& seg) const;
+
+    /** Check (or record) the segment width the files were written with. */
+    void
+    checkLayout(std::vector<std::uint32_t> const& firsts);
+
     void
     scan(std::uint32_t first, Segment& seg);
 
     void
-    writePending(Segment& seg);
+    writePending(std::uint32_t first, Segment& seg);
+
+    void
+    flushLocked();
 
     std::shared_ptr<NodeObject>
     read(Loc const& loc, uint256 const& hash) const;

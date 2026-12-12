@@ -1360,7 +1360,10 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
         {
             JLOG(m_journal.error())
                 << "The specified ledger could not be loaded.";
-            if (config_->FAST_LOAD)
+            // A flat load that fails is a refused request (--replay, or a
+            // ledger the store does not hold): the empty store case
+            // already falls back to the network and returns true.
+            if (config_->FAST_LOAD && !flatLoad)
             {
                 // Fall back to syncing from the network, such as
                 // when there's no existing data.

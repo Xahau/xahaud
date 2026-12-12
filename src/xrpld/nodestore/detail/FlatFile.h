@@ -31,6 +31,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -102,8 +103,17 @@ syncFd(int fd, SyncMode mode, std::string const& path, IoCounters& io)
         return;
     ++io.syncCalls;
 #if defined(F_FULLFSYNC)
-    if (mode == SyncMode::full && ::fcntl(fd, F_FULLFSYNC) == 0)
+    if (mode == SyncMode::full)
+    {
+        // Plain fsync does not flush the drive cache on macOS, so falling
+        // back to it would not give what sync_mode=full promises.
+        while (::fcntl(fd, F_FULLFSYNC) != 0)
+        {
+            if (errno != EINTR)
+                throwErrno("F_FULLFSYNC", path);
+        }
         return;
+    }
 #endif
 #if defined(__linux__)
     while (::fdatasync(fd) != 0)
@@ -283,6 +293,29 @@ syncDirectory(std::string const& dir, SyncMode mode, IoCounters& io)
         throw;
     }
     ::close(fd);
+}
+
+/** Create dir and any missing parents, making their names durable.
+
+    Syncing a directory does not make its own entry in its parent durable,
+    so the parent of every directory created here is synced too.
+*/
+inline void
+createDirectories(
+    boost::filesystem::path const& dir,
+    SyncMode mode,
+    IoCounters& io)
+{
+    namespace fs = boost::filesystem;
+    std::vector<fs::path> missing;
+    for (auto p = fs::absolute(dir); !p.empty() && !fs::exists(p);
+         p = p.parent_path())
+        missing.push_back(p);
+    if (missing.empty())
+        return;
+    fs::create_directories(dir);
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+        syncDirectory(it->parent_path().string(), mode, io);
 }
 
 /** Sum of the blocks allocated to every regular file under dir. */

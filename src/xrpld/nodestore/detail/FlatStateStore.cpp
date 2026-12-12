@@ -53,6 +53,9 @@ constexpr std::size_t scanChunk = std::size_t{4} << 20;
 char const* const metaName = "state.meta";
 char const* const metaTmpName = "state.meta.tmp";
 char const* const walName = "state.wal";
+// Siblings of the store directory used to publish a bulk load.
+char const* const stagingSuffix = ".bulk";
+char const* const oldSuffix = ".old";
 
 inline void
 put32(std::uint8_t* p, std::uint32_t v)
@@ -183,6 +186,22 @@ FlatStateStore::file(std::string const& name) const
     return (boost::filesystem::path(options_.path) / name).string();
 }
 
+std::string
+FlatStateStore::siblingPath(char const* suffix) const
+{
+    auto s = options_.path;
+    while (s.size() > 1 && s.back() == '/')
+        s.pop_back();
+    return s + suffix;
+}
+
+std::string
+FlatStateStore::parentDir() const
+{
+    auto const parent = boost::filesystem::path(siblingPath("")).parent_path();
+    return parent.empty() ? std::string(".") : parent.string();
+}
+
 FlatStateStore::Slab&
 FlatStateStore::slab(std::uint8_t cls)
 {
@@ -198,8 +217,85 @@ FlatStateStore::open()
     std::lock_guard lock(mutex_);
     if (open_)
         return;
+    openLocked();
+}
 
-    boost::filesystem::create_directories(options_.path);
+void
+FlatStateStore::recover()
+{
+    std::lock_guard lock(mutex_);
+    closeFiles();
+    open_ = false;
+    openLocked();
+    JLOG(j_.warn()) << "flat state: recovered " << options_.path
+                    << (committedSeq_
+                            ? " at ledger " + std::to_string(*committedSeq_)
+                            : std::string(" empty"));
+}
+
+bool
+FlatStateStore::faulted() const
+{
+    std::lock_guard lock(mutex_);
+    return faulted_;
+}
+
+void
+FlatStateStore::recoverSwap()
+{
+    namespace fs = boost::filesystem;
+    auto const staged = siblingPath(stagingSuffix);
+    auto const old = siblingPath(oldSuffix);
+    bool const haveStaged = fs::exists(staged);
+    bool const haveOld = fs::exists(old);
+    if (!haveStaged && !haveOld)
+        return;
+
+    if (!fs::exists(options_.path))
+    {
+        // A crash between the two renames that publish a bulk load: the
+        // replacement is complete once it holds a checkpoint.
+        std::string from;
+        if (haveStaged && fs::exists(fs::path(staged) / metaName))
+            from = staged;
+        else if (haveOld)
+            from = old;
+        if (!from.empty())
+        {
+            JLOG(j_.warn()) << "flat state: restoring " << options_.path
+                            << " from " << from;
+            fs::rename(from, options_.path);
+            flat::syncDirectory(parentDir(), options_.syncMode, metaIo_);
+        }
+    }
+
+    // Whatever is left is an unpublished load or a replaced store.
+    for (auto const& p : {staged, old})
+    {
+        boost::system::error_code ec;
+        if (fs::exists(p, ec))
+        {
+            JLOG(j_.info()) << "flat state: removing " << p;
+            fs::remove_all(p, ec);
+            if (ec)
+            {
+                JLOG(j_.warn()) << "flat state: cannot remove " << p << ": "
+                                << ec.message();
+            }
+        }
+    }
+}
+
+void
+FlatStateStore::openLocked()
+{
+    if (staging_)
+    {
+        staging_->abandon();
+        staging_.reset();
+    }
+    recoverSwap();
+    flat::createDirectories(options_.path, options_.syncMode, metaIo_);
 
     index_.clear();
     slabs_.clear();
@@ -212,6 +308,7 @@ FlatStateStore::open()
     header_.clear();
     commitsSinceCheckpoint_ = 0;
     bulk_ = false;
+    faulted_ = false;
 
     readMeta();
     scanSlabs();
@@ -231,6 +328,15 @@ FlatStateStore::open()
     }
     else if (commitsSinceCheckpoint_)
     {
+        // A crash can leave a slot change (such as a freed slot) in the
+        // page cache only, and replay skips work that already looks done.
+        // Sync every slab, not just the ones replay touched, before the
+        // checkpoint retires the log records that would repair them.
+        for (auto& s : slabs_)
+        {
+            if (s.file.isOpen())
+                s.dirty = true;
+        }
         checkpointLocked();
     }
 
@@ -248,9 +354,21 @@ FlatStateStore::close()
     std::lock_guard lock(mutex_);
     if (!open_)
         return;
-    // An unfinished bulk load has no checkpoint, so it reopens empty.
-    if (!bulk_ && commitsSinceCheckpoint_)
-        checkpointLocked();
+    try
+    {
+        // An unfinished bulk load never published a checkpoint.
+        abortBulkLocked();
+        // A faulted store may hold partly applied state: leave it to
+        // recovery from the redo log on the next open.
+        if (!faulted_ && commitsSinceCheckpoint_)
+            checkpointLocked();
+    }
+    catch (...)
+    {
+        closeFiles();
+        open_ = false;
+        throw;
+    }
     closeFiles();
     open_ = false;
 }
@@ -259,8 +377,14 @@ void
 FlatStateStore::abandon()
 {
     std::lock_guard lock(mutex_);
+    if (staging_)
+    {
+        staging_->abandon();
+        staging_.reset();
+    }
     closeFiles();
     open_ = false;
+    bulk_ = false;
 }
 
 void
@@ -576,6 +700,10 @@ FlatStateStore::commit(
     std::lock_guard lock(mutex_);
     if (!open_ || bulk_)
         Throw<std::logic_error>("flat state: commit while not open");
+    if (faulted_)
+        Throw<std::runtime_error>(
+            "flat state: an earlier commit failed; the store must be "
+            "recovered first");
     if (committedSeq_ && seq <= *committedSeq_)
         Throw<std::logic_error>(
             "flat state: commit of ledger " + std::to_string(seq) +
@@ -583,7 +711,14 @@ FlatStateStore::commit(
 
     std::size_t payload = header.size();
     for (auto const& op : ops)
+    {
+        // Rejected before it is logged: replay would hit it on every open.
+        if (!op.erase && !classFor(op.data.size()))
+            Throw<std::runtime_error>(
+                "flat state: entry of " + std::to_string(op.data.size()) +
+                " bytes is too large");
         payload += 37 + (op.erase ? 0 : op.data.size());
+    }
 
     std::vector<std::uint8_t> rec(walFixedSize + payload);
     auto* p = rec.data();
@@ -611,27 +746,41 @@ FlatStateStore::commit(
     }
     put64(rec.data() + 24, checksum(rec.data(), rec.size(), 24));
 
-    // The log record is durable before any slot changes, so a torn slot
-    // is always repaired by replay.
-    wal_.write(rec.data(), rec.size(), walSize_, walIo_);
-    walSize_ += rec.size();
-    wal_.sync(options_.syncMode, walIo_);
-
-    for (auto const& op : ops)
+    try
     {
-        if (op.erase)
-            erase(op.key);
-        else
-            put(op.key, op.data, seq);
+        // The log record is durable before any slot changes, so a torn
+        // slot is always repaired by replay.
+        wal_.write(rec.data(), rec.size(), walSize_, walIo_);
+        walSize_ += rec.size();
+        wal_.sync(options_.syncMode, walIo_);
+
+        for (auto const& op : ops)
+        {
+            if (op.erase)
+                erase(op.key);
+            else
+                put(op.key, op.data, seq);
+        }
+
+        committedSeq_ = seq;
+        header_.assign(header.begin(), header.end());
+        ++counts_.commits;
+
+        if (++commitsSinceCheckpoint_ >= options_.checkpointCommits ||
+            walSize_ >= options_.walMaxBytes)
+            checkpointLocked();
     }
-
-    committedSeq_ = seq;
-    header_.assign(header.begin(), header.end());
-    ++counts_.commits;
-
-    if (++commitsSinceCheckpoint_ >= options_.checkpointCommits ||
-        walSize_ >= options_.walMaxBytes)
-        checkpointLocked();
+    catch (...)
+    {
+        // The log may hold a record the slots only partly reflect (or one
+        // that is not durable), while committedSeq_ still names the old
+        // ledger. A later delta against that ledger could then checkpoint
+        // mixed state, so nothing more is accepted until recover().
+        faulted_ = true;
+        JLOG(j_.error()) << "flat state: commit of ledger " << seq
+                         << " failed; refusing commits until recovered";
+        throw;
+    }
 }
 
 void
@@ -640,7 +789,29 @@ FlatStateStore::beginBulk(std::uint32_t seq)
     std::lock_guard lock(mutex_);
     if (!open_ || bulk_)
         Throw<std::logic_error>("flat state: bulk load while not open");
-    clearLocked();
+    if (faulted_)
+        Throw<std::runtime_error>(
+            "flat state: an earlier commit failed; the store must be "
+            "recovered first");
+
+    if (!committedSeq_)
+    {
+        // Nothing to lose: load in place.
+        clearLocked();
+        bulk_ = true;
+        bulkSeq_ = seq;
+        return;
+    }
+
+    // Build the replacement beside the committed ledger, which stays
+    // intact until endBulk() publishes the replacement.
+    auto o = options_;
+    o.path = siblingPath(stagingSuffix);
+    boost::filesystem::remove_all(o.path);
+    auto staging = std::make_unique<FlatStateStore>(std::move(o), j_);
+    staging->open();
+    staging->beginBulk(seq);
+    staging_ = std::move(staging);
     bulk_ = true;
     bulkSeq_ = seq;
 }
@@ -651,7 +822,10 @@ FlatStateStore::bulkPut(uint256 const& key, Slice data)
     std::lock_guard lock(mutex_);
     if (!bulk_)
         Throw<std::logic_error>("flat state: bulkPut outside a bulk load");
-    put(key, data, bulkSeq_);
+    if (staging_)
+        staging_->bulkPut(key, data);
+    else
+        put(key, data, bulkSeq_);
 }
 
 void
@@ -660,19 +834,132 @@ FlatStateStore::endBulk(Slice header)
     std::lock_guard lock(mutex_);
     if (!bulk_)
         Throw<std::logic_error>("flat state: endBulk outside a bulk load");
-    committedSeq_ = bulkSeq_;
-    header_.assign(header.begin(), header.end());
+
+    if (staging_)
+    {
+        // Until this returns the previous ledger is untouched; a failure
+        // leaves the load to abortBulk().
+        staging_->endBulk(header);
+        try
+        {
+            publishStagingLocked();
+        }
+        catch (...)
+        {
+            faulted_ = true;
+            throw;
+        }
+    }
+    else
+    {
+        committedSeq_ = bulkSeq_;
+        header_.assign(header.begin(), header.end());
+        bulk_ = false;
+        commitsSinceCheckpoint_ = 1;
+        try
+        {
+            checkpointLocked();
+        }
+        catch (...)
+        {
+            faulted_ = true;
+            throw;
+        }
+    }
     bulk_ = false;
-    commitsSinceCheckpoint_ = 1;
-    checkpointLocked();
     ++counts_.bulkLoads;
+}
+
+void
+FlatStateStore::publishStagingLocked()
+{
+    namespace fs = boost::filesystem;
+    auto& st = *staging_;
+    {
+        std::lock_guard stagingLock(st.mutex_);
+        st.closeFiles();
+        st.open_ = false;
+    }
+    closeFiles();
+
+    // Each step leaves a directory that open() recognizes: before the
+    // first rename the old store, after it the synced replacement.
+    auto const old = siblingPath(oldSuffix);
+    fs::remove_all(old);
+    fs::rename(options_.path, old);
+    fs::rename(st.options_.path, options_.path);
+    flat::syncDirectory(parentDir(), options_.syncMode, metaIo_);
+    boost::system::error_code ec;
+    fs::remove_all(old, ec);
+    if (ec)
+    {
+        JLOG(j_.warn()) << "flat state: cannot remove " << old << ": "
+                        << ec.message();
+    }
+
+    // Adopt the replacement's index; its slot positions are unchanged.
+    slabs_ = std::move(st.slabs_);
+    index_ = std::move(st.index_);
+    liveBytes_ = st.liveBytes_;
+    committedSeq_ = st.committedSeq_;
+    checkpointSeq_ = st.checkpointSeq_;
+    header_ = std::move(st.header_);
+    commitsSinceCheckpoint_ = 0;
+    walSize_ = 0;
+    auto add = [](flat::IoCounters& to, flat::IoCounters const& from) {
+        to.bytesWritten += from.bytesWritten.load();
+        to.writeCalls += from.writeCalls.load();
+        to.syncCalls += from.syncCalls.load();
+    };
+    add(slabIo_, st.slabIo_);
+    add(walIo_, st.walIo_);
+    add(metaIo_, st.metaIo_);
+    counts_.inserts += st.counts_.inserts;
+    counts_.checkpoints += st.counts_.checkpoints;
+    staging_.reset();
+
+    for (auto& s : slabs_)
+    {
+        auto const path = file("slab-" + std::to_string(s.slotSize) + ".dat");
+        if (fs::exists(path))
+            s.file.open(path);
+    }
+    wal_.open(file(walName));
+}
+
+void
+FlatStateStore::abortBulk()
+{
+    std::lock_guard lock(mutex_);
+    abortBulkLocked();
+}
+
+void
+FlatStateStore::abortBulkLocked()
+{
+    if (!bulk_)
+        return;
+    bulk_ = false;
+    if (staging_)
+    {
+        auto const path = staging_->path();
+        staging_.reset();
+        boost::system::error_code ec;
+        boost::filesystem::remove_all(path, ec);
+        JLOG(j_.warn()) << "flat state: discarded unfinished bulk load of "
+                        << "ledger " << bulkSeq_;
+    }
+    else
+    {
+        clearLocked();
+    }
 }
 
 void
 FlatStateStore::checkpoint()
 {
     std::lock_guard lock(mutex_);
-    if (open_ && !bulk_)
+    if (open_ && !bulk_ && !faulted_)
         checkpointLocked();
 }
 
@@ -713,28 +1000,36 @@ void
 FlatStateStore::clearLocked()
 {
     namespace fs = boost::filesystem;
+    bool const dirExists = fs::exists(options_.path);
     // The checkpoint goes first: slots without one never come back.
     fs::remove(file(metaName));
     fs::remove(file(metaTmpName));
-    flat::syncDirectory(options_.path, options_.syncMode, metaIo_);
+    if (dirExists)
+        flat::syncDirectory(options_.path, options_.syncMode, metaIo_);
+    // Then the redo log, durably: if slab unlinks reached the disk before
+    // its truncation, replay would rebuild a ledger from one delta.
     if (wal_.isOpen())
-        wal_.truncate(0);
-    walSize_ = 0;
-    for (auto& s : slabs_)
     {
-        if (s.file.isOpen())
+        wal_.truncate(0);
+        wal_.sync(options_.syncMode, walIo_);
+    }
+    else if (fs::remove(file(walName)) && dirExists)
+    {
+        flat::syncDirectory(options_.path, options_.syncMode, metaIo_);
+    }
+    walSize_ = 0;
+    auto const& classes = sizeClasses();
+    for (std::size_t i = 0; i < classes.size(); ++i)
+    {
+        if (i < slabs_.size())
         {
-            auto const path = s.file.path();
+            auto& s = slabs_[i];
             s.file.close();
-            fs::remove(path);
+            s.highWater = 0;
+            s.free.clear();
+            s.dirty = false;
         }
-        else
-        {
-            fs::remove(file("slab-" + std::to_string(s.slotSize) + ".dat"));
-        }
-        s.highWater = 0;
-        s.free.clear();
-        s.dirty = false;
+        fs::remove(file("slab-" + std::to_string(classes[i]) + ".dat"));
     }
     index_.clear();
     liveBytes_ = 0;
@@ -827,15 +1122,20 @@ FlatStateStore::forEach(
 FlatStateStore::Stats
 FlatStateStore::stats() const
 {
-    std::lock_guard lock(mutex_);
-    Stats s = counts_;
-    s.slabBytesWritten = slabIo_.bytesWritten;
-    s.walBytesWritten = walIo_.bytesWritten;
-    s.metaBytesWritten = metaIo_.bytesWritten;
-    s.writeCalls = slabIo_.writeCalls + walIo_.writeCalls + metaIo_.writeCalls;
-    s.syncCalls = slabIo_.syncCalls + walIo_.syncCalls + metaIo_.syncCalls;
-    s.liveObjects = index_.size();
-    s.liveBytes = liveBytes_;
+    Stats s;
+    {
+        std::lock_guard lock(mutex_);
+        s = counts_;
+        s.slabBytesWritten = slabIo_.bytesWritten;
+        s.walBytesWritten = walIo_.bytesWritten;
+        s.metaBytesWritten = metaIo_.bytesWritten;
+        s.writeCalls =
+            slabIo_.writeCalls + walIo_.writeCalls + metaIo_.writeCalls;
+        s.syncCalls = slabIo_.syncCalls + walIo_.syncCalls + metaIo_.syncCalls;
+        s.liveObjects = index_.size();
+        s.liveBytes = liveBytes_;
+    }
+    // The directory walk needs no lock; fetches should not wait for it.
     s.allocatedBytes = flat::allocatedBytes(options_.path);
     return s;
 }

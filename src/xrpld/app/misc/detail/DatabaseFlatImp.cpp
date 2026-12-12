@@ -98,20 +98,31 @@ DatabaseFlatImp::DatabaseFlatImp(
 {
     state_.open();
     history_.open();
-    fdRequired_ = 64;
+    // One file per state slab class (opened as used), the redo log and a
+    // checkpoint being written, and the history files (bounded).
+    fdRequired_ = static_cast<int>(
+        FlatStateStore::sizeClasses().size() + 2 + history_.maxOpenFiles());
 }
 
 DatabaseFlatImp::~DatabaseFlatImp()
 {
-    stop();
+    // Reader threads may still be fetching: stop them before closing.
+    Database::stop();
     try
     {
         history_.close();
+    }
+    catch (std::exception const& e)
+    {
+        JLOG(j_.error()) << "flat node store history close: " << e.what();
+    }
+    try
+    {
         state_.close();
     }
     catch (std::exception const& e)
     {
-        JLOG(j_.error()) << "flat node store close: " << e.what();
+        JLOG(j_.error()) << "flat node store state close: " << e.what();
     }
 }
 
@@ -178,8 +189,28 @@ DatabaseFlatImp::sync()
 void
 DatabaseFlatImp::stop()
 {
+    // The application stops the job queue (and with it every producer of
+    // validated ledgers) before the node store, so this persists the
+    // newest validated ledger.
+    try
+    {
+        flush();
+    }
+    catch (std::exception const& e)
+    {
+        JLOG(j_.fatal()) << "flat node store: final flush failed: " << e.what();
+    }
     Database::stop();
-    history_.flush();
+    // An I/O error such as ENOSPC must not escape shutdown.
+    try
+    {
+        history_.flush();
+    }
+    catch (std::exception const& e)
+    {
+        JLOG(j_.error()) << "flat node store: history flush on stop: "
+                         << e.what();
+    }
 }
 
 std::shared_ptr<NodeObject>
@@ -250,7 +281,7 @@ DatabaseFlatImp::noteValidated(std::shared_ptr<Ledger const> const& ledger)
 {
     if (!ledger)
         return;
-    std::lock_guard lock(flushMutex_);
+    std::lock_guard lock(pendingMutex_);
     if (!pending_ || ledger->info().seq > pending_->info().seq)
         pending_ = ledger;
 }
@@ -262,6 +293,7 @@ DatabaseFlatImp::onLedgerValidated(std::shared_ptr<Ledger const> const& ledger)
     bool due;
     {
         std::lock_guard lock(flushMutex_);
+        std::lock_guard pendingLock(pendingMutex_);
         due = pending_ &&
             (!lastFlushedSeq_ ||
              std::uint64_t{pending_->info().seq} >=
@@ -276,7 +308,11 @@ DatabaseFlatImp::flush()
 {
     using namespace std::chrono;
     std::lock_guard lock(flushMutex_);
-    auto const ledger = pending_;
+    std::shared_ptr<Ledger const> ledger;
+    {
+        std::lock_guard pendingLock(pendingMutex_);
+        ledger = pending_;
+    }
     if (!ledger || (base_ && base_->info().hash == ledger->info().hash))
         return false;
 
@@ -297,45 +333,56 @@ DatabaseFlatImp::flush()
 
     std::size_t written = 0;
     std::size_t erased = 0;
-    if (!full)
+    bool bulk = false;
+    try
     {
-        SHAMap::Delta delta;
-        if (ledger->stateMap().compare(
-                base_->stateMap(), delta, std::numeric_limits<int>::max()))
+        if (!full)
         {
-            std::vector<FlatStateStore::Op> ops;
-            ops.reserve(delta.size());
-            for (auto const& [key, items] : delta)
+            SHAMap::Delta delta;
+            if (ledger->stateMap().compare(
+                    base_->stateMap(), delta, std::numeric_limits<int>::max()))
             {
-                if (items.first)
+                std::vector<FlatStateStore::Op> ops;
+                ops.reserve(delta.size());
+                for (auto const& [key, items] : delta)
                 {
-                    ops.push_back({key, items.first->slice(), false});
-                    ++written;
+                    if (items.first)
+                    {
+                        ops.push_back({key, items.first->slice(), false});
+                        ++written;
+                    }
+                    else
+                    {
+                        ops.push_back({key, Slice{}, true});
+                        ++erased;
+                    }
                 }
-                else
-                {
-                    ops.push_back({key, Slice{}, true});
-                    ++erased;
-                }
+                state_.commit(ops, info.seq, header.slice());
             }
-            state_.commit(ops, info.seq, header.slice());
+            else
+            {
+                full = true;
+            }
         }
-        else
+
+        if (full)
         {
-            full = true;
+            state_.beginBulk(info.seq);
+            bulk = true;
+            for (auto const& item : ledger->stateMap())
+            {
+                state_.bulkPut(item.key(), item.slice());
+                ++written;
+            }
+            state_.endBulk(header.slice());
+            bulk = false;
+            ++fullReloads_;
         }
     }
-
-    if (full)
+    catch (...)
     {
-        state_.beginBulk(info.seq);
-        for (auto const& item : ledger->stateMap())
-        {
-            state_.bulkPut(item.key(), item.slice());
-            ++written;
-        }
-        state_.endBulk(header.slice());
-        ++fullReloads_;
+        recoverState(bulk);
+        throw;
     }
 
     base_ = ledger;
@@ -350,6 +397,34 @@ DatabaseFlatImp::flush()
         << duration_cast<milliseconds>(steady_clock::now() - start).count()
         << "ms";
     return true;
+}
+
+void
+DatabaseFlatImp::recoverState(bool bulk)
+{
+    // base_ is left alone: the next flush compares it with whatever the
+    // store holds afterwards and reloads in full if they differ.
+    bool reopen = false;
+    try
+    {
+        if (bulk)
+            state_.abortBulk();
+    }
+    catch (std::exception const& e)
+    {
+        JLOG(j_.error()) << "flat: cannot discard failed bulk load: "
+                         << e.what();
+        reopen = true;
+    }
+    try
+    {
+        if (reopen || state_.faulted())
+            state_.recover();
+    }
+    catch (std::exception const& e)
+    {
+        JLOG(j_.fatal()) << "flat: cannot recover state store: " << e.what();
+    }
 }
 
 std::size_t
@@ -427,6 +502,7 @@ DatabaseFlatImp::rebuildLedger(Config const& config, Family& family)
 
     {
         std::lock_guard lock(flushMutex_);
+        std::lock_guard pendingLock(pendingMutex_);
         base_ = ledger;
         pending_ = ledger;
         lastFlushedSeq_ = info.seq;

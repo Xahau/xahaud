@@ -109,10 +109,18 @@ public:
     {
     }
 
+    /** Persist the newest noted ledger and flush history.
+
+        Called once validation producers have stopped, so a restart
+        resumes from the last validated ledger.
+    */
     void
     stop() override;
 
-    /** Remember a validated ledger as the next one to persist. */
+    /** Remember a validated ledger as the next one to persist.
+
+        Cheap and never blocked by a flush in progress.
+    */
     void
     noteValidated(std::shared_ptr<Ledger const> const& ledger);
 
@@ -177,6 +185,9 @@ private:
     HistorySegmentStore history_;
 
     std::mutex mutable flushMutex_;
+    // Guards pending_ alone, so noting a ledger never waits for a flush.
+    // Taken after flushMutex_ when both are held.
+    std::mutex mutable pendingMutex_;
     std::shared_ptr<Ledger const> pending_;
     std::shared_ptr<Ledger const> base_;
     std::uint32_t lastFlushedSeq_ = 0;
@@ -199,6 +210,10 @@ private:
 
     void
     storeLedgerHistory(Ledger const& ledger);
+
+    /** Return the state store to a usable state after a failed flush. */
+    void
+    recoverState(bool bulk);
 };
 
 }  // namespace NodeStore

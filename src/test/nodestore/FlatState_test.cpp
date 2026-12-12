@@ -43,6 +43,9 @@
 #include <optional>
 #include <random>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace ripple {
 namespace NodeStore {
 
@@ -413,10 +416,24 @@ class FlatState_test : public beast::unit_test::suite
         }
         BEAST_EXPECT(boost::filesystem::file_size(wal) == 0);
 
-        // An interrupted bulk load reopens empty.
+        // An interrupted bulk load over a committed ledger keeps it.
         {
             FlatStateStore s(o, journal);
             s.open();
+            s.beginBulk(20);
+            auto b = randomBlob(rng, 20, 100);
+            s.bulkPut(keyOf(1), makeSlice(b));
+            s.abandon();
+        }
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 10);
+            BEAST_EXPECT(matches(s, model));
+            BEAST_EXPECT(!boost::filesystem::exists(o.path + ".bulk"));
+
+            // An interrupted load into an empty store reopens empty.
+            s.clear();
             s.beginBulk(20);
             auto b = randomBlob(rng, 20, 100);
             s.bulkPut(keyOf(1), makeSlice(b));
@@ -929,14 +946,326 @@ class FlatState_test : public beast::unit_test::suite
         BEAST_EXPECT(fails("7", Config::LOAD));
     }
 
+    void
+    bulkLoad(
+        FlatStateStore& s,
+        std::uint32_t seq,
+        std::uint64_t salt,
+        int n,
+        Model& model,
+        std::mt19937_64& rng)
+    {
+        model.clear();
+        s.beginBulk(seq);
+        for (int i = 0; i < n; ++i)
+        {
+            auto b = randomBlob(rng, 20, 300);
+            s.bulkPut(keyOf(i, salt), makeSlice(b));
+            model[keyOf(i, salt)] = std::move(b);
+        }
+        auto const h = headerFor(seq);
+        s.endBulk(makeSlice(h));
+    }
+
+    void
+    commitOne(
+        FlatStateStore& s,
+        std::uint32_t seq,
+        uint256 const& key,
+        Model& model,
+        std::mt19937_64& rng)
+    {
+        auto b = randomBlob(rng, 20, 300);
+        auto const h = headerFor(seq);
+        s.commit({{key, makeSlice(b), false}}, seq, makeSlice(h));
+        model[key] = std::move(b);
+    }
+
+    void
+    testStateBulkReplace()
+    {
+        testcase("flat state: bulk replacement keeps the old ledger");
+        test::SuiteJournal journal("FlatState_test", *this);
+        namespace fs = boost::filesystem;
+        beast::temp_dir dir;
+        FlatStateStore::Options o;
+        o.path = dir.file("state");
+        o.checkpointCommits = 4;
+        auto const staged = o.path + ".bulk";
+        auto const old = o.path + ".old";
+
+        std::mt19937_64 rng(7);
+        Model model;
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            bulkLoad(s, 5, 1, 200, model, rng);
+            commitOne(s, 6, keyOf(1000, 1), model, rng);
+
+            // A failed load is discarded and the store keeps working.
+            s.beginBulk(10);
+            auto b = randomBlob(rng, 20, 100);
+            s.bulkPut(keyOf(1, 2), makeSlice(b));
+            BEAST_EXPECT(fs::exists(staged));
+            BEAST_EXPECT(s.committedSeq() == 6);
+            s.abortBulk();
+            BEAST_EXPECT(!fs::exists(staged));
+            BEAST_EXPECT(s.committedSeq() == 6);
+            BEAST_EXPECT(matches(s, model));
+            commitOne(s, 7, keyOf(1001, 1), model, rng);
+
+            // And a new load can start at once; a crash during it keeps
+            // the committed ledger.
+            s.beginBulk(10);
+            s.bulkPut(keyOf(1, 2), makeSlice(b));
+            s.abandon();
+        }
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 7);
+            BEAST_EXPECT(matches(s, model));
+            BEAST_EXPECT(!fs::exists(staged));
+
+            bulkLoad(s, 10, 3, 150, model, rng);
+            BEAST_EXPECT(s.committedSeq() == 10);
+            BEAST_EXPECT(matches(s, model));
+            BEAST_EXPECT(!fs::exists(staged) && !fs::exists(old));
+            BEAST_EXPECT(s.stats().bulkLoads == 1);
+            // The published store takes deltas.
+            commitOne(s, 11, keyOf(2000, 3), model, rng);
+            BEAST_EXPECT(matches(s, model));
+            s.close();
+        }
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 11);
+            BEAST_EXPECT(matches(s, model));
+        }
+
+        // A crash after the old store was moved aside, before the
+        // replacement was complete: the old store comes back.
+        fs::rename(o.path, old);
+        fs::create_directories(staged);
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 11);
+            BEAST_EXPECT(matches(s, model));
+            BEAST_EXPECT(!fs::exists(staged) && !fs::exists(old));
+        }
+
+        // The same crash with a complete replacement: it is published.
+        Model replacement;
+        {
+            auto so = o;
+            so.path = staged;
+            FlatStateStore s(so, journal);
+            s.open();
+            bulkLoad(s, 20, 4, 50, replacement, rng);
+            s.close();
+        }
+        fs::rename(o.path, old);
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 20);
+            BEAST_EXPECT(matches(s, replacement));
+            BEAST_EXPECT(!fs::exists(staged) && !fs::exists(old));
+        }
+    }
+
+    void
+    testStateGuards()
+    {
+        testcase("flat state: oversized entries, closed clear, recover");
+        test::SuiteJournal journal("FlatState_test", *this);
+        namespace fs = boost::filesystem;
+        beast::temp_dir dir;
+        FlatStateStore::Options o;
+        o.path = dir.file("state");
+        o.checkpointCommits = 100;
+        auto const wal = (fs::path(o.path) / "state.wal").string();
+
+        std::mt19937_64 rng(9);
+        Model model;
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            bulkLoad(s, 1, 1, 20, model, rng);
+
+            // Too large for any slot once the slot header is counted: it
+            // is refused before anything reaches the redo log.
+            Blob big(
+                FlatStateStore::sizeClasses().back() -
+                FlatStateStore::slotHeaderSize + 1);
+            auto const walBytes = s.stats().walBytesWritten;
+            auto const h2 = headerFor(2);
+            try
+            {
+                s.commit(
+                    {{keyOf(900), makeSlice(big), false}}, 2, makeSlice(h2));
+                fail("oversized entry accepted");
+            }
+            catch (std::runtime_error const&)
+            {
+                pass();
+            }
+            BEAST_EXPECT(s.stats().walBytesWritten == walBytes);
+            BEAST_EXPECT(!s.faulted());
+            BEAST_EXPECT(s.committedSeq() == 1);
+
+            // The largest entry that fits is accepted.
+            big.pop_back();
+            s.commit({{keyOf(900), makeSlice(big), false}}, 2, makeSlice(h2));
+            Blob got;
+            BEAST_EXPECT(s.fetch(keyOf(900), got) && got == big);
+            model[keyOf(900)] = std::move(big);
+
+            // recover() rebuilds from disk, replaying the redo log.
+            commitOne(s, 3, keyOf(901), model, rng);
+            s.recover();
+            BEAST_EXPECT(!s.faulted());
+            BEAST_EXPECT(s.committedSeq() == 3);
+            BEAST_EXPECT(matches(s, model));
+            commitOne(s, 4, keyOf(902), model, rng);
+
+            // clear() after a crash also removes the redo log.
+            commitOne(s, 5, keyOf(903), model, rng);
+            BEAST_EXPECT(fs::file_size(wal) > 0);
+            s.abandon();
+            s.clear();
+            BEAST_EXPECT(!fs::exists(wal));
+        }
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(!s.committedSeq());
+            BEAST_EXPECT(s.size() == 0);
+        }
+    }
+
+    void
+    testHistoryGuards()
+    {
+        testcase("history: newest copy, fixed width, bounded files, unlink");
+        test::SuiteJournal journal("FlatState_test", *this);
+        namespace fs = boost::filesystem;
+        beast::temp_dir dir;
+        HistorySegmentStore::Options o;
+        o.path = dir.file("history");
+        o.segmentLedgers = 100;
+        o.maxOpenFiles = 4;
+
+        std::mt19937_64 rng(11);
+        auto const dup = keyOf(77, 7);
+        auto const dupBlob = randomBlob(rng, 32, 64);
+        std::map<uint256, Blob> model;
+        auto allFound = [&](HistorySegmentStore const& h, std::uint32_t from) {
+            bool ok = true;
+            for (std::uint32_t seg = from; seg < 20; ++seg)
+            {
+                auto const obj = h.fetch(keyOf(seg, 1));
+                ok = ok && obj && obj->getData() == model[keyOf(seg, 1)];
+            }
+            return ok;
+        };
+        {
+            HistorySegmentStore h(o, journal);
+            h.open();
+            BEAST_EXPECT(
+                h.append(hotTRANSACTION_NODE, dup, makeSlice(dupBlob), 90));
+            BEAST_EXPECT(
+                h.append(hotTRANSACTION_NODE, dup, makeSlice(dupBlob), 110));
+            for (std::uint32_t seg = 0; seg < 20; ++seg)
+            {
+                auto b = randomBlob(rng, 32, 300);
+                BEAST_EXPECT(h.append(
+                    hotTRANSACTION_NODE,
+                    keyOf(seg, 1),
+                    makeSlice(b),
+                    seg * 100 + 5));
+                model[keyOf(seg, 1)] = std::move(b);
+                if (seg % 3 == 0)
+                    h.flush();
+            }
+            h.flush();
+            BEAST_EXPECT(h.stats().openFiles <= o.maxOpenFiles);
+            BEAST_EXPECT(allFound(h, 0));
+            BEAST_EXPECT(h.stats().openFiles <= o.maxOpenFiles);
+            h.close();
+        }
+        {
+            // Whatever order the files are scanned in, the index points at
+            // the newest copy, which outlives the older segment.
+            HistorySegmentStore h(o, journal);
+            h.open();
+            BEAST_EXPECT(h.segments().size() == 20);
+            BEAST_EXPECT(h.stats().openFiles <= o.maxOpenFiles);
+            BEAST_EXPECT(h.expireBefore(100) == 1);
+            auto const obj = h.fetch(dup);
+            BEAST_EXPECT(obj && obj->getData() == dupBlob);
+            BEAST_EXPECT(allFound(h, 1));
+            BEAST_EXPECT(h.stats().openFiles <= o.maxOpenFiles);
+        }
+
+        // The width is fixed once history exists.
+        auto const layout = (fs::path(o.path) / "segments.layout").string();
+        BEAST_EXPECT(fs::exists(layout));
+        auto expectRefused = [&](std::uint32_t width) {
+            auto o2 = o;
+            o2.segmentLedgers = width;
+            HistorySegmentStore h(o2, journal);
+            try
+            {
+                h.open();
+                fail("segment_ledgers change accepted");
+            }
+            catch (std::runtime_error const&)
+            {
+                pass();
+            }
+        };
+        expectRefused(50);
+        // History written before the width was recorded must at least
+        // line up with it; the width is then recorded.
+        fs::remove(layout);
+        expectRefused(200);
+        BEAST_EXPECT(!fs::exists(layout));
+        {
+            HistorySegmentStore h(o, journal);
+            h.open();
+            BEAST_EXPECT(fs::exists(layout));
+        }
+
+        // An unlink that fails keeps the segment, so expiry retries it.
+        if (::geteuid() != 0)
+        {
+            HistorySegmentStore h(o, journal);
+            h.open();
+            ::chmod(o.path.c_str(), 0555);
+            BEAST_EXPECT(h.expireBefore(500) == 0);
+            BEAST_EXPECT(h.segments().size() == 19);
+            BEAST_EXPECT(allFound(h, 1));
+            ::chmod(o.path.c_str(), 0755);
+            BEAST_EXPECT(h.expireBefore(500) == 4);
+            BEAST_EXPECT(h.segments().size() == 15);
+            BEAST_EXPECT(allFound(h, 5));
+        }
+    }
+
 public:
     void
     run() override
     {
         testStateStore();
         testStateCrashRecovery();
+        testStateBulkReplace();
+        testStateGuards();
         testRebuild();
         testHistorySegments();
+        testHistoryGuards();
         testLedgerLifecycle();
         testLoad();
     }

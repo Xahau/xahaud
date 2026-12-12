@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -141,9 +142,12 @@ public:
 
     /** Replace the whole contents, without logging every entry.
 
-        beginBulk() empties the store; every entry put until endBulk()
-        belongs to ledger seq. Until endBulk() writes the
-        checkpoint, a crash leaves a store that reopens empty.
+        Every entry put until endBulk() belongs to ledger seq. An empty
+        store is loaded in place. A store that holds a ledger keeps it
+        until the replacement, built and synced in a sibling directory,
+        is published by endBulk(): a failure or crash before then leaves
+        the previous ledger in place, and abortBulk() discards the partial
+        load so a new one can start.
     */
     void
     beginBulk(std::uint32_t seq);
@@ -153,6 +157,23 @@ public:
 
     void
     endBulk(Slice header);
+
+    /** Discard an unfinished bulk load. */
+    void
+    abortBulk();
+
+    /** Reopen from disk after a failed commit, discarding memory state.
+
+        A commit that fails after its redo log append leaves the slots,
+        the index and the log possibly disagreeing; the store refuses
+        further commits until this rebuilds it by scan and replay.
+    */
+    void
+    recover();
+
+    /** True after a failure that requires recover(). */
+    bool
+    faulted() const;
 
     /** Sync the slabs, write the checkpoint and truncate the redo log. */
     void
@@ -225,7 +246,10 @@ private:
     std::uint32_t commitsSinceCheckpoint_ = 0;
     bool open_ = false;
     bool bulk_ = false;
+    bool faulted_ = false;
     std::uint32_t bulkSeq_ = 0;
+    // The replacement being built by a bulk load over a committed ledger.
+    std::unique_ptr<FlatStateStore> staging_;
 
     std::optional<std::uint32_t> committedSeq_;
     Blob header_;
@@ -240,6 +264,12 @@ private:
 
     std::string
     file(std::string const& name) const;
+
+    std::string
+    siblingPath(char const* suffix) const;
+
+    std::string
+    parentDir() const;
 
     Slab&
     slab(std::uint8_t cls);
@@ -284,6 +314,18 @@ private:
 
     void
     clearLocked();
+
+    void
+    openLocked();
+
+    void
+    abortBulkLocked();
+
+    void
+    publishStagingLocked();
+
+    void
+    recoverSwap();
 
     void
     closeFiles();

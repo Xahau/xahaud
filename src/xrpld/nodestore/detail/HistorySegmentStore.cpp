@@ -25,9 +25,11 @@
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 
 namespace ripple {
@@ -37,6 +39,8 @@ namespace {
 
 constexpr std::uint32_t recordMagic = 0x54534846;  // "FHST"
 constexpr std::size_t checkAt = 16;
+char const* const layoutName = "segments.layout";
+char const* const layoutTmpName = "segments.layout.tmp";
 
 // Record header layout (recordHeaderSize bytes), then len bytes of data:
 //   0 magic  4 type  8 seq  12 len  16 check  24 hash[32]
@@ -114,6 +118,8 @@ HistorySegmentStore::HistorySegmentStore(
         Throw<std::runtime_error>("history segment store needs a path");
     if (options_.segmentLedgers == 0)
         Throw<std::runtime_error>("segment_ledgers must be at least 1");
+    if (options_.maxOpenFiles == 0)
+        Throw<std::runtime_error>("history needs at least 1 open file");
 }
 
 HistorySegmentStore::~HistorySegmentStore()
@@ -144,22 +150,26 @@ HistorySegmentStore::open()
     if (open_)
         return;
 
-    fs::create_directories(options_.path);
+    flat::createDirectories(options_.path, options_.syncMode, io_);
     segments_.clear();
     index_.clear();
     pendingBytes_ = 0;
     maxSeq_ = 0;
+    openFiles_ = 0;
+    dirNeedsSync_ = false;
 
+    std::vector<std::uint32_t> firsts;
     for (fs::directory_iterator it(options_.path), end; it != end; ++it)
     {
         std::uint32_t first;
-        if (!fs::is_regular_file(it->path()) ||
-            !parseName(it->path().filename().string(), first))
-            continue;
-        auto& seg = segments_[first];
-        seg.file.open(it->path().string());
-        scan(first, seg);
+        if (fs::is_regular_file(it->path()) &&
+            parseName(it->path().filename().string(), first))
+            firsts.push_back(first);
     }
+    checkLayout(firsts);
+    std::sort(firsts.begin(), firsts.end());
+    for (auto const first : firsts)
+        scan(first, segments_[first]);
 
     open_ = true;
     JLOG(j_.info()) << "history: opened " << options_.path << " with "
@@ -168,29 +178,147 @@ HistorySegmentStore::open()
 }
 
 void
+HistorySegmentStore::checkLayout(std::vector<std::uint32_t> const& firsts)
+{
+    namespace fs = boost::filesystem;
+    auto const width = options_.segmentLedgers;
+    auto const path = (fs::path(options_.path) / layoutName).string();
+    std::string const prefix = "segment_ledgers=";
+
+    if (fs::exists(path))
+    {
+        flat::File f;
+        f.open(path);
+        std::string text(f.size(), '\0');
+        text.resize(f.read(text.data(), text.size(), 0));
+        std::uint64_t stored = 0;
+        bool ok = text.compare(0, prefix.size(), prefix) == 0 &&
+            text.size() > prefix.size();
+        for (std::size_t i = prefix.size(); ok && i < text.size(); ++i)
+        {
+            if (text[i] == '\n')
+                break;
+            ok = text[i] >= '0' && text[i] <= '9' && stored < (1ull << 32);
+            stored = stored * 10 + static_cast<unsigned>(text[i] - '0');
+        }
+        if (!ok || stored == 0 || stored > 0xffffffffull)
+            Throw<std::runtime_error>("history: unreadable " + path);
+        // Expiry derives each segment's last ledger from the width: a
+        // different one could unlink a segment still holding live history.
+        if (stored != width)
+            Throw<std::runtime_error>(
+                "history in " + options_.path +
+                " was written with segment_ledgers=" + std::to_string(stored) +
+                ", not " + std::to_string(width) +
+                ": set segment_ledgers back or remove the history directory");
+        return;
+    }
+
+    // No record: a new store, or one written before the width was kept.
+    // Segment names must at least fall on multiples of the width.
+    for (auto const first : firsts)
+    {
+        if (first % width != 0)
+            Throw<std::runtime_error>(
+                "history segment " + segmentPath(first) +
+                " does not start on a multiple of segment_ledgers=" +
+                std::to_string(width) +
+                ": it was written with another segment_ledgers");
+    }
+    if (!firsts.empty())
+    {
+        JLOG(j_.warn()) << "history: recording segment_ledgers=" << width
+                        << " for existing history in " << options_.path;
+    }
+
+    auto const text = prefix + std::to_string(width) + "\n";
+    auto const tmp = (fs::path(options_.path) / layoutTmpName).string();
+    {
+        flat::File f;
+        f.open(tmp);
+        f.truncate(0);
+        f.write(text.data(), text.size(), 0, io_);
+        f.sync(options_.syncMode, io_);
+    }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0)
+        flat::throwErrno("rename", tmp);
+    flat::syncDirectory(options_.path, options_.syncMode, io_);
+}
+
+flat::File&
+HistorySegmentStore::handle(std::uint32_t first, Segment& seg) const
+{
+    seg.lastUse = ++useClock_;
+    if (seg.file.isOpen())
+        return seg.file;
+    evict(first);
+    seg.file.open(segmentPath(first));
+    ++openFiles_;
+    return seg.file;
+}
+
+void
+HistorySegmentStore::evict(std::uint32_t keep) const
+{
+    while (openFiles_ >= options_.maxOpenFiles)
+    {
+        Segment* victim = nullptr;
+        for (auto& [first, seg] : segments_)
+        {
+            if (first != keep && seg.file.isOpen() &&
+                (!victim || seg.lastUse < victim->lastUse))
+                victim = &seg;
+        }
+        if (!victim)
+            return;
+        if (victim->needsSync)
+        {
+            victim->file.sync(options_.syncMode, io_);
+            victim->needsSync = false;
+        }
+        closeHandle(*victim);
+    }
+}
+
+void
+HistorySegmentStore::closeHandle(Segment& seg) const
+{
+    if (!seg.file.isOpen())
+        return;
+    seg.file.close();
+    --openFiles_;
+}
+
+void
 HistorySegmentStore::scan(std::uint32_t first, Segment& seg)
 {
-    auto const size = seg.file.size();
+    auto& file = handle(first, seg);
+    auto const size = file.size();
     std::vector<std::uint8_t> data;
     std::uint64_t offset = 0;
     while (offset + recordHeaderSize <= size)
     {
         std::uint8_t hdr[recordHeaderSize];
-        if (seg.file.read(hdr, recordHeaderSize, offset) != recordHeaderSize ||
+        if (file.read(hdr, recordHeaderSize, offset) != recordHeaderSize ||
             get32(hdr) != recordMagic)
             break;
         auto const len = get32(hdr + 12);
         if (len > size - offset - recordHeaderSize)
             break;
         data.resize(len);
-        if (seg.file.read(data.data(), len, offset + recordHeaderSize) != len ||
+        if (file.read(data.data(), len, offset + recordHeaderSize) != len ||
             checksum(hdr, data.data(), len) != get64(hdr + checkAt))
             break;
 
         uint256 hash;
         std::memcpy(hash.data(), hdr + 24, 32);
         auto const seq = get32(hdr + 8);
-        index_[hash] = Loc{offset, first, len};
+        // The newest segment holding a copy wins, as on append, whatever
+        // order the files are scanned in.
+        Loc const loc{offset, first, len};
+        if (auto [it, inserted] = index_.try_emplace(hash, loc);
+            !inserted && it->second.segment <= first)
+            it->second = loc;
         seg.keys.push_back(hash);
         maxSeq_ = std::max(maxSeq_, seq);
         offset += recordHeaderSize + len;
@@ -200,8 +328,8 @@ HistorySegmentStore::scan(std::uint32_t first, Segment& seg)
     {
         JLOG(j_.warn()) << "history: cutting " << (size - offset)
                         << " bytes of incomplete records from "
-                        << seg.file.path();
-        seg.file.truncate(offset);
+                        << segmentPath(first);
+        file.truncate(offset);
     }
     seg.written = offset;
 }
@@ -212,18 +340,22 @@ HistorySegmentStore::close()
     std::lock_guard lock(mutex_);
     if (!open_)
         return;
-    for (auto& [first, seg] : segments_)
+    std::exception_ptr error;
+    try
     {
-        writePending(seg);
-        if (seg.needsSync)
-            seg.file.sync(options_.syncMode, io_);
-        seg.needsSync = false;
-        seg.file.close();
+        flushLocked();
+    }
+    catch (...)
+    {
+        error = std::current_exception();
     }
     segments_.clear();
     index_.clear();
     pendingBytes_ = 0;
+    openFiles_ = 0;
     open_ = false;
+    if (error)
+        std::rethrow_exception(error);
 }
 
 void
@@ -233,6 +365,8 @@ HistorySegmentStore::abandon()
     segments_.clear();
     index_.clear();
     pendingBytes_ = 0;
+    openFiles_ = 0;
+    dirNeedsSync_ = false;
     open_ = false;
 }
 
@@ -242,11 +376,29 @@ HistorySegmentStore::segmentFor(std::uint32_t first)
     auto it = segments_.find(first);
     if (it != segments_.end())
         return it->second;
-    auto& seg = segments_[first];
-    seg.file.open(segmentPath(first));
-    seg.written = seg.file.size();
+
+    // Open first: a failed open must not leave a segment without a file.
+    auto const path = segmentPath(first);
+    bool const existed = boost::filesystem::exists(path);
+    Segment seg;
+    evict(first);
+    seg.file.open(path);
+    ++openFiles_;
+    try
+    {
+        seg.written = seg.file.size();
+    }
+    catch (...)
+    {
+        closeHandle(seg);
+        throw;
+    }
+    seg.lastUse = ++useClock_;
+    auto& s = segments_.emplace(first, std::move(seg)).first->second;
+    if (!existed)
+        dirNeedsSync_ = true;
     ++counts_.segmentsCreated;
-    return seg;
+    return s;
 }
 
 bool
@@ -297,17 +449,18 @@ HistorySegmentStore::append(
     if (pendingBytes_ >= options_.maxPendingBytes)
     {
         for (auto& [f, s] : segments_)
-            writePending(s);
+            writePending(f, s);
     }
     return true;
 }
 
 void
-HistorySegmentStore::writePending(Segment& seg)
+HistorySegmentStore::writePending(std::uint32_t first, Segment& seg)
 {
     if (seg.pending.empty())
         return;
-    seg.file.write(seg.pending.data(), seg.pending.size(), seg.written, io_);
+    handle(first, seg)
+        .write(seg.pending.data(), seg.pending.size(), seg.written, io_);
     seg.written += seg.pending.size();
     pendingBytes_ -= seg.pending.size();
     seg.pending.clear();
@@ -321,16 +474,29 @@ HistorySegmentStore::flush()
     std::lock_guard lock(mutex_);
     if (!open_)
         return;
+    flushLocked();
+    ++counts_.flushes;
+}
+
+void
+HistorySegmentStore::flushLocked()
+{
     for (auto& [first, seg] : segments_)
     {
-        writePending(seg);
+        writePending(first, seg);
         if (seg.needsSync)
         {
-            seg.file.sync(options_.syncMode, io_);
+            handle(first, seg).sync(options_.syncMode, io_);
             seg.needsSync = false;
         }
     }
-    ++counts_.flushes;
+    // A new segment's name must be durable before the state commit that
+    // follows a flush can depend on the transaction trees in it.
+    if (dirNeedsSync_)
+    {
+        flat::syncDirectory(options_.path, options_.syncMode, io_);
+        dirNeedsSync_ = false;
+    }
 }
 
 std::shared_ptr<NodeObject>
@@ -339,7 +505,7 @@ HistorySegmentStore::read(Loc const& loc, uint256 const& hash) const
     auto const it = segments_.find(loc.segment);
     if (it == segments_.end())
         return {};
-    auto const& seg = it->second;
+    auto& seg = it->second;
 
     std::uint8_t hdr[recordHeaderSize];
     Blob data(loc.len);
@@ -353,13 +519,26 @@ HistorySegmentStore::read(Loc const& loc, uint256 const& hash) const
                 seg.pending.data() + at + recordHeaderSize,
                 loc.len);
     }
-    else if (
-        seg.file.read(hdr, recordHeaderSize, loc.offset) != recordHeaderSize ||
-        seg.file.read(data.data(), loc.len, loc.offset + recordHeaderSize) !=
-            loc.len)
+    else
     {
-        JLOG(j_.error()) << "history: short read of " << hash;
-        return {};
+        flat::File* file = nullptr;
+        try
+        {
+            file = &handle(loc.segment, seg);
+        }
+        catch (std::exception const& e)
+        {
+            JLOG(j_.error())
+                << "history: cannot read " << hash << ": " << e.what();
+            return {};
+        }
+        if (file->read(hdr, recordHeaderSize, loc.offset) != recordHeaderSize ||
+            file->read(data.data(), loc.len, loc.offset + recordHeaderSize) !=
+                loc.len)
+        {
+            JLOG(j_.error()) << "history: short read of " << hash;
+            return {};
+        }
     }
 
     if (checksum(hdr, data.data(), loc.len) != get64(hdr + checkAt) ||
@@ -403,6 +582,21 @@ HistorySegmentStore::expireBefore(std::uint32_t seq)
             break;
 
         auto& seg = it->second;
+        auto const path = segmentPath(first);
+        boost::system::error_code ec;
+        fs::remove(path, ec);
+        if (ec)
+        {
+            boost::system::error_code existsEc;
+            if (fs::exists(path, existsEc) || existsEc)
+            {
+                // Keep everything so the next expiry retries the unlink.
+                JLOG(j_.error()) << "history: cannot remove " << path << ": "
+                                 << ec.message();
+                ++it;
+                continue;
+            }
+        }
         for (auto const& key : seg.keys)
         {
             auto const found = index_.find(key);
@@ -410,22 +604,11 @@ HistorySegmentStore::expireBefore(std::uint32_t seq)
                 index_.erase(found);
         }
         pendingBytes_ -= seg.pending.size();
-        auto const path = seg.file.path();
         auto const bytes = seg.written;
-        seg.file.close();
-        boost::system::error_code ec;
-        fs::remove(path, ec);
-        if (ec)
-        {
-            JLOG(j_.error())
-                << "history: cannot remove " << path << ": " << ec.message();
-        }
-        else
-        {
-            ++removed;
-            ++counts_.segmentsUnlinked;
-            counts_.bytesUnlinked += bytes;
-        }
+        closeHandle(seg);
+        ++removed;
+        ++counts_.segmentsUnlinked;
+        counts_.bytesUnlinked += bytes;
         it = segments_.erase(it);
     }
     if (removed)
@@ -469,13 +652,18 @@ HistorySegmentStore::pendingBytes() const
 HistorySegmentStore::Stats
 HistorySegmentStore::stats() const
 {
-    std::lock_guard lock(mutex_);
-    Stats s = counts_;
-    s.bytesWritten = io_.bytesWritten;
-    s.writeCalls = io_.writeCalls;
-    s.syncCalls = io_.syncCalls;
-    s.liveSegments = segments_.size();
-    s.indexedObjects = index_.size();
+    Stats s;
+    {
+        std::lock_guard lock(mutex_);
+        s = counts_;
+        s.bytesWritten = io_.bytesWritten;
+        s.writeCalls = io_.writeCalls;
+        s.syncCalls = io_.syncCalls;
+        s.liveSegments = segments_.size();
+        s.indexedObjects = index_.size();
+        s.openFiles = openFiles_;
+    }
+    // The directory walk needs no lock; fetches should not wait for it.
     s.allocatedBytes = flat::allocatedBytes(options_.path);
     return s;
 }

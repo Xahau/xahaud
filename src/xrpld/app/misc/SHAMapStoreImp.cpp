@@ -359,6 +359,10 @@ SHAMapStoreImp::makeNodeStore(int readThreads)
 void
 SHAMapStoreImp::onLedgerClosed(std::shared_ptr<Ledger const> const& ledger)
 {
+    // The flat store persists the newest noted ledger when the node store
+    // stops, which is after every producer of validated ledgers has.
+    if (dbFlat_)
+        dbFlat_->noteValidated(ledger);
     {
         std::lock_guard lock(mutex_);
         newLedger_ = ledger;
@@ -515,13 +519,23 @@ SHAMapStoreImp::run()
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            working_ = false;
-            rendezvous_.notify_all();
+            // type=flat: a ledger noted while the last one was being
+            // persisted is handled now rather than after the next close.
+            // Other backends keep their established rotation timing.
+            bool const queued = dbFlat_ && newLedger_;
+            if (!queued || stop_)
+            {
+                working_ = false;
+                rendezvous_.notify_all();
+            }
             if (stop_)
             {
                 return;
             }
-            cond_.wait(lock);
+            if (dbFlat_)
+                cond_.wait(lock, [this] { return stop_ || newLedger_; });
+            else
+                cond_.wait(lock);
             if (newLedger_)
             {
                 validatedLedger = std::move(newLedger_);
@@ -993,26 +1007,9 @@ SHAMapStoreImp::stop()
         }
         thread_.join();
     }
-
-    if (dbFlat_)
-    {
-        // Persist the newest validated ledger so a restart resumes there.
-        try
-        {
-            std::shared_ptr<Ledger const> last;
-            {
-                std::lock_guard lock(mutex_);
-                last = std::move(newLedger_);
-            }
-            dbFlat_->noteValidated(last);
-            dbFlat_->flush();
-        }
-        catch (std::exception const& e)
-        {
-            JLOG(journal_.fatal())
-                << "flat node store: final flush failed: " << e.what();
-        }
-    }
+    // type=flat: the final flush of the newest validated ledger happens in
+    // the node store's stop(), after the job queue (whose accept jobs
+    // validate ledgers) has stopped.
 }
 
 std::optional<LedgerIndex>
