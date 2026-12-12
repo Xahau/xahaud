@@ -1114,6 +1114,104 @@ public:
     }
 
     void
+    testAwaitTxSets()
+    {
+        using namespace csf;
+        using namespace std::chrono;
+        testcase("await tx sets");
+
+        // As with featureRNG: five validators, each with a transaction only
+        // it holds that forced inclusion puts into the ledger, so that the
+        // set they agree on is one nobody held when the round began. One
+        // tracking server follows them, holds none of those transactions,
+        // and takes a while to get hold of a transaction set.
+        auto const owner = [](Tx const& tx) -> std::optional<PeerID> {
+            return PeerID{tx.id() / 1000 - 1};
+        };
+
+        struct Outcome
+        {
+            bool synchronized;
+            std::size_t branches;
+            std::size_t closeJumps;
+            std::size_t validatedJumps;
+        };
+
+        auto const run = [&](milliseconds grace, milliseconds txSetDelay) {
+            ConsensusParms const parms{};
+            Sim sim;
+            PeerGroup validators = sim.createGroup(5);
+            PeerGroup tracking = sim.createGroup(1);
+            auto const delay =
+                round<milliseconds>(0.2 * parms.ledgerGRANULARITY);
+            validators.trustAndConnect(validators, delay);
+            tracking.trustAndConnect(validators, delay);
+
+            for (Peer* p : validators)
+            {
+                p->txOwner = owner;
+                // a proposing node never waits, whatever it is told
+                p->txSetWait = grace;
+                p->openTxs.insert(
+                    Tx{(static_cast<std::uint32_t>(p->id) + 1) * 1000 + 1});
+            }
+
+            Peer* const tracker = tracking[0];
+            tracker->runAsValidator = false;
+            tracker->txOwner = owner;
+            tracker->txSetWait = grace;
+            tracker->delays.recvTxSet = txSetDelay;
+
+            JumpCollector jumps;
+            sim.collectors.add(jumps);
+
+            // Long enough for a server that fell behind to catch up again.
+            sim.run(40s);
+
+            return Outcome{
+                sim.synchronized(),
+                sim.branches(),
+                jumps.closeJumps.size(),
+                jumps.fullyValidatedJumps.size()};
+        };
+
+        // The sets reach the tracking server in time. It builds the ledger
+        // the validators build, whether or not it is prepared to wait.
+        for (auto const grace : {0ms, 2000ms})
+        {
+            auto const o = run(grace, 0ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 0 && o.validatedJumps == 0);
+        }
+
+        // The validators have validated their ledger by the time the sets
+        // reach the tracking server. Without the grace period it accepts
+        // the set it holds, builds a ledger of its own and has to switch to
+        // the validators' chain afterwards.
+        {
+            auto const o = run(0ms, 3000ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 1);
+        }
+
+        // With it, the sets arrive while it waits, and it builds the ledger
+        // the validators built.
+        {
+            auto const o = run(2000ms, 3000ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 0 && o.validatedJumps == 0);
+        }
+
+        // It does not wait for ever. If the sets take longer than the grace
+        // period it goes ahead as it would have, and recovers the same way.
+        {
+            auto const o = run(2000ms, 8000ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 1);
+        }
+    }
+
+    void
     run() override
     {
         testShouldCloseLedger();
@@ -1130,6 +1228,7 @@ public:
         testPreferredByBranch();
         testPauseForLaggards();
         testForcedInclusion();
+        testAwaitTxSets();
     }
 };
 

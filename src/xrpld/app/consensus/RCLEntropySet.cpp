@@ -126,7 +126,7 @@ withoutEntropy(SHAMap const& set)
 }
 
 std::shared_ptr<SHAMap>
-rebuild(SHAMap const& base, Txns const& txns, uint256 const& setHash)
+assemble(SHAMap const& base, Txns const& txns)
 {
     auto map = base.snapShot(true);
     for (auto const& tx : txns)
@@ -134,9 +134,14 @@ rebuild(SHAMap const& base, Txns const& txns, uint256 const& setHash)
         if (!map->addItem(SHAMapNodeType::tnTRANSACTION_NM, tx))
             return {};
     }
+    return map->snapShot(false);
+}
 
-    auto set = map->snapShot(false);
-    if (set->getHash().as_uint256() != setHash)
+std::shared_ptr<SHAMap>
+rebuild(SHAMap const& base, Txns const& txns, uint256 const& setHash)
+{
+    auto set = assemble(base, txns);
+    if (!set || set->getHash().as_uint256() != setHash)
         return {};
     return set;
 }
@@ -175,6 +180,217 @@ uniqueId(uint256 const& digest, Slice const& publicKey, Slice const& signature)
     s.addVL(publicKey);
     s.addVL(signature);
     return s.getSHA512Half();
+}
+
+//------------------------------------------------------------------------------
+
+bool
+Assembler::round(uint256 const& prevLedger)
+{
+    if (prevLedger == round_)
+        return false;
+
+    round_ = prevLedger;
+    bases_.clear();
+    serial_ = 0;
+    sets_.clear();
+    txns_.clear();
+    candidates_.clear();
+
+    for (auto& pending : pending_)
+    {
+        pending.tried = 0;
+        if (pending.prevLedger == round_)
+            learn(pending.txns);
+    }
+    return true;
+}
+
+void
+Assembler::push(uint256 const& prevLedger, uint256 const& setHash, Txns txns)
+{
+    bool const ours = prevLedger == round_;
+
+    // Whatever becomes of the entropy set, its transactions are part of
+    // what this round's positions are made of.
+    if (ours)
+        learn(txns);
+
+    if (ours && sets_.count(setHash) != 0)
+        return;
+
+    // Every validator that reaches a position pushes the same content, and
+    // each copy gets here. Compare the transactions as well as the hashes: a
+    // wrong list signed for a real set hash must not block the right one.
+    for (auto const& pending : pending_)
+    {
+        if (pending.prevLedger == prevLedger && pending.setHash == setHash &&
+            std::equal(
+                pending.txns.begin(),
+                pending.txns.end(),
+                txns.begin(),
+                txns.end(),
+                [](auto const& a, auto const& b) {
+                    return a->key() == b->key();
+                }))
+            return;
+    }
+
+    if (pending_.size() >= maxPending)
+    {
+        auto it = std::find_if(
+            pending_.begin(), pending_.end(), [this](auto const& pending) {
+                return pending.prevLedger != round_;
+            });
+        pending_.erase(it != pending_.end() ? it : pending_.begin());
+    }
+
+    pending_.push_back(Pending{prevLedger, setHash, std::move(txns)});
+}
+
+void
+Assembler::base(SHAMap const& set)
+{
+    auto const hash = set.getHash().as_uint256();
+
+    // We hold the set, so nothing is waiting to build it any more.
+    std::erase_if(pending_, [&](auto const& pending) {
+        return pending.prevLedger == round_ && pending.setHash == hash;
+    });
+
+    // A set is only taken apart again if its base has since made room for
+    // newer ones.
+    if (auto const it = sets_.find(hash);
+        it != sets_.end() && hasBase(it->second))
+        return;
+
+    auto const txns = entropyTxns(set);
+    learn(txns);
+
+    auto stripped = set.snapShot(true);
+    for (auto const& tx : txns)
+        stripped->delItem(tx->key());
+    stripped = stripped->snapShot(false);
+
+    auto const baseHash = stripped->getHash().as_uint256();
+    sets_[hash] = baseHash;
+    if (hasBase(baseHash))
+        return;
+
+    if (bases_.size() >= maxBases)
+        bases_.erase(bases_.begin());
+    bases_.push_back(Base{++serial_, std::move(stripped), baseHash});
+}
+
+std::vector<std::shared_ptr<SHAMap>>
+Assembler::build()
+{
+    std::vector<std::shared_ptr<SHAMap>> built;
+
+    // The sets validators have named.
+    for (auto it = pending_.begin(); it != pending_.end();)
+    {
+        // Another round's. It waits for that round, or ages out.
+        if (it->prevLedger != round_)
+        {
+            ++it;
+            continue;
+        }
+
+        std::shared_ptr<SHAMap> set;
+        for (auto const& base : bases_)
+        {
+            if (base.serial <= it->tried)
+                continue;
+            if ((set = rebuild(*base.set, it->txns, it->setHash)))
+            {
+                sets_[it->setHash] = base.hash;
+                break;
+            }
+        }
+
+        if (set)
+        {
+            built.push_back(std::move(set));
+            it = pending_.erase(it);
+        }
+        else
+        {
+            // The validator's other transactions are in none of our bases.
+            it->tried = serial_;
+            ++it;
+        }
+    }
+
+    // The set nobody has named yet: every contribution we know of, on each
+    // base. Earlier ones are kept, for validators that had seen less.
+    if (!txns_.empty())
+    {
+        Txns all;
+        all.reserve(txns_.size());
+        for (auto const& tx : txns_)
+            all.push_back(tx.second);
+
+        for (auto& base : bases_)
+        {
+            if (base.candidateOf == all.size())
+                continue;
+            base.candidateOf = all.size();
+
+            auto set = assemble(*base.set, all);
+            if (!set)
+                continue;
+
+            auto const hash = set->getHash().as_uint256();
+            if (sets_.count(hash) != 0 || candidate(hash))
+                continue;
+
+            if (candidates_.size() >= maxCandidates)
+                candidates_.erase(candidates_.begin());
+            candidates_.emplace_back(hash, std::move(set));
+        }
+    }
+
+    return built;
+}
+
+std::shared_ptr<SHAMap>
+Assembler::candidate(uint256 const& setHash) const
+{
+    for (auto const& candidate : candidates_)
+    {
+        if (candidate.first == setHash)
+            return candidate.second;
+    }
+    return {};
+}
+
+std::size_t
+Assembler::waiting() const
+{
+    return std::count_if(
+        pending_.begin(), pending_.end(), [this](auto const& pending) {
+            return pending.prevLedger == round_;
+        });
+}
+
+void
+Assembler::learn(Txns const& txns)
+{
+    for (auto const& tx : txns)
+    {
+        if (txns_.size() >= maxTxns)
+            return;
+        txns_.emplace(tx->key(), tx);
+    }
+}
+
+bool
+Assembler::hasBase(uint256 const& hash) const
+{
+    return std::any_of(bases_.begin(), bases_.end(), [&](auto const& base) {
+        return base.hash == hash;
+    });
 }
 
 }  // namespace entropy_set

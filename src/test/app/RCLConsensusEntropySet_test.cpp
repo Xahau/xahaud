@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <test/jtx.h>
+#include <xrpld/app/consensus/RCLCxPeerPos.h>
 #include <xrpld/app/consensus/RCLEntropySet.h>
 #include <xrpld/app/ledger/InboundTransactions.h>
 #include <xrpld/app/misc/NetworkOPs.h>
@@ -49,8 +50,9 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
 {
     using Txns = entropy_set::Txns;
 
-    // The entropy sets RCLConsensus remembers (maxPendingEntropySets).
-    static constexpr std::size_t maxPending = 256;
+    // The entropy sets RCLConsensus remembers.
+    static constexpr std::size_t maxPending =
+        entropy_set::Assembler::maxPending;
 
     // What RCLConsensus::Adaptor::makeEntropyTx builds, for validator n.
     static boost::intrusive_ptr<SHAMapItem const>
@@ -186,6 +188,30 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         return set;
     }
 
+    // The position validator n takes on a transaction set, reaching
+    // consensus as a trusted proposal does.
+    static void
+    propose(
+        jtx::Env& env,
+        std::uint32_t n,
+        uint256 const& prev,
+        uint256 const& setHash)
+    {
+        auto const [pk, sk] = generateKeyPair(
+            KeyType::secp256k1, generateSeed("validator" + std::to_string(n)));
+        auto const now = env.app().timeKeeper().closeTime();
+        RCLCxPeerPos::Proposal proposal{
+            prev,
+            RCLCxPeerPos::Proposal::seqJoin,
+            setHash,
+            now,
+            now,
+            calcNodeID(pk)};
+        auto const sig = signDigest(pk, sk, proposal.signingHash());
+        env.app().getOPs().processTrustedProposal(RCLCxPeerPos{
+            pk, sig, sha512Half(n, prev, setHash), std::move(proposal)});
+    }
+
     // A validating server with a closed ledger behind it and one transaction
     // in its open ledger.
     void
@@ -230,15 +256,20 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         BEAST_EXPECT(!ops.processEntropySet(prev, h1, {e1}));
         BEAST_EXPECT(!have(env, h1));
 
-        // The other one's arrives while our ledger is still open. It is for
-        // our round, but there is nothing to build its set from yet.
+        // We start the round. We have not closed, but that validator has,
+        // and its set is built from what our position would be if we closed
+        // now: the open ledger.
         startRound(env);
         BEAST_EXPECT(ops.getConsensus().prevLedgerID() == prev);
-        BEAST_EXPECT(ops.processEntropySet(prev, h2, {e2}));
-        BEAST_EXPECT(!have(env, h1));
-        BEAST_EXPECT(!have(env, h2));
+        BEAST_EXPECT(have(env, h1));
 
-        // Once we close, both sets are built from our own position.
+        // So is the set of a validator whose entropy set arrives while our
+        // ledger is still open.
+        BEAST_EXPECT(!have(env, h2));
+        BEAST_EXPECT(ops.processEntropySet(prev, h2, {e2}));
+        BEAST_EXPECT(have(env, h2));
+
+        // Both are in place when we close and take our own position.
         closeOpenLedger(env);
         BEAST_EXPECT(have(env, h1));
         BEAST_EXPECT(have(env, h2));
@@ -473,6 +504,108 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         BEAST_EXPECT(have(env, h));
     }
 
+    void
+    testOtherBase()
+    {
+        testcase("Other transactions than ours");
+        using namespace jtx;
+
+        Env env{*this, envconfig(validator, ""), supported_amendments()};
+        prepare(env);
+
+        auto& ops = env.app().getOPs();
+        auto const prev = env.closed()->info().hash;
+        auto const seq = env.closed()->info().seq + 1;
+        auto const base = openTxns(env);
+
+        startRound(env);
+        closeOpenLedger(env);
+
+        auto const ours = ourSet(env);
+        if (!ours)
+            return;
+        auto const ourEntropy = entropy_set::entropyTxns(*ours);
+
+        // Two validators hold a transaction we do not. Neither of their
+        // sets can be built from our position.
+        auto const theirs = with(base, {otherTx(seq, 1)});
+        auto const e3 = entropyTx(seq, 3);
+        auto const e4 = entropyTx(seq, 4);
+        auto const p3 = makeSet(env, with(theirs, {e3}));
+        auto const p4 = makeSet(env, with(theirs, {e4}));
+        BEAST_EXPECT(ops.processEntropySet(prev, hashOf(p3), {e3}));
+        BEAST_EXPECT(ops.processEntropySet(prev, hashOf(p4), {e4}));
+        BEAST_EXPECT(!have(env, hashOf(p3)));
+        BEAST_EXPECT(!have(env, hashOf(p4)));
+
+        // One of them arrives from a peer. What it holds besides ttENTROPY
+        // is what the other is built from.
+        env.app().getInboundTransactions().giveSet(hashOf(p3), p3, true);
+        BEAST_EXPECT(have(env, hashOf(p3)));
+        BEAST_EXPECT(have(env, hashOf(p4)));
+
+        // And the position the round converges on is ready on their
+        // transactions as well as on ours, before anybody has proposed it
+        // or pushed an entropy set for it.
+        auto const merged =
+            makeSet(env, with(theirs, sorted(with(ourEntropy, {e3, e4}))));
+        BEAST_EXPECT(!have(env, hashOf(merged)));
+        propose(env, 3, prev, hashOf(merged));
+        BEAST_EXPECT(have(env, hashOf(merged)));
+
+        BEAST_EXPECT(phase(env) == ConsensusPhase::establish);
+    }
+
+    void
+    testTracking()
+    {
+        testcase("Tracking server");
+        using namespace jtx;
+
+        // A server that does not validate takes a position with no ttENTROPY
+        // in it, which is waiting on the validators' entropy: no validator
+        // will agree to it as it is. What it is waiting for is built as the
+        // entropy sets come in.
+        Env env{*this, supported_amendments()};
+        prepare(env);
+
+        auto& ops = env.app().getOPs();
+        auto const prev = env.closed()->info().hash;
+        auto const seq = env.closed()->info().seq + 1;
+        auto const base = openTxns(env);
+
+        startRound(env);
+        closeOpenLedger(env);
+
+        auto const ours = ourSet(env);
+        if (!ours)
+            return;
+        BEAST_EXPECT(entropy_set::entropyTxns(*ours).empty());
+
+        // the validators' initial positions
+        auto const e1 = entropyTx(seq, 1);
+        auto const e2 = entropyTx(seq, 2);
+        auto const h1 = hashOf(makeSet(env, with(base, {e1})));
+        auto const h2 = hashOf(makeSet(env, with(base, {e2})));
+        BEAST_EXPECT(ops.processEntropySet(prev, h1, {e1}));
+        BEAST_EXPECT(ops.processEntropySet(prev, h2, {e2}));
+        BEAST_EXPECT(have(env, h1));
+        BEAST_EXPECT(have(env, h2));
+
+        // The position they converge on. Its entropy set has not arrived,
+        // and consensus has the set the moment a validator proposes it.
+        auto const merged = hashOf(makeSet(env, with(base, sorted({e1, e2}))));
+        BEAST_EXPECT(!have(env, merged));
+        propose(env, 1, prev, merged);
+        BEAST_EXPECT(have(env, merged));
+
+        // A late copy of its entropy set changes nothing.
+        BEAST_EXPECT(ops.processEntropySet(prev, merged, sorted({e1, e2})));
+        BEAST_EXPECT(have(env, merged));
+
+        BEAST_EXPECT(phase(env) == ConsensusPhase::establish);
+    }
+
 public:
     void
     run() override
@@ -482,6 +615,8 @@ public:
         testBounded();
         testSameContent();
         testNotValidating();
+        testOtherBase();
+        testTracking();
     }
 };
 

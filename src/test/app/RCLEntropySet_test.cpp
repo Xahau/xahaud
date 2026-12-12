@@ -345,6 +345,379 @@ class RCLEntropySet_test : public beast::unit_test::suite
         BEAST_EXPECT(id != uniqueId(digest(set, prev, ids), pk.slice(), sig));
     }
 
+    // The transaction set items of serialized transactions, ordered by ID
+    // as an entropy set carries them.
+    static entropy_set::Txns
+    items(std::vector<Blob> const& txs)
+    {
+        entropy_set::Txns txns;
+        for (auto const& tx : txs)
+            txns.push_back(item(tx));
+        std::sort(txns.begin(), txns.end(), [](auto const& a, auto const& b) {
+            return a->key() < b->key();
+        });
+        return txns;
+    }
+
+    static std::vector<Blob>
+    with(std::vector<Blob> txs, std::vector<Blob> const& more)
+    {
+        txs.insert(txs.end(), more.begin(), more.end());
+        return txs;
+    }
+
+    void
+    testAssemblerBases()
+    {
+        testcase("Assembler: bases");
+        using namespace entropy_set;
+
+        test::SuiteJournal journal("RCLEntropySet_test", *this);
+        tests::TestNodeFamily f(journal);
+
+        std::uint32_t const seq = 7;
+        uint256 const prev = sha512Half(seq);
+
+        // Validators 1 and 2 hold the transactions we hold. Validators 3
+        // and 4 hold one more.
+        std::vector<Blob> const ours{otherTx(seq, 1), otherTx(seq, 2)};
+        std::vector<Blob> const theirs = with(ours, {otherTx(seq, 3)});
+        Blob const e1 = entropyTx(seq, 1);
+        Blob const e2 = entropyTx(seq, 2);
+        Blob const e3 = entropyTx(seq, 3);
+        Blob const e4 = entropyTx(seq, 4);
+        auto const p1 = makeSet(f, with(ours, {e1}));
+        auto const p2 = makeSet(f, with(ours, {e2}));
+        auto const p3 = makeSet(f, with(theirs, {e3}));
+        auto const p4 = makeSet(f, with(theirs, {e4}));
+
+        Assembler a;
+        BEAST_EXPECT(a.round(prev));
+        BEAST_EXPECT(!a.round(prev));
+
+        // Entropy sets with nothing to build them from yet.
+        a.push(prev, hashOf(p1), items({e1}));
+        a.push(prev, hashOf(p3), items({e3}));
+        BEAST_EXPECT(a.waiting() == 2);
+        BEAST_EXPECT(a.known() == 2);
+        BEAST_EXPECT(a.build().empty());
+
+        // Our own position, without a contribution of ours.
+        a.base(*makeSet(f, ours));
+        {
+            auto const built = a.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p1));
+        }
+        BEAST_EXPECT(a.waiting() == 1);
+
+        // each set is returned once
+        BEAST_EXPECT(a.build().empty());
+
+        // One that arrives later is built from the base we have.
+        a.push(prev, hashOf(p2), items({e2}));
+        {
+            auto const built = a.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p2));
+        }
+
+        // and is not waited for again when another validator pushes it
+        a.push(prev, hashOf(p2), items({e2}));
+        BEAST_EXPECT(a.waiting() == 1);
+
+        // Validator 4's cannot be built from our transactions either.
+        a.push(prev, hashOf(p4), items({e4}));
+        BEAST_EXPECT(a.build().empty());
+        BEAST_EXPECT(a.waiting() == 2);
+
+        // Validator 3's set is acquired from a peer. Nothing waits to build
+        // it any more, and what it holds besides ttENTROPY is what
+        // validator 4's set is built from.
+        a.base(*p3);
+        BEAST_EXPECT(a.waiting() == 1);
+        {
+            auto const built = a.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p4));
+        }
+        BEAST_EXPECT(a.waiting() == 0);
+        BEAST_EXPECT(a.known() == 4);
+
+        // Sets we have seen before change nothing.
+        a.base(*p3);
+        a.base(*p4);
+        a.base(*makeSet(f, ours));
+        BEAST_EXPECT(a.build().empty());
+
+        // A set that is not the one named is never built, and does not get
+        // in the way of the entropy set that is right.
+        {
+            Assembler b;
+            b.round(prev);
+            b.base(*makeSet(f, ours));
+            uint256 const named = sha512Half(hashOf(p1));
+            b.push(prev, named, items({e1}));
+            b.push(prev, hashOf(p1), items({e2}));
+            BEAST_EXPECT(b.build().empty());
+            BEAST_EXPECT(b.waiting() == 2);
+            BEAST_EXPECT(!b.candidate(named));
+
+            b.push(prev, hashOf(p1), items({e1}));
+            auto const built = b.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p1));
+            BEAST_EXPECT(b.waiting() == 2);
+        }
+
+        // The oldest base makes room for a newer one, and comes back when
+        // its set is seen again.
+        {
+            Assembler b;
+            b.round(prev);
+            auto const first = makeSet(f, ours);
+            b.base(*first);
+            for (std::uint32_t i = 0; i < Assembler::maxBases; ++i)
+                b.base(*makeSet(f, with(ours, {otherTx(seq, 100 + i)})));
+
+            b.push(prev, hashOf(p1), items({e1}));
+            BEAST_EXPECT(b.build().empty());
+
+            b.base(*first);
+            auto const built = b.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p1));
+        }
+    }
+
+    void
+    testAssemblerCandidates()
+    {
+        testcase("Assembler: candidates");
+        using namespace entropy_set;
+
+        test::SuiteJournal journal("RCLEntropySet_test", *this);
+        tests::TestNodeFamily f(journal);
+
+        std::uint32_t const seq = 7;
+        uint256 const prev = sha512Half(seq);
+
+        std::vector<Blob> const ours{otherTx(seq, 1), otherTx(seq, 2)};
+        std::vector<Blob> const theirs = with(ours, {otherTx(seq, 3)});
+        Blob const e1 = entropyTx(seq, 1);
+        Blob const e2 = entropyTx(seq, 2);
+        Blob const e3 = entropyTx(seq, 3);
+        Blob const e4 = entropyTx(seq, 4);
+
+        auto const hashWith = [&](std::vector<Blob> const& txs,
+                                  std::vector<Blob> const& entropy) {
+            return hashOf(makeSet(f, with(txs, entropy)));
+        };
+
+        Assembler a;
+        a.round(prev);
+
+        // A server that does not validate: its position holds no ttENTROPY,
+        // and nothing can be said about what the round will agree on.
+        a.base(*makeSet(f, ours));
+        BEAST_EXPECT(a.build().empty());
+        BEAST_EXPECT(a.known() == 0);
+        BEAST_EXPECT(!a.candidate(hashWith(ours, {})));
+
+        // The first validator's initial position. The set with every
+        // contribution we know of is that position, which we hold.
+        a.push(prev, hashWith(ours, {e1}), items({e1}));
+        BEAST_EXPECT(a.build().size() == 1);
+        BEAST_EXPECT(!a.candidate(hashWith(ours, {e1})));
+
+        // The second. Nobody has proposed the two merged, or pushed an
+        // entropy set for that, but the set is ready for whoever does.
+        a.push(prev, hashWith(ours, {e2}), items({e2}));
+        BEAST_EXPECT(a.build().size() == 1);
+        {
+            auto const merged = hashWith(ours, {e1, e2});
+            auto const set = a.candidate(merged);
+            BEAST_EXPECT(set && hashOf(set) == merged);
+        }
+
+        // The third. The set for validators that have seen all three is
+        // ready, and the one for those that had only seen two still is.
+        a.push(prev, hashWith(ours, {e3}), items({e3}));
+        BEAST_EXPECT(a.build().size() == 1);
+        BEAST_EXPECT(a.candidate(hashWith(ours, {e1, e2, e3})));
+        BEAST_EXPECT(a.candidate(hashWith(ours, {e1, e2})));
+
+        // Combinations we never held are left to their entropy sets,
+        BEAST_EXPECT(!a.candidate(hashWith(ours, {e2, e3})));
+
+        // which build them like any other position.
+        a.push(prev, hashWith(ours, {e2, e3}), items({e2, e3}));
+        {
+            auto const built = a.build();
+            BEAST_EXPECT(
+                built.size() == 1 &&
+                hashOf(built[0]) == hashWith(ours, {e2, e3}));
+        }
+
+        // A set acquired from a peer tells us of a fourth contribution and
+        // of other transactions. There is a candidate for each base.
+        a.base(*makeSet(f, with(theirs, {e4})));
+        BEAST_EXPECT(a.build().empty());
+        BEAST_EXPECT(a.known() == 4);
+        BEAST_EXPECT(a.candidate(hashWith(ours, {e1, e2, e3, e4})));
+        BEAST_EXPECT(a.candidate(hashWith(theirs, {e1, e2, e3, e4})));
+        BEAST_EXPECT(a.candidate(hashWith(ours, {e1, e2, e3})));
+
+        // nothing new, nothing built
+        BEAST_EXPECT(a.build().empty());
+
+        // A validator's own position holds its own contribution, which is
+        // part of the candidate like any other.
+        {
+            Assembler b;
+            b.round(prev);
+            b.base(*makeSet(f, with(ours, {e1})));
+            BEAST_EXPECT(b.build().empty());
+            BEAST_EXPECT(b.known() == 1);
+            BEAST_EXPECT(!b.candidate(hashWith(ours, {e1})));
+
+            b.push(prev, hashWith(ours, {e2}), items({e2}));
+            BEAST_EXPECT(b.build().size() == 1);
+            BEAST_EXPECT(b.candidate(hashWith(ours, {e1, e2})));
+        }
+
+        // Only so many candidates are kept, oldest out first.
+        {
+            Assembler b;
+            b.round(prev);
+            b.base(*makeSet(f, ours));
+
+            std::vector<Blob> entropy;
+            std::vector<uint256> hashes;
+            for (std::uint32_t i = 0; i < Assembler::maxCandidates + 2; ++i)
+            {
+                entropy.push_back(entropyTx(seq, 100 + i));
+                hashes.push_back(hashWith(ours, entropy));
+                // a merged position, pushed for some other base
+                b.push(prev, sha512Half(i, prev), items(entropy));
+                BEAST_EXPECT(b.build().empty());
+                BEAST_EXPECT(b.candidate(hashes.back()));
+            }
+            BEAST_EXPECT(!b.candidate(hashes[0]));
+            BEAST_EXPECT(!b.candidate(hashes[1]));
+            BEAST_EXPECT(b.candidate(hashes[2]));
+        }
+    }
+
+    void
+    testAssemblerRounds()
+    {
+        testcase("Assembler: rounds");
+        using namespace entropy_set;
+
+        test::SuiteJournal journal("RCLEntropySet_test", *this);
+        tests::TestNodeFamily f(journal);
+
+        std::uint32_t const seq = 7;
+        uint256 const prev = sha512Half(seq);
+        uint256 const next = sha512Half(seq + 1);
+
+        std::vector<Blob> const ours{otherTx(seq, 1)};
+        Blob const e1 = entropyTx(seq, 1);
+        Blob const e2 = entropyTx(seq, 2);
+        Blob const e3 = entropyTx(seq, 3);
+        auto const base = makeSet(f, ours);
+        auto const p1 = makeSet(f, with(ours, {e1}));
+        auto const p2 = makeSet(f, with(ours, {e2}));
+        auto const p3 = makeSet(f, with(ours, {e3}));
+        auto const merged = hashOf(makeSet(f, with(ours, {e1, e2})));
+
+        {
+            Assembler a;
+            a.round(prev);
+            a.base(*base);
+
+            // A validator that is ahead of us. Its entropy set is kept for
+            // its round, and is no part of ours even though it would fit.
+            a.push(next, hashOf(p1), items({e1}));
+            BEAST_EXPECT(a.waiting() == 0);
+            BEAST_EXPECT(a.known() == 0);
+            BEAST_EXPECT(a.build().empty());
+
+            a.push(prev, hashOf(p2), items({e2}));
+            a.push(prev, hashOf(p3), items({e3}));
+            BEAST_EXPECT(a.build().size() == 2);
+            BEAST_EXPECT(a.known() == 2);
+            BEAST_EXPECT(a.candidate(hashOf(makeSet(f, with(ours, {e2, e3})))));
+
+            // The next round. What we knew and built is gone, and what was
+            // pushed ahead of the round is there from the start.
+            BEAST_EXPECT(a.round(next));
+            BEAST_EXPECT(a.waiting() == 1);
+            BEAST_EXPECT(a.known() == 1);
+            BEAST_EXPECT(
+                !a.candidate(hashOf(makeSet(f, with(ours, {e2, e3})))));
+            BEAST_EXPECT(a.build().empty());
+
+            a.base(*base);
+            auto const built = a.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p1));
+
+            // An entropy set for the round we left is not used.
+            a.push(prev, hashOf(p2), items({e2}));
+            BEAST_EXPECT(a.build().empty());
+            BEAST_EXPECT(a.known() == 1);
+            BEAST_EXPECT(!a.candidate(merged));
+
+            // until we are back in it
+            BEAST_EXPECT(a.round(prev));
+            a.base(*base);
+            BEAST_EXPECT(a.build().size() == 1);
+        }
+
+        // Entropy sets of other rounds never cost us one of ours.
+        {
+            Assembler a;
+            a.round(prev);
+            a.push(prev, hashOf(p1), items({e1}));
+            for (std::size_t i = 0; i < Assembler::maxPending + 10; ++i)
+                a.push(sha512Half(i, prev), sha512Half(prev, i), items({e1}));
+            a.push(prev, hashOf(p2), items({e2}));
+            BEAST_EXPECT(a.waiting() == 2);
+
+            a.base(*base);
+            BEAST_EXPECT(a.build().size() == 2);
+        }
+
+        // Among those of other rounds, the oldest goes first: with `others`
+        // in between, is the first still there when its round starts?
+        auto const survives = [&](std::size_t others) {
+            Assembler a;
+            a.round(prev);
+            a.push(next, hashOf(p1), items({e1}));
+            for (std::size_t i = 0; i < others; ++i)
+                a.push(sha512Half(i, prev), sha512Half(prev, i), items({e1}));
+            a.push(next, hashOf(p2), items({e2}));
+
+            a.round(next);
+            a.base(*base);
+            auto const built = a.build();
+            // the newest one is always there
+            BEAST_EXPECT(!built.empty() && built.size() <= 2);
+            return built.size() == 2;
+        };
+        BEAST_EXPECT(survives(Assembler::maxPending - 2));
+        BEAST_EXPECT(!survives(Assembler::maxPending - 1));
+
+        // The same content is remembered once, whoever signed it.
+        {
+            Assembler a;
+            a.round(prev);
+            a.push(next, hashOf(p1), items({e1}));
+            for (std::size_t i = 0; i < Assembler::maxPending + 1; ++i)
+                a.push(sha512Half(prev), sha512Half(prev, 1), items({e1}));
+
+            a.round(next);
+            a.base(*base);
+            BEAST_EXPECT(a.build().size() == 1);
+        }
+    }
+
 public:
     void
     run() override
@@ -352,6 +725,9 @@ public:
         testTransactions();
         testSets();
         testDigest();
+        testAssemblerBases();
+        testAssemblerCandidates();
+        testAssemblerRounds();
     }
 };
 

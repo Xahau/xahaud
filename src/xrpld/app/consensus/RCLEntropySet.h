@@ -28,7 +28,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace ripple {
@@ -111,6 +113,16 @@ entropyTxns(SHAMap const& set);
 std::shared_ptr<SHAMap>
 withoutEntropy(SHAMap const& set);
 
+/** A copy of a transaction set with transactions added to it.
+
+    @param base The set to add to.
+    @param txns The transactions to add.
+    @return The immutable set, or nullptr if `base` already holds one of
+            `txns`.
+*/
+std::shared_ptr<SHAMap>
+assemble(SHAMap const& base, Txns const& txns);
+
 /** Build the transaction set a validator named from an entropy set.
 
     @param base    Our transactions other than ttENTROPY (see withoutEntropy).
@@ -146,6 +158,152 @@ digest(uint256 const& prevLedger, uint256 const& setHash, Txns const& txns);
 */
 uint256
 uniqueId(uint256 const& digest, Slice const& publicKey, Slice const& signature);
+
+/** Builds the transaction sets of a round's positions before they are
+    needed.
+
+    With featureRNG a server knows two things about every round ahead of
+    time: no position a validator takes can be built from what the server
+    holds, and what is missing, the validators' ttENTROPY transactions, is on
+    its way in entropy sets. So it does not wait to be asked for a set. From
+    every entropy set and every transaction set of the round it gets hold of,
+    it builds what it can:
+
+    - the set each entropy set names, from every base it has. A base is the
+      transactions other than ttENTROPY of a set of this round: our own
+      position, the open ledger before we have a position, and every set
+      acquired from a peer. A validator whose other transactions are not ours
+      usually shares them with the validators whose sets we did acquire.
+    - for every base, that base with every ttENTROPY of the round we have
+      seen. This is the position the round converges on once each validator
+      has merged the others' contributions, so it is there when the first
+      validator proposes it, whether or not the entropy set for it arrives.
+
+    Everything is built to a hash, so a base or a transaction that does not
+    belong costs a comparison and nothing else.
+
+    Not thread safe.
+*/
+class Assembler
+{
+public:
+    /** The most entropy sets remembered. A round produces about one per
+        validator plus one per merged position, so this is several rounds.
+    */
+    static constexpr std::size_t maxPending = 256;
+
+    /** The most bases sets are built from. */
+    static constexpr std::size_t maxBases = 8;
+
+    /** The most sets kept that no entropy set has named. */
+    static constexpr std::size_t maxCandidates = 64;
+
+    /** Work on the round that builds on a ledger.
+
+        Entropy sets pushed for that round before we got to it are put to
+        use. What was built for the round we were in is dropped.
+
+        @return Whether we were working on another round.
+    */
+    bool
+    round(uint256 const& prevLedger);
+
+    /** Remember an entropy set a trusted validator pushed, for any round.
+
+        Content already remembered is not remembered again. When full, the
+        oldest entropy set of a round other than ours makes room, so that
+        nothing a peer replays can cost us one we are waiting to use.
+
+        @param prevLedger The ledger the validator's position builds on
+        @param setHash The transaction set of that position
+        @param txns The ttENTROPY transactions of that set
+    */
+    void
+    push(uint256 const& prevLedger, uint256 const& setHash, Txns txns);
+
+    /** A transaction set of this round that we hold: our own position, the
+        open ledger while we have no position, or a set acquired from a peer.
+
+        Its transactions other than ttENTROPY become a base, its ttENTROPY
+        transactions are added to the ones we know, and an entropy set
+        waiting to build it is dropped.
+    */
+    void
+    base(SHAMap const& set);
+
+    /** Build everything that can be built and has not been.
+
+        @return The sets entropy sets named that could now be built. Each is
+                returned once.
+    */
+    std::vector<std::shared_ptr<SHAMap>>
+    build();
+
+    /** A set build() made that no entropy set has named so far.
+
+        @return The set with this hash, or nullptr.
+    */
+    std::shared_ptr<SHAMap>
+    candidate(uint256 const& setHash) const;
+
+    /** The entropy sets for this round whose sets we could not build yet. */
+    std::size_t
+    waiting() const;
+
+    /** The ttENTROPY transactions of this round we have seen. */
+    std::size_t
+    known() const
+    {
+        return txns_.size();
+    }
+
+private:
+    struct Pending
+    {
+        uint256 prevLedger;
+        uint256 setHash;
+        Txns txns;
+        // The newest base we failed to build it from, so that each base is
+        // only tried once.
+        std::uint64_t tried = 0;
+    };
+
+    struct Base
+    {
+        std::uint64_t serial;
+        std::shared_ptr<SHAMap> set;
+        uint256 hash;
+        // How many of txns_ the candidate we last built from it held.
+        std::size_t candidateOf = 0;
+    };
+
+    void
+    learn(Txns const& txns);
+
+    bool
+    hasBase(uint256 const& hash) const;
+
+    // The ledger the round we are working on builds on.
+    uint256 round_;
+
+    // Oldest first, for every round.
+    std::vector<Pending> pending_;
+
+    // Everything below is for round_.
+
+    // Oldest first.
+    std::vector<Base> bases_;
+    std::uint64_t serial_ = 0;
+
+    // The sets we hold or have built, and the base of each.
+    std::map<uint256, uint256> sets_;
+
+    // Every ttENTROPY transaction seen, by ID. Only ever added to.
+    std::map<uint256, boost::intrusive_ptr<SHAMapItem const>> txns_;
+
+    // Oldest first.
+    std::vector<std::pair<uint256, std::shared_ptr<SHAMap>>> candidates_;
+};
 
 }  // namespace entropy_set
 }  // namespace ripple

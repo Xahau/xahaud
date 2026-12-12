@@ -50,6 +50,7 @@ namespace ripple {
 class InboundTransactions;
 class LocalTxs;
 class LedgerMaster;
+class OpenView;
 class ValidatorKeys;
 
 /** Manages the generic consensus algorithm for use by the RCL.
@@ -99,31 +100,20 @@ class RCLConsensus
         // onClose, which runs under the consensus lock.
         std::optional<std::pair<uint256, uint256>> rngSecret_;
 
-        // featureRNG: an entropy set (see RCLEntropySet.h) a trusted
-        // validator pushed for one of its positions, whose transaction set
-        // we have not been able to build yet.
-        struct PendingEntropySet
-        {
-            RCLCxLedger::ID prevLedger;
-            RCLTxSet::ID setHash;
-            entropy_set::Txns txns;
-            // The base we last failed to build it from, so that we only try
-            // again once our own position has changed.
-            std::optional<uint256> triedBase;
-        };
-
-        // The most entropy sets we remember. A round produces about one per
-        // validator plus one per merged position, so this is several rounds.
-        constexpr static std::size_t maxPendingEntropySets = 256;
-
-        // Oldest first. Only touched under the consensus lock.
-        std::vector<PendingEntropySet> pendingEntropySets_;
-
-        // The ID of the transaction set of our position, and that set
-        // without its ttENTROPY transactions. Only touched under the
+        // featureRNG: builds the transaction sets of this round's positions
+        // from the entropy sets validators push, ahead of the proposals
+        // that name them (see RCLEntropySet.h). Only touched under the
         // consensus lock.
-        std::optional<std::pair<RCLTxSet::ID, std::shared_ptr<SHAMap>>>
-            entropyBase_;
+        entropy_set::Assembler entropySets_;
+
+        // The open ledger entropySets_ last took a base from, so that each
+        // one is only gone through once. Only touched under the consensus
+        // lock.
+        std::shared_ptr<OpenView const> entropyOpen_;
+
+        // Whether featureRNG is enabled in the ledger the round we were last
+        // started on builds on.
+        bool rngRound_ = false;
 
     public:
         using Ledger_t = RCLCxLedger;
@@ -226,7 +216,7 @@ class RCLConsensus
         forcedTxOwner(RCLCxTx const& tx, RCLCxLedger const& prevLedger) const;
 
         /** featureRNG: remember an entropy set a trusted validator pushed,
-            until rebuildEntropySets can build its transaction set. Content
+            for rebuildEntropySets to build its transaction set from. Content
             already remembered is not remembered again.
 
             Must be called under the consensus lock.
@@ -241,26 +231,69 @@ class RCLConsensus
             RCLTxSet::ID const& setHash,
             entropy_set::Txns txns);
 
-        /** featureRNG: build the transaction sets of the entropy sets we
-            remember for this round from the transactions of our own position.
+        /** featureRNG: a transaction set of this round that we did not make
+            ourselves: one that arrived from a peer, or that a position names
+            and we held. Validators' positions differ by their ttENTROPY
+            transactions and usually by nothing else, so the rest of this set
+            is what other sets of the round are built from, as well as the
+            rest of our own.
 
-            Each set that hashes to what its validator named is handed over as
-            if it had been acquired from a peer. The others stay until our
-            position changes or they are pushed out by newer ones, and are
-            acquired from peers in the meantime as before.
+            Must be called under the consensus lock.
+        */
+        void
+        addEntropyBase(RCLTxSet const& set);
+
+        /** featureRNG: build every transaction set of this round that we can
+            from the entropy sets we remember, ahead of the proposals that
+            name them.
+
+            They are built from our own position, from the open ledger while
+            we do not have a position, and from the sets given to
+            addEntropyBase. A set a validator's entropy set named is handed
+            over as if it had been acquired from a peer. A set built on the
+            expectation that validators merge each other's contributions is
+            kept until a position names it (see acquireTxSet). What cannot be
+            built yet stays until a later call can build it or newer entropy
+            sets push it out, and is acquired from peers in the meantime as
+            before.
 
             Must be called under the consensus lock, and not from within a
             call into Consensus.
 
             @param prevLedger The ledger this round builds on
-            @param ours The transaction set of our current position
+            @param ours The transaction set of our position, if we have one
+            @param open Whether our ledger is still open
+            @param missing The sets peers' positions name that consensus does
+                           not hold (see Consensus::missingTxSets)
         */
         void
         rebuildEntropySets(
             RCLCxLedger::ID const& prevLedger,
-            RCLTxSet const& ours);
+            RCLTxSet const* ours,
+            bool open,
+            std::vector<RCLTxSet::ID> const& missing);
+
+        /** featureRNG: how long a server that is not proposing puts off
+            accepting a round the network has moved on from, while most
+            peers hold a position whose transaction set it does not hold.
+
+            Such a server has no entropy contribution of its own, and the
+            position it takes when it closes holds none at all: it is waiting
+            on the validators' entropy. As long as their sets have not
+            reached it, its position is not what they agreed on.
+
+            @see Consensus::awaitTxSets
+        */
+        std::chrono::milliseconds
+        txSetGrace(RCLCxLedger const& prevLedger) const;
 
     private:
+        /** The transactions of an open ledger as a transaction set, which is
+            our initial position before any pseudo-transactions are added.
+        */
+        std::shared_ptr<SHAMap>
+        openTxSet(OpenView const& view) const;
+
         /** featureRNG: push the ttENTROPY transactions of the position we
             just proposed, unless another validator has already pushed the
             same ones for the same position.
