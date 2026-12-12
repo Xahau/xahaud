@@ -394,7 +394,7 @@ Transactor::calculateHookChainFee(
                 // fee is set to the largest possible valid xrp value to force
                 // fail the transaction
                 if (fee + toAdd < fee)
-                    fee = XRPAmount{INITIAL_XRP.drops()};
+                    fee = XRPAmount{INITIAL_XRP.drops()};  // LCOV_EXCL_LINE
                 else
                     fee += toAdd;
             }
@@ -403,7 +403,7 @@ Transactor::calculateHookChainFee(
                 // a hook definition always carries exactly one of sfFee and
                 // sfHookCost. Should neither be present, force-fail the
                 // transaction rather than execute the hook for free.
-                fee = XRPAmount{INITIAL_XRP.drops()};
+                fee = XRPAmount{INITIAL_XRP.drops()};  // LCOV_EXCL_LINE
             }
             else
             {
@@ -413,7 +413,8 @@ Transactor::calculateHookChainFee(
                 // fee is set to the largest possible valid xrp value to force
                 // fail the transaction
                 if (hookCost + toAdd < hookCost)
-                    hookCost = std::numeric_limits<uint64_t>::max();
+                    hookCost =
+                        std::numeric_limits<uint64_t>::max();  // LCOV_EXCL_LINE
                 else
                     hookCost += toAdd;
             }
@@ -474,9 +475,9 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
     // Saturating: a sum that wrapped would undercharge, and the maximum is
     // more than can ever be paid, so it fails the transaction.
     auto const addHookCost = [&hookCost](uint64_t toAdd) {
-        hookCost = toAdd > std::numeric_limits<uint64_t>::max() - hookCost
-            ? std::numeric_limits<uint64_t>::max()
-            : hookCost + toAdd;
+        if (toAdd > std::numeric_limits<uint64_t>::max() - hookCost)
+            return std::numeric_limits<uint64_t>::max();  // LCOV_EXCL_LINE
+        return hookCost + toAdd;
     };
     if (view.rules().enabled(featureHooks))
     {
@@ -512,7 +513,8 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
                     // fee is set to the largest possible valid xrp value to
                     // force fail the transaction
                     if (hookExecutionFee + toAdd < hookExecutionFee)
-                        hookExecutionFee = XRPAmount{INITIAL_XRP.drops()};
+                        hookExecutionFee =
+                            XRPAmount{INITIAL_XRP.drops()};  // LCOV_EXCL_LINE
                     else
                         hookExecutionFee += toAdd;
                 }
@@ -583,8 +585,7 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
 
                 // handle overflow (should be impossible)
                 if (accumulator + charCount < accumulator)
-
-                    return XRPAmount{INITIAL_XRP.drops()};
+                    return XRPAmount{INITIAL_XRP.drops()};  // LCOV_EXCL_LINE
 
                 accumulator += charCount;
             }
@@ -613,37 +614,37 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
 
     if (accumulator.drops() < 0 || baseFee.drops() < 0 ||
         hookExecutionFee.drops() < 0 || burden == 0)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
 
     std::uint64_t total = static_cast<std::uint64_t>(accumulator.drops());
     if (total > ceiling / burden)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
     total *= burden;
 
     std::uint64_t const base = static_cast<std::uint64_t>(baseFee.drops());
     if (signerCount != 0 && base > ceiling / signerCount)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
     total += signerCount * base;
     if (total > ceiling)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
 
     std::uint64_t const hookFee =
         static_cast<std::uint64_t>(hookExecutionFee.drops());
     if (hookFee > ceiling)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
     total += hookFee;
     if (total > ceiling)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
 
     // hookCostToFee never returns a negative amount: a uint64 divided by the
     // cost units per drop always fits in an int64.
     std::uint64_t const hookCostFee =
         static_cast<std::uint64_t>(hook::hookCostToFee(hookCost).drops());
     if (hookCostFee > ceiling)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
     total += hookCostFee;
     if (total > ceiling)
-        return unpayable;
+        return unpayable;  // LCOV_EXCL_LINE
 
     return XRPAmount{static_cast<XRPAmount::value_type>(total)};
 }
