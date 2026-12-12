@@ -21,6 +21,7 @@
 
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/misc/NetworkOPs.h>
+#include <xrpld/app/misc/detail/DatabaseFlatImp.h>
 #include <xrpld/app/misc/detail/OnlineDeleteRanges.h>
 #include <xrpld/app/rdb/State.h>
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
@@ -140,6 +141,7 @@ SHAMapStoreImp::SHAMapStoreImp(
     if (onlineDeleteConfigured)
         get_if_exists(section, "online_delete", deleteInterval_);
     isNullBackend_ = config.nullBackend();
+    isFlatBackend_ = config.flatBackend();
 
     if (isNullBackend_)
     {
@@ -152,9 +154,18 @@ SHAMapStoreImp::SHAMapStoreImp(
             Throw<std::runtime_error>(
                 "RWDB null mode requires a finite ledger_history > 0");
         }
-        JLOG(journal_.info())
-            << "RWDB null mode: node store is ephemeral, " << "retaining "
-            << config.LEDGER_HISTORY << " ledgers in memory";
+        if (isFlatBackend_)
+        {
+            JLOG(journal_.info())
+                << "flat mode: state persisted as flat entries, retaining "
+                << config.LEDGER_HISTORY << " ledgers in memory";
+        }
+        else
+        {
+            JLOG(journal_.info())
+                << "RWDB null mode: node store is ephemeral, " << "retaining "
+                << config.LEDGER_HISTORY << " ledgers in memory";
+        }
     }
 
     // For RWDB, default online_delete to ledger_history only when the
@@ -232,7 +243,20 @@ SHAMapStoreImp::makeNodeStore(int readThreads)
 
     std::unique_ptr<NodeStore::Database> db;
 
-    if (isNullBackend_)
+    if (isFlatBackend_)
+    {
+        // Resident state trees, persisted as flat entries plus history
+        // segments. No rotation and no object cache.
+        auto dbf = std::make_unique<NodeStore::DatabaseFlatImp>(
+            scheduler_,
+            readThreads,
+            nscfg,
+            app_.logs().journal(nodeStoreName_));
+        fdRequired_ += dbf->fdRequired();
+        dbFlat_ = dbf.get();
+        db = std::move(dbf);
+    }
+    else if (isNullBackend_)
     {
         // Tree-only: use the existing NullFactory (type=none). No
         // DatabaseRotatingImp, no rotation thread, no object cache.
@@ -506,6 +530,22 @@ SHAMapStoreImp::run()
                 continue;
         }
 
+        if (dbFlat_)
+        {
+            try
+            {
+                dbFlat_->onLedgerValidated(validatedLedger);
+            }
+            catch (std::exception const& e)
+            {
+                JLOG(journal_.fatal())
+                    << "flat node store: cannot persist ledger "
+                    << validatedLedger->info().seq << ": " << e.what();
+            }
+            if (!deleteInterval_)
+                continue;
+        }
+
         LedgerIndex const validatedSeq = validatedLedger->info().seq;
         if (!lastRotated)
         {
@@ -537,7 +577,15 @@ SHAMapStoreImp::run()
             {
                 // Null node store: nothing to copy or rotate. Resident
                 // trees are kept alive by LedgerMaster's retained window,
-                // so only the SQL cleanup above applies.
+                // so only the SQL cleanup above applies. The flat store
+                // drops its history by unlinking whole segment files.
+                if (dbFlat_)
+                {
+                    auto const removed = dbFlat_->expireHistory(lastRotated);
+                    JLOG(journal_.info())
+                        << "flat: unlinked " << removed
+                        << " history segments before " << lastRotated;
+                }
                 lastRotated = validatedSeq;
                 state_db_.setLastRotated(lastRotated);
                 JLOG(journal_.info())
@@ -944,6 +992,26 @@ SHAMapStoreImp::stop()
             cond_.notify_one();
         }
         thread_.join();
+    }
+
+    if (dbFlat_)
+    {
+        // Persist the newest validated ledger so a restart resumes there.
+        try
+        {
+            std::shared_ptr<Ledger const> last;
+            {
+                std::lock_guard lock(mutex_);
+                last = std::move(newLedger_);
+            }
+            dbFlat_->noteValidated(last);
+            dbFlat_->flush();
+        }
+        catch (std::exception const& e)
+        {
+            JLOG(journal_.fatal())
+                << "flat node store: final flush failed: " << e.what();
+        }
     }
 }
 

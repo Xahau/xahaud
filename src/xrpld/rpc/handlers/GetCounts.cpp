@@ -22,6 +22,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/NetworkOPs.h>
+#include <xrpld/app/misc/detail/DatabaseFlatImp.h>
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
 #include <xrpld/ledger/CachedSLEs.h>
 #include <xrpld/nodestore/Database.h>
@@ -128,6 +129,10 @@ getCountsJson(Application& app, int minObjectCount)
     ret[jss::uptime] = uptime;
 
     app.getNodeStore().getCountsJson(ret);
+
+    if (auto const* flat = dynamic_cast<NodeStore::DatabaseFlatImp const*>(
+            &app.getNodeStore()))
+        ret["flat_node_store"] = flat->getJson();
 
     return ret;
 }

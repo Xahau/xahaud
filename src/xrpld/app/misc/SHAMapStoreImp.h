@@ -37,6 +37,10 @@
 
 namespace ripple {
 
+namespace NodeStore {
+class DatabaseFlatImp;
+}
+
 class NetworkOPs;
 
 class SHAMapStoreImp : public SHAMapStore
@@ -93,6 +97,7 @@ private:
     NodeStore::Scheduler& scheduler_;
     beast::Journal const journal_;
     NodeStore::DatabaseRotating* dbRotating_ = nullptr;
+    NodeStore::DatabaseFlatImp* dbFlat_ = nullptr;
     SavedStateDB state_db_;
     std::thread thread_;
     bool stop_ = false;
@@ -108,6 +113,7 @@ private:
     std::uint32_t deleteInterval_ = 0;
     bool advisoryDelete_ = false;
     bool isNullBackend_ = false;
+    bool isFlatBackend_ = false;
     std::uint32_t deleteBatch_ = 100;
     std::chrono::milliseconds backOff_{100};
     std::chrono::seconds ageThreshold_{60};
@@ -273,7 +279,9 @@ public:
         // SQLite lock contention and confusing pauses. Database will shrink
         // incrementally during rotation. Custom tools will provide pruning
         // management for specialized needs.
-        if (deleteInterval_)
+        // type=flat persists state from this thread even when
+        // online_delete is off.
+        if (deleteInterval_ || dbFlat_)
         {
             thread_ = std::thread(&SHAMapStoreImp::run, this);
         }

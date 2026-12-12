@@ -45,6 +45,7 @@
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/misc/ValidatorKeys.h>
 #include <xrpld/app/misc/ValidatorSite.h>
+#include <xrpld/app/misc/detail/DatabaseFlatImp.h>
 #include <xrpld/app/paths/PathRequests.h>
 #include <xrpld/app/rdb/RelationalDatabase.h>
 #include <xrpld/app/rdb/Wallet.h>
@@ -1158,6 +1159,14 @@ private:
     void
     startGenesisLedger();
 
+    /** [node_db] type=flat: resume from the ledger the flat state store
+        holds, rebuilding its state tree in memory.
+
+        @return false if there is none or it fails verification.
+    */
+    bool
+    loadFlatStateLedger();
+
     std::shared_ptr<Ledger>
     getLastFullLedger();
 
@@ -1336,11 +1345,13 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
         if (!config_->standalone())
             m_networkOPs->setNeedNetworkLedger();
 
-        startGenesisLedger();
+        if (!loadFlatStateLedger())
+            startGenesisLedger();
     }
     else
     {
-        startGenesisLedger();
+        if (!loadFlatStateLedger())
+            startGenesisLedger();
     }
 
     if (auto const& forcedRange = config().FORCED_LEDGER_RANGE_PRESENT)
@@ -1752,6 +1763,33 @@ ApplicationImp::fdRequired() const
 }
 
 //------------------------------------------------------------------------------
+
+bool
+ApplicationImp::loadFlatStateLedger()
+{
+    auto* const flat =
+        dynamic_cast<NodeStore::DatabaseFlatImp*>(m_nodeStore.get());
+    if (!flat)
+        return false;
+
+    auto const ledger = flat->rebuildLedger(*config_, nodeFamily_);
+    if (!ledger)
+        return false;
+
+    JLOG(m_journal.info()) << "Resuming from flat state ledger "
+                           << ledger->info().seq << " " << ledger->info().hash;
+
+    auto const seq = ledger->info().seq;
+    // Cache it: loading it by hash would look for state tree nodes the
+    // flat node store never keeps.
+    m_ledgerMaster->storeLedger(ledger);
+    m_ledgerMaster->setLedgerRangePresent(seq, seq);
+    m_ledgerMaster->switchLCL(ledger);
+    ledger->setValidated();
+    m_ledgerMaster->setFullLedger(ledger, true, false);
+    openLedger_.emplace(ledger, cachedSLEs_, logs_->journal("OpenLedger"));
+    return true;
+}
 
 void
 ApplicationImp::startGenesisLedger()

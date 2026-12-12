@@ -310,6 +310,38 @@ Ledger::Ledger(
 {
 }
 
+Ledger::Ledger(
+    LedgerInfo const& info,
+    Config const& config,
+    Family& family,
+    SHAMap const& stateMap,
+    beast::Journal j)
+    : mImmutable(true)
+    , txMap_(SHAMapType::TRANSACTION, info.txHash, family)
+    , stateMap_(stateMap, false)
+    , rules_(config.features)
+    , info_(info)
+    , j_(j)
+{
+    if (stateMap_.getHash().as_uint256() != info_.accountHash)
+        Throw<std::runtime_error>(
+            "state map does not match ledger " + std::to_string(info_.seq));
+
+    if (info_.txHash.isNonZero() &&
+        !txMap_.fetchRoot(SHAMapHash{info_.txHash}, nullptr))
+        Throw<std::runtime_error>(
+            "missing transaction tree for ledger " + std::to_string(info_.seq));
+
+    txMap_.setImmutable();
+    stateMap_.setImmutable();
+
+    defaultFees(config);
+    if (!setup())
+        Throw<std::runtime_error>(
+            "cannot read fees and rules of ledger " +
+            std::to_string(info_.seq));
+}
+
 // Create a new ledger that follows this one
 Ledger::Ledger(Ledger const& prevLedger, NetClock::time_point closeTime)
     : mImmutable(false)
