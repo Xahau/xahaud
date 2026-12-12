@@ -23,6 +23,7 @@
 #include <xrpld/nodestore/DummyScheduler.h>
 #include <xrpld/nodestore/Manager.h>
 #include <xrpld/shamap/Family.h>
+#include <xrpld/shamap/LargeLeafStore.h>
 #include <xrpl/basics/chrono.h>
 
 namespace ripple {
@@ -42,7 +43,11 @@ private:
     beast::Journal const j_;
 
 public:
-    TestNodeFamily(beast::Journal j)
+    /** `backendType` "none" gives a node store that keeps nothing, as
+        [node_db] type=rwdb does in a server. */
+    explicit TestNodeFamily(
+        beast::Journal j,
+        std::string const& backendType = "rwdb")
         : fbCache_(std::make_shared<FullBelowCache>(
               "App family full below cache",
               clock_,
@@ -56,8 +61,15 @@ public:
         , j_(j)
     {
         Section testSection;
-        testSection.set("type", "rwdb");
+        testSection.set("type", backendType);
         testSection.set("path", "SHAMap_test");
+        if (backendType == "none")
+        {
+            // Without these the node store keeps what it was given in its
+            // own cache (DatabaseNodeImp makes one unless both are 0).
+            testSection.set("cache_size", "0");
+            testSection.set("cache_age", "0");
+        }
         db_ = NodeStore::Manager::instance().make_Database(
             megabytes(4), scheduler_, 1, testSection, j);
     }
@@ -132,6 +144,18 @@ public:
         nullBackend_ = v;
     }
 
+    LargeLeafStore*
+    largeLeaves() const override
+    {
+        return largeLeaves_.get();
+    }
+
+    void
+    setLargeLeaves(std::unique_ptr<LargeLeafStore> store)
+    {
+        largeLeaves_ = std::move(store);
+    }
+
     beast::manual_clock<std::chrono::steady_clock>
     clock()
     {
@@ -140,6 +164,7 @@ public:
 
 private:
     bool nullBackend_ = false;
+    std::unique_ptr<LargeLeafStore> largeLeaves_;
 };
 
 }  // namespace tests

@@ -20,17 +20,23 @@
 #include <test/shamap/common.h>
 #include <test/unit_test/SuiteJournal.h>
 #include <xrpld/nodestore/NodeObject.h>
+#include <xrpld/shamap/LargeLeafStore.h>
 #include <xrpld/shamap/SHAMap.h>
 #include <xrpld/shamap/SHAMapInnerNode.h>
+#include <xrpld/shamap/SHAMapLeafNode.h>
+#include <xrpld/shamap/SHAMapSyncFilter.h>
 #include <xrpld/shamap/SHAMapTreeNode.h>
 #include <xrpl/basics/Blob.h>
 #include <xrpl/basics/Buffer.h>
 #include <xrpl/beast/unit_test.h>
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/beast/utility/temp_dir.h>
 #include <xrpl/protocol/Serializer.h>
 
 #include <algorithm>
+#include <array>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ripple {
@@ -134,6 +140,574 @@ public:
         testCanonicalizeSharesDuplicateContent(journal);
         testGetLinkedNode(journal);
         testUpsertAndFlushToSink(journal);
+        testLargeLeavesNotKeptAttached(journal);
+        testLargeLeavesSpilledWithNullBackend(journal);
+        testHotKeyCache(journal);
+        testWalksKeepLargeLeavesDetached(journal);
+    }
+
+    // Keys for the large-leaf tests. 1..3 sit one below the root; 4 and 5
+    // share the inner node at 'c'; 6 is added later, under 'd'.
+    static uint256 const&
+    lk(int i)
+    {
+        static std::array<uint256, 7> const keys{
+            uint256(),
+            uint256("092891fe4ef6cee585fdc6fda0e09eb4d386363158ec3321b8123e5a"
+                    "772c6ca7"),
+            uint256("436ccbac3347baa1f1e53baeef1f43334da88f1f6d70d963b833afd6"
+                    "dfa289fe"),
+            uint256("b92891fe4ef6cee585fdc6fda1e09eb4d386363158ec3321b8123e5a"
+                    "772c6ca8"),
+            uint256("c92891fe4ef6cee585fdc6fda2e09eb4d386363158ec3321b8123e5a"
+                    "772c6ca8"),
+            uint256("c12891fe4ef6cee585fdc6fda2e09eb4d386363158ec3321b8123e5a"
+                    "772c6ca8"),
+            uint256("d12891fe4ef6cee585fdc6fda2e09eb4d386363158ec3321b8123e5a"
+                    "772c6ca8")};
+        return keys.at(i);
+    }
+
+    /** 1 and 2 small, 3 just over residentLeafBytes, 4 exactly that size,
+        5 the size of a post-quantum key record. */
+    void
+    fillLarge(SHAMap& m)
+    {
+        auto const nm = SHAMapNodeType::tnACCOUNT_STATE;
+        auto const b3 = filled(SHAMap::residentLeafBytes + 1, 3);
+        auto const b4 = filled(SHAMap::residentLeafBytes, 4);
+        auto const b5 = filled(46665, 5);
+        BEAST_EXPECT(m.addItem(nm, make_shamapitem(lk(1), IntToVUC(1))));
+        BEAST_EXPECT(m.addItem(nm, make_shamapitem(lk(2), IntToVUC(2))));
+        BEAST_EXPECT(m.addItem(nm, make_shamapitem(lk(3), makeSlice(b3))));
+        BEAST_EXPECT(m.addItem(nm, make_shamapitem(lk(4), makeSlice(b4))));
+        BEAST_EXPECT(m.addItem(nm, make_shamapitem(lk(5), makeSlice(b5))));
+    }
+
+    /** True if the leaf for `key` is reachable from the root through
+        children its parents hold (without reading anything). */
+    static bool
+    linkedLeaf(SHAMap const& m, uint256 const& key)
+    {
+        SHAMapNodeID id;
+        for (unsigned int d = 0; d <= SHAMap::leafDepth; ++d)
+        {
+            auto const n = m.getLinkedNode(id);
+            if (!n)
+                return false;
+            if (n->isLeaf())
+                return static_cast<SHAMapLeafNode const&>(*n)
+                           .peekItem()
+                           ->key() == key;
+            id = id.getChildNodeID(selectBranch(id, key));
+        }
+        return false;
+    }
+
+    /** Every item of `expected`, with the same bytes, and nothing else. */
+    bool
+    sameItems(SHAMap const& expected, SHAMap const& m)
+    {
+        std::size_t n = 0;
+        for (auto const& item : expected)
+        {
+            auto const got = m.peekItem(item.key());
+            if (!got || got->slice() != item.slice())
+                return false;
+            ++n;
+        }
+        std::size_t k = 0;
+        for (auto const& item : m)
+        {
+            (void)item;
+            ++k;
+        }
+        return n == k;
+    }
+
+    /** A family like a server with [node_db] type=rwdb: a node store that
+        keeps nothing, and a large-leaf store with a spill file. */
+    struct SpillFamily
+    {
+        beast::temp_dir dir;
+        TestNodeFamily f;
+
+        SpillFamily(beast::Journal j, std::size_t hotKeys) : f(j, "none")
+        {
+            f.setNullBackend(true);
+            f.setLargeLeaves(std::make_unique<LargeLeafStore>(
+                LargeLeafStore::Setup{hotKeys, dir.path()}, j));
+        }
+    };
+
+    void
+    testLargeLeavesSpilledWithNullBackend(beast::Journal const& journal)
+    {
+        testcase("rwdb: large leaves go to the spill file");
+
+        auto const big = SHAMap::residentLeafBytes + 1;
+        auto const nm = SHAMapNodeType::tnACCOUNT_STATE;
+
+        TestNodeFamily rf(journal);
+        SHAMap ref{SHAMapType::STATE, rf};
+        ref.setUnbacked();
+        fillLarge(ref);
+
+        SpillFamily sf(journal, 0);
+        auto& f = sf.f;
+        auto* const store = f.largeLeaves();
+        BEAST_EXPECT(store && store->canSpill() && store->hotCapacity() == 0);
+
+        SHAMap map{SHAMapType::STATE, f};
+        fillLarge(map);
+        BEAST_EXPECT(map.flushDirty(hotACCOUNT_NODE) > 0);
+        map.invariants();
+        BEAST_EXPECT(map.getHash() == ref.getHash());
+
+        // Over 4 KB: in the file and let go. 4 KB and less: in memory only.
+        BEAST_EXPECT(!linkedLeaf(map, lk(3)) && !linkedLeaf(map, lk(5)));
+        BEAST_EXPECT(
+            linkedLeaf(map, lk(1)) && linkedLeaf(map, lk(2)) &&
+            linkedLeaf(map, lk(4)));
+        auto spilled = [&](SHAMap const& m, int i) {
+            SHAMapHash h;
+            return m.peekItem(lk(i), h) && store->spilled(h.as_uint256());
+        };
+        BEAST_EXPECT(spilled(map, 3) && spilled(map, 5));
+        BEAST_EXPECT(!spilled(map, 1) && !spilled(map, 2) && !spilled(map, 4));
+        auto st = store->stats();
+        BEAST_EXPECT(st.spillWrites == 2);
+        BEAST_EXPECT(st.spillBytes > big + 46665);
+
+        // Read back with the caches empty: the node store has nothing, so
+        // this is the spill file.
+        f.reset();
+        BEAST_EXPECT(sameItems(ref, map));
+        BEAST_EXPECT(store->stats().spillReads >= 2);
+        BEAST_EXPECT(!linkedLeaf(map, lk(3)) && !linkedLeaf(map, lk(5)));
+
+        // An immutable copy and a changed copy of it.
+        auto imm = map.snapShot(false);
+        auto mut = imm->snapShot(true);
+        auto ref2 = ref.snapShot(true);
+        for (auto* m : {mut.get(), ref2.get()})
+        {
+            auto const b3 = filled(big + 7, 9);
+            auto const b6 = filled(20000, 6);
+            BEAST_EXPECT(
+                m->updateGiveItem(nm, make_shamapitem(lk(3), makeSlice(b3))));
+            BEAST_EXPECT(m->delItem(lk(5)));
+            BEAST_EXPECT(m->delItem(lk(1)));
+            BEAST_EXPECT(m->addItem(nm, make_shamapitem(lk(6), makeSlice(b6))));
+        }
+        BEAST_EXPECT(mut->flushDirty(hotACCOUNT_NODE) > 0);
+        mut->invariants();
+        BEAST_EXPECT(mut->getHash() == ref2->getHash());
+        BEAST_EXPECT(!linkedLeaf(*mut, lk(3)) && !linkedLeaf(*mut, lk(6)));
+        BEAST_EXPECT(spilled(*mut, 3) && spilled(*mut, 6));
+        BEAST_EXPECT(store->stats().spillWrites == 4);
+
+        // Both versions, all bytes, after the caches are emptied.
+        f.reset();
+        BEAST_EXPECT(sameItems(*ref2, *mut));
+        BEAST_EXPECT(sameItems(ref, *imm));
+        BEAST_EXPECT(sameItems(ref, map));
+        BEAST_EXPECT(imm->getHash() == ref.getHash());
+        auto const i3 = mut->peekItem(lk(3));
+        BEAST_EXPECT(i3 && i3->size() == big + 7 && i3->slice()[0] == 9);
+        auto const o3 = imm->peekItem(lk(3));
+        BEAST_EXPECT(o3 && o3->size() == big && o3->slice()[0] == 3);
+
+        // Without a spill file (none could be opened), a null backend keeps
+        // large leaves in memory, as before.
+        {
+            TestNodeFamily nf(journal, "none");
+            nf.setNullBackend(true);
+            beast::temp_dir td;
+            nf.setLargeLeaves(std::make_unique<LargeLeafStore>(
+                LargeLeafStore::Setup{0, td.path() + "/missing"}, journal));
+            BEAST_EXPECT(!nf.largeLeaves()->canSpill());
+            SHAMap rw{SHAMapType::STATE, nf};
+            fillLarge(rw);
+            BEAST_EXPECT(rw.flushDirty(hotACCOUNT_NODE) > 0);
+            BEAST_EXPECT(linkedLeaf(rw, lk(3)) && linkedLeaf(rw, lk(5)));
+            nf.reset();
+            BEAST_EXPECT(sameItems(ref, rw));
+        }
+    }
+
+    void
+    testHotKeyCache(beast::Journal const& journal)
+    {
+        testcase("hot-key cache keeps recent large leaves");
+
+        TestNodeFamily rf(journal);
+        SHAMap ref{SHAMapType::STATE, rf};
+        ref.setUnbacked();
+        fillLarge(ref);
+
+        // rwdb: hits instead of spill file reads.
+        {
+            SpillFamily sf(journal, 2);
+            auto* const store = sf.f.largeLeaves();
+            SHAMap map{SHAMapType::STATE, sf.f};
+            fillLarge(map);
+            BEAST_EXPECT(map.flushDirty(hotACCOUNT_NODE) > 0);
+            BEAST_EXPECT(store->hotSize() == 2);
+            sf.f.reset();
+            auto const before = store->stats();
+            BEAST_EXPECT(sameItems(ref, map));
+            auto const after = store->stats();
+            BEAST_EXPECT(after.hotHits - before.hotHits == 2);
+            BEAST_EXPECT(after.spillReads == before.spillReads);
+            BEAST_EXPECT(!linkedLeaf(map, lk(3)) && !linkedLeaf(map, lk(5)));
+        }
+
+        // A node store that keeps what it is given (NuDB and the like).
+        {
+            TestNodeFamily f(journal);
+            f.setLargeLeaves(std::make_unique<LargeLeafStore>(
+                LargeLeafStore::Setup{2, ""}, journal));
+            auto* const store = f.largeLeaves();
+            SHAMap map{SHAMapType::STATE, f};
+            fillLarge(map);
+            BEAST_EXPECT(map.flushDirty(hotACCOUNT_NODE) > 0);
+            BEAST_EXPECT(store->hotSize() == 2);
+            f.reset();
+            auto const before = store->stats();
+            BEAST_EXPECT(sameItems(ref, map));
+            BEAST_EXPECT(store->stats().hotHits - before.hotHits == 2);
+            BEAST_EXPECT(!linkedLeaf(map, lk(3)) && !linkedLeaf(map, lk(5)));
+        }
+
+        // Bounded: one entry for two large leaves.
+        {
+            TestNodeFamily f(journal);
+            f.setLargeLeaves(std::make_unique<LargeLeafStore>(
+                LargeLeafStore::Setup{1, ""}, journal));
+            SHAMap map{SHAMapType::STATE, f};
+            fillLarge(map);
+            BEAST_EXPECT(map.flushDirty(hotACCOUNT_NODE) > 0);
+            BEAST_EXPECT(f.largeLeaves()->hotSize() == 1);
+            BEAST_EXPECT(f.largeLeaves()->stats().hotEvictions == 1);
+            f.reset();
+            BEAST_EXPECT(sameItems(ref, map));
+            BEAST_EXPECT(f.largeLeaves()->hotSize() == 1);
+        }
+    }
+
+    /** Stores what a sync hands it in a node store, as the inbound ledger
+        code does. */
+    class StoreFilter : public SHAMapSyncFilter
+    {
+        NodeStore::Database& db_;
+
+    public:
+        explicit StoreFilter(NodeStore::Database& db) : db_(db)
+        {
+        }
+
+        void
+        gotNode(
+            bool,
+            SHAMapHash const& nodeHash,
+            std::uint32_t ledgerSeq,
+            Blob&& nodeData,
+            SHAMapNodeType) const override
+        {
+            db_.store(
+                hotACCOUNT_NODE,
+                std::move(nodeData),
+                nodeHash.as_uint256(),
+                ledgerSeq);
+        }
+
+        std::optional<Blob>
+        getNode(SHAMapHash const&) const override
+        {
+            return std::nullopt;
+        }
+    };
+
+    void
+    testWalksKeepLargeLeavesDetached(beast::Journal const& journal)
+    {
+        auto const big = SHAMap::residentLeafBytes + 1;
+        auto const nm = SHAMapNodeType::tnACCOUNT_STATE;
+
+        auto check = [&](TestNodeFamily& f,
+                         TestNodeFamily& df,
+                         std::string const& what) {
+            testcase("walks leave large leaves detached: " + what);
+
+            TestNodeFamily rf(journal);
+            SHAMap ref{SHAMapType::STATE, rf};
+            ref.setUnbacked();
+            fillLarge(ref);
+
+            SHAMap map{SHAMapType::STATE, f};
+            fillLarge(map);
+            BEAST_EXPECT(map.flushDirty(hotACCOUNT_NODE) > 0);
+            map.invariants();
+            auto detached = [&](SHAMap const& m) {
+                return !linkedLeaf(m, lk(3)) && !linkedLeaf(m, lk(5));
+            };
+            BEAST_EXPECT(detached(map));
+
+            // compare() and walkBranch(): 3 is only in this map (its branch
+            // is empty in the other), 5 differs.
+            {
+                auto other = map.snapShot(true);
+                BEAST_EXPECT(other->delItem(lk(3)));
+                auto const b5 = filled(46665, 8);
+                BEAST_EXPECT(other->updateGiveItem(
+                    nm, make_shamapitem(lk(5), makeSlice(b5))));
+                f.reset();
+                SHAMap::Delta delta;
+                BEAST_EXPECT(map.compare(*other, delta, 100));
+                BEAST_EXPECT(delta.size() == 2);
+                auto const d3 = delta.find(lk(3));
+                BEAST_EXPECT(
+                    d3 != delta.end() && d3->second.first &&
+                    !d3->second.second && d3->second.first->size() == big);
+                auto const d5 = delta.find(lk(5));
+                BEAST_EXPECT(
+                    d5 != delta.end() && d5->second.first &&
+                    d5->second.second && d5->second.first->slice()[0] == 5 &&
+                    d5->second.second->slice()[0] == 8);
+                BEAST_EXPECT(detached(map));
+            }
+
+            // deepCompare()
+            {
+                auto copy = map.snapShot(false);
+                f.reset();
+                BEAST_EXPECT(map.deepCompare(*copy));
+                BEAST_EXPECT(detached(map) && detached(*copy));
+            }
+
+            // onlyBelow(): deleting 4 leaves 5 alone under 'c', and it is
+            // pulled up into the root.
+            {
+                auto mut = map.snapShot(true);
+                auto refMut = ref.snapShot(true);
+                f.reset();
+                BEAST_EXPECT(mut->delItem(lk(4)) && refMut->delItem(lk(4)));
+                BEAST_EXPECT(mut->getHash() == refMut->getHash());
+                BEAST_EXPECT(sameItems(*refMut, *mut));
+                BEAST_EXPECT(detached(map));
+            }
+
+            // peekItemPartial()
+            {
+                f.reset();
+                std::optional<std::pair<SHAMapNodeID, uint256>> missing;
+                auto const i5 = map.peekItemPartial(lk(5), missing);
+                BEAST_EXPECT(i5 && !missing && i5->size() == 46665);
+                auto const i3 = map.peekItemPartial(lk(3), missing);
+                BEAST_EXPECT(i3 && !missing && i3->size() == big);
+                BEAST_EXPECT(detached(map));
+            }
+
+            // Sync into another map: getMissingNodes() and addKnownNode(),
+            // storing what arrives, as an inbound ledger does.
+            {
+                StoreFilter filter(df.db());
+                SHAMap dst{SHAMapType::STATE, df};
+                dst.setSynching();
+                std::vector<std::pair<SHAMapNodeID, Blob>> a;
+                BEAST_EXPECT(
+                    map.getNodeFat(SHAMapNodeID(), a, false, 0) && !a.empty());
+                if (a.empty())
+                    return;
+                BEAST_EXPECT(
+                    dst.addRootNode(
+                           map.getHash(), makeSlice(a[0].second), &filter)
+                        .isGood());
+                bool ok = true;
+                int rounds = 0;
+                for (; rounds < 64; ++rounds)
+                {
+                    auto const missing = dst.getMissingNodes(2048, &filter);
+                    if (missing.empty())
+                        break;
+                    std::vector<std::pair<SHAMapNodeID, Blob>> b;
+                    for (auto const& m : missing)
+                        if (!map.getNodeFat(m.first, b, false, 0))
+                            ok = false;
+                    for (auto const& n : b)
+                        if (!dst.addKnownNode(
+                                    n.first, makeSlice(n.second), &filter)
+                                 .isGood())
+                            ok = false;
+                }
+                BEAST_EXPECT(ok && rounds < 64);
+                dst.clearSynching();
+                BEAST_EXPECT(dst.getHash() == map.getHash());
+                BEAST_EXPECT(detached(dst));
+                BEAST_EXPECT(linkedLeaf(dst, lk(1)) && linkedLeaf(dst, lk(4)));
+                df.reset();
+                f.reset();
+                BEAST_EXPECT(map.deepCompare(dst));
+                BEAST_EXPECT(sameItems(ref, dst));
+                BEAST_EXPECT(detached(dst) && detached(map));
+            }
+        };
+
+        {
+            TestNodeFamily f(journal), df(journal);
+            check(f, df, "node store");
+        }
+        {
+            SpillFamily sf(journal, 0), sdf(journal, 0);
+            check(sf.f, sdf.f, "rwdb with spill file");
+        }
+    }
+
+    static Blob
+    filled(std::size_t size, std::uint8_t v)
+    {
+        return Blob(size, v);
+    }
+
+    void
+    testLargeLeavesNotKeptAttached(beast::Journal const& journal)
+    {
+        testcase("large leaves are not kept attached once stored");
+
+        using namespace std::string_literals;
+        constexpr uint256 h1(
+            "092891fe4ef6cee585fdc6fda0e09eb4d386363158ec3321b8123e5a772c6ca7");
+        constexpr uint256 h2(
+            "436ccbac3347baa1f1e53baeef1f43334da88f1f6d70d963b833afd6dfa289fe");
+        constexpr uint256 h3(
+            "b92891fe4ef6cee585fdc6fda1e09eb4d386363158ec3321b8123e5a772c6ca8");
+        constexpr uint256 h4(
+            "c92891fe4ef6cee585fdc6fda2e09eb4d386363158ec3321b8123e5a772c6ca8");
+        constexpr uint256 h5(
+            "c12891fe4ef6cee585fdc6fda2e09eb4d386363158ec3321b8123e5a772c6ca8");
+        auto const big = SHAMap::residentLeafBytes + 1;
+        auto const nm = SHAMapNodeType::tnACCOUNT_STATE;
+
+        auto fill = [&](SHAMap& m) {
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h1, IntToVUC(1))));
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h2, IntToVUC(2))));
+            auto const b3 = filled(big, 3);
+            auto const b4 = filled(SHAMap::residentLeafBytes, 4);
+            auto const b5 = filled(46665, 5);
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h3, makeSlice(b3))));
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h4, makeSlice(b4))));
+            BEAST_EXPECT(m.addItem(nm, make_shamapitem(h5, makeSlice(b5))));
+        };
+
+        tests::TestNodeFamily f(journal);
+        SHAMap map{SHAMapType::STATE, f};
+        fill(map);
+
+        tests::TestNodeFamily rf(journal);
+        SHAMap ref{SHAMapType::STATE, rf};
+        ref.setUnbacked();
+        fill(ref);
+
+        // The root before flushing still holds all its children.
+        BEAST_EXPECT(map.getLinkedNode(SHAMapNodeID{}.getChildNodeID(0xb)));
+
+        BEAST_EXPECT(map.flushDirty(hotACCOUNT_NODE) > 0);
+        map.invariants();
+        BEAST_EXPECT(map.getHash() == ref.getHash());
+
+        auto const root = SHAMapNodeID{};
+        auto linked = [&](SHAMap const& m, uint256 const& key) {
+            // Depth of h1..h3: one below the root. h4, h5 share 'c' and sit
+            // under an inner node at depth 1.
+            auto id = root.getChildNodeID(selectBranch(root, key));
+            if (key == h4 || key == h5)
+                id = id.getChildNodeID(selectBranch(id, key));
+            return m.getLinkedNode(id) != nullptr;
+        };
+        BEAST_EXPECT(linked(map, h1));
+        BEAST_EXPECT(linked(map, h2));
+        BEAST_EXPECT(!linked(map, h3));  // larger than residentLeafBytes
+        BEAST_EXPECT(linked(map, h4));   // exactly residentLeafBytes
+        BEAST_EXPECT(!linked(map, h5));
+
+        // Reads still find them, with the right bytes, and leave them
+        // detached; and still after the caches are emptied (node store).
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            if (pass == 1)
+                f.reset();
+            auto const i3 = map.peekItem(h3);
+            auto const i5 = map.peekItem(h5);
+            BEAST_EXPECT(i3 && i3->size() == big && i3->slice()[0] == 3);
+            BEAST_EXPECT(i5 && i5->size() == 46665 && i5->slice()[46664] == 5);
+            SHAMapHash hash;
+            BEAST_EXPECT(map.peekItem(h5, hash) && hash.isNonZero());
+            BEAST_EXPECT(map.hasItem(h3));
+            BEAST_EXPECT(!linked(map, h3));
+            BEAST_EXPECT(!linked(map, h5));
+            int n = 0;
+            for (auto const& item : map)
+            {
+                (void)item;
+                ++n;
+            }
+            BEAST_EXPECT(n == 5);
+            BEAST_EXPECT(!linked(map, h3));
+        }
+
+        // An immutable copy and a mutable copy of it: change, delete and
+        // add large items, and the hashes still agree with the reference.
+        auto imm = map.snapShot(false);
+        auto mut = imm->snapShot(true);
+        auto ref2 = ref.snapShot(true);
+        for (auto* m : {mut.get(), ref2.get()})
+        {
+            auto const b3 = filled(big + 7, 9);
+            BEAST_EXPECT(
+                m->updateGiveItem(nm, make_shamapitem(h3, makeSlice(b3))));
+            BEAST_EXPECT(m->delItem(h5));
+            BEAST_EXPECT(m->delItem(h1));
+        }
+        // Flush before getHash(): getHash() unshares the map and flushDirty
+        // then has nothing to write.
+        BEAST_EXPECT(mut->flushDirty(hotACCOUNT_NODE) > 0);
+        mut->invariants();
+        BEAST_EXPECT(mut->getHash() == ref2->getHash());
+        BEAST_EXPECT(!linked(*mut, h3));
+        BEAST_EXPECT(imm->getHash() == ref.getHash());
+        f.reset();
+        auto const i3 = mut->peekItem(h3);
+        BEAST_EXPECT(i3 && i3->size() == big + 7 && i3->slice()[0] == 9);
+        BEAST_EXPECT(!mut->hasItem(h5) && !mut->hasItem(h1));
+        BEAST_EXPECT(imm->peekItem(h5) && imm->peekItem(h1));
+
+        // An unbacked map keeps everything attached.
+        BEAST_EXPECT(ref.flushDirty(hotACCOUNT_NODE) >= 0);
+        BEAST_EXPECT(linked(ref, h3) && linked(ref, h5));
+
+        // So does a backed map over [node_db] type=rwdb (null backend),
+        // through flush, a snapshot and a changed copy.
+        {
+            tests::TestNodeFamily nf(journal);
+            nf.setNullBackend(true);
+            SHAMap rw{SHAMapType::STATE, nf};
+            fill(rw);
+            BEAST_EXPECT(rw.flushDirty(hotACCOUNT_NODE) > 0);
+            rw.invariants();
+            BEAST_EXPECT(rw.getHash() == ref.getHash());
+            BEAST_EXPECT(linked(rw, h3) && linked(rw, h5));
+            auto rwMut = rw.snapShot(false)->snapShot(true);
+            auto const b3 = filled(big + 7, 9);
+            BEAST_EXPECT(
+                rwMut->updateGiveItem(nm, make_shamapitem(h3, makeSlice(b3))));
+            BEAST_EXPECT(rwMut->flushDirty(hotACCOUNT_NODE) > 0);
+            BEAST_EXPECT(linked(*rwMut, h3) && linked(*rwMut, h5));
+            nf.reset();
+            BEAST_EXPECT(linked(rw, h3) && linked(rw, h5));
+            auto const i5 = rw.peekItem(h5);
+            BEAST_EXPECT(i5 && i5->size() == 46665);
+        }
     }
 
     void

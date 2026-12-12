@@ -220,6 +220,20 @@ private:
     void
     unpin(std::uint32_t slot);
 
+    /** Tell the kernel nobody here needs the pages of `slot` now: drop them
+        from this process's mapping. They stay in the page cache, which the
+        kernel reclaims as it needs, so a key used again soon does not go to
+        disk. Called without the lock when the last pin on a slot goes. The
+        mapping is read-only and shared, so this frees memory only: a reader
+        that pins the slot again faults the same bytes back in. */
+    void
+    release(std::uint32_t slot) const;
+
+    /** Ask the kernel to write back, and not keep cached, the `bytes` just
+        written at `offset`. Pages still dirty or mapped are kept. */
+    void
+    dropCached(std::uint64_t offset, std::uint64_t bytes) const;
+
     void
     discard(std::uint32_t slot, uint256 const& hash);
 

@@ -381,9 +381,59 @@ PQKeyFile::lease(std::uint32_t slot)
 void
 PQKeyFile::unpin(std::uint32_t slot)
 {
-    std::lock_guard lock(mutex_);
-    if (slots_[slot].pins > 0)
-        --slots_[slot].pins;
+    bool idle = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (slots_[slot].pins > 0)
+            idle = (--slots_[slot].pins == 0);
+    }
+    // Without the lock: a reader that pins the slot meanwhile just faults
+    // the pages back in, and a writer given the slot writes through the
+    // descriptor, not the mapping.
+    if (idle)
+        release(slot);
+}
+
+void
+PQKeyFile::release(std::uint32_t slot) const
+{
+    if (!map_)
+        return;
+
+    // Only whole pages inside the entry: a slot is 4 KiB aligned, which is
+    // the page size on Linux but not everywhere.
+    static std::uint64_t const page = [] {
+        long const n = ::sysconf(_SC_PAGESIZE);
+        return n > 0 ? static_cast<std::uint64_t>(n) : std::uint64_t{4096};
+    }();
+    auto const begin = reinterpret_cast<std::uintptr_t>(slotData(slot));
+    auto const first = (begin + page - 1) / page * page;
+    auto const last = (begin + entryBytes_) / page * page;
+    if (last > first)
+        ::madvise(
+            reinterpret_cast<void*>(first),
+            static_cast<std::size_t>(last - first),
+            MADV_DONTNEED);
+
+    // The page cache is left alone: a key used again soon (a hot signer
+    // whose expanded key left the memory cache) faults back in from memory,
+    // not from disk. The kernel reclaims those clean pages under pressure.
+}
+
+void
+PQKeyFile::dropCached(std::uint64_t offset, std::uint64_t bytes) const
+{
+#if defined(POSIX_FADV_DONTNEED)
+    if (fd_ >= 0)
+        ::posix_fadvise(
+            fd_,
+            static_cast<off_t>(offset),
+            static_cast<off_t>(bytes),
+            POSIX_FADV_DONTNEED);
+#else
+    (void)offset;
+    (void)bytes;
+#endif
 }
 
 // Called with the lock held. Forget the entry in `slot` if it is still the
@@ -541,6 +591,14 @@ PQKeyFile::put(uint256 const& hash, std::uint8_t const* data)
         data,
         entryBytes_,
         dataStart() + std::uint64_t{victim} * slotStride(entryBytes_));
+
+    // Start writing the entry back now rather than leaving 321 KB of dirty
+    // cache per new key. Its pages stay cached while dirty, so the reader
+    // this returns to does not go to disk.
+    if (written)
+        dropCached(
+            dataStart() + std::uint64_t{victim} * slotStride(entryBytes_),
+            entryBytes_);
 
     std::lock_guard lock(mutex_);
     Slot& s = slots_[victim];
