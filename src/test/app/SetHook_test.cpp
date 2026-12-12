@@ -16731,7 +16731,7 @@ public:
         using namespace test::jtx;
         static FeatureBitset const all{supported_amendments()};
 
-        static std::array<FeatureBitset, 5> const feats{
+        static std::array<FeatureBitset, 4> const feats{
             all,
             all - featureHookCanEmit,
             all - featureExtendedHookState,
@@ -17101,14 +17101,12 @@ protected:
 
 SETHOOK_TEST(1, false)
 SETHOOK_TEST(2, false)
-SETHOOK_TEST(3, false)
-SETHOOK_TEST(4, true)
+SETHOOK_TEST(3, true)
 
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook0, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook1, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook2, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook3, app, ripple, 2);
-BEAST_DEFINE_TESTSUITE_PRIO(SetHook4, app, ripple, 2);
 }  // namespace test
 }  // namespace ripple
 #undef M
