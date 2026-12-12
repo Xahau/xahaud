@@ -79,7 +79,7 @@ class UnreadableTx_test : public beast::unit_test::suite
         PublicKey const key(std::get<0>(randomKeyPair(KeyType::ed25519)));
         auto const peer = std::make_shared<FakePeer>(
             env.app(),
-            overlay.peerFinder().new_inbound_slot(local, remote),
+            overlay.peerFinder().new_inbound_slot(local, remote).first,
             std::move(request),
             key,
             overlay.resourceManager().newInboundEndpoint(remote),
