@@ -546,16 +546,7 @@ SHAMapStoreImp::run()
 
         if (dbFlat_)
         {
-            try
-            {
-                dbFlat_->onLedgerValidated(validatedLedger);
-            }
-            catch (std::exception const& e)
-            {
-                JLOG(journal_.fatal())
-                    << "flat node store: cannot persist ledger "
-                    << validatedLedger->info().seq << ": " << e.what();
-            }
+            persistFlat(validatedLedger);
             if (!deleteInterval_)
                 continue;
         }
@@ -973,6 +964,20 @@ SHAMapStoreImp::clearPrior(LedgerIndex lastRotated)
         return;
 }
 
+void
+SHAMapStoreImp::persistFlat(std::shared_ptr<Ledger const> const& ledger)
+{
+    try
+    {
+        dbFlat_->onLedgerValidated(ledger);
+    }
+    catch (std::exception const& e)
+    {
+        JLOG(journal_.fatal()) << "flat node store: cannot persist ledger "
+                               << ledger->info().seq << ": " << e.what();
+    }
+}
+
 SHAMapStoreImp::HealthResult
 SHAMapStoreImp::healthWait()
 {
@@ -981,7 +986,14 @@ SHAMapStoreImp::healthWait()
     std::unique_lock lock(mutex_);
     while (!stop_ && (mode != OperatingMode::FULL || age > ageThreshold_))
     {
+        // type=flat: online_delete waits for a healthy node, but ledgers
+        // validated meanwhile are still persisted.
+        std::shared_ptr<Ledger const> pending;
+        if (dbFlat_)
+            pending = std::move(newLedger_);
         lock.unlock();
+        if (pending)
+            persistFlat(pending);
         JLOG(journal_.warn()) << "Waiting " << recoveryWaitTime_.count()
                               << "s for node to stabilize. state: "
                               << app_.getOPs().strOperatingMode(mode, false)

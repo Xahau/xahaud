@@ -521,22 +521,25 @@ HistorySegmentStore::read(Loc const& loc, uint256 const& hash) const
     }
     else
     {
-        flat::File* file = nullptr;
+        // Fetches also run on the async reader threads: an I/O error such
+        // as EIO is reported as a miss rather than allowed to escape.
         try
         {
-            file = &handle(loc.segment, seg);
+            auto& file = handle(loc.segment, seg);
+            if (file.read(hdr, recordHeaderSize, loc.offset) !=
+                    recordHeaderSize ||
+                file.read(
+                    data.data(), loc.len, loc.offset + recordHeaderSize) !=
+                    loc.len)
+            {
+                JLOG(j_.error()) << "history: short read of " << hash;
+                return {};
+            }
         }
         catch (std::exception const& e)
         {
             JLOG(j_.error())
                 << "history: cannot read " << hash << ": " << e.what();
-            return {};
-        }
-        if (file->read(hdr, recordHeaderSize, loc.offset) != recordHeaderSize ||
-            file->read(data.data(), loc.len, loc.offset + recordHeaderSize) !=
-                loc.len)
-        {
-            JLOG(j_.error()) << "history: short read of " << hash;
             return {};
         }
     }

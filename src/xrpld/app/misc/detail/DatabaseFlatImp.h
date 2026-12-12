@@ -149,7 +149,8 @@ public:
         header's account hash; the transaction map is read from history.
         The result becomes the base that later flushes diff against.
 
-        @return nullptr if there is no persisted ledger or it fails checks.
+        @return nullptr if there is no persisted ledger or it fails checks
+                (stateStore().committedSeq() tells the two apart).
     */
     std::shared_ptr<Ledger>
     rebuildLedger(Config const& config, Family& family);
@@ -189,6 +190,8 @@ private:
     // Taken after flushMutex_ when both are held.
     std::mutex mutable pendingMutex_;
     std::shared_ptr<Ledger const> pending_;
+    // A failed recovery of state_ must be retried before the next write.
+    bool stateNeedsRecovery_ = false;
     std::shared_ptr<Ledger const> base_;
     std::uint32_t lastFlushedSeq_ = 0;
 

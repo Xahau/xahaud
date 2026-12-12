@@ -1163,10 +1163,15 @@ private:
         state tree rebuilt in memory and checked against its header.
 
         @return nullptr if the node store is not flat, holds no ledger or
-                the ledger fails verification.
+                the ledger fails verification; flatStateInvalid_ is set in
+                the last case.
     */
     std::shared_ptr<Ledger>
     rebuildFlatStateLedger();
+
+    /** The flat state store holds a ledger that failed verification.
+        Startup then fails instead of falling back to genesis. */
+    bool flatStateInvalid_ = false;
 
     /** Make a rebuilt flat state ledger the last closed, validated one. */
     void
@@ -1175,7 +1180,8 @@ private:
     /** [node_db] type=flat: resume from the ledger the flat state store
         holds, rebuilding its state tree in memory.
 
-        @return false if there is none or it fails verification.
+        @return false if there is none or it fails verification (then
+                flatStateInvalid_ is set).
     */
     bool
     loadFlatStateLedger();
@@ -1383,12 +1389,20 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
             m_networkOPs->setNeedNetworkLedger();
 
         if (!loadFlatStateLedger())
+        {
+            if (flatStateInvalid_)
+                return false;
             startGenesisLedger();
+        }
     }
     else
     {
         if (!loadFlatStateLedger())
+        {
+            if (flatStateInvalid_)
+                return false;
             startGenesisLedger();
+        }
     }
 
     if (auto const& forcedRange = config().FORCED_LEDGER_RANGE_PRESENT)
@@ -1808,7 +1822,20 @@ ApplicationImp::rebuildFlatStateLedger()
         dynamic_cast<NodeStore::DatabaseFlatImp*>(m_nodeStore.get());
     if (!flat)
         return {};
-    return flat->rebuildLedger(*config_, nodeFamily_);
+    auto ledger = flat->rebuildLedger(*config_, nodeFamily_);
+    if (!ledger)
+    {
+        if (auto const seq = flat->stateStore().committedSeq())
+        {
+            flatStateInvalid_ = true;
+            JLOG(m_journal.fatal())
+                << "The flat state store holds ledger " << *seq
+                << " but it fails verification (see above). Refusing to "
+                   "start from genesis over it: restore the store, or move "
+                << flat->getName() << " aside to start fresh.";
+        }
+    }
+    return ledger;
 }
 
 void
@@ -1853,6 +1880,8 @@ ApplicationImp::loadFlatStartLedger(std::string const& ledgerID, bool replay)
     auto const ledger = rebuildFlatStateLedger();
     if (!ledger)
     {
+        if (flatStateInvalid_)
+            return false;
         if (!latest)
         {
             JLOG(m_journal.fatal()) << "Cannot load ledger " << ledgerID

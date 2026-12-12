@@ -57,9 +57,12 @@ stateOptions(Section const& config, std::string const& path)
     o.syncMode = flat::parseSyncMode(get(config, "sync_mode"));
     o.checkpointCommits =
         get<std::uint32_t>(config, "checkpoint_flushes", o.checkpointCommits);
-    o.walMaxBytes = get<std::uint64_t>(config, "wal_max_mb", 256) << 20;
-    if (o.walMaxBytes == 0)
+    auto const walMaxMb = get<std::uint64_t>(config, "wal_max_mb", 256);
+    if (walMaxMb == 0)
         Throw<std::runtime_error>("wal_max_mb must be at least 1");
+    if (walMaxMb > (std::numeric_limits<std::uint64_t>::max() >> 20))
+        Throw<std::runtime_error>("wal_max_mb is too large");
+    o.walMaxBytes = walMaxMb << 20;
     return o;
 }
 
@@ -327,6 +330,14 @@ DatabaseFlatImp::flush()
     Serializer header;
     addRaw(info, header, true);
 
+    if (stateNeedsRecovery_ || state_.faulted())
+    {
+        // A recovery that failed earlier is retried before any state is
+        // written; if it fails again nothing is.
+        state_.recover();
+        stateNeedsRecovery_ = false;
+    }
+
     auto const committed = state_.committedSeq();
     bool full = !base_ || !committed || *committed != base_->info().seq ||
         info.seq <= *committed;
@@ -416,10 +427,15 @@ DatabaseFlatImp::recoverState(bool bulk)
                          << e.what();
         reopen = true;
     }
+    if (!reopen && !state_.faulted())
+        return;
+    // Recovery stays required until a reopen succeeds; the next flush
+    // retries it before writing.
+    stateNeedsRecovery_ = true;
     try
     {
-        if (reopen || state_.faulted())
-            state_.recover();
+        state_.recover();
+        stateNeedsRecovery_ = false;
     }
     catch (std::exception const& e)
     {
@@ -497,6 +513,29 @@ DatabaseFlatImp::rebuildLedger(Config const& config, Family& family)
         JLOG(j_.error()) << "flat: cannot load ledger " << info.seq << ": "
                          << e.what();
         return {};
+    }
+
+    // The constructor read the transaction root only: a missing child
+    // would surface later, after the ledger was handed out as full.
+    if (info.txHash.isNonZero())
+    {
+        std::vector<SHAMapMissingNode> missing;
+        try
+        {
+            ledger->txMap().walkMap(missing, 1);
+        }
+        catch (std::exception const& e)
+        {
+            JLOG(j_.error()) << "flat: cannot read the transaction tree of "
+                             << "ledger " << info.seq << ": " << e.what();
+            return {};
+        }
+        if (!missing.empty())
+        {
+            JLOG(j_.error()) << "flat: transaction tree of ledger " << info.seq
+                             << " is incomplete: " << missing.front().what();
+            return {};
+        }
     }
     ledger->setFull();
 

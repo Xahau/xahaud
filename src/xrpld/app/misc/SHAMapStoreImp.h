@@ -265,6 +265,10 @@ private:
     [[nodiscard]] HealthResult
     healthWait();
 
+    /** type=flat: persist a validated ledger if a flush is due. */
+    void
+    persistFlat(std::shared_ptr<Ledger const> const& ledger);
+
     void
     loadPinnedRanges();
 

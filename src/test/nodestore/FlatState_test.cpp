@@ -39,6 +39,7 @@
 #include <boost/filesystem.hpp>
 
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <random>
@@ -936,6 +937,16 @@ class FlatState_test : public beast::unit_test::suite
         BEAST_EXPECT(fails(to_string(flushed.parentHash), Config::LOAD));
         BEAST_EXPECT(fails(std::to_string(flushed.seq), Config::REPLAY));
 
+        // A stored ledger that fails verification (here its transaction
+        // tree is gone) is not mistaken for an empty store: every startup
+        // path refuses rather than starting from genesis over it.
+        fs::remove_all(fs::path(path) / "history");
+        BEAST_EXPECT(fails("", Config::LOAD));
+        BEAST_EXPECT(fails("latest", Config::LOAD));
+        BEAST_EXPECT(fails("", Config::NETWORK));
+        BEAST_EXPECT(fails("", Config::NORMAL));
+        BEAST_EXPECT(fs::exists(fs::path(path) / "state" / "state.meta"));
+
         // With nothing in the flat store, bare --load starts afresh instead
         // of loading relational database ledgers it has no state for.
         fs::remove_all(path);
@@ -1143,6 +1154,64 @@ class FlatState_test : public beast::unit_test::suite
             s.open();
             BEAST_EXPECT(!s.committedSeq());
             BEAST_EXPECT(s.size() == 0);
+        }
+
+        // An unreadable checkpoint fails the open and leaves every file;
+        // the store needs recover() once it is repaired.
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            bulkLoad(s, 30, 5, 20, model, rng);
+            s.close();
+        }
+        auto const meta = (fs::path(o.path) / "state.meta").string();
+        auto const slabBytes = slabFileBytes(o.path);
+        std::string good;
+        {
+            std::ifstream in(meta, std::ios::binary);
+            good.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        BEAST_EXPECT(good.size() > 8 && slabBytes > 0);
+        {
+            std::fstream f(
+                meta, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(8);
+            char const c = static_cast<char>(good[8] ^ 0x5a);
+            f.write(&c, 1);
+        }
+        {
+            FlatStateStore s(o, journal);
+            try
+            {
+                s.open();
+                fail("corrupt checkpoint accepted");
+            }
+            catch (std::runtime_error const&)
+            {
+                pass();
+            }
+            BEAST_EXPECT(s.faulted());
+            BEAST_EXPECT(fs::exists(meta));
+            BEAST_EXPECT(slabFileBytes(o.path) == slabBytes);
+            {
+                std::ofstream out(meta, std::ios::binary | std::ios::trunc);
+                out.write(good.data(), good.size());
+            }
+            s.recover();
+            BEAST_EXPECT(!s.faulted());
+            BEAST_EXPECT(s.committedSeq() == 30);
+            BEAST_EXPECT(matches(s, model));
+
+            // A published replacement survives abortBulk() and close().
+            bulkLoad(s, 31, 6, 10, model, rng);
+            s.abortBulk();
+            s.close();
+        }
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 31);
+            BEAST_EXPECT(matches(s, model));
         }
     }
 

@@ -298,7 +298,9 @@ syncDirectory(std::string const& dir, SyncMode mode, IoCounters& io)
 /** Create dir and any missing parents, making their names durable.
 
     Syncing a directory does not make its own entry in its parent durable,
-    so the parent of every directory created here is synced too.
+    so the parent of every directory created here is synced too, and in a
+    durable mode the parent of dir is synced on every call: an earlier
+    call may have created it and failed before its barrier.
 */
 inline void
 createDirectories(
@@ -307,15 +309,22 @@ createDirectories(
     IoCounters& io)
 {
     namespace fs = boost::filesystem;
+    auto const target = fs::absolute(dir);
     std::vector<fs::path> missing;
-    for (auto p = fs::absolute(dir); !p.empty() && !fs::exists(p);
-         p = p.parent_path())
+    for (auto p = target; !p.empty() && !fs::exists(p); p = p.parent_path())
         missing.push_back(p);
-    if (missing.empty())
+    if (!missing.empty())
+        fs::create_directories(target);
+    if (mode == SyncMode::none)
         return;
-    fs::create_directories(dir);
+    if (missing.empty())
+        missing.push_back(target);
     for (auto it = missing.rbegin(); it != missing.rend(); ++it)
-        syncDirectory(it->parent_path().string(), mode, io);
+    {
+        auto const parent = it->parent_path();
+        if (!parent.empty())
+            syncDirectory(parent.string(), mode, io);
+    }
 }
 
 /** Sum of the blocks allocated to every regular file under dir. */

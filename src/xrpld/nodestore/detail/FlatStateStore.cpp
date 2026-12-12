@@ -226,6 +226,7 @@ FlatStateStore::recover()
     std::lock_guard lock(mutex_);
     closeFiles();
     open_ = false;
+    faulted_ = true;
     openLocked();
     JLOG(j_.warn()) << "flat state: recovered " << options_.path
                     << (committedSeq_
@@ -294,6 +295,8 @@ FlatStateStore::openLocked()
         staging_->abandon();
         staging_.reset();
     }
+    // Until this completes the store needs recovery.
+    faulted_ = true;
     recoverSwap();
     flat::createDirectories(options_.path, options_.syncMode, metaIo_);
 
@@ -308,7 +311,6 @@ FlatStateStore::openLocked()
     header_.clear();
     commitsSinceCheckpoint_ = 0;
     bulk_ = false;
-    faulted_ = false;
 
     readMeta();
     scanSlabs();
@@ -340,6 +342,7 @@ FlatStateStore::openLocked()
         checkpointLocked();
     }
 
+    faulted_ = false;
     open_ = true;
     JLOG(j_.info()) << "flat state: opened " << options_.path << " with "
                     << index_.size() << " entries"
@@ -412,9 +415,12 @@ FlatStateStore::readMeta()
         metaFixedSize + get32(buf.data() + 12) != size ||
         checksum(buf.data(), size, 16) != get64(buf.data() + 16))
     {
-        JLOG(j_.error()) << "flat state: ignoring unreadable checkpoint "
-                         << path;
-        return false;
+        // Not what an interrupted bulk load leaves (it has no checkpoint at
+        // all): treating it as absent would discard every slab.
+        Throw<std::runtime_error>(
+            "flat state: unreadable checkpoint " + path +
+            "; refusing to open (move the state directory aside to start "
+            "fresh)");
     }
 
     checkpointSeq_ = get32(buf.data() + 8);
@@ -842,6 +848,8 @@ FlatStateStore::endBulk(Slice header)
         staging_->endBulk(header);
         try
         {
+            // Once the replacement is published bulk_ is cleared, so
+            // neither abortBulk() nor close() can discard it.
             publishStagingLocked();
         }
         catch (...)
@@ -888,14 +896,10 @@ FlatStateStore::publishStagingLocked()
     fs::remove_all(old);
     fs::rename(options_.path, old);
     fs::rename(st.options_.path, options_.path);
-    flat::syncDirectory(parentDir(), options_.syncMode, metaIo_);
-    boost::system::error_code ec;
-    fs::remove_all(old, ec);
-    if (ec)
-    {
-        JLOG(j_.warn()) << "flat state: cannot remove " << old << ": "
-                        << ec.message();
-    }
+
+    // Published: the replacement is now the committed store. Whatever
+    // fails below leaves it in place for recover().
+    bulk_ = false;
 
     // Adopt the replacement's index; its slot positions are unchanged.
     slabs_ = std::move(st.slabs_);
@@ -917,6 +921,15 @@ FlatStateStore::publishStagingLocked()
     counts_.inserts += st.counts_.inserts;
     counts_.checkpoints += st.counts_.checkpoints;
     staging_.reset();
+
+    flat::syncDirectory(parentDir(), options_.syncMode, metaIo_);
+    boost::system::error_code ec;
+    fs::remove_all(old, ec);
+    if (ec)
+    {
+        JLOG(j_.warn()) << "flat state: cannot remove " << old << ": "
+                        << ec.message();
+    }
 
     for (auto& s : slabs_)
     {
@@ -952,6 +965,7 @@ FlatStateStore::abortBulkLocked()
     else
     {
         clearLocked();
+        faulted_ = false;
     }
 }
 
@@ -994,6 +1008,8 @@ FlatStateStore::clear()
 {
     std::lock_guard lock(mutex_);
     clearLocked();
+    // A complete clear leaves a consistent, empty store.
+    faulted_ = false;
 }
 
 void
@@ -1001,35 +1017,49 @@ FlatStateStore::clearLocked()
 {
     namespace fs = boost::filesystem;
     bool const dirExists = fs::exists(options_.path);
-    // The checkpoint goes first: slots without one never come back.
-    fs::remove(file(metaName));
-    fs::remove(file(metaTmpName));
-    if (dirExists)
-        flat::syncDirectory(options_.path, options_.syncMode, metaIo_);
-    // Then the redo log, durably: if slab unlinks reached the disk before
-    // its truncation, replay would rebuild a ledger from one delta.
-    if (wal_.isOpen())
+    try
     {
-        wal_.truncate(0);
-        wal_.sync(options_.syncMode, walIo_);
-    }
-    else if (fs::remove(file(walName)) && dirExists)
-    {
-        flat::syncDirectory(options_.path, options_.syncMode, metaIo_);
-    }
-    walSize_ = 0;
-    auto const& classes = sizeClasses();
-    for (std::size_t i = 0; i < classes.size(); ++i)
-    {
-        if (i < slabs_.size())
+        // The checkpoint goes first: slots without one never come back.
+        fs::remove(file(metaName));
+        fs::remove(file(metaTmpName));
+        if (dirExists)
+            flat::syncDirectory(options_.path, options_.syncMode, metaIo_);
+        // Then the redo log, durably: if slab unlinks reached the disk before
+        // its truncation, replay would rebuild a ledger from one delta.
+        if (wal_.isOpen())
         {
-            auto& s = slabs_[i];
-            s.file.close();
-            s.highWater = 0;
-            s.free.clear();
-            s.dirty = false;
+            wal_.truncate(0);
+            wal_.sync(options_.syncMode, walIo_);
         }
-        fs::remove(file("slab-" + std::to_string(classes[i]) + ".dat"));
+        else if (fs::remove(file(walName)) && dirExists)
+        {
+            flat::syncDirectory(options_.path, options_.syncMode, metaIo_);
+        }
+        walSize_ = 0;
+        auto const& classes = sizeClasses();
+        for (std::size_t i = 0; i < classes.size(); ++i)
+        {
+            if (i < slabs_.size())
+            {
+                auto& s = slabs_[i];
+                s.file.close();
+                s.highWater = 0;
+                s.free.clear();
+                s.dirty = false;
+            }
+            fs::remove(file("slab-" + std::to_string(classes[i]) + ".dat"));
+        }
+        // A slab that survived a crash would be scanned back in under
+        // whatever ledger is committed next.
+        if (dirExists)
+            flat::syncDirectory(options_.path, options_.syncMode, metaIo_);
+    }
+    catch (...)
+    {
+        // Memory may describe files that are gone: refuse commits until
+        // recover() or a complete clear.
+        faulted_ = true;
+        throw;
     }
     index_.clear();
     liveBytes_ = 0;

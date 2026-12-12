@@ -124,7 +124,11 @@ public:
     operator=(FlatStateStore const&) = delete;
     ~FlatStateStore();
 
-    /** Open (creating if needed), rebuild the index and recover. */
+    /** Open (creating if needed), rebuild the index and recover.
+
+        Throws, leaving every file in place, if an existing checkpoint
+        cannot be read.
+    */
     void
     open();
 
@@ -171,7 +175,8 @@ public:
     void
     recover();
 
-    /** True after a failure that requires recover(). */
+    /** True after a failure that requires recover(), including a failed
+        open or recover() itself. */
     bool
     faulted() const;
 
@@ -197,7 +202,13 @@ public:
     bool
     fetch(uint256 const& key, Blob& out) const;
 
-    /** Visit every entry, reading the slab files sequentially. */
+    /** Visit every entry, reading the slab files sequentially.
+
+        f runs with the store's mutex held: it must not call back into
+        the store (any public member locks the same mutex). The Slice
+        points into a scan buffer that is reused for the next entry, so
+        copy whatever must outlive the call.
+    */
     void
     forEach(std::function<void(uint256 const&, Slice)> const& f) const;
 
