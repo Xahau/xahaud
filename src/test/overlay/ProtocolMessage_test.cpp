@@ -365,6 +365,70 @@ class ProtocolMessage_test : public beast::unit_test::suite
             BEAST_EXPECT(m->signature() == set.signature());
         }
     }
+            
+    static void
+    addUnknownField(::google::protobuf::Message& m)
+    {
+        m.GetReflection()->MutableUnknownFields(&m)->AddLengthDelimited(
+            1000, std::string(256, 'p'));
+    }
+
+    static bool
+    hasUnknownFields(::google::protobuf::Message const& m)
+    {
+        return !m.GetReflection()->GetUnknownFields(m).empty();
+    }
+
+    void
+    testUnknownFieldsDiscarded()
+    {
+        testcase("Unknown fields are discarded");
+
+        // Uncompressed path.
+        {
+            auto ping = makePing(protocol::TMPing::ptPING, 5);
+            addUnknownField(ping);
+            auto const wire = frame(ping, protocol::mtPING);
+            BEAST_EXPECT(wire.size() > ping.ByteSizeLong());
+
+            boost::beast::multi_buffer rb;
+            load(rb, wire);
+            Handler h;
+            BEAST_EXPECT(!drain(rb, h));
+            if (auto const p = receivedAs<protocol::TMPing>(h, 0))
+            {
+                BEAST_EXPECT(p->seq() == 5);
+                BEAST_EXPECT(!hasUnknownFields(*p));
+                protocol::TMPing clean = makePing(protocol::TMPing::ptPING, 5);
+                BEAST_EXPECT(
+                    p->SerializeAsString() == clean.SerializeAsString());
+            }
+        }
+
+        // Compressed path.
+        {
+            protocol::TMTransaction tx;
+            tx.set_rawtransaction(std::string(4096, 'x'));
+            tx.set_status(protocol::tsNEW);
+            addUnknownField(tx);
+            auto const wire =
+                frame(tx, protocol::mtTRANSACTION, Compressed::On);
+            if (!BEAST_EXPECT(!wire.empty() && (wire[0] & 0x80)))
+                return;
+
+            boost::beast::multi_buffer rb;
+            load(rb, wire);
+            Handler h;
+            h.compression = true;
+            BEAST_EXPECT(!drain(rb, h));
+            if (auto const t = receivedAs<protocol::TMTransaction>(h, 0))
+            {
+                BEAST_EXPECT(t->rawtransaction() == tx.rawtransaction());
+                BEAST_EXPECT(!hasUnknownFields(*t));
+                BEAST_EXPECT(t->ByteSizeLong() < tx.ByteSizeLong());
+            }
+        }
+    }
 
 public:
     void
@@ -374,6 +438,7 @@ public:
         testUncompressedThenCompressed();
         testDeclaredSizeIsAuthoritative();
         testEntropySet();
+        testUnknownFieldsDiscarded();
     }
 };
 

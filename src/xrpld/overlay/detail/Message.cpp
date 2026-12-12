@@ -37,6 +37,14 @@ Message::Message(
     XRPL_ASSERT(
         messageBytes, "ripple::Message::Message : non-empty message input");
 
+    // A payload larger than the header can describe is not serialized, and the
+    // message is not sent.
+    if (messageBytes > maxPayloadBytes)
+    {
+        oversized_ = true;
+        return;
+    }
+
     buffer_.resize(headerBytes + messageBytes);
 
     setHeader(buffer_.data(), messageBytes, type, Algorithm::None, 0);
@@ -71,6 +79,9 @@ void
 Message::compress()
 {
     using namespace ripple::compression;
+    if (oversized())
+        return;
+
     auto const messageBytes = buffer_.size() - headerBytes;
 
     auto type = getType(buffer_.data());
@@ -122,7 +133,10 @@ Message::compress()
         if (compressedSize <
             (messageBytes - (headerBytesCompressed - headerBytes)))
         {
+            // The buffer was sized for the worst case, so release what
+            // compression didn't use.
             bufferCompressed_.resize(headerBytesCompressed + compressedSize);
+            bufferCompressed_.shrink_to_fit();
             setHeader(
                 bufferCompressed_.data(),
                 compressedSize,
@@ -131,7 +145,10 @@ Message::compress()
                 messageBytes);
         }
         else
-            bufferCompressed_.resize(0);
+        {
+            bufferCompressed_.clear();
+            bufferCompressed_.shrink_to_fit();
+        }
     }
 }
 
@@ -201,7 +218,7 @@ Message::setHeader(
 }
 
 std::size_t
-Message::getBufferSize()
+Message::getBufferSize() const
 {
     return buffer_.size();
 }
