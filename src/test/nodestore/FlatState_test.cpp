@@ -1,0 +1,774 @@
+//------------------------------------------------------------------------------
+/*
+    This file is part of rippled: https://github.com/ripple/rippled
+    Copyright (c) 2026 Ripple Labs Inc.
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose  with  or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE  SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH  REGARD  TO  THIS  SOFTWARE  INCLUDING  ALL  IMPLIED  WARRANTIES  OF
+    MERCHANTABILITY  AND  FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY  SPECIAL ,  DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER  RESULTING  FROM  LOSS  OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION  OF  CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+//==============================================================================
+
+#include <test/jtx.h>
+#include <test/shamap/common.h>
+#include <test/unit_test/SuiteJournal.h>
+#include <xrpld/app/ledger/Ledger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/app/misc/SHAMapStore.h>
+#include <xrpld/app/misc/detail/DatabaseFlatImp.h>
+#include <xrpld/core/ConfigSections.h>
+#include <xrpld/nodestore/Manager.h>
+#include <xrpld/nodestore/detail/FlatStateStore.h>
+#include <xrpld/nodestore/detail/HistorySegmentStore.h>
+#include <xrpld/shamap/SHAMap.h>
+
+#include <xrpl/basics/Slice.h>
+#include <xrpl/beast/utility/temp_dir.h>
+#include <xrpl/protocol/digest.h>
+
+#include <boost/filesystem.hpp>
+
+#include <fstream>
+#include <map>
+#include <optional>
+#include <random>
+
+namespace ripple {
+namespace NodeStore {
+
+namespace {
+
+uint256
+keyOf(std::uint64_t i, std::uint64_t salt = 0)
+{
+    return sha512Half(i, salt);
+}
+
+Blob
+randomBlob(std::mt19937_64& rng, std::size_t lo, std::size_t hi)
+{
+    std::uniform_int_distribution<std::size_t> len(lo, hi);
+    Blob b(len(rng));
+    for (auto& c : b)
+        c = static_cast<std::uint8_t>(rng());
+    return b;
+}
+
+}  // namespace
+
+class FlatState_test : public beast::unit_test::suite
+{
+    using Model = std::map<uint256, Blob>;
+
+    bool
+    matches(FlatStateStore const& s, Model const& model)
+    {
+        if (s.size() != model.size())
+            return false;
+        for (auto const& [key, blob] : model)
+        {
+            Blob got;
+            if (!s.fetch(key, got) || got != blob)
+                return false;
+        }
+        std::size_t seen = 0;
+        bool same = true;
+        s.forEach([&](uint256 const& key, Slice data) {
+            ++seen;
+            auto const it = model.find(key);
+            same = same && it != model.end() && makeSlice(it->second) == data;
+        });
+        return same && seen == model.size();
+    }
+
+    static std::uint64_t
+    slabFileBytes(std::string const& path)
+    {
+        namespace fs = boost::filesystem;
+        // Slots in use, in bytes: the last slot of a file may be partly
+        // written, so round up.
+        std::uint64_t total = 0;
+        for (fs::directory_iterator it(path), end; it != end; ++it)
+        {
+            auto const name = it->path().filename().string();
+            if (name.rfind("slab-", 0) != 0)
+                continue;
+            std::uint64_t const slot =
+                std::stoull(name.substr(5, name.size() - 9));
+            total += (fs::file_size(it->path()) + slot - 1) / slot * slot;
+        }
+        return total;
+    }
+
+    static Blob
+    headerFor(std::uint32_t seq)
+    {
+        Serializer s;
+        s.add32(seq);
+        s.add32(0xfeedf00d);
+        return s.peekData();
+    }
+
+    void
+    testStateStore()
+    {
+        testcase("flat state put, overwrite, delete and reload");
+        test::SuiteJournal journal("FlatState_test", *this);
+        beast::temp_dir dir;
+        FlatStateStore::Options o;
+        o.path = dir.file("state");
+        o.checkpointCommits = 4;
+
+        std::mt19937_64 rng(42);
+        Model model;
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(!s.committedSeq());
+            BEAST_EXPECT(s.size() == 0);
+
+            s.beginBulk(10);
+            for (std::uint64_t i = 0; i < 500; ++i)
+            {
+                auto b = randomBlob(rng, 50, 400);
+                s.bulkPut(keyOf(i), makeSlice(b));
+                model[keyOf(i)] = std::move(b);
+            }
+            auto const h10 = headerFor(10);
+            s.endBulk(makeSlice(h10));
+            BEAST_EXPECT(s.committedSeq() == 10);
+            BEAST_EXPECT(s.committedHeader() == h10);
+            BEAST_EXPECT(matches(s, model));
+
+            auto const before = s.stats();
+            std::vector<Blob> keep;
+            std::vector<FlatStateStore::Op> ops;
+            // 100 same-size updates: written in place.
+            for (std::uint64_t i = 0; i < 100; ++i)
+            {
+                auto& b = keep.emplace_back(model[keyOf(i)].size());
+                for (auto& c : b)
+                    c = static_cast<std::uint8_t>(rng());
+                ops.push_back({keyOf(i), makeSlice(b), false});
+            }
+            // 50 updates that grow past their size class: relocated.
+            for (std::uint64_t i = 100; i < 150; ++i)
+            {
+                auto& b = keep.emplace_back(randomBlob(rng, 3000, 4000));
+                ops.push_back({keyOf(i), makeSlice(b), false});
+            }
+            // 50 deletes and 100 inserts.
+            for (std::uint64_t i = 150; i < 200; ++i)
+                ops.push_back({keyOf(i), Slice{}, true});
+            for (std::uint64_t i = 1000; i < 1100; ++i)
+            {
+                auto& b = keep.emplace_back(randomBlob(rng, 10, 900));
+                ops.push_back({keyOf(i), makeSlice(b), false});
+            }
+            auto const h11 = headerFor(11);
+            s.commit(ops, 11, makeSlice(h11));
+            for (auto const& op : ops)
+            {
+                if (op.erase)
+                    model.erase(op.key);
+                else
+                    model[op.key] = Blob(op.data.begin(), op.data.end());
+            }
+
+            auto const after = s.stats();
+            BEAST_EXPECT(after.inPlaceWrites - before.inPlaceWrites == 100);
+            BEAST_EXPECT(after.relocations - before.relocations == 50);
+            BEAST_EXPECT(after.erases - before.erases == 50);
+            BEAST_EXPECT(after.inserts - before.inserts == 100);
+            BEAST_EXPECT(after.commits - before.commits == 1);
+            BEAST_EXPECT(after.walBytesWritten > before.walBytesWritten);
+            BEAST_EXPECT(matches(s, model));
+
+            // Freed slots are reused rather than growing the slabs.
+            auto const slabSize = slabFileBytes(o.path);
+            std::vector<FlatStateStore::Op> churn;
+            std::vector<Blob> churnData;
+            for (std::uint64_t i = 1000; i < 1100; ++i)
+                churn.push_back({keyOf(i), Slice{}, true});
+            for (std::uint64_t i = 2000; i < 2100; ++i)
+            {
+                auto& b = churnData.emplace_back(model[keyOf(i - 1000)].size());
+                for (auto& c : b)
+                    c = static_cast<std::uint8_t>(rng());
+                churn.push_back({keyOf(i), makeSlice(b), false});
+            }
+            auto const h12 = headerFor(12);
+            s.commit(churn, 12, makeSlice(h12));
+            for (auto const& op : churn)
+            {
+                if (op.erase)
+                    model.erase(op.key);
+                else
+                    model[op.key] = Blob(op.data.begin(), op.data.end());
+            }
+            BEAST_EXPECT(matches(s, model));
+            BEAST_EXPECT(slabFileBytes(o.path) == slabSize);
+
+            // Commits must move forward.
+            try
+            {
+                s.commit({}, 12, makeSlice(h12));
+                fail("commit of an old ledger accepted");
+            }
+            catch (std::logic_error const&)
+            {
+                pass();
+            }
+            s.close();
+        }
+
+        FlatStateStore s(o, journal);
+        s.open();
+        BEAST_EXPECT(s.committedSeq() == 12);
+        BEAST_EXPECT(s.committedHeader() == headerFor(12));
+        BEAST_EXPECT(matches(s, model));
+        BEAST_EXPECT(s.stats().walRecordsReplayed == 0);
+    }
+
+    // Find every copy of key in the slab files and damage its data, as a
+    // torn write would.
+    static std::size_t
+    tearSlots(std::string const& dirPath, uint256 const& key)
+    {
+        namespace fs = boost::filesystem;
+        std::size_t torn = 0;
+        for (fs::directory_iterator it(dirPath), end; it != end; ++it)
+        {
+            auto const name = it->path().filename().string();
+            if (name.rfind("slab-", 0) != 0)
+                continue;
+            std::uint64_t const slotSize =
+                std::stoull(name.substr(5, name.size() - 9));
+            std::fstream f(
+                it->path().string(),
+                std::ios::in | std::ios::out | std::ios::binary);
+            auto const size = fs::file_size(it->path());
+            for (std::uint64_t off = 0; off + slotSize <= size + slotSize;
+                 off += slotSize)
+            {
+                char k[32];
+                f.seekg(off + 24);
+                if (!f.read(k, 32))
+                {
+                    f.clear();
+                    break;
+                }
+                if (std::memcmp(k, key.data(), 32) != 0)
+                    continue;
+                f.seekp(off + FlatStateStore::slotHeaderSize);
+                char const junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+                f.write(junk, sizeof(junk));
+                ++torn;
+            }
+        }
+        return torn;
+    }
+
+    static void
+    appendBytes(std::string const& path, std::vector<std::uint8_t> const& v)
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::app);
+        f.write(reinterpret_cast<char const*>(v.data()), v.size());
+    }
+
+    void
+    testStateCrashRecovery()
+    {
+        testcase("flat state crash recovery");
+        test::SuiteJournal journal("FlatState_test", *this);
+        beast::temp_dir dir;
+        FlatStateStore::Options o;
+        o.path = dir.file("state");
+        o.checkpointCommits = 1000;  // only the bulk load checkpoints
+
+        std::mt19937_64 rng(7);
+        Model model;
+        std::vector<Blob> keep;
+        auto apply = [&](FlatStateStore& s, std::uint32_t seq) {
+            std::vector<FlatStateStore::Op> ops;
+            for (int n = 0; n < 40; ++n)
+            {
+                auto const i = rng() % 300;
+                if (rng() % 4 == 0)
+                {
+                    ops.push_back({keyOf(i), Slice{}, true});
+                }
+                else
+                {
+                    auto& b = keep.emplace_back(randomBlob(rng, 20, 700));
+                    ops.push_back({keyOf(i), makeSlice(b), false});
+                }
+            }
+            // Later ops on the same key win, in the store and the model.
+            auto const h = headerFor(seq);
+            s.commit(ops, seq, makeSlice(h));
+            for (auto const& op : ops)
+            {
+                if (op.erase)
+                    model.erase(op.key);
+                else
+                    model[op.key] = Blob(op.data.begin(), op.data.end());
+            }
+        };
+
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            s.beginBulk(1);
+            for (std::uint64_t i = 0; i < 200; ++i)
+            {
+                auto b = randomBlob(rng, 20, 700);
+                s.bulkPut(keyOf(i), makeSlice(b));
+                model[keyOf(i)] = std::move(b);
+            }
+            auto const h1 = headerFor(1);
+            s.endBulk(makeSlice(h1));
+            for (std::uint32_t seq = 2; seq <= 6; ++seq)
+                apply(s, seq);
+            s.abandon();  // crash: slabs never synced, no checkpoint
+        }
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 6);
+            BEAST_EXPECT(s.committedHeader() == headerFor(6));
+            BEAST_EXPECT(s.stats().walRecordsReplayed == 5);
+            BEAST_EXPECT(matches(s, model));
+
+            // A torn slot written after the checkpoint is repaired by the
+            // redo log.
+            apply(s, 7);
+            uint256 victim;
+            for (auto const& [key, blob] : model)
+            {
+                if (blob.size() > 16)
+                {
+                    victim = key;
+                    break;
+                }
+            }
+            // Make sure the victim was written after the checkpoint.
+            std::vector<FlatStateStore::Op> ops;
+            auto& b = keep.emplace_back(model[victim].size());
+            for (auto& c : b)
+                c = static_cast<std::uint8_t>(rng());
+            ops.push_back({victim, makeSlice(b), false});
+            auto const h8 = headerFor(8);
+            s.commit(ops, 8, makeSlice(h8));
+            model[victim] = b;
+            s.abandon();
+            BEAST_EXPECT(tearSlots(o.path, victim) >= 1);
+        }
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 8);
+            BEAST_EXPECT(matches(s, model));
+            apply(s, 9);
+            s.abandon();
+        }
+
+        // Garbage after the last record, and a record cut short, are both
+        // dropped; the store reopens at the last complete commit.
+        auto const wal =
+            (boost::filesystem::path(o.path) / "state.wal").string();
+        appendBytes(wal, {0xde, 0xad, 0xbe, 0xef, 1, 2, 3});
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 9);
+            BEAST_EXPECT(matches(s, model));
+            apply(s, 10);
+            s.abandon();
+        }
+        {
+            // "FWAL", seq 11, 1 op, no header, 4096-byte payload: torn.
+            std::vector<std::uint8_t> partial = {
+                'F', 'W', 'A', 'L', 11, 0,    0, 0, 1, 0, 0, 0,
+                0,   0,   0,   0,   0,  0x10, 0, 0, 0, 0, 0, 0};
+            partial.resize(100, 0x55);
+            appendBytes(wal, partial);
+        }
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 10);
+            BEAST_EXPECT(matches(s, model));
+            s.close();
+        }
+        BEAST_EXPECT(boost::filesystem::file_size(wal) == 0);
+
+        // An interrupted bulk load reopens empty.
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            s.beginBulk(20);
+            auto b = randomBlob(rng, 20, 100);
+            s.bulkPut(keyOf(1), makeSlice(b));
+            s.abandon();
+        }
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(!s.committedSeq());
+            BEAST_EXPECT(s.size() == 0);
+        }
+    }
+
+    void
+    testRebuild()
+    {
+        testcase("rebuild state map from flat store matches account hash");
+        test::SuiteJournal journal("FlatState_test", *this);
+        tests::TestNodeFamily family(journal);
+        beast::temp_dir dir;
+        FlatStateStore::Options o;
+        o.path = dir.file("state");
+
+        std::mt19937_64 rng(99);
+        SHAMap map(SHAMapType::STATE, family);
+        for (std::uint64_t i = 0; i < 3000; ++i)
+        {
+            auto b = randomBlob(rng, 40, 600);
+            map.addItem(
+                SHAMapNodeType::tnACCOUNT_STATE,
+                make_shamapitem(keyOf(i), makeSlice(b)));
+        }
+        auto const v1 = map.snapShot(false);
+
+        // Mutate: updates, deletes and inserts.
+        auto const work = v1->snapShot(true);
+        for (std::uint64_t i = 0; i < 300; ++i)
+        {
+            auto b = randomBlob(rng, 40, 900);
+            work->updateGiveItem(
+                SHAMapNodeType::tnACCOUNT_STATE,
+                make_shamapitem(keyOf(i), makeSlice(b)));
+        }
+        for (std::uint64_t i = 300; i < 500; ++i)
+            work->delItem(keyOf(i));
+        for (std::uint64_t i = 5000; i < 5250; ++i)
+        {
+            auto b = randomBlob(rng, 40, 600);
+            work->addItem(
+                SHAMapNodeType::tnACCOUNT_STATE,
+                make_shamapitem(keyOf(i), makeSlice(b)));
+        }
+        auto const v2 = work->snapShot(false);
+        BEAST_EXPECT(v1->getHash() != v2->getHash());
+
+        {
+            FlatStateStore s(o, journal);
+            s.open();
+            s.beginBulk(1);
+            for (auto const& item : *v1)
+                s.bulkPut(item.key(), item.slice());
+            auto const h1 = headerFor(1);
+            s.endBulk(makeSlice(h1));
+
+            SHAMap::Delta delta;
+            BEAST_EXPECT(
+                v2->compare(*v1, delta, std::numeric_limits<int>::max()));
+            BEAST_EXPECT(delta.size() == 300 + 200 + 250);
+            std::vector<FlatStateStore::Op> ops;
+            for (auto const& [key, items] : delta)
+            {
+                if (items.first)
+                    ops.push_back({key, items.first->slice(), false});
+                else
+                    ops.push_back({key, Slice{}, true});
+            }
+            auto const h2 = headerFor(2);
+            s.commit(ops, 2, makeSlice(h2));
+            s.abandon();  // recovery replays the delta
+        }
+
+        FlatStateStore s(o, journal);
+        s.open();
+        BEAST_EXPECT(s.committedSeq() == 2);
+        SHAMap rebuilt(SHAMapType::STATE, family);
+        s.forEach([&](uint256 const& key, Slice data) {
+            rebuilt.addGiveItem(
+                SHAMapNodeType::tnACCOUNT_STATE, make_shamapitem(key, data));
+        });
+        rebuilt.unshare();
+        BEAST_EXPECT(rebuilt.getHash() == v2->getHash());
+        BEAST_EXPECT(s.size() == 3000 - 200 + 250);
+    }
+
+    void
+    testHistorySegments()
+    {
+        testcase("history segments: append, lookup and zero-copy expiry");
+        test::SuiteJournal journal("FlatState_test", *this);
+        namespace fs = boost::filesystem;
+        beast::temp_dir dir;
+        HistorySegmentStore::Options o;
+        o.path = dir.file("history");
+        o.segmentLedgers = 100;
+
+        std::mt19937_64 rng(5);
+        std::map<uint256, std::pair<std::uint32_t, Blob>> model;
+        {
+            HistorySegmentStore h(o, journal);
+            h.open();
+            for (std::uint32_t seq = 1; seq < 1000; ++seq)
+            {
+                for (std::uint64_t k = 0; k < 4; ++k)
+                {
+                    auto const key = keyOf(seq, k + 1);
+                    auto b = randomBlob(rng, 32, 300);
+                    BEAST_EXPECT(h.append(
+                        k ? hotTRANSACTION_NODE : hotLEDGER,
+                        key,
+                        makeSlice(b),
+                        seq));
+                    model[key] = {seq, std::move(b)};
+                }
+                if (seq % 50 == 0)
+                    h.flush();
+            }
+            // Readable before it is flushed.
+            auto const& [seq, blob] = model[keyOf(999, 2)];
+            auto obj = h.fetch(keyOf(999, 2));
+            BEAST_EXPECT(obj && obj->getData() == blob && seq == 999);
+            BEAST_EXPECT(h.pendingBytes() > 0);
+
+            // Same object for the same segment is not written twice.
+            BEAST_EXPECT(!h.append(
+                hotTRANSACTION_NODE, keyOf(999, 2), makeSlice(blob), 999));
+            BEAST_EXPECT(h.stats().duplicates == 1);
+            h.close();
+        }
+
+        HistorySegmentStore h(o, journal);
+        h.open();
+        BEAST_EXPECT(h.segments().size() == 10);
+        BEAST_EXPECT(h.stats().indexedObjects == model.size());
+        bool allFound = true;
+        for (auto const& [key, v] : model)
+        {
+            auto obj = h.fetch(key);
+            allFound = allFound && obj && obj->getData() == v.second &&
+                obj->getType() ==
+                    (key == keyOf(v.first, 1) ? hotLEDGER
+                                              : hotTRANSACTION_NODE);
+        }
+        BEAST_EXPECT(allFound);
+
+        auto const written = h.stats().bytesWritten;
+        auto present = [&](std::uint32_t lo, std::uint32_t hi) {
+            bool ok = true;
+            for (auto const& [key, v] : model)
+            {
+                if (v.first >= lo && v.first < hi)
+                    ok = ok && h.fetch(key);
+            }
+            return ok;
+        };
+        auto absent = [&](std::uint32_t lo, std::uint32_t hi) {
+            bool ok = true;
+            for (auto const& [key, v] : model)
+            {
+                if (v.first >= lo && v.first < hi)
+                    ok = ok && !h.fetch(key);
+            }
+            return ok;
+        };
+
+        // Interval 1: ledgers before 350 may go; segments 0, 100 and 200
+        // are entirely older.
+        BEAST_EXPECT(h.expireBefore(350) == 3);
+        BEAST_EXPECT(absent(0, 300) && present(300, 1000));
+        BEAST_EXPECT(!fs::exists(fs::path(o.path) / "seg-0000000000.hist"));
+        BEAST_EXPECT(!fs::exists(fs::path(o.path) / "seg-0000000200.hist"));
+        BEAST_EXPECT(fs::exists(fs::path(o.path) / "seg-0000000300.hist"));
+        // Interval 2: nothing new is wholly older.
+        BEAST_EXPECT(h.expireBefore(399) == 0);
+        // Interval 3.
+        BEAST_EXPECT(h.expireBefore(700) == 4);
+        BEAST_EXPECT(absent(0, 700) && present(700, 1000));
+        BEAST_EXPECT(h.segments().front() == 700);
+        auto const st = h.stats();
+        BEAST_EXPECT(st.segmentsUnlinked == 7);
+        // Expiry wrote nothing: no copying, no compaction.
+        BEAST_EXPECT(st.bytesWritten == written);
+
+        // A torn tail is cut off on open.
+        h.close();
+        auto const last = (fs::path(o.path) / "seg-0000000900.hist").string();
+        auto const goodSize = fs::file_size(last);
+        appendBytes(last, {'F', 'H', 'S', 'T', 9, 9, 9});
+        HistorySegmentStore h2(o, journal);
+        h2.open();
+        BEAST_EXPECT(fs::file_size(last) == goodSize);
+        BEAST_EXPECT(h2.fetch(keyOf(950, 3)));
+        BEAST_EXPECT(h2.segments().size() == 3);
+    }
+
+    static std::unique_ptr<Config>
+    flatConfig(std::unique_ptr<Config> cfg, std::string const& path)
+    {
+        cfg->LEDGER_HISTORY = 8;
+        auto& section = cfg->section(ConfigSection::nodeDatabase());
+        section.set("type", "flat");
+        section.set("path", path);
+        section.set("online_delete", "8");
+        section.set("segment_ledgers", "4");
+        section.set("flush_ledgers", "2");
+        section.set("checkpoint_flushes", "3");
+        return cfg;
+    }
+
+    void
+    testLedgerLifecycle()
+    {
+        testcase("type=flat ledger lifecycle, online_delete and restart");
+        using namespace test::jtx;
+        beast::temp_dir dir;
+        auto const path = dir.file("flatdb");
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        LedgerInfo last;
+        STAmount aliceBalance, bobBalance;
+        {
+            Env env(*this, envconfig(flatConfig, path));
+            auto* flat =
+                dynamic_cast<DatabaseFlatImp*>(&env.app().getNodeStore());
+            if (!BEAST_EXPECT(flat))
+                return;
+            BEAST_EXPECT(env.app().config().nullBackend());
+
+            env.fund(XRP(10000), alice, bob);
+            env.close();
+            for (int i = 0; i < 40; ++i)
+            {
+                env(pay(alice, bob, XRP(1)));
+                env.close();
+                env.app().getSHAMapStore().rendezvous();
+            }
+
+            auto const validated =
+                env.app().getLedgerMaster().getValidatedLedger();
+            if (!BEAST_EXPECT(validated))
+                return;
+
+            // The flat store holds exactly the validated state.
+            flat->noteValidated(validated);
+            flat->flush();
+            auto const& store = flat->stateStore();
+            BEAST_EXPECT(store.committedSeq() == validated->info().seq);
+            std::size_t items = 0;
+            bool same = true;
+            for (auto const& item : validated->stateMap())
+            {
+                Blob got;
+                same = same && store.fetch(item.key(), got) &&
+                    makeSlice(got) == item.slice();
+                ++items;
+            }
+            BEAST_EXPECT(same && items == store.size());
+
+            auto const s = flat->stats();
+            BEAST_EXPECT(s.stateNodesDropped > 0);
+            BEAST_EXPECT(s.stateFlushes > 1);
+            BEAST_EXPECT(s.fullReloads == 1);
+            BEAST_EXPECT(s.history.segmentsUnlinked > 0);
+            BEAST_EXPECT(s.history.bytesWritten > 0);
+            BEAST_EXPECT(s.state.slabBytesWritten > 0);
+            // online_delete keeps a bounded number of segments.
+            BEAST_EXPECT(s.history.liveSegments <= 6);
+            auto const segs = flat->historyStore().segments();
+            BEAST_EXPECT(
+                !segs.empty() &&
+                segs.front() + 4 + 8 + 4 >= validated->info().seq);
+
+            // No state tree node reached the disk.
+            std::size_t stateNodes = 0;
+            std::size_t headers = 0;
+            flat->historyStore().forEach([&](std::shared_ptr<NodeObject> o) {
+                if (o->getType() == hotACCOUNT_NODE)
+                    ++stateNodes;
+                if (o->getType() == hotLEDGER)
+                    ++headers;
+            });
+            BEAST_EXPECT(stateNodes == 0);
+            BEAST_EXPECT(headers > 0);
+
+            // Ledger headers and transaction trees come from history.
+            BEAST_EXPECT(env.app().getNodeStore().fetchNodeObject(
+                validated->info().hash));
+            BEAST_EXPECT(env.app().getNodeStore().fetchNodeObject(
+                validated->info().txHash));
+
+            last = validated->info();
+            aliceBalance = env.balance(alice);
+            bobBalance = env.balance(bob);
+
+            auto const counts = env.rpc("get_counts");
+            BEAST_EXPECT(counts[jss::result].isMember("flat_node_store"));
+        }
+
+        // Restart: the state map is rebuilt from the flat store.
+        {
+            Env env(*this, envconfig(flatConfig, path));
+            env.memoize(alice);
+            env.memoize(bob);
+            auto* flat =
+                dynamic_cast<DatabaseFlatImp*>(&env.app().getNodeStore());
+            if (!BEAST_EXPECT(flat))
+                return;
+            auto const closed = env.app().getLedgerMaster().getClosedLedger();
+            if (!BEAST_EXPECT(closed))
+                return;
+            BEAST_EXPECT(closed->info().seq == last.seq);
+            BEAST_EXPECT(closed->info().hash == last.hash);
+            BEAST_EXPECT(closed->info().accountHash == last.accountHash);
+            BEAST_EXPECT(env.balance(alice) == aliceBalance);
+            BEAST_EXPECT(env.balance(bob) == bobBalance);
+
+            for (int i = 0; i < 6; ++i)
+            {
+                env(pay(bob, alice, XRP(2)));
+                env.close();
+                env.app().getSHAMapStore().rendezvous();
+            }
+            BEAST_EXPECT(env.closed()->info().seq == last.seq + 6);
+            BEAST_EXPECT(env.balance(bob) < bobBalance);
+            auto const s = flat->stats();
+            // Later flushes diff against the rebuilt ledger.
+            BEAST_EXPECT(s.stateFlushes > 0);
+            BEAST_EXPECT(s.fullReloads == 0);
+        }
+    }
+
+public:
+    void
+    run() override
+    {
+        testStateStore();
+        testStateCrashRecovery();
+        testRebuild();
+        testHistorySegments();
+        testLedgerLifecycle();
+    }
+};
+
+BEAST_DEFINE_TESTSUITE(FlatState, NodeStore, ripple);
+
+}  // namespace NodeStore
+}  // namespace ripple
