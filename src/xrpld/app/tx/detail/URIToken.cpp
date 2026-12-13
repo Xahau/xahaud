@@ -560,6 +560,9 @@ URIToken::doApply()
                             !isTesSuccess(result))
                             return result;
 
+                        // let the recipient's hooks see the royalty (weak)
+                        additionalWeakTSH_.emplace(recipient);
+
                         sellerAmount -= cut;
                     }
                 }
