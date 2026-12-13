@@ -98,7 +98,9 @@ Choices for 'type' (not case-sensitive)
  tree nodes go to a `HistorySegmentStore` of append-only files split by
  ledger range, which online_delete expires by unlinking whole files. On
  startup the last persisted ledger's state tree is rebuilt in memory from
- the slabs and checked against its account hash.
+ the slabs and checked against its account hash; `--net` skips this and
+ replaces the persisted ledger with the first one acquired from the
+ network.
 
 * **SQLite**
 

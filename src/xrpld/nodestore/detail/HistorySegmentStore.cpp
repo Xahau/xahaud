@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
     This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2026 Ripple Labs Inc.
+    Copyright (c) 2026 XRPL Labs
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -170,6 +170,12 @@ HistorySegmentStore::open()
     std::sort(firsts.begin(), firsts.end());
     for (auto const first : firsts)
         scan(first, segments_[first]);
+    // A crash can leave segment names (and records, see scan()) that were
+    // never synced but are visible through the page cache. Callers treat
+    // indexed records as already stored, so they must cross a durability
+    // barrier before a state commit relies on them: the next flush syncs
+    // the directory as well as every scanned segment.
+    dirNeedsSync_ = !firsts.empty();
 
     open_ = true;
     JLOG(j_.info()) << "history: opened " << options_.path << " with "
@@ -332,6 +338,11 @@ HistorySegmentStore::scan(std::uint32_t first, Segment& seg)
         file.truncate(offset);
     }
     seg.written = offset;
+    // Records that a crash left unsynced are indexed like synced ones, and
+    // append() and contains() then treat them as stored: sync them at the
+    // next flush (or eviction) so no state commit depends on bytes that
+    // only live in the page cache.
+    seg.needsSync = offset != 0;
 }
 
 void
@@ -412,9 +423,19 @@ HistorySegmentStore::append(
     if (!open_)
         Throw<std::logic_error>("history: append while closed");
 
-    // Objects stored without a sequence go with the newest history.
+    // Every producer should pass the sequence of the ledger an object
+    // belongs to. One stored without a sequence may belong to a ledger
+    // newer than any seen yet (a ledger being built, whose header comes
+    // later), so it goes one full segment past the newest history: kept
+    // too long rather than expired while its ledger is still retained.
+    auto const recordSeq = seq;
     if (seq == 0)
-        seq = maxSeq_;
+    {
+        ++counts_.unsequenced;
+        seq = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            std::uint64_t{maxSeq_} + options_.segmentLedgers,
+            std::numeric_limits<std::uint32_t>::max()));
+    }
     auto const first = segmentFirst(seq);
 
     if (auto const it = index_.find(hash);
@@ -429,7 +450,7 @@ HistorySegmentStore::append(
     std::uint8_t hdr[recordHeaderSize];
     put32(hdr, recordMagic);
     put32(hdr + 4, static_cast<std::uint32_t>(type));
-    put32(hdr + 8, seq);
+    put32(hdr + 8, recordSeq);
     put32(hdr + 12, static_cast<std::uint32_t>(data.size()));
     std::memcpy(hdr + 24, hash.data(), 32);
     put64(hdr + checkAt, checksum(hdr, data.data(), data.size()));
@@ -443,7 +464,8 @@ HistorySegmentStore::append(
     // copy until it expires.
     index_[hash] = Loc{offset, first, static_cast<std::uint32_t>(data.size())};
     seg.keys.push_back(hash);
-    maxSeq_ = std::max(maxSeq_, seq);
+    // Only real sequences advance the newest history.
+    maxSeq_ = std::max(maxSeq_, recordSeq);
     ++counts_.records;
 
     if (pendingBytes_ >= options_.maxPendingBytes)

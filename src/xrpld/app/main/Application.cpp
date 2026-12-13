@@ -1388,12 +1388,24 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
         if (!config_->standalone())
             m_networkOPs->setNeedNetworkLedger();
 
-        if (!loadFlatStateLedger())
+        // --net takes the initial ledger from the network: a flat state
+        // snapshot is neither verified nor published as validated here.
+        // Whatever it holds (stale, or failing verification) stays intact
+        // on disk until the first flush replaces it with a ledger acquired
+        // from the network, through a bulk load built beside it and
+        // published atomically.
+        if (auto* flat =
+                dynamic_cast<NodeStore::DatabaseFlatImp*>(m_nodeStore.get()))
         {
-            if (flatStateInvalid_)
-                return false;
-            startGenesisLedger();
+            if (auto const seq = flat->stateStore().committedSeq())
+            {
+                JLOG(m_journal.warn())
+                    << "--net: not loading flat state ledger " << *seq
+                    << "; it will be replaced by the first ledger "
+                       "acquired from the network";
+            }
         }
+        startGenesisLedger();
     }
     else
     {

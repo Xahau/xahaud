@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
     This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2026 Ripple Labs Inc.
+    Copyright (c) 2026 XRPL Labs
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -64,8 +64,10 @@ namespace NodeStore {
     A commit costs one append and one sync of the redo log; the slot writes
     that follow are not synced. Every checkpoint_commits commits (or when
     the redo log grows past its limit) the slab files are synced, the
-    checkpoint is rewritten and the log is truncated. Recovery scans the
-    slabs and replays the log records newer than the checkpoint, which
+    checkpoint is rewritten and the log is truncated. Recovery first syncs
+    the log (a crash may have left a complete record that was never
+    synced), then scans the slabs and replays the log records newer than
+    the checkpoint, which
     repairs any slot torn by a crash, so the store always reopens holding
     exactly the state of the last commit whose log record is complete.
 
@@ -82,6 +84,12 @@ public:
         std::uint32_t checkpointCommits = 16;
         /** Checkpoint early once the redo log reaches this size. */
         std::uint64_t walMaxBytes = std::uint64_t{256} << 20;
+        /** For tests: called with the store's mutex held at named points
+            of open() ("open.walSynced" before the slabs are scanned,
+            "open.replayed" after the redo log is applied and before the
+            checkpoint). It may throw to simulate a crash at that point;
+            it must not call back into the store. */
+        std::function<void(char const*)> testHook;
     };
 
     /** One change. data must stay valid until commit returns. */
@@ -99,6 +107,8 @@ public:
         std::uint64_t metaBytesWritten = 0;
         std::uint64_t writeCalls = 0;
         std::uint64_t syncCalls = 0;
+        /** Syncs of the redo log alone (included in syncCalls). */
+        std::uint64_t walSyncCalls = 0;
         std::uint64_t commits = 0;
         std::uint64_t bulkLoads = 0;
         std::uint64_t checkpoints = 0;

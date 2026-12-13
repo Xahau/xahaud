@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
     This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2026 Ripple Labs Inc.
+    Copyright (c) 2026 XRPL Labs
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -79,6 +79,8 @@ public:
         std::uint64_t syncCalls = 0;
         std::uint64_t records = 0;
         std::uint64_t duplicates = 0;
+        /** Appends that arrived without a ledger sequence. */
+        std::uint64_t unsequenced = 0;
         std::uint64_t flushes = 0;
         std::uint64_t segmentsCreated = 0;
         std::uint64_t segmentsUnlinked = 0;
@@ -107,6 +109,11 @@ public:
     abandon();
 
     /** Append an object for ledger seq.
+
+        seq should be the ledger the object belongs to. An object passed
+        with seq 0 is kept one segment past the newest history seen (and
+        counted in Stats::unsequenced), so it can never expire before the
+        ledger it belongs to.
 
         @return false if the segment for seq already holds it.
     */

@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
     This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2026 Ripple Labs Inc.
+    Copyright (c) 2026 XRPL Labs
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -313,9 +313,22 @@ FlatStateStore::openLocked()
     bulk_ = false;
 
     readMeta();
-    scanSlabs();
     wal_.open(file(walName));
+    // A crash between a commit's log append and its sync can leave a
+    // complete record that lives only in the page cache. Replay would
+    // apply it to the slabs, and a power loss before the checkpoint could
+    // then keep those slot changes but drop the record that justifies
+    // them, leaving slots that match no ledger header. Make the log
+    // durable before anything here writes a slot: scanSlabs() frees
+    // duplicate slots and replay rewrites them.
+    if (wal_.size() != 0)
+        wal_.sync(options_.syncMode, walIo_);
+    if (options_.testHook)
+        options_.testHook("open.walSynced");
+    scanSlabs();
     replayWal();
+    if (options_.testHook)
+        options_.testHook("open.replayed");
 
     if (!committedSeq_)
     {
@@ -813,6 +826,7 @@ FlatStateStore::beginBulk(std::uint32_t seq)
     // intact until endBulk() publishes the replacement.
     auto o = options_;
     o.path = siblingPath(stagingSuffix);
+    o.testHook = nullptr;
     boost::filesystem::remove_all(o.path);
     auto staging = std::make_unique<FlatStateStore>(std::move(o), j_);
     staging->open();
@@ -1162,6 +1176,7 @@ FlatStateStore::stats() const
         s.writeCalls =
             slabIo_.writeCalls + walIo_.writeCalls + metaIo_.writeCalls;
         s.syncCalls = slabIo_.syncCalls + walIo_.syncCalls + metaIo_.syncCalls;
+        s.walSyncCalls = walIo_.syncCalls;
         s.liveObjects = index_.size();
         s.liveBytes = liveBytes_;
     }

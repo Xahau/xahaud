@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
     This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2026 Ripple Labs Inc.
+    Copyright (c) 2026 XRPL Labs
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -709,6 +709,7 @@ class FlatState_test : public beast::unit_test::suite
             BEAST_EXPECT(s.fullReloads == 1);
             BEAST_EXPECT(s.history.segmentsUnlinked > 0);
             BEAST_EXPECT(s.history.bytesWritten > 0);
+            BEAST_EXPECT(s.history.unsequenced == 0);
             BEAST_EXPECT(s.state.slabBytesWritten > 0);
             // online_delete keeps a bounded number of segments.
             BEAST_EXPECT(s.history.liveSegments <= 6);
@@ -938,14 +939,64 @@ class FlatState_test : public beast::unit_test::suite
         BEAST_EXPECT(fails(std::to_string(flushed.seq), Config::REPLAY));
 
         // A stored ledger that fails verification (here its transaction
-        // tree is gone) is not mistaken for an empty store: every startup
-        // path refuses rather than starting from genesis over it.
+        // tree is gone) is not mistaken for an empty store: every local
+        // startup path refuses rather than starting from genesis over it.
         fs::remove_all(fs::path(path) / "history");
         BEAST_EXPECT(fails("", Config::LOAD));
         BEAST_EXPECT(fails("latest", Config::LOAD));
-        BEAST_EXPECT(fails("", Config::NETWORK));
         BEAST_EXPECT(fails("", Config::NORMAL));
         BEAST_EXPECT(fs::exists(fs::path(path) / "state" / "state.meta"));
+
+        // --net takes its ledger from the network (genesis, standalone)
+        // without verifying or publishing the stored one, which stays
+        // intact until the first flush replaces it.
+        LedgerInfo netLast;
+        {
+            Env env(*this, config("", Config::NETWORK), nullptr, quiet);
+            auto* flat =
+                dynamic_cast<DatabaseFlatImp*>(&env.app().getNodeStore());
+            if (!BEAST_EXPECT(flat))
+                return;
+            BEAST_EXPECT(env.closed()->info().seq < flushed.seq);
+            BEAST_EXPECT(
+                env.app().getLedgerMaster().getCompleteLedgers() !=
+                std::to_string(flushed.seq));
+            // Until the first flush (which may already have run for the
+            // ledgers Env closes) the store keeps what it held.
+            auto const held = flat->stateStore().committedSeq();
+            BEAST_EXPECT(
+                held &&
+                (*held == flushed.seq || *held <= env.closed()->info().seq));
+            env.fund(XRP(10000), alice, bob);
+            env.close();
+            for (int i = 0; i < 6; ++i)
+            {
+                env(pay(alice, bob, XRP(1)));
+                env.close();
+                env.app().getSHAMapStore().rendezvous();
+            }
+            auto const validated =
+                env.app().getLedgerMaster().getValidatedLedger();
+            if (!BEAST_EXPECT(validated))
+                return;
+            flat->noteValidated(validated);
+            flat->flush();
+            BEAST_EXPECT(
+                flat->stateStore().committedSeq() == validated->info().seq);
+            BEAST_EXPECT(validated->info().seq < flushed.seq);
+            netLast = validated->info();
+        }
+        {
+            // The replacement is a sound store that local startup resumes.
+            Env env(*this, config("", Config::LOAD), nullptr, quiet);
+            BEAST_EXPECT(env.closed()->info().hash == netLast.hash);
+        }
+        {
+            // A sound store is not resumed by --net either.
+            Env env(*this, config("", Config::NETWORK), nullptr, quiet);
+            BEAST_EXPECT(env.closed()->info().seq < netLast.seq);
+            BEAST_EXPECT(env.closed()->info().hash != netLast.hash);
+        }
 
         // With nothing in the flat store, bare --load starts afresh instead
         // of loading relational database ledgers it has no state for.
@@ -1324,18 +1375,273 @@ class FlatState_test : public beast::unit_test::suite
         }
     }
 
+    void
+    testRecoverySyncsLog()
+    {
+        testcase("flat state: recovery syncs the redo log before any slot");
+        test::SuiteJournal journal("FlatState_test", *this);
+        beast::temp_dir dir;
+        FlatStateStore::Options o;
+        o.path = dir.file("state");
+        o.checkpointCommits = 1000;  // only the bulk load checkpoints
+
+        std::mt19937_64 rng(23);
+        Model model;
+        {
+            // A writer that never syncs leaves complete log records that
+            // live only in the page cache: what a crash between a commit's
+            // append and its sync leaves for the next process to read.
+            auto w = o;
+            w.syncMode = flat::SyncMode::none;
+            FlatStateStore s(w, journal);
+            s.open();
+            bulkLoad(s, 1, 0, 60, model, rng);
+            for (std::uint32_t seq = 2; seq <= 4; ++seq)
+                commitOne(s, seq, keyOf(rng() % 90), model, rng);
+            BEAST_EXPECT(s.stats().walSyncCalls == 0);
+            s.abandon();
+        }
+
+        auto crashAt = [&](std::string const& point) {
+            auto r = o;
+            r.testHook = [point](char const* at) {
+                if (point == at)
+                    throw std::runtime_error("injected crash at " + point);
+            };
+            auto s = std::make_unique<FlatStateStore>(r, journal);
+            try
+            {
+                s->open();
+                fail("recovery was not interrupted at " + point);
+            }
+            catch (std::runtime_error const&)
+            {
+                pass();
+            }
+            BEAST_EXPECT(s->faulted());
+            return s;
+        };
+
+        {
+            // Recovery stopped as soon as it may write: the log is already
+            // durable and no slot has been touched.
+            auto const s = crashAt("open.walSynced");
+            auto const st = s->stats();
+            BEAST_EXPECT(st.walSyncCalls == 1);
+            BEAST_EXPECT(st.slabBytesWritten == 0);
+            BEAST_EXPECT(st.walRecordsReplayed == 0);
+        }
+        {
+            // Recovery stopped after replay rewrote slots, before the
+            // checkpoint: the records that justify those slots are durable.
+            auto const s = crashAt("open.replayed");
+            auto const st = s->stats();
+            BEAST_EXPECT(st.walSyncCalls == 1);
+            BEAST_EXPECT(st.walRecordsReplayed == 3);
+            BEAST_EXPECT(st.slabBytesWritten > 0);
+            BEAST_EXPECT(st.checkpoints == 0);
+        }
+        {
+            // The log survived both interruptions; recovery completes.
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.committedSeq() == 4);
+            BEAST_EXPECT(s.committedHeader() == headerFor(4));
+            BEAST_EXPECT(matches(s, model));
+            auto const st = s.stats();
+            BEAST_EXPECT(st.walRecordsReplayed == 3);
+            BEAST_EXPECT(st.walSyncCalls == 1);
+            BEAST_EXPECT(st.checkpoints == 1);
+            s.close();
+        }
+        {
+            // An empty log costs no sync.
+            FlatStateStore s(o, journal);
+            s.open();
+            BEAST_EXPECT(s.stats().walSyncCalls == 0);
+            BEAST_EXPECT(s.stats().walRecordsReplayed == 0);
+            BEAST_EXPECT(matches(s, model));
+        }
+    }
+
+    void
+    testHistoryRescanSync()
+    {
+        testcase("history: records scanned after a crash are synced on reuse");
+        test::SuiteJournal journal("FlatState_test", *this);
+        beast::temp_dir dir;
+        HistorySegmentStore::Options o;
+        o.path = dir.file("history");
+        o.segmentLedgers = 100;
+        // Every append is written out at once, without a sync.
+        o.maxPendingBytes = 1;
+
+        std::mt19937_64 rng(31);
+        std::map<uint256, Blob> model;
+        std::vector<std::uint32_t> const seqs{10, 150, 250};
+        {
+            HistorySegmentStore h(o, journal);
+            h.open();
+            auto const opened = h.stats().syncCalls;
+            for (auto const seq : seqs)
+            {
+                auto b = randomBlob(rng, 32, 200);
+                BEAST_EXPECT(h.append(
+                    hotTRANSACTION_NODE, keyOf(seq, 1), makeSlice(b), seq));
+                model[keyOf(seq, 1)] = std::move(b);
+            }
+            BEAST_EXPECT(h.pendingBytes() == 0);
+            // Written, never synced: a crash leaves it in the page cache.
+            BEAST_EXPECT(h.stats().syncCalls == opened);
+            h.abandon();
+        }
+        {
+            HistorySegmentStore h(o, journal);
+            h.open();
+            BEAST_EXPECT(h.segments().size() == seqs.size());
+            auto const opened = h.stats().syncCalls;
+            // The scanned records count as stored...
+            for (auto const seq : seqs)
+            {
+                BEAST_EXPECT(h.contains(keyOf(seq, 1), seq));
+                BEAST_EXPECT(!h.append(
+                    hotTRANSACTION_NODE,
+                    keyOf(seq, 1),
+                    makeSlice(model[keyOf(seq, 1)]),
+                    seq));
+            }
+            // ...so the flush a state commit waits for must sync them, and
+            // the directory holding their names, even with nothing new.
+            h.flush();
+            auto const flushed = h.stats().syncCalls;
+            BEAST_EXPECT(flushed == opened + seqs.size() + 1);
+            // Once.
+            h.flush();
+            BEAST_EXPECT(h.stats().syncCalls == flushed);
+            for (auto const& [key, blob] : model)
+            {
+                auto const obj = h.fetch(key);
+                BEAST_EXPECT(obj && obj->getData() == blob);
+            }
+        }
+    }
+
+    void
+    testHistoryUnsequenced()
+    {
+        testcase("history: an object without a sequence outlives its ledger");
+        test::SuiteJournal journal("FlatState_test", *this);
+        beast::temp_dir dir;
+        HistorySegmentStore::Options o;
+        o.path = dir.file("history");
+        o.segmentLedgers = 256;
+
+        std::mt19937_64 rng(41);
+        HistorySegmentStore h(o, journal);
+        h.open();
+        auto const header511 = randomBlob(rng, 32, 64);
+        auto const tx512 = randomBlob(rng, 32, 64);
+        auto const header512 = randomBlob(rng, 32, 64);
+        BEAST_EXPECT(
+            h.append(hotLEDGER, keyOf(511, 1), makeSlice(header511), 511));
+        // Ledger 512's transaction tree, flushed before its header.
+        BEAST_EXPECT(
+            h.append(hotTRANSACTION_NODE, keyOf(512, 2), makeSlice(tx512), 0));
+        BEAST_EXPECT(
+            h.append(hotLEDGER, keyOf(512, 1), makeSlice(header512), 512));
+        BEAST_EXPECT(h.stats().unsequenced == 1);
+        BEAST_EXPECT((h.segments() == std::vector<std::uint32_t>{256, 512}));
+
+        // Expiring everything before 512 keeps 512's header and its tree.
+        BEAST_EXPECT(h.expireBefore(512) == 1);
+        BEAST_EXPECT(!h.fetch(keyOf(511, 1)));
+        BEAST_EXPECT(h.fetch(keyOf(512, 1)));
+        auto const obj = h.fetch(keyOf(512, 2));
+        BEAST_EXPECT(obj && obj->getData() == tx512);
+
+        // The guess does not advance the newest history, on reopen either.
+        h.close();
+        HistorySegmentStore h2(o, journal);
+        h2.open();
+        BEAST_EXPECT(h2.fetch(keyOf(512, 2)));
+        BEAST_EXPECT(
+            h2.append(hotTRANSACTION_NODE, keyOf(513, 2), makeSlice(tx512), 0));
+        BEAST_EXPECT((h2.segments() == std::vector<std::uint32_t>{512, 768}));
+    }
+
+    void
+    testTxTreesOutliveExpiry()
+    {
+        testcase("type=flat: unflushed transaction trees outlive expiry");
+        using namespace test::jtx;
+        beast::temp_dir dir;
+        auto cfg = flatConfig(envconfig(), dir.file("flatdb"));
+        // Not a multiple of segment_ledgers (4): ledgers at segment
+        // boundaries are often not flush targets.
+        cfg->section(ConfigSection::nodeDatabase()).set("flush_ledgers", "5");
+        Env env(*this, std::move(cfg));
+        auto* flat = dynamic_cast<DatabaseFlatImp*>(&env.app().getNodeStore());
+        if (!BEAST_EXPECT(flat))
+            return;
+        auto const& history = flat->historyStore();
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        // Every ledger header still in history keeps its transaction tree.
+        std::size_t checked = 0;
+        std::vector<std::uint32_t> broken;
+        for (int i = 0; i < 48; ++i)
+        {
+            env(pay(alice, bob, XRP(1)));
+            env.close();
+            env.app().getSHAMapStore().rendezvous();
+
+            std::vector<LedgerInfo> headers;
+            history.forEach([&](std::shared_ptr<NodeObject> o) {
+                if (o->getType() == hotLEDGER)
+                    headers.push_back(
+                        deserializePrefixedHeader(makeSlice(o->getData())));
+            });
+            for (auto const& info : headers)
+            {
+                if (info.txHash.isZero())
+                    continue;
+                ++checked;
+                if (!history.fetch(info.txHash))
+                    broken.push_back(info.seq);
+            }
+        }
+        BEAST_EXPECT(checked > 0);
+        BEAST_EXPECTS(
+            broken.empty(),
+            "transaction tree of ledger " +
+                std::to_string(broken.empty() ? 0 : broken.front()) +
+                " expired before its header");
+        auto const s = flat->stats();
+        BEAST_EXPECT(s.history.segmentsUnlinked > 0);
+        // Every producer passed the ledger's sequence.
+        BEAST_EXPECT(s.history.unsequenced == 0);
+    }
+
 public:
     void
     run() override
     {
         testStateStore();
         testStateCrashRecovery();
+        testRecoverySyncsLog();
         testStateBulkReplace();
         testStateGuards();
         testRebuild();
         testHistorySegments();
         testHistoryGuards();
+        testHistoryRescanSync();
+        testHistoryUnsequenced();
         testLedgerLifecycle();
+        testTxTreesOutliveExpiry();
         testLoad();
     }
 };

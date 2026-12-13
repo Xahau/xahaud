@@ -352,6 +352,11 @@ Ledger::Ledger(Ledger const& prevLedger, NetClock::time_point closeTime)
     , j_(beast::Journal(beast::Journal::getNullSink()))
 {
     info_.seq = prevLedger.info_.seq + 1;
+    // The new transaction tree belongs to this ledger: nodes it flushes
+    // (see buildLedgerImpl) must be stored under this ledger's sequence,
+    // not 0, or a sequence-aware node store cannot tell which history they
+    // belong to.
+    txMap_.setLedgerSeq(info_.seq);
     info_.parentCloseTime = prevLedger.info_.closeTime;
     info_.hash = prevLedger.info().hash + uint256(1);
     info_.drops = prevLedger.info().drops;
