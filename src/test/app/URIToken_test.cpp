@@ -2636,6 +2636,172 @@ struct URIToken_test : public beast::unit_test::suite
     }
 
     void
+    testTransferFee(FeatureBitset features)
+    {
+        testcase("transfer fee");
+        using namespace jtx;
+
+        bool const enabled = features[featureURITokenTransferFee];
+
+        Env env{*this, features};
+        auto const alice = Account("alice");  // issuer
+        auto const bob = Account("bob");      // first buyer
+        auto const carol = Account("carol");  // second buyer
+        auto const dave = Account("dave");    // fee recipient
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+
+        env.fund(XRP(10000), alice, bob, carol, dave, gw);
+        env.close();
+        env.trust(USD(100000), alice, bob, carol);
+        env.close();
+        env(pay(gw, bob, USD(1000)));
+        env(pay(gw, carol, USD(1000)));
+        env.close();
+
+        auto const feeDrops = env.current()->fees().base;
+        std::string const uri(maxTokenURILength, '?');
+        auto const tid = uritoken::tokenid(alice, uri);
+        std::string const hexid{strHex(tid)};
+
+        if (!enabled)
+        {
+            // the fields are refused until the amendment is live
+            env(uritoken::mint(alice, uri),
+                uritoken::transferFee(1000),
+                ter(temDISABLED));
+            env(uritoken::mint(alice, uri),
+                uritoken::transferFeeRecipient(dave),
+                ter(temDISABLED));
+            env.close();
+            return;
+        }
+
+        // above 50% is malformed
+        env(uritoken::mint(alice, uri),
+            uritoken::transferFee(50001),
+            ter(temBAD_TRANSFER_FEE));
+        env.close();
+
+        // 10% to dave, fixed at mint
+        env(uritoken::mint(alice, uri),
+            uritoken::transferFee(10000),
+            uritoken::transferFeeRecipient(dave));
+        env.close();
+        {
+            auto const sleU =
+                env.le(keylet::uritoken(alice, Blob(uri.begin(), uri.end())));
+            BEAST_EXPECT(sleU);
+            BEAST_EXPECT(sleU && sleU->getFieldU16(sfTransferFee) == 10000);
+            BEAST_EXPECT(
+                sleU &&
+                sleU->getAccountID(sfTransferFeeRecipient) == dave.id());
+        }
+
+        // primary sale: the issuer sells, no fee is taken
+        {
+            auto const preAlice = env.balance(alice);
+            auto const preBob = env.balance(bob);
+            auto const preDave = env.balance(dave);
+            env(uritoken::sell(alice, hexid), uritoken::amt(XRP(100)));
+            env.close();
+            env(uritoken::buy(bob, hexid), uritoken::amt(XRP(100)));
+            env.close();
+            BEAST_EXPECT(env.balance(alice) == preAlice - feeDrops + XRP(100));
+            BEAST_EXPECT(env.balance(bob) == preBob - feeDrops - XRP(100));
+            BEAST_EXPECT(env.balance(dave) == preDave);
+            BEAST_EXPECT(inOwnerDir(*env.current(), bob, tid));
+        }
+
+        // secondary sale in XAH: 10% of the price goes to dave
+        {
+            auto const preBob = env.balance(bob);
+            auto const preCarol = env.balance(carol);
+            auto const preDave = env.balance(dave);
+            env(uritoken::sell(bob, hexid), uritoken::amt(XRP(100)));
+            env.close();
+            env(uritoken::buy(carol, hexid), uritoken::amt(XRP(100)));
+            env.close();
+            BEAST_EXPECT(env.balance(bob) == preBob - feeDrops + XRP(90));
+            BEAST_EXPECT(env.balance(carol) == preCarol - feeDrops - XRP(100));
+            BEAST_EXPECT(env.balance(dave) == preDave + XRP(10));
+            BEAST_EXPECT(inOwnerDir(*env.current(), carol, tid));
+        }
+
+        // secondary sale in an IOU: the recipient needs a trust line
+        {
+            env(uritoken::sell(carol, hexid), uritoken::amt(USD(100)));
+            env.close();
+            env(uritoken::buy(bob, hexid),
+                uritoken::amt(USD(100)),
+                ter(tecNO_LINE));
+            env.close();
+            BEAST_EXPECT(inOwnerDir(*env.current(), carol, tid));
+
+            env.trust(USD(100000), dave);
+            env.close();
+
+            auto const preBob = env.balance(bob, USD);
+            auto const preCarol = env.balance(carol, USD);
+            auto const preDave = env.balance(dave, USD);
+            env(uritoken::buy(bob, hexid), uritoken::amt(USD(100)));
+            env.close();
+            BEAST_EXPECT(env.balance(bob, USD) == preBob - USD(100));
+            BEAST_EXPECT(env.balance(carol, USD) == preCarol + USD(90));
+            BEAST_EXPECT(env.balance(dave, USD) == preDave + USD(10));
+            BEAST_EXPECT(inOwnerDir(*env.current(), bob, tid));
+        }
+
+        // the recipient buying for themselves pays no fee
+        {
+            auto const preBob = env.balance(bob);
+            auto const preDave = env.balance(dave);
+            env(uritoken::sell(bob, hexid), uritoken::amt(XRP(100)));
+            env.close();
+            env(uritoken::buy(dave, hexid), uritoken::amt(XRP(100)));
+            env.close();
+            BEAST_EXPECT(env.balance(bob) == preBob - feeDrops + XRP(100));
+            BEAST_EXPECT(env.balance(dave) == preDave - feeDrops - XRP(100));
+            BEAST_EXPECT(inOwnerDir(*env.current(), dave, tid));
+        }
+
+        // a zero fee stores neither field; no recipient defaults to the issuer
+        {
+            std::string const uri2(32, '!');
+            auto const tid2 = uritoken::tokenid(alice, uri2);
+            env(uritoken::mint(alice, uri2),
+                uritoken::transferFee(0),
+                uritoken::transferFeeRecipient(dave));
+            env.close();
+            auto const sleU =
+                env.le(keylet::uritoken(alice, Blob(uri2.begin(), uri2.end())));
+            BEAST_EXPECT(sleU && !sleU->isFieldPresent(sfTransferFee));
+            BEAST_EXPECT(sleU && !sleU->isFieldPresent(sfTransferFeeRecipient));
+
+            std::string const uri3(32, '#');
+            auto const tid3 = uritoken::tokenid(alice, uri3);
+            std::string const hexid3{strHex(tid3)};
+            env(uritoken::mint(alice, uri3), uritoken::transferFee(2500));
+            env.close();
+            env(uritoken::sell(alice, hexid3), uritoken::amt(XRP(10)));
+            env.close();
+            env(uritoken::buy(bob, hexid3), uritoken::amt(XRP(10)));
+            env.close();
+
+            // bob -> carol: 2.5% back to alice, the issuer
+            auto const preAlice = env.balance(alice);
+            auto const preBob = env.balance(bob);
+            env(uritoken::sell(bob, hexid3), uritoken::amt(XRP(100)));
+            env.close();
+            env(uritoken::buy(carol, hexid3), uritoken::amt(XRP(100)));
+            env.close();
+            BEAST_EXPECT(env.balance(alice) == preAlice + drops(2500000));
+            BEAST_EXPECT(
+                env.balance(bob) == preBob - feeDrops + drops(97500000));
+        }
+    }
+
+    void
     testWithFeats(FeatureBitset features)
     {
         testEnabled(features);
@@ -2660,6 +2826,7 @@ struct URIToken_test : public beast::unit_test::suite
         testDisallowXRP(features);
         testLimitAmount(features);
         testURIUTF8(features);
+        testTransferFee(features);
     }
 
 public:
@@ -2669,6 +2836,7 @@ public:
         using namespace test::jtx;
         auto const sa = supported_amendments();
         testWithFeats(sa);
+        testTransferFee(sa - featureURITokenTransferFee);
     }
 };
 
