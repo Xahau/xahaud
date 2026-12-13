@@ -59,6 +59,33 @@ namespace ripple {
 
 using GrantKey = std::pair<uint256, std::optional<AccountID>>;
 
+// number of fields actually present in the object: a templated inner object
+// also iterates the placeholders of its absent optional fields
+std::size_t
+presentFieldCount(STObject const& obj)
+{
+    return std::count_if(obj.begin(), obj.end(), [](STBase const& b) {
+        return b.getSType() != STI_NOTPRESENT;
+    });
+}
+
+bool
+isHookOnFieldsPresent(STObject const& hookSetObj)
+{
+    if (hookSetObj.isFieldPresent(sfHookOn))
+    {
+        return true;
+    }
+    if (hookSetObj.isFieldPresent(sfHookOnOutgoing) ||
+        hookSetObj.isFieldPresent(sfHookOnIncoming))
+    {
+        // sfHookOnOutgoing and sfHookOnIncoming must be present together,
+        // should be checked in validateHookOn()
+        return true;
+    }
+    return false;
+}
+
 bool
 validateHookGrants(SetHookCtx& ctx, STArray const& hookGrants)
 {
@@ -205,51 +232,6 @@ validateHookParams(SetHookCtx& ctx, STArray const& hookParams)
     return true;
 }
 
-// infer which operation the user is attempting to execute from the present and
-// absent fields
-HookSetOperation
-SetHook::inferOperation(SetHookCtx& ctx, STObject const& hookSetObj)
-{
-    uint64_t wasmByteCount = hookSetObj.isFieldPresent(sfCreateCode)
-        ? hookSetObj.getFieldVL(sfCreateCode).size()
-        : 0;
-
-    bool hasHash = hookSetObj.isFieldPresent(sfHookHash);
-    bool hasCode = hookSetObj.isFieldPresent(sfCreateCode);
-
-    bool invalidHookOn = ctx.rules.enabled(featureHookOnV2_1) &&
-        hookSetObj.isFieldPresent(sfHookOnOutgoing) !=
-            hookSetObj.isFieldPresent(sfHookOnIncoming);
-
-    if ((hasHash && hasCode) || invalidHookOn)  // Both HookHash and CreateCode
-                                                // or invalid HookOn: invalid
-        return hsoINVALID;
-    else if (hasHash)  // Hookhash only: install
-        return hsoINSTALL;
-    else if (hasCode)  // CreateCode only: either delete or create
-        return wasmByteCount > 0 ? hsoCREATE : hsoDELETE;
-    else if (
-        !hasHash && !hasCode && !hookSetObj.isFieldPresent(sfHookGrants) &&
-        !hookSetObj.isFieldPresent(sfHookNamespace) &&
-        !hookSetObj.isFieldPresent(sfHookParameters) &&
-        !(hookSetObj.isFieldPresent(sfHookOn) ||
-          (hookSetObj.isFieldPresent(sfHookOnOutgoing) &&
-           hookSetObj.isFieldPresent(sfHookOnIncoming))) &&
-        !hookSetObj.isFieldPresent(sfHookCanEmit) &&
-        !hookSetObj.isFieldPresent(sfHookApiVersion) &&
-        !hookSetObj.isFieldPresent(sfHookName) &&
-        !hookSetObj.isFieldPresent(sfFlags))
-        return hsoNOOP;
-
-    uint32_t flags = hookSetObj.isFieldPresent(sfFlags)
-        ? hookSetObj.getFieldU32(sfFlags)
-        : 0;
-
-    return hookSetObj.isFieldPresent(sfHookNamespace) && (flags & hsfNSDELETE)
-        ? hsoNSDELETE
-        : hsoUPDATE;
-}
-
 bool
 validateHookOn(SetHookCtx& ctx, STObject const& hookSetObj)
 {
@@ -286,8 +268,6 @@ validateHookOn(SetHookCtx& ctx, STObject const& hookSetObj)
                    "incoming hookon must be different.";
             return false;
         }
-
-        return true;
     }
     else
     {
@@ -302,8 +282,154 @@ validateHookOn(SetHookCtx& ctx, STObject const& hookSetObj)
             return false;
         }
     }
+    return true;
+}
+
+bool
+validateCreateCode(SetHookCtx& ctx, Blob const& createCode)
+{
+    if (createCode.size() > hook::maxHookWasmSize())
+    {
+        JLOG(ctx.j.trace())
+            << "HookSet(" << hook::log::WASM_TOO_BIG << ")[" << HS_ACC()
+            << "]: Malformed transaction: SetHook operation would create "
+               "blob larger than max";
+        return false;
+    }
+    return true;
+}
+
+std::variant<bool, std::pair<uint64_t, uint64_t>>
+validateWasmCode(SetHookCtx& ctx, STObject const& hookSetObj)
+{
+    if (!hookSetObj.isFieldPresent(sfCreateCode))
+        // defensive check: this should never happen
+        return false;  // LCOV_EXCL_LINE
+
+    Blob hook = hookSetObj.getFieldVL(sfCreateCode);
+
+    auto const result = hook::doValidateGuards(ctx.tx, hook, ctx.rules, ctx.j);
+
+    if (!result)
+        return false;
+
+    JLOG(ctx.j.trace()) << "HookSet(" << hook::log::WASM_SMOKE_TEST << ")["
+                        << HS_ACC()
+                        << "]: Trying to wasm instantiate proposed hook "
+                        << "size = " << hook.size();
+
+    std::optional<std::string> result2 =
+        hook::HookExecutor::validateWasm(hook.data(), (size_t)hook.size());
+
+    if (result2)
+    {
+        // LCOV_EXCL_START
+        JLOG(ctx.j.trace())
+            << "HookSet(" << hook::log::WASM_TEST_FAILURE << ")[" << HS_ACC()
+            << "Tried to set a hook with invalid code. VM error: " << *result2;
+        return false;
+        // LCOV_EXCL_STOP
+    }
+
+    return *result;
+}
+
+bool
+validateHookAPIVersion(SetHookCtx& ctx, uint16_t apiVersion)
+{
+    if (apiVersion != 0)
+    {
+        JLOG(ctx.j.trace())
+            << "HookSet(" << hook::log::API_INVALID << ")[" << HS_ACC()
+            << "]: Malformed transaction: SetHook sfHookApiVersion invalid. "
+               "(Try 0).";
+        return false;
+    }
+    return true;
+}
+
+bool
+validateHookSetFields(SetHookCtx& ctx, STObject const& hookSetObj)
+{
+    if (hookSetObj.isFieldPresent(sfCreateCode) &&
+        !validateCreateCode(ctx, hookSetObj.getFieldVL(sfCreateCode)))
+    {
+        return false;
+    }
+
+    if (hookSetObj.isFieldPresent(sfHookGrants) &&
+        !validateHookGrants(ctx, hookSetObj.getFieldArray(sfHookGrants)))
+    {
+        return false;
+    }
+
+    if (hookSetObj.isFieldPresent(sfHookParameters) &&
+        !validateHookParams(ctx, hookSetObj.getFieldArray(sfHookParameters)))
+    {
+        return false;
+    }
+
+    // Before featureHookOnV2_1 only hsoCREATE validated HookOn (see the
+    // hsoCREATE case in validateHookSetEntry). With the amendment enabled
+    // every operation that carries HookOn fields is validated here.
+    if (ctx.rules.enabled(featureHookOnV2_1) &&
+        isHookOnFieldsPresent(hookSetObj) && !validateHookOn(ctx, hookSetObj))
+    {
+        return false;
+    }
+
+    if (hookSetObj.isFieldPresent(sfHookApiVersion) &&
+        !validateHookAPIVersion(ctx, hookSetObj.getFieldU16(sfHookApiVersion)))
+    {
+        return false;
+    }
 
     return true;
+}
+
+// infer which operation the user is attempting to execute from the present and
+// absent fields
+HookSetOperation
+SetHook::inferOperation(SetHookCtx& ctx, STObject const& hookSetObj)
+{
+    uint64_t wasmByteCount = hookSetObj.isFieldPresent(sfCreateCode)
+        ? hookSetObj.getFieldVL(sfCreateCode).size()
+        : 0;
+
+    bool hasHash = hookSetObj.isFieldPresent(sfHookHash);
+    bool hasCode = hookSetObj.isFieldPresent(sfCreateCode);
+
+    bool invalidHookOn = ctx.rules.enabled(featureHookOnV2_1) &&
+        hookSetObj.isFieldPresent(sfHookOnOutgoing) !=
+            hookSetObj.isFieldPresent(sfHookOnIncoming);
+
+    if ((hasHash && hasCode) || invalidHookOn)  // Both HookHash and CreateCode
+                                                // or invalid HookOn: invalid
+        return hsoINVALID;
+    else if (hasHash)  // Hookhash only: install
+        return hsoINSTALL;
+    else if (hasCode)  // CreateCode only: either delete or create
+        return wasmByteCount > 0 ? hsoCREATE : hsoDELETE;
+
+    auto const presentCount = presentFieldCount(hookSetObj);
+
+    // An entry whose only field is sfHookOnOutgoing or sfHookOnIncoming (one
+    // without the other) is a no-op. This is only reachable while
+    // featureHookOnV2_1 is not enabled: with it such an entry is hsoINVALID
+    // above. In practice that is featureHookOnV2 without featureHookOnV2_1,
+    // but the two fields are not gated on featureHookOnV2 here, so the same
+    // holds when neither amendment is enabled.
+    bool const loneHookOn = presentCount == 1 &&
+        hookSetObj.isFieldPresent(sfHookOnOutgoing) !=
+            hookSetObj.isFieldPresent(sfHookOnIncoming);
+
+    if (presentCount == 0 || loneHookOn)
+        return hsoNOOP;
+
+    return hookSetObj.isFieldPresent(sfHookNamespace) &&
+            (hookSetObj.isFlag(hsfNSDELETE))
+        ? hsoNSDELETE
+        : hsoUPDATE;
 }
 
 // This is a context-free validation, it does not take into account the current
@@ -312,9 +438,11 @@ validateHookOn(SetHookCtx& ctx, STObject const& hookSetObj)
 HookSetValidation
 SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
 {
-    uint32_t flags = hookSetObj.isFieldPresent(sfFlags)
-        ? hookSetObj.getFieldU32(sfFlags)
-        : 0;
+    // validate the hook set fields
+    if (!validateHookSetFields(ctx, hookSetObj))
+        return false;
+
+    uint32_t flags = hookSetObj.getFlags();
 
     switch (inferOperation(ctx, hookSetObj))
     {
@@ -324,15 +452,8 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
 
         case hsoNSDELETE: {
             // namespace delete operation
-            if (hookSetObj.isFieldPresent(sfHookGrants) ||
-                hookSetObj.isFieldPresent(sfHookParameters) ||
-                hookSetObj.isFieldPresent(sfHookOn) ||
-                hookSetObj.isFieldPresent(sfHookOnOutgoing) ||
-                hookSetObj.isFieldPresent(sfHookOnIncoming) ||
-                hookSetObj.isFieldPresent(sfHookCanEmit) ||
-                hookSetObj.isFieldPresent(sfHookApiVersion) ||
-                hookSetObj.isFieldPresent(sfHookName) ||
-                !hookSetObj.isFieldPresent(sfFlags) ||
+            auto const presentCount = presentFieldCount(hookSetObj);
+            if (presentCount != 2 || !hookSetObj.isFieldPresent(sfFlags) ||
                 !hookSetObj.isFieldPresent(sfHookNamespace))
             {
                 JLOG(ctx.j.trace()) << "HookSet(" << hook::log::NSDELETE_FIELD
@@ -357,21 +478,17 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
         }
 
         case hsoDELETE: {
-            if (hookSetObj.isFieldPresent(sfHookGrants) ||
-                hookSetObj.isFieldPresent(sfHookParameters) ||
-                hookSetObj.isFieldPresent(sfHookOn) ||
-                hookSetObj.isFieldPresent(sfHookOnOutgoing) ||
-                hookSetObj.isFieldPresent(sfHookOnIncoming) ||
-                hookSetObj.isFieldPresent(sfHookCanEmit) ||
-                hookSetObj.isFieldPresent(sfHookApiVersion) ||
-                hookSetObj.isFieldPresent(sfHookNamespace) ||
-                hookSetObj.isFieldPresent(sfHookName) ||
-                !hookSetObj.isFieldPresent(sfFlags))
+            auto const presentCount = presentFieldCount(hookSetObj);
+            // inferOperation guarantees sfCreateCode is present and empty
+            // here, so the only other field allowed is sfFlags
+            if (presentCount != 2 || !hookSetObj.isFieldPresent(sfFlags) ||
+                !hookSetObj.isFieldPresent(sfCreateCode) ||
+                hookSetObj.getFieldVL(sfCreateCode).size() != 0)
             {
                 JLOG(ctx.j.trace())
                     << "HookSet(" << hook::log::DELETE_FIELD << ")[" << HS_ACC()
                     << "]: Malformed transaction: SetHook delete operation "
-                       "should contain only sfCreateCode & sfFlags";
+                       "should contain only empty sfCreateCode & sfFlags";
                 return false;
             }
 
@@ -405,18 +522,6 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
                 !validateHookName(hookSetObj.getFieldVL(sfHookName), ctx.j))
                 return false;
 
-            // validate hook params structure, if any
-            if (hookSetObj.isFieldPresent(sfHookParameters) &&
-                !validateHookParams(
-                    ctx, hookSetObj.getFieldArray(sfHookParameters)))
-                return false;
-
-            // validate hook grants structure, if any
-            if (hookSetObj.isFieldPresent(sfHookGrants) &&
-                !validateHookGrants(
-                    ctx, hookSetObj.getFieldArray(sfHookGrants)))
-                return false;
-
             // api version not allowed in update
             if (hookSetObj.isFieldPresent(sfHookApiVersion))
             {
@@ -427,16 +532,11 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
                 return false;
             }
 
+            // hook params may be present if the user so chooses
+            // hook grants may be present if the user so chooses
             // namespace may be valid, if the user so chooses
             // hookon may be present if the user so chooses
             // flags may be present if the user so chooses
-
-            if (ctx.rules.enabled(featureHookOnV2_1) &&
-                (hookSetObj.isFieldPresent(sfHookOn) ||
-                 hookSetObj.isFieldPresent(sfHookOnOutgoing) ||
-                 hookSetObj.isFieldPresent(sfHookOnIncoming)) &&
-                !validateHookOn(ctx, hookSetObj))
-                return false;
 
             return true;
         }
@@ -462,18 +562,6 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
                 return false;
             }
 
-            // validate hook params structure
-            if (hookSetObj.isFieldPresent(sfHookParameters) &&
-                !validateHookParams(
-                    ctx, hookSetObj.getFieldArray(sfHookParameters)))
-                return false;
-
-            // validate hook grants structure
-            if (hookSetObj.isFieldPresent(sfHookGrants) &&
-                !validateHookGrants(
-                    ctx, hookSetObj.getFieldArray(sfHookGrants)))
-                return false;
-
             // api version not allowed in update
             if (hookSetObj.isFieldPresent(sfHookApiVersion))
             {
@@ -483,33 +571,18 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
                        "sfHookApiVersion must not be included.";
                 return false;
             }
-
+            // hook param may be present if the user so chooses
+            // hook grants may be present if the user so chooses
             // namespace may be valid, if the user so chooses
             // hookon may be present if the user so chooses
             // flags may be present if the user so chooses
-
-            if (ctx.rules.enabled(featureHookOnV2_1) &&
-                (hookSetObj.isFieldPresent(sfHookOn) ||
-                 hookSetObj.isFieldPresent(sfHookOnOutgoing) ||
-                 hookSetObj.isFieldPresent(sfHookOnIncoming)) &&
-                !validateHookOn(ctx, hookSetObj))
-                return false;
 
             return true;
         }
 
         case hsoCREATE: {
-            // validate hook params structure
-            if (hookSetObj.isFieldPresent(sfHookParameters) &&
-                !validateHookParams(
-                    ctx, hookSetObj.getFieldArray(sfHookParameters)))
-                return false;
-
-            // validate hook grants structure
-            if (hookSetObj.isFieldPresent(sfHookGrants) &&
-                !validateHookGrants(
-                    ctx, hookSetObj.getFieldArray(sfHookGrants)))
-                return false;
+            // hook param may be present if the user so chooses
+            // hook grants may be present if the user so chooses
 
             // ensure hooknamespace is present
             if (!hookSetObj.isFieldPresent(sfHookNamespace))
@@ -532,19 +605,21 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
                 return false;
             }
 
-            auto version = hookSetObj.getFieldU16(sfHookApiVersion);
-            if (version != 0)
+            // validate sfHookOn
+            if (!isHookOnFieldsPresent(hookSetObj))
             {
-                // we currently only accept api version 0
                 JLOG(ctx.j.trace())
-                    << "HookSet(" << hook::log::API_INVALID << ")[" << HS_ACC()
-                    << "]: Malformed transaction: SetHook "
-                       "sfHook->sfHookApiVersion invalid. (Try 0).";
+                    << "HookSet(" << hook::log::HOOKON_MISSING << ")["
+                    << HS_ACC()
+                    << "]: Malformed transaction: SetHook must include "
+                       "sfHookOn or (sfHookOnOutgoing and sfHookOnIncoming) "
+                       "fields";
                 return false;
             }
 
-            // validate sfHookOn
-            if (!validateHookOn(ctx, hookSetObj))
+            // for before featureHookOnV2_1 Amendment
+            if (!ctx.rules.enabled(featureHookOnV2_1) &&
+                !validateHookOn(ctx, hookSetObj))
                 return false;
 
             // validate sfHookCanEmit
@@ -557,46 +632,12 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
             // validate sfHookName
             if (hookSetObj.isFieldPresent(sfHookName))
             {
-                auto name = hookSetObj.getFieldVL(sfHookName);
-                if (!validateHookName(name, ctx.j))
+                if (!validateHookName(hookSetObj.getFieldVL(sfHookName), ctx.j))
                     return false;
             }
 
             // finally validate web assembly byte code
-            {
-                if (!hookSetObj.isFieldPresent(sfCreateCode))
-                    return {};
-
-                Blob hook = hookSetObj.getFieldVL(sfCreateCode);
-
-                auto const result =
-                    hook::doValidateGuards(ctx.tx, hook, ctx.rules, ctx.j);
-
-                if (!result)
-                    return false;
-
-                JLOG(ctx.j.trace())
-                    << "HookSet(" << hook::log::WASM_SMOKE_TEST << ")["
-                    << HS_ACC()
-                    << "]: Trying to wasm instantiate proposed hook "
-                    << "size = " << hook.size();
-
-                std::optional<std::string> result2 =
-                    hook::HookExecutor::validateWasm(
-                        hook.data(), (size_t)hook.size());
-
-                if (result2)
-                {
-                    JLOG(ctx.j.trace())
-                        << "HookSet(" << hook::log::WASM_TEST_FAILURE << ")["
-                        << HS_ACC()
-                        << "Tried to set a hook with invalid code. VM error: "
-                        << *result2;
-                    return false;
-                }
-
-                return *result;
-            }
+            return validateWasmCode(ctx, hookSetObj);
         }
 
         case hsoINVALID:
@@ -736,7 +777,7 @@ SetHook::preflight(PreflightContext const& ctx)
 
     auto const& hookSets = ctx.tx.getFieldArray(sfHooks);
 
-    if (hookSets.size() < 1)
+    if (hookSets.empty())
     {
         JLOG(ctx.j.trace())
             << "HookSet(" << hook::log::HOOKS_ARRAY_EMPTY << ")[" << HS_ACC()
@@ -769,17 +810,6 @@ SetHook::preflight(PreflightContext const& ctx)
             return temMALFORMED;
         }
 
-        if (hookSetObj.isFieldPresent(sfCreateCode) &&
-            hookSetObj.getFieldVL(sfCreateCode).size() >
-                hook::maxHookWasmSize())
-        {
-            JLOG(ctx.j.trace())
-                << "HookSet(" << hook::log::WASM_TOO_BIG << ")[" << HS_ACC()
-                << "]: Malformed transaction: SetHook operation would create "
-                   "blob larger than max";
-            return temMALFORMED;
-        }
-
         if (hookSetObj.getCount() == 0)  // skip blanks
             continue;
 
@@ -792,26 +822,6 @@ SetHook::preflight(PreflightContext const& ctx)
         if (!ctx.rules.enabled(featureNamedHooks) &&
             hookSetObj.isFieldPresent(sfHookName))
             return temDISABLED;
-
-        for (auto const& hookSetElement : hookSetObj)
-        {
-            auto const& name = hookSetElement.getFName();
-
-            if (name != sfCreateCode && name != sfHookHash &&
-                name != sfHookNamespace && name != sfHookParameters &&
-                name != sfHookOn && name != sfHookOnOutgoing &&
-                name != sfHookOnIncoming && name != sfHookGrants &&
-                name != sfHookApiVersion && name != sfFlags &&
-                name != sfHookCanEmit && name != sfHookName)
-            {
-                JLOG(ctx.j.trace())
-                    << "HookSet(" << hook::log::HOOK_INVALID_FIELD << ")["
-                    << HS_ACC()
-                    << "]: Malformed transaction: SetHook sfHook contains "
-                       "invalid field.";
-                return temMALFORMED;
-            }
-        }
 
         try
         {
