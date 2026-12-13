@@ -16,6 +16,10 @@
 //==============================================================================
 
 #include <test/jtx.h>
+#include <test/jtx/CaptureLogs.h>
+#include <xrpld/app/misc/HashRouter.h>
+#include <xrpld/app/misc/NetworkOPs.h>
+#include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/tx/apply.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/STAccount.h>
@@ -109,6 +113,122 @@ struct PseudoTx_test : public beast::unit_test::suite
         }
     }
 
+    // Xahau pseudo-transactions reach submitTransaction from peers' proposed
+    // tx sets: every validator's ttENTROPY each ledger, a ttCRON whenever a
+    // cron fires, the ttUNL_REPORTs on flag ledgers. They must be dropped
+    // before the validity check, which would log a warning for each and
+    // cache its verdict.
+    void
+    testSubmitIgnoresXahauPseudo()
+    {
+        testcase("submitTransaction ignores Xahau pseudo-transactions");
+        using namespace jtx;
+        Env env(*this);
+        auto const seq = env.closed()->seq() + 1;
+        auto& router = env.app().getHashRouter();
+
+        // The flags checkValidity caches: SF_SIGBAD and SF_LOCALBAD.
+        auto verdict = [&](STTx const& stx) {
+            env.app().getOPs().submitTransaction(
+                std::make_shared<STTx const>(stx));
+            return router.getFlags(stx.getTransactionID()) &
+                (SF_PRIVATE1 | SF_PRIVATE3);
+        };
+
+        BEAST_EXPECT(!verdict(STTx(ttENTROPY, [&](auto& obj) {
+            obj[sfLedgerSequence] = seq;
+            obj.setFieldVL(sfPublicKey, Blob(33, 0xED));
+            obj.setFieldH256(sfNextRandomDigest, uint256(1));
+        })));
+        BEAST_EXPECT(!verdict(STTx(
+            ttUNL_REPORT, [&](auto& obj) { obj[sfLedgerSequence] = seq; })));
+
+        auto const cron = [&](std::uint32_t owner) {
+            return STTx(ttCRON, [&](auto& obj) {
+                obj[sfLedgerSequence] = seq;
+                obj[sfOwner] = AccountID(owner);
+            });
+        };
+        BEAST_EXPECT(!verdict(cron(1)));
+
+        // A ttCRON this node generated itself is marked the way TxQ::accept
+        // marks it (SF_SIGGOOD), so it would get past the signature check and
+        // fail the local checks instead.
+        auto const mine = cron(2);
+        router.setFlags(mine.getTransactionID(), SF_PRIVATE2);
+        router.setFlags(mine.getTransactionID(), SF_EMITTED);
+        BEAST_EXPECT(!verdict(mine));
+
+        // Upstream pseudo-transactions keep their rippled behaviour.
+        for (auto const& stx : getPseudoTxs(env.closed()->rules(), seq))
+            BEAST_EXPECT(verdict(stx));
+    }
+
+    // An emitted transaction is not accepted from the network either,
+    // whether or not featureHooks is enabled.
+    void
+    testSubmitIgnoresEmitted()
+    {
+        testcase("submitTransaction ignores emitted transactions");
+        using namespace jtx;
+
+        // Returns {the validity check logged its warning, it cached
+        // SF_SIGBAD}. The warning is needed because checkValidity caches
+        // nothing for an emitted transaction, so with featureHooks enabled
+        // the HashRouter cannot tell whether the check ran.
+        auto checked = [&](FeatureBitset features, bool emit) {
+            std::string logs;
+            bool sigBad;
+            {
+                Env env(
+                    *this,
+                    envconfig(),
+                    features,
+                    std::make_unique<CaptureLogs>(&logs),
+                    beast::severities::kWarning);
+                STTx const stx(ttINVOKE, [&](auto& obj) {
+                    obj[sfAccount] = AccountID(1);
+                    if (!emit)
+                        return;
+                    auto& details = obj.peekFieldObject(sfEmitDetails);
+                    details[sfEmitGeneration] = 1;
+                    details[sfEmitBurden] = 1;
+                    details[sfEmitParentTxnID] = uint256(1);
+                    details[sfEmitNonce] = uint256(2);
+                    details[sfEmitHookHash] = uint256(3);
+                });
+                env.app().getOPs().submitTransaction(
+                    std::make_shared<STTx const>(stx));
+                sigBad =
+                    env.app().getHashRouter().getFlags(stx.getTransactionID()) &
+                    SF_PRIVATE1;
+
+                // processTransaction has the same bar: it returns before it
+                // gives the transaction a verdict.
+                if (emit)
+                {
+                    std::string reason;
+                    auto tx = std::make_shared<Transaction>(
+                        std::make_shared<STTx const>(stx), reason, env.app());
+                    env.app().getOPs().processTransaction(
+                        tx, false, false, NetworkOPs::FailHard::no);
+                    BEAST_EXPECT(tx->getStatus() == NEW);
+                }
+            }
+            // CaptureLogs hands over what it captured when it is destroyed.
+            return std::pair{
+                logs.find("Submitted transaction invalid") != std::string::npos,
+                sigBad};
+        };
+
+        FeatureBitset const all{supported_amendments()};
+        // The same transaction without sfEmitDetails reaches the check.
+        BEAST_EXPECT(checked(all, false) == std::pair(true, true));
+        BEAST_EXPECT(checked(all, true) == std::pair(false, false));
+        BEAST_EXPECT(
+            checked(all - featureHooks, true) == std::pair(false, false));
+    }
+
     void
     run() override
     {
@@ -119,6 +239,8 @@ struct PseudoTx_test : public beast::unit_test::suite
         testPrevented(all - featureXRPFees);
         testPrevented(all);
         testAllowed();
+        testSubmitIgnoresXahauPseudo();
+        testSubmitIgnoresEmitted();
     }
 };
 
