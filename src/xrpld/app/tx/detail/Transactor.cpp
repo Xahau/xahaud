@@ -24,6 +24,7 @@
 #include <xrpld/app/misc/LoadFeeTrack.h>
 #include <xrpld/app/tx/apply.h>
 #include <xrpld/app/tx/detail/NFTokenUtils.h>
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/app/tx/detail/SetHook.h>
 #include <xrpld/app/tx/detail/SignerEntries.h>
 #include <xrpld/app/tx/detail/Transactor.h>
@@ -38,6 +39,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/JSONTxSignatures.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -108,10 +110,18 @@ namespace detail {
  * Normally called from preflight1.
  */
 NotTEC
-preflightCheckSigningKey(STObject const& sigObject, beast::Journal j)
+preflightCheckSigningKey(
+    STObject const& sigObject,
+    Rules const& rules,
+    beast::Journal j)
 {
-    if (auto const spk = sigObject.getFieldVL(sfSigningPubKey);
-        !spk.empty() && !publicKeyType(makeSlice(spk)))
+    // featurePQSignatures: with the amendment the field may be a classical
+    // key with a post-quantum key appended; classicalSigningKey() then
+    // returns the classical part. Without it, or for any other content, it
+    // returns the field as it is and this check is what it always was.
+    if (auto const spk = sigObject.getFieldVL(sfSigningPubKey); !spk.empty() &&
+        !publicKeyType(pq::classicalSigningKey(
+            rules.enabled(featurePQSignatures), makeSlice(spk))))
     {
         JLOG(j.debug()) << "preflightCheckSigningKey: invalid signing key";
         return temBAD_SIGNATURE;
@@ -268,7 +278,8 @@ Transactor::preflight1(PreflightContext const& ctx, std::uint32_t flagMask)
             return temMALFORMED;
     }
 
-    if (auto const ret = detail::preflightCheckSigningKey(ctx.tx, ctx.j))
+    if (auto const ret =
+            detail::preflightCheckSigningKey(ctx.tx, ctx.rules, ctx.j))
         return ret;
 
     // An AccountTxnID field constrains transaction ordering more than the
@@ -541,6 +552,19 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
                 accumulator += charCount;
             }
         }
+    }
+
+    // featurePQSignatures: storing a post-quantum public key in the ledger
+    // costs one drop per byte, charged on the transaction that first binds
+    // the key to its classical key. Like memo bytes it is part of the
+    // accumulator and therefore scales with the load fee.
+    if (view.rules().enabled(featurePQSignatures))
+    {
+        XRPAmount const keyBytes{
+            static_cast<std::int64_t>(pqkey::unboundKeyBytes(view, tx))};
+        if (accumulator + keyBytes < accumulator)
+            return XRPAmount{INITIAL_XRP.drops()};
+        accumulator += keyBytes;
     }
 
     // RH NOTE: hookExecutionFee = 0, burden = 1 if hooks is not enabled
@@ -1072,9 +1096,47 @@ Transactor::apply()
             sle->setFieldH256(sfAccountTxnID, ctx_.tx.getTransactionID());
 
         view().update(sle);
+
+        // featurePQSignatures: the byte fee was just paid, so bind any
+        // inline post-quantum keys now. reset() repeats this on the tec
+        // path so that a fee claimed in full always buys the binding.
+        result = pqkey::bind(view(), ctx_.tx, j_);
+        if (!isTesSuccess(result))
+            return result;
     }
 
     return doApply();
+}
+
+/** featurePQSignatures: the post-quantum half of the signature check.
+
+    The classical checks have established that each signing key may act for
+    the account. This settles, against the view the transaction is applied
+    to, whether each of those keys has a post-quantum key bound to it, and if
+    so that the transaction carries a valid signature by that key as well.
+
+    It is the authoritative check and runs on every application: the binding
+    is ledger state, so nothing about it may be remembered from ingress or
+    from another ledger. What it reads is the small binding record of each
+    signing key. The verification itself is remembered by its inputs (key,
+    message, signature), so a transaction that was verified on ingress or in
+    the open ledger is not verified again here, and the 46 KB key is read
+    only when no cache has it (pqkey::makeSource).
+*/
+static bool
+checkPQSign(PreclaimContext const& ctx)
+{
+    if (!ctx.view.rules().enabled(featurePQSignatures))
+        return true;
+
+    auto const source = pqkey::makeSource(ctx.view);
+    auto const ok = ctx.tx.checkPQSign(ctx.view.rules(), &source);
+    if (!ok)
+    {
+        JLOG(ctx.j.trace()) << "checkSign: " << ok.error();
+        return false;
+    }
+    return true;
 }
 
 NotTEC
@@ -1102,7 +1164,20 @@ Transactor::checkSign(PreclaimContext const& ctx)
     // internal xpop txn
     if (ctx.view.rules().enabled(featureImport) &&
         ctx.tx.getTxnType() == ttIMPORT)
+    {
+        // featurePQSignatures: ...but only their classical signatures. The
+        // xpop proves what a classical key did on another chain, and an
+        // Import can set a regular key or a signer list here. A key that
+        // has bound a post-quantum key on this chain must not be able to
+        // act without it by going through an Import, so the outer
+        // transaction's signers are held to their bindings like any other.
+        // (An Import cannot bind a key: its SigningPubKeys must equal those
+        // of the inner transaction, which are classical keys alone.)
+        if (!checkPQSign(ctx))
+            return ctx.tx.getSigningPubKey().empty() ? tefBAD_SIGNATURE
+                                                     : tefBAD_AUTH;
         return tesSUCCESS;
+    }
 
     // pass ttMANIFEST_SETs, their signatures are checked in preflight against
     // the manifest's internal key logic
@@ -1120,18 +1195,30 @@ Transactor::checkSign(PreclaimContext const& ctx)
     }
 
     // If the pk is empty, then we must be multi-signing.
-    if (ctx.tx.getSigningPubKey().empty())
-        return checkMultiSign(ctx);
+    bool const multi = ctx.tx.getSigningPubKey().empty();
 
-    return checkSingleSign(ctx);
+    if (NotTEC const ret = multi ? checkMultiSign(ctx) : checkSingleSign(ctx);
+        !isTesSuccess(ret))
+        return ret;
+
+    if (!checkPQSign(ctx))
+        return multi ? tefBAD_SIGNATURE : tefBAD_AUTH;
+
+    return tesSUCCESS;
 }
 
 NotTEC
 Transactor::checkSingleSign(PreclaimContext const& ctx)
 {
     // Check that the value in the signing key slot is a public key.
-    auto const pkSigner = ctx.tx.getSigningPubKey();
-    if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(makeSlice(pkSigner)))
+    // featurePQSignatures: the field may carry a post-quantum key after the
+    // classical key. Who may sign for the account is a question about the
+    // classical key alone.
+    auto const signingPubKey = ctx.tx.getSigningPubKey();
+    Slice const pkSigner = pq::classicalSigningKey(
+        ctx.view.rules().enabled(featurePQSignatures),
+        makeSlice(signingPubKey));
+    if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(pkSigner))
     {
         JLOG(ctx.j.trace())
             << "checkSingleSign: signing public key type is unknown";
@@ -1149,9 +1236,8 @@ Transactor::checkSingleSign(PreclaimContext const& ctx)
     XRPL_ASSERT(
         (ctx.flags & tapDRY_RUN) || !pkSigner.empty(),
         "ripple::Transactor::checkSingleSign : non-empty signer or simulation");
-    auto const idSigner = pkSigner.empty()
-        ? idAccount
-        : calcAccountID(PublicKey(makeSlice(pkSigner)));
+    auto const idSigner =
+        pkSigner.empty() ? idAccount : calcAccountID(PublicKey(pkSigner));
     bool const isMasterDisabled = sleAccount->isFlag(lsfDisableMaster);
 
     if (ctx.view.rules().enabled(fixMasterKeyAsRegularKey))
@@ -1272,9 +1358,13 @@ Transactor::checkMultiSign(PreclaimContext const& ctx)
         // We found the SigningAccount in the list of valid signers.  Now we
         // need to compute the accountID that is associated with the signer's
         // public key.
-        auto const spk = txSigner.getFieldVL(sfSigningPubKey);
+        // featurePQSignatures: the classical key, as in checkSingleSign.
+        auto const signingPubKey = txSigner.getFieldVL(sfSigningPubKey);
+        Slice const spk = pq::classicalSigningKey(
+            ctx.view.rules().enabled(featurePQSignatures),
+            makeSlice(signingPubKey));
 
-        if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(makeSlice(spk)))
+        if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(spk))
         {
             JLOG(ctx.j.trace())
                 << "checkMultiSign: signing public key type is unknown";
@@ -1286,9 +1376,8 @@ Transactor::checkMultiSign(PreclaimContext const& ctx)
             (ctx.flags & tapDRY_RUN) || !spk.empty(),
             "ripple::Transactor::checkMultiSign : non-empty signer or "
             "simulation");
-        AccountID const signingAcctIDFromPubKey = spk.empty()
-            ? txSignerAcctID
-            : calcAccountID(PublicKey(makeSlice(spk)));
+        AccountID const signingAcctIDFromPubKey =
+            spk.empty() ? txSignerAcctID : calcAccountID(PublicKey(spk));
 
         // Verify that the signingAcctID and the signingAcctIDFromPubKey
         // belong together.  Here are the rules:
@@ -1539,6 +1628,13 @@ Transactor::reset(XRPAmount fee)
         balance != beast::zero && (!view().open() || balance >= fee),
         "ripple::Transactor::reset : valid balance");
 
+    // featurePQSignatures: a binding is bought by a fee that is paid in
+    // full, below. An account that cannot cover its declared fee gets a fee
+    // claim and nothing else. That is also the one case in which this is
+    // reached without the signature check having run against this view:
+    // checkFee() returns tecINSUFF_FEE before checkSign() is called.
+    bool const feePaidInFull = fee <= balance;
+
     // We retry/reject the transaction if the account balance is zero or we're
     // applying against an open ledger and the balance is less than the fee
     if (fee > balance)
@@ -1556,7 +1652,18 @@ Transactor::reset(XRPAmount fee)
         isTesSuccess(ter), "ripple::Transactor::reset : result is tesSUCCESS");
 
     if (isTesSuccess(ter))
+    {
         view().update(txnAcct);
+        // featurePQSignatures: the view was discarded, so the bindings
+        // made in apply() are gone; make them again, the fee for them has
+        // just been charged again. Unless it could not be: see above.
+        if (feePaidInFull)
+        {
+            if (TER const r = pqkey::bind(view(), ctx_.tx, j_);
+                !isTesSuccess(r))
+                return {r, fee};
+        }
+    }
 
     return {ter, fee};
 }

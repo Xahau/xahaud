@@ -82,6 +82,7 @@
 #include <exception>
 
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -1219,7 +1220,18 @@ NetworkOPsImp::submitTransaction(std::shared_ptr<STTx const> const& iTrans)
             app_.getHashRouter(),
             *trans,
             m_ledgerMaster.getValidatedRules(),
-            app_.config());
+            app_.config(),
+            tapNONE,
+            app_.openLedger().current());
+
+        if (validity == Validity::PQRefused)
+        {
+            // featurePQSignatures: refused by the open ledger, which may
+            // only be behind. Not invalid, and nothing to warn about.
+            JLOG(m_journal.debug())
+                << "Submitted transaction refused: " << reason;
+            return;
+        }
 
         if (validity != Validity::Valid)
         {
@@ -1259,7 +1271,17 @@ NetworkOPsImp::publishNewerManifests(ReadView const& ledger)
             continue;
 
         auto const held = app_.validatorManifests().getRawManifest(pk);
-        if (!held || held->first <= sleMan->getFieldU32(sfSequence))
+        if (!held)
+            continue;
+
+        // Newer than the ledger's. Or an LR manifest where the ledger's is
+        // classical and not a revocation: that replaces it whatever their
+        // sequences, here as in every manifest cache (SetManifest::preclaim).
+        bool const upgrade = app_.validatorManifests().getMasterPQKeyHash(pk) &&
+            sleMan->getFieldVL(sfPublicKey).size() == pk.size() &&
+            sleMan->getFieldU32(sfSequence) !=
+                std::numeric_limits<std::uint32_t>::max();
+        if (!upgrade && held->first <= sleMan->getFieldU32(sfSequence))
             continue;
 
         auto const hex = makeSetManifestTx(
@@ -1468,12 +1490,28 @@ NetworkOPsImp::processTransaction(
         app_.getHashRouter(),
         *transaction->getSTransaction(),
         view->rules(),
-        app_.config());
+        app_.config(),
+        tapNONE,
+        view);
     if (validity == Validity::Refused)
     {
         JLOG(m_journal.debug()) << "Transaction refused: " << reason;
         transaction->setStatus(INVALID);
         transaction->setResult(temDISABLED);
+        return;
+    }
+    if (validity == Validity::PQRefused)
+    {
+        // featurePQSignatures: this ledger does not accept the
+        // transaction's signatures (see Validity::PQRefused). Give it the
+        // result preclaim would, and do not mark it bad: the answer
+        // belongs to this ledger, and the next may give another.
+        JLOG(m_journal.debug()) << "Transaction refused: " << reason;
+        transaction->setStatus(INVALID);
+        transaction->setResult(
+            transaction->getSTransaction()->getSigningPubKey().empty()
+                ? tefBAD_SIGNATURE
+                : tefBAD_AUTH);
         return;
     }
     XRPL_ASSERT(

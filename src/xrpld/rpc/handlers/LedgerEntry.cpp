@@ -650,6 +650,23 @@ parsePermissionedDomain(
     return keylet::permissionedDomain(*account, pd[jss::seq].asUInt()).key;
 }
 
+// featurePQSignatures: "pq_public_key": "<r-address of the key>". The parser
+// table is generated from ledger_entries.macro, which names this one after
+// the entry (PublicKey) rather than its RPC field.
+static Expected<uint256, Json::Value>
+parsePublicKey(Json::Value const& params, Json::StaticString const fieldName)
+{
+    // parse<AccountID> already refuses the zero account
+    auto const account = LedgerEntryHelpers::parse<AccountID>(params);
+    if (!account)
+    {
+        return LedgerEntryHelpers::invalidFieldError(
+            "malformedAddress", fieldName, "AccountID");
+    }
+
+    return keylet::pqPublicKey(*account).key;
+}
+
 // featureRNG: the Random object is a singleton, so `"random": true` selects
 // it. A string is an explicit index, as for the other types.
 static Expected<uint256, Json::Value>

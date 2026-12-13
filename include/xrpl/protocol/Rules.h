@@ -63,6 +63,10 @@ public:
     */
     explicit Rules(std::unordered_set<uint256, beast::uhash<>> const& presets);
 
+    /** Rules keeps a reference to `presets`, not a copy, so the set must
+        outlive the Rules and every copy of it. A temporary cannot. */
+    explicit Rules(std::unordered_set<uint256, beast::uhash<>>&&) = delete;
+
 private:
     // Allow a friend function to construct Rules.
     friend Rules

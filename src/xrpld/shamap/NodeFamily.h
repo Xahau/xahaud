@@ -22,6 +22,9 @@
 
 #include <xrpld/app/main/CollectorManager.h>
 #include <xrpld/shamap/Family.h>
+#include <xrpld/shamap/LargeLeafStore.h>
+
+#include <memory>
 
 namespace ripple {
 
@@ -93,6 +96,12 @@ public:
         return nullBackend_;
     }
 
+    LargeLeafStore*
+    largeLeaves() const override
+    {
+        return largeLeaves_.get();
+    }
+
 private:
     Application& app_;
     bool const nullBackend_;
@@ -101,6 +110,7 @@ private:
 
     std::shared_ptr<FullBelowCache> fbCache_;
     std::shared_ptr<TreeNodeCache> tnCache_;
+    std::unique_ptr<LargeLeafStore> largeLeaves_;
 
     // Missing node handler
     LedgerIndex maxSeq_{0};

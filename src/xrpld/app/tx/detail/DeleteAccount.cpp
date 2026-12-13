@@ -23,6 +23,7 @@
 #include <xrpld/app/tx/detail/DeleteOracle.h>
 #include <xrpld/app/tx/detail/DepositPreauth.h>
 #include <xrpld/app/tx/detail/NFTokenUtils.h>
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/app/tx/detail/SetSignerList.h>
 #include <xrpld/ledger/View.h>
 #include <xrpl/basics/Log.h>
@@ -76,7 +77,11 @@ XRPAmount
 DeleteAccount::calculateBaseFee(ReadView const& view, STTx const& tx)
 {
     // The fee required for AccountDelete is one owner reserve.
-    return calculateOwnerReserveFee(view, tx);
+    // featurePQSignatures: plus a drop per byte of any post-quantum key the
+    // transaction binds, which Transactor::calculateBaseFee charges for
+    // every type that goes through it.
+    return calculateOwnerReserveFee(view, tx) +
+        XRPAmount{static_cast<std::int64_t>(pqkey::unboundKeyBytes(view, tx))};
 }
 
 namespace {

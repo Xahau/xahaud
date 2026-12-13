@@ -26,6 +26,7 @@
 #include <xrpl/basics/StringUtilities.h>  // strUnHex
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SystemParameters.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -94,13 +95,18 @@ hasCanonicalSetManifestShape(STTx const& tx, std::uint32_t networkID) noexcept
     {
         auto const& manifest =
             const_cast<STTx&>(tx).getField(sfManifest).downcast<STObject>();
+        // The master key, alone or followed by a post-quantum key (an LR
+        // manifest). The account is the classical key's either way. Whether
+        // an LR manifest is acceptable at all is for the callers, which
+        // have the rules, to say.
         auto const masterKey = manifest.getFieldVL(sfPublicKey);
-        if (!publicKeyType(makeSlice(masterKey)))
+        auto const masterParts = pq::splitSigningKey(makeSlice(masterKey));
+        if (!masterParts)
             return false;
 
         auto const canonical = canonicalSetManifest(
             manifest,
-            calcAccountID(PublicKey(makeSlice(masterKey))),
+            calcAccountID(PublicKey(masterParts->classical)),
             canonicalNetworkID(networkID),
             tx[sfFee].xrp());
 
@@ -198,6 +204,15 @@ SetManifest::preflight(PreflightContext const& ctx)
         return temMALFORMED;
     }
 
+    // A manifest that binds post-quantum keys (LR) is one only once
+    // featurePQSignatures is enabled. Until then it is what it was before
+    // this server could read it: malformed.
+    if (manifest->isLR() && !ctx.rules.enabled(featurePQSignatures))
+    {
+        JLOG(j.warn()) << "SetManifest: LR manifest without PQSignatures.";
+        return temMALFORMED;
+    }
+
     if (!manifest->verify())
     {
         JLOG(j.warn())
@@ -265,7 +280,35 @@ SetManifest::preclaim(PreclaimContext const& ctx)
                 return tefREVOKED_MANIFEST;
             }
 
-            if (newManifest->sequence <= sleOld->getFieldU32(sfSequence))
+            // The post-quantum half of the master key, by the rules of
+            // ManifestCache::applyManifest. sfPublicKey is the master key,
+            // alone or followed by the post-quantum key bound to it; the
+            // classical part is the same in both, because it is what the
+            // account is derived from.
+            //
+            // Once the ledger holds an LR manifest for a master key, it
+            // takes only manifests that carry that same post-quantum key: a
+            // master key that has signed LR can no longer sign alone. And
+            // an LR manifest replaces a classical one whatever their
+            // sequences, so that a classical manifest forged with a high
+            // sequence cannot keep the real one out.
+            bool const oldLR = sleOld->getFieldVL(sfPublicKey).size() >
+                newManifest->masterKey.size();
+            if (oldLR &&
+                sleOld->getFieldVL(sfPublicKey) !=
+                    newObj.getFieldVL(sfPublicKey))
+            {
+                JLOG(ctx.j.warn())
+                    << "SetManifest: Manifest does not carry the post-quantum "
+                       "key bound to the master key. "
+                    << id;
+                return tefBAD_AUTH;
+            }
+
+            bool const upgrade = !oldLR && newManifest->isLR();
+
+            if (!upgrade &&
+                newManifest->sequence <= sleOld->getFieldU32(sfSequence))
             {
                 JLOG(ctx.j.warn())
                     << "SetManifest: Manifest sequence already passed. " << id;
@@ -403,6 +446,10 @@ makeSetManifestTx(
     {
         auto const man = deserializeManifest(manifest, j);
         if (!man || !man->verify())
+            return std::nullopt;
+
+        // Not before the ledger would take it.
+        if (man->isLR() && !openView.rules().enabled(featurePQSignatures))
             return std::nullopt;
 
         SerialIter manifestIter{manifest};

@@ -25,6 +25,7 @@
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/app/tx/apply.h>
 #include <xrpld/app/tx/applySteps.h>
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/app/tx/detail/SetManifest.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/protocol/Feature.h>
@@ -46,10 +47,24 @@ checkValidity(
     STTx const& tx,
     Rules const& rules,
     Config const& config,
-    ApplyFlags applyFlags)
+    ApplyFlags applyFlags,
+    std::shared_ptr<ReadView const> const& pqKeyLedger)
 {
     auto const id = tx.getTransactionID();
     auto const flags = router.getFlags(id);
+
+    // featurePQSignatures: answered without touching the router, for the
+    // reason given for a JsonTx below. Every cached flag must be a function
+    // of the transaction alone. A transaction whose key or signature field
+    // has the two-part form is a bad signature while the amendment is
+    // disabled and may be a good one once it is enabled; were the first
+    // answer cached as SIGBAD, a transaction relayed across the activation
+    // boundary would be bad on the nodes that saw it early and good on the
+    // rest. Such a transaction can never be valid without the amendment, so
+    // refusing it here changes nothing else.
+    bool const usesPQ = tx.usesPQSignatures();
+    if (usesPQ && !rules.enabled(featurePQSignatures))
+        return {Validity::Refused, "PQSignatures is not enabled."};
 
     // A delta decides which signature check applies, so it is examined before
     // anything else - including the emitted and manifest branches below, which
@@ -167,8 +182,12 @@ checkValidity(
                                      .getField(sfManifest)
                                      .downcast<STObject>();
 
+        // A manifest that binds post-quantum keys (LR) is one only once
+        // featurePQSignatures is enabled.
         auto man = deserializeManifest(manObj);
-        if (!man.has_value() || !man->verify())
+        if (!man.has_value() ||
+            (man->isLR() && !rules.enabled(featurePQSignatures)) ||
+            !man->verify())
             return {Validity::SigBad, "Manifest signature is bad"};
 
         std::string reason;
@@ -182,6 +201,31 @@ checkValidity(
         // Signature is known bad
         return {Validity::SigBad, "Transaction has bad signature."};
 
+    // featurePQSignatures, at ingress: before paying for the classical
+    // signature, ask the ledger what can be asked cheaply. The binding
+    // record of each signing key says whether this transaction has the form
+    // that key must sign in (a bound key signing alone, a post-quantum
+    // signature with no key to check it against, a carried key that is not
+    // the bound one: all refused here for the price of a small ledger
+    // read). And where the bound key is already expanded in memory, its
+    // signature is verified now, because that costs a fifth of what the
+    // classical one does and a transaction needs both. Anything that would
+    // need a key loaded is left for after the classical check, below.
+    //
+    // Like every answer that depends on a ledger, this one is not cached,
+    // and it is reported as PQRefused, not SigBad: the same bytes may be
+    // acceptable to the next ledger, so no caller may mark them bad.
+    bool const pqAtIngress = pqKeyLedger && rules.enabled(featurePQSignatures);
+    std::optional<STTx::PQKeySource> pqSource;
+    if (pqAtIngress)
+    {
+        pqSource = pqkey::makeSource(*pqKeyLedger);
+        auto const early =
+            tx.checkPQSign(rules, &*pqSource, STTx::PQCheck::cheap);
+        if (!early)
+            return {Validity::PQRefused, early.error()};
+    }
+
     if (!(flags & SF_SIGGOOD))
     {
         // Don't know signature state. Check it.
@@ -190,6 +234,10 @@ checkValidity(
             ? STTx::RequireFullyCanonicalSig::yes
             : STTx::RequireFullyCanonicalSig::no;
 
+        // This covers the classical signatures and everything the transaction
+        // proves by itself about its post-quantum ones (a slot that carries
+        // its key is verified against it). Both are functions of
+        // the transaction alone, so the result is cached.
         auto const sigVerify = tx.checkSign(requireCanonicalSig, rules);
         if (!sigVerify)
         {
@@ -197,6 +245,22 @@ checkValidity(
             return {Validity::SigBad, sigVerify.error()};
         }
         router.setFlags(id, SF_SIGGOOD);
+    }
+
+    // featurePQSignatures: a post-quantum signature that does not carry its
+    // key can only be verified against the key a ledger binds to the
+    // classical signing key. With a ledger (ingress), finish that now so
+    // that an unverifiable transaction is not relayed: whatever the cheap
+    // check above settled is remembered and costs nothing here, and the
+    // rest loads its key. The result is for this ledger only and is never
+    // cached. Without a ledger, and in any case again, preclaim
+    // (Transactor::checkSign) settles it against the view the transaction
+    // is applied to.
+    if (usesPQ && pqAtIngress)
+    {
+        auto const pqVerify = tx.checkPQSign(rules, &*pqSource);
+        if (!pqVerify)
+            return {Validity::PQRefused, pqVerify.error()};
     }
 
     // Signature is now known good
@@ -235,6 +299,7 @@ forceValidity(HashRouter& router, uint256 const& txid, Validity validity)
             [[fallthrough]];
         case Validity::SigBad:
         case Validity::Refused:
+        case Validity::PQRefused:
             // would be silly to call directly
             break;
     }

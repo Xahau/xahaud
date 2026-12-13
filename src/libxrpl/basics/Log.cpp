@@ -440,6 +440,7 @@ Logs::format(
 
     scrubber("\"seed\"");
     scrubber("\"seed_hex\"");
+    scrubber("\"pq_seed\"");
     scrubber("\"secret\"");
     scrubber("\"master_key\"");
     scrubber("\"master_seed\"");

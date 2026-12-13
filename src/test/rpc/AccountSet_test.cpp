@@ -103,6 +103,15 @@ public:
                     continue;
                 }
 
+                if (flag == asfRemovePQKey)
+                {
+                    // Not an account flag. As SetFlag it removes the
+                    // post-quantum key bound to the signing key
+                    // (featurePQSignatures), and is tecNO_ENTRY when there
+                    // is none.  It is tested in PQSignatures_test.
+                    continue;
+                }
+
                 if (std::find(goodFlags.begin(), goodFlags.end(), flag) !=
                     goodFlags.end())
                 {

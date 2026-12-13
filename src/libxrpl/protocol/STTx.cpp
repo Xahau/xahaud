@@ -25,6 +25,7 @@
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/STAccount.h>
@@ -216,6 +217,23 @@ STTx::sign(PublicKey const& publicKey, SecretKey const& secretKey)
     tid_ = getHash(HashPrefix::transactionID);
 }
 
+bool
+STTx::signPQ(pq::KeyType type, pq::SecretSeed const& secret)
+{
+    auto const data = getSigningData(*this);
+    auto const classical = getFieldVL(sfTxnSignature);
+    auto const message = pq::signingData(makeSlice(data), makeSlice(classical));
+
+    auto const sig = pq::sign(type, secret, makeSlice(message));
+    if (!sig)
+        return false;
+
+    // L | R
+    setFieldVL(sfTxnSignature, pq::join(makeSlice(classical), makeSlice(*sig)));
+    tid_ = getHash(HashPrefix::transactionID);
+    return true;
+}
+
 Expected<void, std::string>
 STTx::checkSign(
     RequireFullyCanonicalSig requireCanonicalSig,
@@ -236,14 +254,305 @@ STTx::checkSign(
         // at the SigningPubKey.  If it's empty we must be
         // multi-signing.  Otherwise we're single-signing.
         Blob const& signingPubKey = getFieldVL(sfSigningPubKey);
-        return signingPubKey.empty()
+        auto const classical = signingPubKey.empty()
             ? checkMultiSign(requireCanonicalSig, rules)
-            : checkSingleSign(requireCanonicalSig);
+            : checkSingleSign(requireCanonicalSig, rules);
+        if (!classical)
+            return classical;
+
+        // featurePQSignatures: whatever the transaction proves by itself
+        // about its post-quantum signatures. Anything that needs a ledger
+        // is checked by the callers that have one.
+        return checkPQSign(rules);
     }
     catch (std::exception const&)
     {
     }
     return Unexpected("Internal signature check failure.");
+}
+
+/** featurePQSignatures. One signing slot (the transaction itself, or one
+    entry of sfSigners) taken apart: the classical key and signature, and
+    whatever post-quantum key and signature are appended to them. The slices
+    point into the two blobs, which the caller keeps alive. */
+struct PQSlot
+{
+    Slice classicalKey;
+    Slice pqKey;  // empty unless the slot carries (and so binds) its key
+    Slice classicalSig;
+    Slice pqSig;  // empty unless the slot is signed LR
+};
+
+/** std::nullopt if the slot's sfSigningPubKey is not a classical key, alone
+    or with a post-quantum key appended. Such a slot has no post-quantum part
+    to speak of, and the classical check refuses it. */
+static std::optional<PQSlot>
+parsePQSlot(Blob const& signingPubKey, Blob const& signature)
+{
+    auto const key = pq::splitSigningKey(makeSlice(signingPubKey));
+    if (!key)
+        return std::nullopt;
+    auto const type = publicKeyType(key->classical);
+    if (!type)
+        return std::nullopt;  // LCOV_EXCL_LINE: splitSigningKey checked
+    auto const sig = pq::splitSignature(*type, makeSlice(signature));
+    return PQSlot{key->classical, key->pq, sig.classical, sig.pq};
+}
+
+/** featurePQSignatures. sfSigners is not a signing field, so nothing a
+    signer puts in its own entry is covered by anybody's signature. Today
+    that is harmless: an entry holds a key and a signature that verifies
+    under it. A post-quantum key appended to the entry's sfSigningPubKey is
+    different. It is a request to bind that key to the signer's classical
+    key, so it must be authorised by that classical key: a signer that
+    carries its post-quantum key signs over it. The key is appended to the
+    data the signer's classical key signs (and therefore to what its
+    post-quantum key signs too).
+
+    Without this, anyone relaying the transaction could append a key of
+    their own to another signer's entry and have it bound.
+
+    (A single-signed transaction needs no such rule: its sfSigningPubKey is
+    a signing field.) */
+static void
+addCarriedPQKey(Slice const& pqKey, Serializer& s)
+{
+    if (!pqKey.empty())
+        s.addRaw(pqKey);
+}
+
+bool
+STTx::usesPQSignatures() const
+{
+    auto uses = [](STObject const& slot) {
+        if (!slot.isFieldPresent(sfSigningPubKey) ||
+            !slot.isFieldPresent(sfTxnSignature))
+            return false;
+        Blob const spk = slot.getFieldVL(sfSigningPubKey);
+        Blob const sig = slot.getFieldVL(sfTxnSignature);
+        auto const parts = parsePQSlot(spk, sig);
+        return parts && (!parts->pqKey.empty() || !parts->pqSig.empty());
+    };
+    if (uses(*this))
+        return true;
+    if (isFieldPresent(sfSigners))
+        for (auto const& signer : getFieldArray(sfSigners))
+            if (uses(signer))
+                return true;
+    return false;
+}
+
+std::vector<std::pair<AccountID, Blob>>
+STTx::inlinePQKeys() const
+{
+    std::vector<std::pair<AccountID, Blob>> keys;
+    auto consider = [&keys](STObject const& slot) {
+        if (!slot.isFieldPresent(sfSigningPubKey))
+            return;
+        Blob const spk = slot.getFieldVL(sfSigningPubKey);
+        auto const parts = pq::splitSigningKey(makeSlice(spk));
+        if (!parts || parts->pq.empty())
+            return;
+        auto const id = calcAccountID(PublicKey(parts->classical));
+        for (auto const& seen : keys)
+            if (seen.first == id)
+                return;
+        keys.emplace_back(
+            id, Blob(parts->pq.data(), parts->pq.data() + parts->pq.size()));
+    };
+    consider(*this);
+    if (isFieldPresent(sfSigners))
+        for (auto const& signer : getFieldArray(sfSigners))
+            consider(signer);
+    return keys;
+}
+
+Expected<void, std::string>
+STTx::checkPQSign(Rules const& rules, PQKeySource const* source, PQCheck mode)
+    const
+{
+    try
+    {
+        // Without the amendment nothing is split: a field of the two-part
+        // form is simply a bad key or a bad signature, and the classical
+        // check has said so.
+        if (!rules.enabled(featurePQSignatures))
+            return {};
+
+        // wildcard network gets a free pass on all signatures
+        if (isFieldPresent(sfNetworkID) && getFieldU32(sfNetworkID) == 65535)
+            return {};
+
+        // One classical key can sign in several slots (as the regular key
+        // of several signers). It has one post-quantum key all the same.
+        std::vector<std::pair<AccountID, Blob>> carried;
+
+        // `classicalData` is called only if a signature must be verified.
+        // It is given the slot's post-quantum key (empty if none carried).
+        auto checkSlot =
+            [&](STObject const& slot,
+                bool canBeLR,
+                std::function<Blob(Slice const&)> const& classicalData)
+            -> std::optional<std::string> {
+            Blob const spk = slot.getFieldVL(sfSigningPubKey);
+            Blob const signature = slot.getFieldVL(sfTxnSignature);
+
+            auto const parts = parsePQSlot(spk, signature);
+            if (!parts)
+                // Not a classical key. The classical check refuses it.
+                return std::nullopt;
+
+            bool const hasKey = !parts->pqKey.empty();
+            bool const hasSig = !parts->pqSig.empty();
+
+            if (!canBeLR && (hasKey || hasSig))
+                return std::string(
+                    "A post-quantum signature is not allowed here.");
+
+            if (hasKey && !hasSig)
+                return std::string(
+                    "A post-quantum key without a post-quantum signature.");
+
+            auto const id = calcAccountID(PublicKey(parts->classicalKey));
+
+            if (hasKey)
+            {
+                bool seenBefore = false;
+                for (auto const& seen : carried)
+                {
+                    if (seen.first != id)
+                        continue;
+                    if (makeSlice(seen.second) != parts->pqKey)
+                        return std::string(
+                            "Conflicting post-quantum keys for one signing "
+                            "key.");
+                    seenBefore = true;
+                }
+                if (!seenBefore)
+                    carried.emplace_back(
+                        id,
+                        Blob(
+                            parts->pqKey.data(),
+                            parts->pqKey.data() + parts->pqKey.size()));
+            }
+
+            std::optional<uint256> const bound =
+                (source && source->bound) ? source->bound(id) : std::nullopt;
+
+            if (bound)
+            {
+                if (!hasSig)
+                    return std::string(
+                        "This signing key requires a post-quantum "
+                        "signature.");
+                if (hasKey && pq::keyHash(parts->pqKey) != *bound)
+                    return std::string(
+                        "The post-quantum key differs from the key bound to "
+                        "this signing key.");
+            }
+            else if (!hasKey)
+            {
+                if (hasSig && source)
+                    return std::string(
+                        "No post-quantum key is bound to this signing key.");
+
+                // Classical only, or a signature whose key only a ledger
+                // can supply and no ledger was given.
+                return std::nullopt;
+            }
+
+            bool const cheap = mode == PQCheck::cheap;
+
+            // A key that is not bound has to be expanded before it can
+            // verify anything. That is not cheap.
+            if (cheap && !bound)
+                return std::nullopt;
+
+            Blob const classical = classicalData(parts->pqKey);
+            Blob const message =
+                pq::signingData(makeSlice(classical), parts->classicalSig);
+
+            if (!bound)
+            {
+                // Not bound: the slot carries its key, and proves itself.
+                if (!pq::verify(parts->pqKey, makeSlice(message), parts->pqSig))
+                    return std::string("Invalid post-quantum signature.");
+                return std::nullopt;
+            }
+
+            // Bound: verify against the key the ledger names. It is asked
+            // for only if it is not in memory, and a slot that carries the
+            // key (shown above to be that key) saves the asking. A cheap
+            // check does not ask.
+            pq::KeyLoader load;
+            if (!cheap)
+                load = [&]() -> pq::ExpandedKey {
+                    if (hasKey)
+                        return pq::expand(parts->pqKey);
+                    if (source->load)
+                        return source->load(id, *bound);
+                    return nullptr;
+                };
+            pq::KeyRecheck intact;
+            if (!cheap && !hasKey && source->intact)
+                intact = [&] { return source->intact(id, *bound); };
+
+            auto const verdict = pq::verifyByHash(
+                *bound, makeSlice(message), parts->pqSig, load, intact);
+            if (verdict == pq::Verdict::unavailable)
+            {
+                if (cheap)
+                    return std::nullopt;
+                return std::string(
+                    "The bound post-quantum key could not be loaded.");
+            }
+            if (verdict != pq::Verdict::good)
+                return std::string("Invalid post-quantum signature.");
+            return std::nullopt;
+        };
+
+        Blob const& signingPubKey = getFieldVL(sfSigningPubKey);
+        if (!signingPubKey.empty())
+        {
+            // Single-signed. A JsonTx is signed over a plaintext preimage
+            // by a different rule and stays classical, so a bound key
+            // cannot sign one.
+            bool const canBeLR = !isFieldPresent(sfJsonTxDelta);
+            if (auto const err =
+                    checkSlot(*this, canBeLR, [this](Slice const&) {
+                        // sfSigningPubKey is a signing field: a carried key is
+                        // already part of this.
+                        return getSigningData(*this);
+                    }))
+                return Unexpected(*err);
+            return {};
+        }
+
+        // Multi-signed (or unsigned by design: emitted, manifest-authorised).
+        if (!isFieldPresent(sfSigners))
+            return {};
+
+        Serializer const dataStart{startMultiSigningData(*this)};
+        for (auto const& signer : getFieldArray(sfSigners))
+        {
+            auto const accountID = signer.getAccountID(sfAccount);
+            if (auto const err =
+                    checkSlot(signer, true, [&](Slice const& pqKey) {
+                        Serializer s = dataStart;
+                        finishMultiSigningData(accountID, s);
+                        addCarriedPQKey(pqKey, s);
+                        return s.getData();
+                    }))
+                return Unexpected(
+                    *err + std::string(" Account ") + toBase58(accountID) +
+                    ".");
+        }
+        return {};
+    }
+    catch (std::exception const&)
+    {
+    }
+    return Unexpected("Internal post-quantum signature check failure.");
 }
 
 Json::Value
@@ -326,7 +635,9 @@ STTx::getMetaSQL(
 }
 
 Expected<void, std::string>
-STTx::checkSingleSign(RequireFullyCanonicalSig requireCanonicalSig) const
+STTx::checkSingleSign(
+    RequireFullyCanonicalSig requireCanonicalSig,
+    Rules const& rules) const
 {
     // We don't allow both a non-empty sfSigningPubKey and an sfSigners.
     // That would allow the transaction to be signed two ways.  So if both
@@ -345,17 +656,23 @@ STTx::checkSingleSign(RequireFullyCanonicalSig requireCanonicalSig) const
             (requireCanonicalSig == RequireFullyCanonicalSig::yes);
 
         auto const spk = getFieldVL(sfSigningPubKey);
+        Blob const signature = getFieldVL(sfTxnSignature);
 
-        if (publicKeyType(makeSlice(spk)))
+        // featurePQSignatures: the classical key is the left part of the
+        // field, and the classical signature the left part of its field.
+        // Without the amendment both are the whole field, as before.
+        bool const pqEnabled = rules.enabled(featurePQSignatures);
+        Slice const key = pq::classicalSigningKey(pqEnabled, makeSlice(spk));
+
+        if (auto const type = publicKeyType(key))
         {
-            Blob const signature = getFieldVL(sfTxnSignature);
+            Slice const sig = pqEnabled
+                ? pq::splitSignature(*type, makeSlice(signature)).classical
+                : makeSlice(signature);
             Blob const data = getSigningData(*this);
 
             validSig = isWildcardNetwork ||
-                verify(PublicKey(makeSlice(spk)),
-                       makeSlice(data),
-                       makeSlice(signature),
-                       fullyCanonical);
+                verify(PublicKey(key), makeSlice(data), sig, fullyCanonical);
         }
     }
     catch (std::exception const&)
@@ -378,6 +695,8 @@ STTx::checkMultiSign(
     // attempting multi-signing and we just have a bad SigningPubKey.
     if (!isFieldPresent(sfSigners))
         return Unexpected("Empty SigningPubKey.");
+
+    bool const pqEnabled = rules.enabled(featurePQSignatures);
 
     // We don't allow both an sfSigners and an sfTxnSignature.  Both fields
     // being present would indicate that the transaction is signed both ways.
@@ -436,17 +755,29 @@ STTx::checkMultiSign(
             finishMultiSigningData(accountID, s);
 
             auto spk = signer.getFieldVL(sfSigningPubKey);
+            Blob const signature = signer.getFieldVL(sfTxnSignature);
 
-            if (publicKeyType(makeSlice(spk)))
+            // featurePQSignatures: left parts, as in checkSingleSign; and a
+            // signer that carries its post-quantum key signs over it.
+            Slice key = makeSlice(spk);
+            if (pqEnabled)
             {
-                Blob const signature = signer.getFieldVL(sfTxnSignature);
+                if (auto const parts = pq::splitSigningKey(key))
+                {
+                    key = parts->classical;
+                    addCarriedPQKey(parts->pq, s);
+                }
+            }
+
+            if (auto const type = publicKeyType(key))
+            {
+                Slice const sig = pqEnabled
+                    ? pq::splitSignature(*type, makeSlice(signature)).classical
+                    : makeSlice(signature);
 
                 // wildcard network gets a free pass
                 validSig = isWildcardNetwork ||
-                    verify(PublicKey(makeSlice(spk)),
-                           s.slice(),
-                           makeSlice(signature),
-                           fullyCanonical);
+                    verify(PublicKey(key), s.slice(), sig, fullyCanonical);
             }
         }
         catch (std::exception const&)

@@ -284,11 +284,15 @@ getAPIVersionNumber(const Json::Value& value, bool betaEnabled);
 std::variant<std::shared_ptr<Ledger const>, Json::Value>
 getLedgerByContext(RPC::JsonContext& context);
 
+/** @param seedOut If not null, receives the family seed the key pair was
+        generated from and its key type. featurePQSignatures derives the
+        post-quantum key from the same seed (pq::deriveSecretSeed). */
 std::optional<std::pair<PublicKey, SecretKey>>
 keypairForSignature(
     Json::Value const& params,
     Json::Value& error,
-    unsigned int apiVersion = apiVersionIfUnspecified);
+    unsigned int apiVersion = apiVersionIfUnspecified,
+    std::optional<std::pair<Seed, KeyType>>* seedOut = nullptr);
 
 }  // namespace RPC
 }  // namespace ripple

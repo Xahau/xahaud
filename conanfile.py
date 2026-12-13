@@ -120,6 +120,8 @@ class Xrpl(ConanFile):
         # Force boost version for all dependencies to avoid conflicts
         self.requires("boost/1.91.0", override=True)
         self.requires("lz4/1.10.0", force=True)
+        # Sources only; external/pqov/CMakeLists.txt compiles them.
+        self.requires("pqov/20261130@xahaud/stable")
 
         if self.options.with_wasmedge:
             self.requires("wasmedge/0.11.2@xahaud/stable")

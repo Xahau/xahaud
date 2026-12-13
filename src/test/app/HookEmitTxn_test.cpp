@@ -773,6 +773,16 @@ private:
     }
 
     void
+    testPublicKey(FeatureBitset const& features)
+    {
+        testcase("PublicKey");
+        // featurePQSignatures: created only when a classical key signs
+        // with its post-quantum key appended to SigningPubKey. emit()
+        // requires an all-zero SigningPubKey and refuses Signers; not emittable
+        pass();
+    }
+
+    void
     testRandom(FeatureBitset const& features)
     {
         testcase("Random");

@@ -4,7 +4,9 @@
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/tx/detail/Import.h>
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/ledger/ApplyViewImpl.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/STParsedJSON.h>
 #include <algorithm>
 #include <limits>
@@ -43,6 +45,44 @@ Expected<bool, HookReturnCode>
 HookAPI::util_verify(Slice const& data, Slice const& sig, Slice const& key)
     const
 {
+    // featurePQSignatures adds two forms of key. Both verify `sig` as a raw
+    // post-quantum signature over `data`: a primitive, like the classical
+    // form. Nothing here knows about co-signing; a hook that wants the
+    // ledger's "classical plus post-quantum" rule splits the two fields,
+    // verifies each half and builds the post-quantum message itself.
+    //
+    //   type | key  (pq::isPublicKey)   the key itself
+    //   AccountID   (20 bytes)          the key the ledger binds to the
+    //                                   classical key with that address
+    //
+    // With the amendment disabled every size but 33 is refused first, as it
+    // always was.
+    auto const& view = hookCtx.applyCtx.view();
+    if (key.size() != 33 && view.rules().enabled(featurePQSignatures))
+    {
+        bool const isKey = pq::isPublicKey(key);
+        bool const isAddress = key.size() == AccountID::bytes;
+        if (!isKey && !isAddress)
+            return Unexpected(INVALID_KEY);
+
+        if (data.size() == 0)
+            return Unexpected(TOO_SMALL);
+
+        if (sig.size() < 30)
+            return Unexpected(TOO_SMALL);
+
+        // A key handed in by the hook is used and dropped: a hook must not
+        // be able to fill the key caches.
+        if (isKey)
+            return pq::verify(key, data, sig, false);
+
+        AccountID const id = AccountID::fromVoid(key.data());
+        auto const result = pqkey::verifyBound(view, id, data, sig);
+        if (!result)
+            return Unexpected(DOESNT_EXIST);
+        return *result;
+    }
+
     if (key.size() != 33)
         return Unexpected(INVALID_KEY);
 

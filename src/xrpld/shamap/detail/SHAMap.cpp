@@ -17,6 +17,7 @@
 */
 //==============================================================================
 
+#include <xrpld/shamap/LargeLeafStore.h>
 #include <xrpld/shamap/SHAMap.h>
 #include <xrpld/shamap/SHAMapAccountStateLeafNode.h>
 #include <xrpld/shamap/SHAMapInnerNode.h>
@@ -42,7 +43,8 @@ std::atomic<std::uint64_t> canonicalInnerBranchesHarvested_{0};
 void
 mergeCanonicalInner(
     std::shared_ptr<SHAMapTreeNode> const& canonical,
-    std::shared_ptr<SHAMapTreeNode> const& incoming)
+    std::shared_ptr<SHAMapTreeNode> const& incoming,
+    bool detachLargeLeaves)
 {
     // Same hash implies same node type, so checking one side suffices.
     if (!canonical->isInner())
@@ -57,6 +59,12 @@ mergeCanonicalInner(
             continue;
         auto child = other->getChild(branch);
         if (!child)
+            continue;
+        // Large leaves are not kept attached (SHAMap::residentLeafBytes),
+        // unless the node store does not keep nodes (type=rwdb).
+        if (detachLargeLeaves && child->isLeaf() &&
+            static_cast<SHAMapLeafNode const&>(*child).peekItem()->size() >
+                SHAMap::residentLeafBytes)
             continue;
         cached->canonicalizeChild(branch, std::move(child));
         canonicalInnerBranchesHarvested_.fetch_add(
@@ -165,7 +173,7 @@ SHAMap::dirtyUp(
     }
 }
 
-SHAMapLeafNode*
+std::shared_ptr<SHAMapLeafNode>
 SHAMap::walkTowardsKey(uint256 const& id, SharedPtrNodeStack* stack) const
 {
     XRPL_ASSERT(
@@ -190,16 +198,70 @@ SHAMap::walkTowardsKey(uint256 const& id, SharedPtrNodeStack* stack) const
 
     if (stack != nullptr)
         stack->push({inNode, nodeID});
-    return static_cast<SHAMapLeafNode*>(inNode.get());
+    return std::static_pointer_cast<SHAMapLeafNode>(std::move(inNode));
 }
 
-SHAMapLeafNode*
+std::shared_ptr<SHAMapLeafNode>
 SHAMap::findKey(uint256 const& id) const
 {
-    SHAMapLeafNode* leaf = walkTowardsKey(id);
+    auto leaf = walkTowardsKey(id);
     if (leaf && leaf->peekItem()->key() != id)
-        leaf = nullptr;
+        leaf.reset();
     return leaf;
+}
+
+namespace {
+
+bool
+isLargeLeaf(SHAMapTreeNode const& node)
+{
+    return node.isLeaf() &&
+        static_cast<SHAMapLeafNode const&>(node).peekItem()->size() >
+        SHAMap::residentLeafBytes;
+}
+
+}  // namespace
+
+bool
+SHAMap::keepAttached(SHAMapTreeNode const& node) const
+{
+    if (!backed_ || !isLargeLeaf(node))
+        return true;
+    if (!f_.isNullBackend())
+        return false;
+    // With [node_db] type=rwdb (Family::isNullBackend()) the node store is
+    // not a place to read a node back from: online delete clears it, and the
+    // tree itself is what keeps the state. A large leaf may only go if it
+    // can be written to the spill file instead.
+    auto const* store = f_.largeLeaves();
+    return !store || !store->canSpill();
+}
+
+bool
+SHAMap::detachable(SHAMapTreeNode const& node, bool inNodeStore) const
+{
+    if (keepAttached(node))
+        return false;
+    if (!f_.isNullBackend())
+        return inNodeStore;
+
+    // Null backend: only once it is in the spill file.
+    auto* const store = f_.largeLeaves();
+    auto const hash = node.getHash().as_uint256();
+    if (store->spilled(hash))
+        return true;
+    Serializer s;
+    node.serializeWithPrefix(s);
+    return store->spill(hash, s.slice());
+}
+
+void
+SHAMap::rememberLarge(std::shared_ptr<SHAMapTreeNode> const& node) const
+{
+    if (!backed_ || !node || !isLargeLeaf(*node))
+        return;
+    if (auto* const store = f_.largeLeaves())
+        store->remember(node->getHash().as_uint256(), node);
 }
 
 std::shared_ptr<SHAMapTreeNode>
@@ -221,6 +283,24 @@ SHAMap::finishFetch(
     {
         if (!object)
         {
+            // A null backend keeps nothing; large leaves it let go of are in
+            // the spill file.
+            if (auto* const store = f_.largeLeaves();
+                store && f_.isNullBackend())
+            {
+                if (auto const data = store->readSpill(hash.as_uint256()))
+                {
+                    auto node =
+                        SHAMapTreeNode::makeFromPrefix(makeSlice(*data), hash);
+                    if (node)
+                    {
+                        canonicalize(hash, node);
+                        rememberLarge(node);
+                        return node;
+                    }
+                }
+            }
+
             if (full_)
             {
                 full_ = false;
@@ -232,7 +312,10 @@ SHAMap::finishFetch(
         auto node =
             SHAMapTreeNode::makeFromPrefix(makeSlice(object->getData()), hash);
         if (node)
+        {
             canonicalize(hash, node);
+            rememberLarge(node);
+        }
         return node;
     }
     catch (std::runtime_error const& e)
@@ -372,17 +455,6 @@ SHAMap::fetchNode(SHAMapHash const& hash) const
     return node;
 }
 
-SHAMapTreeNode*
-SHAMap::descendThrow(SHAMapInnerNode* parent, int branch) const
-{
-    SHAMapTreeNode* ret = descend(parent, branch);
-
-    if (!ret && !parent->isEmptyBranch(branch))
-        Throw<SHAMapMissingNode>(type_, parent->getChildHash(branch));
-
-    return ret;
-}
-
 std::shared_ptr<SHAMapTreeNode>
 SHAMap::descendThrow(std::shared_ptr<SHAMapInnerNode> const& parent, int branch)
     const
@@ -393,22 +465,6 @@ SHAMap::descendThrow(std::shared_ptr<SHAMapInnerNode> const& parent, int branch)
         Throw<SHAMapMissingNode>(type_, parent->getChildHash(branch));
 
     return ret;
-}
-
-SHAMapTreeNode*
-SHAMap::descend(SHAMapInnerNode* parent, int branch) const
-{
-    SHAMapTreeNode* ret = parent->getChildPointer(branch);
-    if (ret || !backed_)
-        return ret;
-
-    std::shared_ptr<SHAMapTreeNode> node =
-        fetchNodeNT(parent->getChildHash(branch));
-    if (!node)
-        return nullptr;
-
-    node = parent->canonicalizeChild(branch, std::move(node));
-    return node.get();
 }
 
 std::shared_ptr<SHAMapTreeNode>
@@ -423,8 +479,41 @@ SHAMap::descend(std::shared_ptr<SHAMapInnerNode> const& parent, int branch)
     if (!node)
         return nullptr;
 
+    // The caller holds the node: a large leaf is read again when needed
+    // rather than kept attached (residentLeafBytes).
+    if (detachable(*node, true))
+        return node;
+
     node = parent->canonicalizeChild(branch, std::move(node));
     return node;
+}
+
+std::shared_ptr<SHAMapTreeNode>
+SHAMap::descendShared(SHAMapInnerNode* parent, int branch) const
+{
+    std::shared_ptr<SHAMapTreeNode> node = parent->getChild(branch);
+    if (node || !backed_)
+        return node;
+
+    node = fetchNodeNT(parent->getChildHash(branch));
+    if (!node)
+        return nullptr;
+
+    if (detachable(*node, true))
+        return node;
+
+    return parent->canonicalizeChild(branch, std::move(node));
+}
+
+std::shared_ptr<SHAMapTreeNode>
+SHAMap::descendSharedThrow(SHAMapInnerNode* parent, int branch) const
+{
+    auto ret = descendShared(parent, branch);
+
+    if (!ret && !parent->isEmptyBranch(branch))
+        Throw<SHAMapMissingNode>(type_, parent->getChildHash(branch));
+
+    return ret;
 }
 
 // Gets the node that would be hooked to this branch,
@@ -440,7 +529,7 @@ SHAMap::descendNoStore(
     return ret;
 }
 
-std::pair<SHAMapTreeNode*, SHAMapNodeID>
+std::pair<std::shared_ptr<SHAMapTreeNode>, SHAMapNodeID>
 SHAMap::descend(
     SHAMapInnerNode* parent,
     SHAMapNodeID const& parentID,
@@ -456,25 +545,23 @@ SHAMap::descend(
         !parent->isEmptyBranch(branch),
         "ripple::SHAMap::descend : parent branch is non-empty");
 
-    SHAMapTreeNode* child = parent->getChildPointer(branch);
+    std::shared_ptr<SHAMapTreeNode> child = parent->getChild(branch);
 
     if (!child)
     {
         auto const& childHash = parent->getChildHash(branch);
-        std::shared_ptr<SHAMapTreeNode> childNode =
-            fetchNodeNT(childHash, filter);
+        child = fetchNodeNT(childHash, filter);
 
-        if (childNode)
-        {
-            childNode = parent->canonicalizeChild(branch, std::move(childNode));
-            child = childNode.get();
-        }
+        // From the node store, or from the filter, which stores what it
+        // hands out (checkFilter()).
+        if (child && !detachable(*child, true))
+            child = parent->canonicalizeChild(branch, std::move(child));
     }
 
-    return std::make_pair(child, parentID.getChildNodeID(branch));
+    return std::make_pair(std::move(child), parentID.getChildNodeID(branch));
 }
 
-SHAMapTreeNode*
+std::shared_ptr<SHAMapTreeNode>
 SHAMap::descendAsync(
     SHAMapInnerNode* parent,
     int branch,
@@ -484,8 +571,7 @@ SHAMap::descendAsync(
 {
     pending = false;
 
-    SHAMapTreeNode* ret = parent->getChildPointer(branch);
-    if (ret)
+    if (auto ret = parent->getChild(branch))
         return ret;
 
     auto const& hash = parent->getChildHash(branch);
@@ -511,10 +597,10 @@ SHAMap::descendAsync(
         }
     }
 
-    if (ptr)
+    if (ptr && !detachable(*ptr, true))
         ptr = parent->canonicalizeChild(branch, std::move(ptr));
 
-    return ptr.get();
+    return ptr;
 }
 
 template <class Node>
@@ -607,15 +693,16 @@ SHAMap::firstBelow(
 }
 static const boost::intrusive_ptr<SHAMapItem const> no_item;
 
-boost::intrusive_ptr<SHAMapItem const> const&
-SHAMap::onlyBelow(SHAMapTreeNode* node) const
+boost::intrusive_ptr<SHAMapItem const>
+SHAMap::onlyBelow(std::shared_ptr<SHAMapTreeNode> node) const
 {
-    // If there is only one item below this node, return it
+    // If there is only one item below this node, return it. Nodes are held
+    // here, as a large leaf may not stay attached to its parent.
 
     while (!node->isLeaf())
     {
-        SHAMapTreeNode* nextNode = nullptr;
-        auto inner = static_cast<SHAMapInnerNode*>(node);
+        std::shared_ptr<SHAMapTreeNode> nextNode;
+        auto inner = static_cast<SHAMapInnerNode*>(node.get());
         for (int i = 0; i < branchFactor; ++i)
         {
             if (!inner->isEmptyBranch(i))
@@ -623,7 +710,7 @@ SHAMap::onlyBelow(SHAMapTreeNode* node) const
                 if (nextNode)
                     return no_item;
 
-                nextNode = descendThrow(inner, i);
+                nextNode = descendSharedThrow(inner, i);
             }
         }
 
@@ -633,14 +720,14 @@ SHAMap::onlyBelow(SHAMapTreeNode* node) const
             return no_item;
         }
 
-        node = nextNode;
+        node = std::move(nextNode);
     }
 
     // An inner node must have at least one leaf
     // below it, unless it's the root_
-    auto const leaf = static_cast<SHAMapLeafNode const*>(node);
+    auto const leaf = static_cast<SHAMapLeafNode const*>(node.get());
     XRPL_ASSERT(
-        leaf->peekItem() || (leaf == root_.get()),
+        leaf->peekItem() || (node == root_),
         "ripple::SHAMap::onlyBelow : valid inner node");
     return leaf->peekItem();
 }
@@ -703,19 +790,18 @@ SHAMap::peekItemPartial(
 {
     missing.reset();
 
-    // Raw pointers, as in getMissingNodes(): every node visited is held by its
-    // parent, and the root by the map, for as long as the map lives.
-    SHAMapTreeNode* node = root_.get();
+    // Held here, as a large leaf may not stay attached to its parent.
+    std::shared_ptr<SHAMapTreeNode> node = root_;
     SHAMapNodeID nodeID;
 
     while (node->isInner())
     {
-        auto const inner = static_cast<SHAMapInnerNode*>(node);
+        auto const inner = static_cast<SHAMapInnerNode*>(node.get());
         auto const branch = selectBranch(nodeID, id);
         if (inner->isEmptyBranch(branch))
             return {};
 
-        auto const child = descend(inner, branch);
+        auto child = descendShared(inner, branch);
         auto const childID = nodeID.getChildNodeID(branch);
         if (!child)
         {
@@ -723,21 +809,21 @@ SHAMap::peekItemPartial(
             return {};
         }
 
-        node = child;
+        node = std::move(child);
         nodeID = childID;
     }
 
-    auto const& item = static_cast<SHAMapLeafNode*>(node)->peekItem();
+    auto const& item = static_cast<SHAMapLeafNode*>(node.get())->peekItem();
     if (!item || item->key() != id)
         return {};
 
     return item;
 }
 
-boost::intrusive_ptr<SHAMapItem const> const&
+boost::intrusive_ptr<SHAMapItem const>
 SHAMap::peekItem(uint256 const& id) const
 {
-    SHAMapLeafNode* leaf = findKey(id);
+    auto const leaf = findKey(id);
 
     if (!leaf)
         return no_item;
@@ -745,10 +831,10 @@ SHAMap::peekItem(uint256 const& id) const
     return leaf->peekItem();
 }
 
-boost::intrusive_ptr<SHAMapItem const> const&
+boost::intrusive_ptr<SHAMapItem const>
 SHAMap::peekItem(uint256 const& id, SHAMapHash& hash) const
 {
-    SHAMapLeafNode* leaf = findKey(id);
+    auto const leaf = findKey(id);
 
     if (!leaf)
         return no_item;
@@ -887,7 +973,7 @@ SHAMap::delItem(uint256 const& id)
             else if (bc == 1)
             {
                 // If there's only one item, pull up on the thread
-                auto item = onlyBelow(node.get());
+                auto item = onlyBelow(node);
 
                 if (item)
                 {
@@ -1307,6 +1393,15 @@ SHAMap::walkSubTree(bool doWrite, NodeObjectType t, FlushSink const* sink)
                             child = writeNode(t, std::move(child), sink);
 
                         node->shareChild(branch, child);
+
+                        // Now in the node store (and, for a while, the
+                        // TreeNodeCache): a large leaf need not stay
+                        // attached. Not with a sink, which does not store.
+                        if (doWrite && !sink && detachable(*child, true))
+                        {
+                            rememberLarge(child);
+                            node->releaseChild(branch);
+                        }
                     }
                 }
             }
@@ -1397,6 +1492,18 @@ std::shared_ptr<SHAMapTreeNode>
 SHAMap::cacheLookup(SHAMapHash const& hash) const
 {
     auto ret = f_.getTreeNodeCache()->fetch(hash.as_uint256());
+    // Then the hot-key cache, which keeps recently used large leaves
+    // after the TreeNodeCache has let them go.
+    if (!ret)
+    {
+        if (auto* const store = f_.largeLeaves())
+        {
+            ret = store->hot(hash.as_uint256());
+            if (ret)
+                f_.getTreeNodeCache()->canonicalize_replace_client(
+                    hash.as_uint256(), ret);
+        }
+    }
     XRPL_ASSERT(
         !ret || !ret->cowid(),
         "ripple::SHAMap::cacheLookup : not found or zero cowid");
@@ -1418,7 +1525,7 @@ SHAMap::canonicalize(
     auto incoming = node;
     f_.getTreeNodeCache()->canonicalize_replace_client(hash.as_uint256(), node);
     if (node != incoming)
-        mergeCanonicalInner(node, incoming);
+        mergeCanonicalInner(node, incoming, !f_.isNullBackend());
 }
 
 std::uint64_t

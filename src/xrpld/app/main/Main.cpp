@@ -79,6 +79,10 @@
 #include "antithesis_instrumentation.h"
 #endif
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace po = boost::program_options;
 
 namespace ripple {
@@ -912,6 +916,17 @@ main(int argc, char** argv)
         _ftime(&t);
 #endif
     }
+#endif
+
+#if defined(__GLIBC__)
+    // Serve allocations of 32 KB and more with mmap, so that memory freed
+    // by large objects goes back to the system rather than staying in the
+    // heap. Large ledger entries (46.7 KB post-quantum key records) are not
+    // kept attached to the state tree (SHAMap::residentLeafBytes); without
+    // this, glibc's dynamic threshold (up to 32 MB) keeps what they freed.
+    // MALLOC_MMAP_THRESHOLD_ in the environment, if set, takes precedence.
+    if (std::getenv("MALLOC_MMAP_THRESHOLD_") == nullptr)
+        mallopt(M_MMAP_THRESHOLD, 32 * 1024);
 #endif
 
     atexit(&google::protobuf::ShutdownProtobufLibrary);

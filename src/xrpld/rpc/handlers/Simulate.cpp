@@ -307,7 +307,7 @@ doSimulate(RPC::JsonContext& context)
     }
 
     for (auto const field :
-         {jss::secret, jss::seed, jss::seed_hex, jss::passphrase})
+         {jss::secret, jss::seed, jss::seed_hex, jss::passphrase, jss::pq_seed})
     {
         if (context.params.isMember(field))
         {

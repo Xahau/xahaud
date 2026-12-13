@@ -29,6 +29,8 @@
 
 namespace ripple {
 
+class LargeLeafStore;
+
 class Family
 {
 public:
@@ -90,6 +92,15 @@ public:
     */
     virtual bool
     isNullBackend() const = 0;
+
+    /** Where this family keeps leaves larger than
+        SHAMap::residentLeafBytes: the hot-key cache and, for a null
+        backend, the spill file. Null when it has none. */
+    virtual LargeLeafStore*
+    largeLeaves() const
+    {
+        return nullptr;
+    }
 };
 
 }  // namespace ripple

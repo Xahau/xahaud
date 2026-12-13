@@ -24,6 +24,7 @@
 #include <xrpl/basics/UnorderedContainers.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SecretKey.h>
 
@@ -89,6 +90,51 @@ using SLE = STLedgerEntry;
     peers.  Since no further manifests for this master key will be accepted
     (since no higher sequence number is possible), and no signing key is on
     record, no validations will be accepted from the compromised validator.
+
+    Post-quantum keys (L and LR manifests)
+    --------------------------------------
+
+    A manifest is either classical ("L": exactly as above) or classical plus
+    post-quantum ("LR"). No field is added for the second form: the right-hand
+    part is appended to the field that already holds the left-hand part, as
+    in a transaction (see pq:: in PQPublicKey.h).
+
+        sfPublicKey         master key | master post-quantum key
+        sfSigningPubKey     ephemeral key | ephemeral post-quantum key
+        sfMasterSignature   classical signature | post-quantum signature
+        sfSignature         classical signature | post-quantum signature
+
+    All four are two-part or none is; a revocation has only the first and
+    third. Both classical signatures cover the fields as they stand, so they
+    cover both post-quantum keys. Each post-quantum signature is made by the
+    post-quantum key of the same pair, over pq::signingData() of what its
+    classical key signed and that key's signature.
+
+    The classical keys remain the identities: a validator is still listed,
+    configured and looked up by its 33 byte master key, and a validation
+    still names its 33 byte ephemeral key. What an LR manifest adds is a
+    binding, with the same rule an account's key has: once a master key has
+    signed LR it can no longer sign L alone.
+
+      - A master key held with a post-quantum key accepts only manifests
+        that carry that same key, revocations included. If two manifests
+        give one master key different post-quantum keys, the one from the
+        better source is kept (a validator list over the ledger over
+        gossip), and between equals the one already held.
+      - An LR manifest replaces a classical one held for its master key
+        whatever their sequence numbers, unless the one held is a
+        revocation. Without this a forged classical manifest with a higher
+        sequence would win on any node it reached first. It makes the rule
+        independent of the order manifests arrive in: if any LR manifest
+        exists for a master key, only LR manifests count.
+      - Whatever the ephemeral key of an LR manifest signs afterwards must
+        be two-part as well: ManifestCache::verify() and verifyDigest()
+        refuse a classical signature alone from such a key.
+
+    A node that has never seen a master key's LR manifest cannot know the
+    key is bound. It learns that from a validator list, which a publisher
+    signs LR and whose publisher key is pinned in the config together with
+    its post-quantum half ([validator_list_keys]), or from the ledger.
 */
 
 //------------------------------------------------------------------------------
@@ -113,6 +159,15 @@ struct Manifest
     /// The domain, if one was specified in the manifest; empty otherwise.
     std::string domain;
 
+    /// The fingerprint (pq::keyHash) of the post-quantum key appended to the
+    /// master key. Unseated for a classical manifest.
+    std::optional<uint256> masterPQKeyHash;
+
+    /// The fingerprint of the post-quantum key appended to the ephemeral key.
+    /// Seated exactly when masterPQKeyHash is and the manifest is not a
+    /// revocation.
+    std::optional<uint256> signingPQKeyHash;
+
     Manifest() = delete;
 
     Manifest(
@@ -120,12 +175,16 @@ struct Manifest
         PublicKey const& masterKey_,
         std::optional<PublicKey> const& signingKey_,
         std::uint32_t seq,
-        std::string const& domain_)
+        std::string const& domain_,
+        std::optional<uint256> const& masterPQKeyHash_ = std::nullopt,
+        std::optional<uint256> const& signingPQKeyHash_ = std::nullopt)
         : serialized(serialized_)
         , masterKey(masterKey_)
         , signingKey(signingKey_)
         , sequence(seq)
         , domain(domain_)
+        , masterPQKeyHash(masterPQKeyHash_)
+        , signingPQKeyHash(signingPQKeyHash_)
     {
     }
 
@@ -161,6 +220,24 @@ struct Manifest
     /// Returns manifest master key signature
     Blob
     getMasterSignature() const;
+
+    /// Returns `true` if the manifest binds post-quantum keys to its keys
+    /// ("LR"), and so is signed by both kinds of key.
+    bool
+    isLR() const
+    {
+        return masterPQKeyHash.has_value();
+    }
+
+    /// Returns the post-quantum key appended to the master key (type | key),
+    /// read from the serialized form. Empty for a classical manifest.
+    Blob
+    getMasterPQKey() const;
+
+    /// Returns the post-quantum key appended to the ephemeral key (type |
+    /// key), read from the serialized form. Empty if there is none.
+    Blob
+    getSigningPQKey() const;
 };
 
 /** Format the specified manifest to a string for debugging purposes. */
@@ -211,6 +288,24 @@ deserializeManifest(
 }
 /** @} */
 
+/** deserializeManifest(), for a manifest that has to be classical.
+
+    Returns `std::nullopt` for an LR manifest, as it does for anything else
+    that is not a manifest. For manifests of a network that has no
+    post-quantum keys, where one must go on being refused exactly as it was
+    before this server could read it (Import).
+*/
+inline std::optional<Manifest>
+deserializeClassicalManifest(
+    std::string const& s,
+    beast::Journal journal = beast::Journal(beast::Journal::getNullSink()))
+{
+    auto m = deserializeManifest(makeSlice(s), journal);
+    if (m && m->isLR())
+        return std::nullopt;
+    return m;
+}
+
 inline bool
 operator==(Manifest const& lhs, Manifest const& rhs)
 {
@@ -231,6 +326,11 @@ struct ValidatorToken
 {
     std::string manifest;
     SecretKey validationSecret;
+
+    /// The secret of the ephemeral post-quantum key, if the token has one.
+    /// "validation_secret_key" is then 64 bytes: the classical secret
+    /// followed by this.
+    std::optional<pq::SecretSeed> pqSecret;
 };
 
 std::optional<ValidatorToken>
@@ -251,7 +351,9 @@ enum class ManifestDisposition {
     /// The ephemeral key is not acceptable to us
     badEphemeralKey,
 
-    /// Timely, but invalid signature
+    /// Timely, but invalid signature. Also a manifest without the
+    /// post-quantum key its master key is held with: that master key can no
+    /// longer sign alone.
     invalid,
 
     /// Gossip introducing a master key not held, whose ephemeral key has not
@@ -584,6 +686,17 @@ private:
     std::shared_ptr<SLE const>
     readLedger(ReadView const& view, PublicKey const& key) const;
 
+    /** The post-quantum half of verify() and verifyDigest().
+
+        @param classicalData What the classical key signed
+        @param parts The signature, split; its classical part has verified
+    */
+    bool
+    checkRight(
+        PublicKey const& signingKey,
+        Slice const& classicalData,
+        pq::SignatureParts const& parts) const;
+
 public:
     explicit ManifestCache(
         beast::Journal j = beast::Journal(beast::Journal::getNullSink()),
@@ -665,6 +778,67 @@ public:
     */
     std::optional<ManifestSource>
     getTier(PublicKey const& pk) const;
+
+    /** Returns the fingerprint of the post-quantum key a master key is held
+        with, a revoked master key included.
+
+        @return std::nullopt if the master key is not held, or is held with a
+            classical manifest
+
+        @par Thread Safety
+
+        May be called concurrently
+    */
+    std::optional<uint256>
+    getMasterPQKeyHash(PublicKey const& pk) const;
+
+    /** Verify a signature made over `data` by an ephemeral signing key, in
+        the form that key has to sign in.
+
+        The signature is a classical one, or a classical one followed by a
+        post-quantum one. Which is acceptable depends on what is held for
+        the key:
+
+        - the ephemeral key of an LR manifest: both parts are required, and
+          the second must verify with the post-quantum key the manifest
+          binds, over pq::signingData(data, first part);
+        - the ephemeral key of a classical manifest: the first alone;
+        - a key no held manifest names: the classical part decides, and a
+          second part is ignored. Nothing is known to check it with, and
+          such a key is trusted only if it is configured directly as a
+          validator, which says nothing of a post-quantum key. This is also
+          what lets the first validation of an LR validator this node has
+          not met release its manifest (noteValidation()).
+
+        @param signingKey Ephemeral public key, of either classical type
+        @param data What the classical key signed
+        @param signature The signature field, one or two parts
+
+        @par Thread Safety
+
+        May be called concurrently
+    */
+    bool
+    verify(
+        PublicKey const& signingKey,
+        Slice const& data,
+        Slice const& signature) const;
+
+    /** verify(), for a secp256k1 key that signed a digest: a validation or
+        a proposal. The post-quantum part covers the 32 bytes of the digest.
+
+        @param mustBeFullyCanonical As for ripple::verifyDigest
+
+        @par Thread Safety
+
+        May be called concurrently
+    */
+    bool
+    verifyDigest(
+        PublicKey const& signingKey,
+        uint256 const& digest,
+        Slice const& signature,
+        bool mustBeFullyCanonical = true) const;
 
     /** Add manifest to cache.
 
