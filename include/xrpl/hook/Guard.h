@@ -1,6 +1,7 @@
 #include "Enum.h"
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -267,6 +268,65 @@ compute_wce(
     return worst_case_execution;
 };
 
+// compute worst case execution time with integer arithmetic only, as used
+// once hook_api::GuardRuleWce is in force (fixGuardWce).
+//
+// A guard's maxiter bounds the total number of times its loop body may run in
+// one hook execution, and a block that is not a loop runs at most as often as
+// the block that contains it. Every block therefore runs at most
+// iteration_bound times and the worst case is
+//
+//     sum over all blocks of (instruction_count * iteration_bound)
+//
+// compute_wce above reaches the same sum by scaling each subtree by the
+// quotient of its bound and its parent's bound, as a double, truncating back
+// to an integer at every level. The rounding compounds across nested loops
+// and can undercount the worst case by up to a whole loop body per iteration
+// of the enclosing loop, so a hook that can execute more than 65535
+// instructions may be accepted and charged too little. Here nothing is
+// divided or rounded, and the sum saturates rather than wraps.
+inline uint64_t
+compute_wce_exact(
+    const WasmBlkInf* blk,
+    int level,
+    int max_level,
+    bool* recursion_limit_reached)
+{
+    if (level > max_level)
+    {
+        *recursion_limit_reached = true;
+        return 0;
+    }
+
+    if (blk->sanity_check != 0x1234ABCDU)
+    {
+        printf("!!! sanity check failed\n");
+        *recursion_limit_reached = true;
+        return std::numeric_limits<uint64_t>::max();
+    }
+
+    // the root block (the function body) runs once
+    uint64_t const iterations = blk->parent == nullptr
+        ? 1
+        : static_cast<uint64_t>(blk->iteration_bound);
+
+    // a 32 bit count times a 32 bit bound cannot overflow 64 bits
+    uint64_t worst_case_execution =
+        static_cast<uint64_t>(blk->instruction_count) * iterations;
+
+    for (auto const& child : blk->children)
+    {
+        uint64_t const child_wce = compute_wce_exact(
+            child, level + 1, max_level, recursion_limit_reached);
+        if (child_wce >
+            std::numeric_limits<uint64_t>::max() - worst_case_execution)
+            return std::numeric_limits<uint64_t>::max();
+        worst_case_execution += child_wce;
+    }
+
+    return worst_case_execution;
+}
+
 // checks the WASM binary for the appropriate required _g guard calls and
 // rejects it if they are not found start_offset is where the codesection or
 // expr under analysis begins and end_offset is where it ends returns {worst
@@ -297,6 +357,11 @@ check_guard(
 {
 #define MAX_GUARD_CALLS 1024
     uint32_t guard_count = 0;
+
+    // fixGuardWce: count the guard call prologue at the start of every loop
+    // body, compute the worst case without rounding (compute_wce_exact) and
+    // allow exactly MAX_GUARD_CALLS guard calls rather than one more.
+    bool const exactWce = (rulesVersion & hook_api::GuardRuleWce) != 0;
 
     if (DEBUG_GUARD)
         printf(
@@ -432,11 +497,19 @@ check_guard(
                         "Call after first and second i32.const at loop start "
                         "was not _g");
 
-                if (guard_count++ > MAX_GUARD_CALLS)
+                if (exactWce ? ++guard_count > MAX_GUARD_CALLS
+                             : guard_count++ > MAX_GUARD_CALLS)
                     GUARD_ERROR("Too many guard calls! Limit is 1024");
             }
 
             current = current->add_child(iteration_bound, i);
+
+            // the i32.const, i32.const, call _g prologue read above sits
+            // inside the loop, so it runs on every iteration and belongs to
+            // the loop body's instruction count
+            if (instr == 0x03U && exactWce)
+                current->instruction_count += 3;
+
             block_depth++;
             continue;
         }
@@ -527,7 +600,8 @@ check_guard(
             // enforce guard call limit
             if (callee_idx == guard_func_idx)
             {
-                if (guard_count++ > MAX_GUARD_CALLS)
+                if (exactWce ? ++guard_count > MAX_GUARD_CALLS
+                             : guard_count++ > MAX_GUARD_CALLS)
                     GUARD_ERROR("Too many guard calls! Limit is 1024");
             }
 
@@ -826,8 +900,9 @@ check_guard(
     int max_level = 16;
     if (rulesVersion & hook_api::GuardRuleDepth32)
         max_level = 32;
-    uint64_t wce =
-        compute_wce(&(*root), 0, max_level, &recursion_limit_reached);
+    uint64_t wce = exactWce
+        ? compute_wce_exact(&(*root), 0, max_level, &recursion_limit_reached)
+        : compute_wce(&(*root), 0, max_level, &recursion_limit_reached);
     if (recursion_limit_reached)
     {
         GUARDLOG(hook::log::NESTING_LIMIT)
