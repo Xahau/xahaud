@@ -153,6 +153,16 @@ JobQueue::isOverloaded()
         data_.begin(), data_.end(), [](auto& d) { return d.load.isOver(); });
 }
 
+bool
+JobQueue::isOverloadedWithBacklog()
+{
+    std::lock_guard lock(m_mutex);
+    return std::any_of(m_jobData.begin(), m_jobData.end(), [](auto& entry) {
+        return entry.second.load().isOver() &&
+               (entry.second.waiting + entry.second.running) > 0;
+    });
+}
+
 Json::Value
 JobQueue::getJson(int)
 {
