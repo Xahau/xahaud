@@ -476,8 +476,9 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
     // more than can ever be paid, so it fails the transaction.
     auto const addHookCost = [&hookCost](uint64_t toAdd) {
         if (toAdd > std::numeric_limits<uint64_t>::max() - hookCost)
-            return std::numeric_limits<uint64_t>::max();  // LCOV_EXCL_LINE
-        return hookCost + toAdd;
+            hookCost = std::numeric_limits<uint64_t>::max();  // LCOV_EXCL_LINE
+        else
+            hookCost += toAdd;
     };
     if (view.rules().enabled(featureHooks))
     {
