@@ -349,6 +349,24 @@ private:
     std::pair<TER, XRPAmount>
     reset(XRPAmount fee);
 
+    /**
+     * Roll the transaction's effects back to a fee claim for `result` and
+     * re-check the invariants against it.
+     *
+     * The transaction's effects are gone, so the invariants are re-run
+     * against the fee claim alone, and a failure excludes the claim from the
+     * ledger.
+     *
+     * @param result the tec result to record for the fee claim.
+     * @param fee    the fee the transaction specified.
+     *
+     * @return `result` and the fee actually charged when the claim stands;
+     *         tefINTERNAL when the fee could not be charged;
+     *         tefINVARIANT_FAILED when the claim breaks an invariant.
+     */
+    std::pair<TER, XRPAmount>
+    resetToFeeClaim(TER result, XRPAmount fee);
+
     TER
     consumeSeqProxy(SLE::pointer const& sleAccount);
     TER
