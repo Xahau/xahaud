@@ -510,6 +510,7 @@ URIToken::doApply()
             // sales. Primary sales (seller is the issuer) and sales where the
             // fee would go to the buyer or the seller carry no fee.
             STAmount sellerAmount = purchaseAmount;
+            std::optional<AccountID> royaltyRecipient;
             if (sb.rules().enabled(featureURITokenTransferFee) &&
                 sleU->isFieldPresent(sfTransferFee) &&
                 purchaseAmount != beast::zero)
@@ -560,9 +561,7 @@ URIToken::doApply()
                             !isTesSuccess(result))
                             return result;
 
-                        // let the recipient's hooks see the royalty (weak)
-                        additionalWeakTSH_.emplace(recipient);
-
+                        royaltyRecipient = recipient;
                         sellerAmount -= cut;
                     }
                 }
@@ -651,6 +650,13 @@ URIToken::doApply()
             sb.update(sleU);
             sb.update(sleOwner);
             sb.apply(ctx_.rawView());
+
+            // the purchase is committed: let the recipient's hooks see the
+            // royalty (weak). Nominating earlier would charge a recipient's
+            // hook for a purchase that a later reserve check rolled back.
+            if (royaltyRecipient)
+                additionalWeakTSH_.emplace(*royaltyRecipient);
+
             return tesSUCCESS;
         }
 
