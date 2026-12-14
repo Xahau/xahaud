@@ -285,6 +285,11 @@ public:
 class NoDeepFreezeTrustLinesWithoutFreeze
 {
     bool deepFreezeWithoutFreeze_ = false;
+    // Set if any visited trust line is deep frozen without being frozen.
+    // Used instead of deepFreezeWithoutFreeze_ under fixDeepFreezeInvariant,
+    // because deepFreezeWithoutFreeze_ is overwritten by each visited line
+    // and so only reflects the last one.
+    bool anyDeepFreezeWithoutFreeze_ = false;
 
 public:
     void
