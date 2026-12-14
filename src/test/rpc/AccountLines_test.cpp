@@ -488,12 +488,8 @@ public:
         env.fund(XRP(10000), alice, becky, gw1);
         env.close();
 
-        std::string const uri = "my-uri-token";
-        Json::Value jfURIToken;
-        jfURIToken[jss::TransactionType] = jss::URITokenMint;
-        jfURIToken[jss::Account] = alice.human();
-        jfURIToken[sfURI.jsonName] = strHex(uri);
-        env(jfURIToken);
+        for (int i = 0; i < 64; ++i)
+            env(uritoken::mint(alice, "uri-" + std::to_string(i)));
         env.close();
 
         auto const EUR = gw1["EUR"];
@@ -501,27 +497,33 @@ public:
         env(trust(becky, EUR(200)));
         env.close();
 
-        Json::Value const aliceURITokens = env.rpc(
-            "json",
-            "account_objects",
-            R"({"account": ")" + alice.human() +
-                R"(", )"
-                R"("type": "uri_token"})");
-        auto const& aliceURIToken =
-            aliceURITokens[jss::result][jss::account_objects][0u];
-        BEAST_EXPECT(
-            aliceURIToken[sfLedgerEntryType.jsonName] == jss::URIToken);
-
-        std::string const aliceMarker =
-            aliceURIToken[jss::index].asString() + ",0";
-
-        auto const aliceLines = env.rpc(
+        std::string const tokenIndex =
+            to_string(uritoken::tokenid(alice, "uri-63"));
+        std::string aliceMarker;
+        std::size_t foundLines = 0;
+        Json::Value aliceLines = env.rpc(
             "json",
             "account_lines",
-            R"({"account": ")" + alice.human() + R"(", "marker": ")" +
-                aliceMarker + R"("})");
+            R"({"account": ")" + alice.human() + R"(", "limit": 1})");
         BEAST_EXPECT(!aliceLines[jss::result].isMember(jss::error_message));
-        BEAST_EXPECT(aliceLines[jss::result].isMember(jss::lines));
+        while (aliceLines[jss::result].isMember(jss::marker))
+        {
+            std::string const marker =
+                aliceLines[jss::result][jss::marker].asString();
+            if (marker.substr(0, marker.find(',')) == tokenIndex)
+                aliceMarker = marker;
+            aliceLines = env.rpc(
+                "json",
+                "account_lines",
+                R"({"account": ")" + alice.human() +
+                    R"(", "limit": 1, )"
+                    R"("marker": ")" +
+                    marker + R"("})");
+            BEAST_EXPECT(!aliceLines[jss::result].isMember(jss::error_message));
+            foundLines += aliceLines[jss::result][jss::lines].size();
+        }
+        BEAST_EXPECT(foundLines == 1);
+        BEAST_EXPECT(aliceMarker == tokenIndex + ",1");
 
         auto const beckyLines = env.rpc(
             "json",
