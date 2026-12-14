@@ -550,7 +550,18 @@ Remit::doApply()
 
             // if the target trustline doesn't exist we need to create it and
             // pay its reserve
-            if (!sb.exists(
+            //
+            // When the destination is the issuer, the transfer redeems the
+            // IOU on the source's trust line and no trust line is created
+            // (the line between dstAccID and issuerAccID would be a line from
+            // the issuer to itself, which never exists). fixRemitIssuerReserve
+            // therefore does not charge a reserve in that case.
+            bool const issuerIsDst =
+                sb.rules().enabled(fixRemitIssuerReserve) &&
+                issuerAccID == dstAccID;
+
+            if (!issuerIsDst &&
+                !sb.exists(
                     keylet::line(dstAccID, issuerAccID, amount.getCurrency())))
             {
                 if (nativeRemit + objectReserve < nativeRemit)
