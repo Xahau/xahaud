@@ -2737,6 +2737,32 @@ Transactor::finishApply(
             // trust line balance, add high and low accounts to weakTSH.
             ApplyViewImpl& avi = dynamic_cast<ApplyViewImpl&>(ctx_.view());
             addWeakTSHFromBalanceChanges(avi);
+
+            if (view().rules().enabled(fixWeakTSHDeletedLines))
+            {
+                // The balance changes above read each entry's "before" state
+                // from ctx_.view(), which already holds this transaction's
+                // changes, so a trust line the transaction deleted reads back
+                // as missing and neither of its ends is added. ctx_.visit()
+                // reads the "before" state from the parent view instead. Add
+                // both ends of every deleted line that held a balance before
+                // this transaction. Lines deleted while already at zero (such
+                // as AMMDelete's LP token lines) are left out, as before.
+                ctx_.visit([this](
+                               uint256 const&,
+                               bool isDelete,
+                               std::shared_ptr<SLE const> const& before,
+                               std::shared_ptr<SLE const> const&) {
+                    if (!isDelete || !before ||
+                        before->getType() != ltRIPPLE_STATE ||
+                        (*before)[sfBalance] == beast::zero)
+                        return;
+                    additionalWeakTSH_.emplace(
+                        (*before)[sfLowLimit].getIssuer());
+                    additionalWeakTSH_.emplace(
+                        (*before)[sfHighLimit].getIssuer());
+                });
+            }
         }
 
         if (!view().rules().enabled(featureIOUIssuerWeakTSH))
