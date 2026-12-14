@@ -21,6 +21,7 @@
 #include <test/jtx/AMM.h>
 #include <test/jtx/CaptureLogs.h>
 #include <test/jtx/Import_json.h>
+#include <test/jtx/TrustedPublisherServer.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/misc/AmendmentTable.h>
 #include <xrpld/app/misc/HashRouter.h>
@@ -6639,6 +6640,184 @@ class Import_test : public beast::unit_test::suite
         }
     }
 
+    void
+    testQuorumDedupeMaster()
+    {
+        testcase("XPOP quorum counts each master key once");
+
+        // Crafted validator list entries and validations fed straight into
+        // Import::countXpopValidations, which preflight uses after it has
+        // checked the publisher signature on the list and recomputed the
+        // ledger hash from the XPOP.
+        struct Val
+        {
+            PublicKey masterPub;
+            SecretKey masterSec;
+        };
+        auto const makeVal = []() {
+            auto const kp = randomKeyPair(KeyType::secp256k1);
+            return Val{kp.first, kp.second};
+        };
+        struct Signer
+        {
+            PublicKey pub;
+            SecretKey sec;
+            std::string manifest;
+        };
+        auto const makeSigner = [](Val const& v, int seq) {
+            auto const kp = randomKeyPair(KeyType::secp256k1);
+            return Signer{
+                kp.first,
+                kp.second,
+                TrustedPublisherServer::makeManifestString(
+                    v.masterPub, v.masterSec, kp.first, kp.second, seq)};
+        };
+        auto const entry = [](Val const& v, Signer const& s) {
+            Json::Value e{Json::objectValue};
+            e[jss::validation_public_key] = strHex(v.masterPub);
+            e[jss::manifest] = s.manifest;
+            return e;
+        };
+        auto const nodepub = [](PublicKey const& pk) {
+            return toBase58(TokenType::NodePublic, pk);
+        };
+
+        uint256 const ledgerHash{
+            "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90"};
+        auto const validation = [&](Val const& v, Signer const& s) {
+            auto const stv = std::make_shared<STValidation>(
+                NetClock::time_point{},
+                s.pub,
+                s.sec,
+                calcNodeID(v.masterPub),
+                [&](STValidation& sv) {
+                    sv.setFieldH256(sfLedgerHash, ledgerHash);
+                    sv.setFieldU32(sfLedgerSequence, 1234);
+                    sv.setFlag(vfFullValidation);
+                });
+            return strHex(stv->getSerializer().slice());
+        };
+        beast::Journal const journal{beast::Journal::getNullSink()};
+        auto const count =
+            [&](Json::Value const& list, Json::Value const& data, bool dedupe) {
+                return Import::countXpopValidations(
+                    list, data, ledgerHash, dedupe, uint256{}, journal);
+            };
+
+        Val const a = makeVal(), b = makeVal(), c = makeVal(), d = makeVal();
+        Signer const a1 = makeSigner(a, 1), a2 = makeSigner(a, 2);
+        Signer const bs = makeSigner(b, 1), cs = makeSigner(c, 1),
+                     ds = makeSigner(d, 1);
+
+        // 5 list entries for 4 distinct validators: a appears twice with two
+        // manifests (signing keys a1 and a2). d does not validate.
+        Json::Value list{Json::arrayValue};
+        list.append(entry(a, a1));
+        list.append(entry(a, a2));
+        list.append(entry(b, bs));
+        list.append(entry(c, cs));
+        list.append(entry(d, ds));
+
+        Json::Value data{Json::objectValue};
+        data[nodepub(a1.pub)] = validation(a, a1);
+        data[nodepub(a2.pub)] = validation(a, a2);
+        data[nodepub(bs.pub)] = validation(b, bs);
+        data[nodepub(cs.pub)] = validation(c, cs);
+
+        {
+            // legacy: quorum 4 of 5 entries, and a votes twice, so 3 of 4
+            // distinct validators (75%) are accepted
+            auto const [quorum, votes] = count(list, data, false);
+            BEAST_EXPECT(quorum == 4);
+            BEAST_EXPECT(votes == 4);
+            BEAST_EXPECT(votes >= quorum);
+        }
+        {
+            // fixImportQuorumDedupe: 4 distinct masters -> quorum 4, and only
+            // a's newest key (a2) counts -> 3 votes, insufficient
+            auto const [quorum, votes] = count(list, data, true);
+            BEAST_EXPECT(quorum == 4);
+            BEAST_EXPECT(votes == 3);
+            BEAST_EXPECT(votes < quorum);
+        }
+
+        // the highest manifest sequence wins whatever the list order: with
+        // a2 listed first, a validation by the superseded a1 does not count
+        {
+            Json::Value list2{Json::arrayValue};
+            list2.append(entry(a, a2));
+            list2.append(entry(a, a1));
+            list2.append(entry(b, bs));
+            list2.append(entry(c, cs));
+            list2.append(entry(d, ds));
+            Json::Value data2{Json::objectValue};
+            data2[nodepub(a1.pub)] = validation(a, a1);
+            data2[nodepub(bs.pub)] = validation(b, bs);
+            data2[nodepub(cs.pub)] = validation(c, cs);
+            data2[nodepub(ds.pub)] = validation(d, ds);
+
+            auto const [q0, v0] = count(list2, data2, false);
+            BEAST_EXPECT(q0 == 4 && v0 == 4);
+            auto const [q1, v1] = count(list2, data2, true);
+            BEAST_EXPECT(q1 == 4 && v1 == 3);
+
+            // ... and a2 does
+            data2.removeMember(nodepub(a1.pub));
+            data2[nodepub(a2.pub)] = validation(a, a2);
+            auto const [q2, v2] = count(list2, data2, true);
+            BEAST_EXPECT(q2 == 4 && v2 == 4);
+        }
+
+        // the same manifest listed twice (also with lower case hex) is one
+        // entry in the denominator; a validation keyed by the master key and
+        // by the signing key is still counted once
+        {
+            Json::Value list3{Json::arrayValue};
+            list3.append(entry(a, a2));
+            Json::Value lower = entry(a, a2);
+            std::string hex = lower[jss::validation_public_key].asString();
+            std::transform(hex.begin(), hex.end(), hex.begin(), ::tolower);
+            lower[jss::validation_public_key] = hex;
+            list3.append(lower);
+            list3.append(entry(a, a2));
+            list3.append(entry(b, bs));
+            list3.append(entry(c, cs));
+            list3.append(entry(d, ds));
+            Json::Value data3{Json::objectValue};
+            data3[nodepub(a.masterPub)] = validation(a, a2);
+            data3[nodepub(a2.pub)] = validation(a, a2);
+            data3[nodepub(bs.pub)] = validation(b, bs);
+            data3[nodepub(cs.pub)] = validation(c, cs);
+
+            // legacy: 6 entries -> quorum 5, 3 votes
+            auto const [q0, v0] = count(list3, data3, false);
+            BEAST_EXPECT(q0 == 5 && v0 == 3);
+            // fixed: 4 distinct -> quorum 4, 3 votes
+            auto const [q1, v1] = count(list3, data3, true);
+            BEAST_EXPECT(q1 == 4 && v1 == 3);
+        }
+
+        // a list without duplicates behaves identically either way
+        {
+            Json::Value list4{Json::arrayValue};
+            list4.append(entry(a, a2));
+            list4.append(entry(b, bs));
+            list4.append(entry(c, cs));
+            list4.append(entry(d, ds));
+            list4.append(Json::Value{"not an object"});
+            Json::Value data4{Json::objectValue};
+            data4[nodepub(a.masterPub)] = validation(a, a2);
+            data4[nodepub(bs.pub)] = validation(b, bs);
+            data4[nodepub(cs.pub)] = validation(c, cs);
+            data4[nodepub(ds.pub)] = validation(d, ds);
+            for (bool const dedupe : {false, true})
+            {
+                auto const [q, v] = count(list4, data4, dedupe);
+                BEAST_EXPECT(q == 4 && v == 4);
+            }
+        }
+    }
+
 public:
     void
     run() override
@@ -6647,6 +6826,9 @@ public:
         FeatureBitset const all{supported_amendments()};
         testWithFeats(all - featureZeroB2M);
         testWithFeats(all);
+        testQuorumDedupeMaster();
+        testInvalidPreflight(all - fixImportQuorumDedupe);
+        testAccountSet(all - fixImportQuorumDedupe);
     }
 
     void
