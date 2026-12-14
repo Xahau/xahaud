@@ -131,7 +131,12 @@ ClaimReward::preclaim(PreclaimContext const& ctx)
     std::optional<uint32_t> flags = ctx.tx[~sfFlags];
     std::optional<AccountID const> issuer = ctx.tx[~sfIssuer];
 
-    bool isOptOut = flags && *flags == tfOptOut;
+    // fixClaimRewardOptOutFlags: tfOptOut is a bit, so other (valid) flags such
+    // as tfFullyCanonicalSig must not hide it.
+    bool const isOptOut = flags &&
+        (ctx.view.rules().enabled(fixClaimRewardOptOutFlags)
+             ? (*flags & tfOptOut) != 0
+             : *flags == tfOptOut);
     if ((issuer && isOptOut) || (!issuer && !isOptOut))
         return temMALFORMED;
 
@@ -206,7 +211,10 @@ ClaimReward::doApply()
 
     std::optional<uint32_t> flags = ctx_.tx[~sfFlags];
 
-    bool isOptOut = flags && *flags == tfOptOut;
+    bool const isOptOut = flags &&
+        (view().rules().enabled(fixClaimRewardOptOutFlags)
+             ? (*flags & tfOptOut) != 0
+             : *flags == tfOptOut);
 
     uint32_t lgrCur = view().seq();
     uint32_t lgrFirst = lgrCur;
