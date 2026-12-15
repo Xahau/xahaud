@@ -144,23 +144,23 @@ URIToken::preflightTransferFee(
 
     if (!fee)
     {
-        JLOG(j.warn()) << "Malformed transaction: TransferFeeRecipient "
-                          "without TransferFee.";
+        JLOG(j.trace()) << "Malformed transaction: TransferFeeRecipient "
+                           "without TransferFee.";
         return temMALFORMED;
     }
 
     if (*fee == 0 || *fee > maxTransferFee)
     {
-        JLOG(j.warn()) << "Malformed transaction: TransferFee must be "
-                          "between 1 and "
-                       << maxTransferFee << ".";
+        JLOG(j.trace()) << "Malformed transaction: TransferFee must be "
+                           "between 1 and "
+                        << maxTransferFee << ".";
         return temBAD_TRANSFER_FEE;
     }
 
     if (recipient == account)
     {
-        JLOG(j.warn()) << "Malformed transaction: TransferFeeRecipient is "
-                          "the same as the account.";
+        JLOG(j.trace()) << "Malformed transaction: TransferFeeRecipient is "
+                           "the same as the account.";
         return temMALFORMED;
     }
 
