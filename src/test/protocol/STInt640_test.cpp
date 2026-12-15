@@ -423,236 +423,42 @@ struct STInt640_test : public beast::unit_test::suite
     void
     testField()
     {
-        testcase("Field and ledger entry");
+        testcase("Field");
 
         Int640 const exact = dec("-1000000.000000000001");
 
-        {
-            STInt640 const f{sfBalanceInt, exact};
-            BEAST_EXPECT(f.getSType() == STI_INT640);
-            BEAST_EXPECT(f.getText() == "-1000000.000000000001");
-            BEAST_EXPECT(!f.isDefault());
-            BEAST_EXPECT(STInt640{sfBalanceInt}.isDefault());
-            BEAST_EXPECT(f.view16().negative);
+        STInt640 const f{sfBalanceInt, exact};
+        BEAST_EXPECT(f.getSType() == STI_INT640);
+        BEAST_EXPECT(f.getText() == "-1000000.000000000001");
+        BEAST_EXPECT(!f.isDefault());
+        BEAST_EXPECT(STInt640{sfBalanceInt}.isDefault());
+        BEAST_EXPECT(f.view16().negative);
 
-            Serializer s;
-            f.add(s);
-            SerialIter sit(s.slice());
-            STInt640 const g{sit, sfBalanceInt};
-            BEAST_EXPECT(g.isEquivalent(f));
-            BEAST_EXPECT(g.value() == exact);
-        }
+        Serializer s;
+        f.add(s);
+        SerialIter sit(s.slice());
+        STInt640 const g{sit, sfBalanceInt};
+        BEAST_EXPECT(g.isEquivalent(f));
+        BEAST_EXPECT(g.value() == exact);
 
-        AccountID const low{1};
-        AccountID const high{2};
-        auto const cur = to_currency("USD");
-        auto const k = keylet::line(low, high, cur);
-
-        auto const makeLine = [&](bool integer) {
-            auto sle = std::make_shared<STLedgerEntry>(k);
-            sle->setFieldAmount(sfLowLimit, STAmount{Issue{cur, low}});
-            sle->setFieldAmount(sfHighLimit, STAmount{Issue{cur, high}});
-            if (integer)
-                setTrustBalance(*sle, exact);
-            else
-                sle->setFieldAmount(sfBalance, amt(1000000, 0, true));
-            return sle;
-        };
-
-        // A legacy line is read back as it is.
-        {
-            auto const sle = makeLine(false);
-            BEAST_EXPECT(!hasIntegerBalance(*sle));
-            BEAST_EXPECT(trustBalance(*sle) == amt(1000000, 0, true));
-            BEAST_EXPECT(trustBalanceExact(*sle) == dec("-1000000"));
-            BEAST_EXPECT(legacyTrustLine(sle) == sle);
-            auto const jv = sle->getJson(JsonOptions::none);
-            BEAST_EXPECT(!jv.isMember(sfBalanceInt.jsonName));
-        }
-
-        // Converting a line swaps the fields.
-        {
-            auto const sle = makeLine(false);
-            Serializer before;
-            sle->add(before);
-            setTrustBalance(*sle, exact);
-            BEAST_EXPECT(!sle->isFieldPresent(sfBalance));
-            BEAST_EXPECT(sle->isFieldPresent(sfBalanceInt));
-            Serializer after;
-            sle->add(after);
-            // 49 bytes of Balance become 2 of field id and 10 of value:
-            // header, zero count and the 8 byte mantissa 10^18 + 1
-            BEAST_EXPECT(before.size() - after.size() == 49 - 12);
-        }
-
-        // An integer line survives the wire, template check included, and
-        // reads through the same accessors.
-        {
-            auto const sle = makeLine(true);
-            Serializer s;
-            sle->add(s);
-            SerialIter sit(s.slice());
-            auto const back = std::make_shared<STLedgerEntry>(sit, k.key);
-            BEAST_EXPECT(back->getType() == ltRIPPLE_STATE);
-            BEAST_EXPECT(hasIntegerBalance(*back));
-            BEAST_EXPECT(!back->isFieldPresent(sfBalance));
-            BEAST_EXPECT(trustBalanceExact(*back) == exact);
-
-            auto const view = trustBalance(*back);
-            BEAST_EXPECT(view == amt(1000000, 0, true));
-            BEAST_EXPECT(view.getCurrency() == cur);
-            BEAST_EXPECT(view.getIssuer() == noAccount());
-
-            // JSON carries both the exact value and the legacy Balance.
-            auto const jv = back->getJson(JsonOptions::none);
-            BEAST_EXPECT(jv[sfBalanceInt.jsonName] == "-1000000.000000000001");
-            BEAST_EXPECT(jv[sfBalance.jsonName][jss::value] == "-1000000");
-            BEAST_EXPECT(jv[sfBalance.jsonName][jss::currency] == "USD");
-            BEAST_EXPECT(
-                jv[sfBalance.jsonName][jss::issuer] == to_string(noAccount()));
-
-            // What a Hook is given has the pre-amendment shape exactly.
-            auto const legacy = legacyTrustLine(back);
-            BEAST_EXPECT(legacy != back);
-            BEAST_EXPECT(!legacy->isFieldPresent(sfBalanceInt));
-            BEAST_EXPECT(
-                legacy->getFieldAmount(sfBalance) == amt(1000000, 0, true));
-            Serializer a, b;
-            legacy->add(a);
-            makeLine(false)->add(b);
-            BEAST_EXPECT(a.peekData() == b.peekData());
-            // and the ledger's own copy is untouched
-            BEAST_EXPECT(hasIntegerBalance(*back));
-        }
+        // Inside an object: two bytes of field id, then the value.
+        STObject o(sfGeneric);
+        o[sfBalanceInt] = dec("123.45");
+        Serializer os;
+        o.add(os);
+        BEAST_EXPECT(os.peekData() == Blob({0x01, 0x28, 0x02, 94, 0x30, 0x39}));
 
         // The field parses from JSON.
-        {
-            Json::Value jv;
-            jv[sfBalanceInt.jsonName] = "-1000000.000000000001";
-            STParsedJSONObject parsed("test", jv);
-            if (BEAST_EXPECT(parsed.object))
-                BEAST_EXPECT(trustBalanceExact(*parsed.object) == exact);
+        Json::Value jv;
+        jv[sfBalanceInt.jsonName] = "-1000000.000000000001";
+        STParsedJSONObject parsed("test", jv);
+        if (BEAST_EXPECT(parsed.object))
+            BEAST_EXPECT(trustBalanceExact(*parsed.object) == exact);
 
-            jv[sfBalanceInt.jsonName] = "1e-97";
-            BEAST_EXPECT(!STParsedJSONObject("test", jv).object);
-            jv[sfBalanceInt.jsonName] = 5;
-            BEAST_EXPECT(!STParsedJSONObject("test", jv).object);
-        }
-
-        // Change signs come from the exact balances.
-        {
-            auto const a = makeLine(true);
-            auto const b = makeLine(true);
-            setTrustBalance(*b, Int640(exact + 1));  // one quantum
-            BEAST_EXPECT(trustBalance(*a) == trustBalance(*b));
-            BEAST_EXPECT(trustBalanceDeltaSign(a.get(), b.get()) == 1);
-            BEAST_EXPECT(trustBalanceDeltaSign(b.get(), a.get()) == -1);
-            BEAST_EXPECT(trustBalanceDeltaSign(a.get(), a.get()) == 0);
-            BEAST_EXPECT(trustBalanceDeltaSign(nullptr, a.get()) == -1);
-            BEAST_EXPECT(trustBalanceDeltaSign(a.get(), nullptr) == 1);
-
-            auto const l = makeLine(false);
-            BEAST_EXPECT(trustBalanceDeltaSign(l.get(), a.get()) == -1);
-            BEAST_EXPECT(trustBalanceDeltaSign(l.get(), l.get()) == 0);
-            BEAST_EXPECT(trustBalanceDeltaSign(nullptr, l.get()) == -1);
-            BEAST_EXPECT(trustBalanceDelta(*l, *l) == beast::zero);
-            BEAST_EXPECT(trustBalanceDelta(*l, *a) == amt(1, -12, true));
-        }
-    }
-
-    void
-    testMeta()
-    {
-        testcase("Metadata");
-
-        AccountID const low{1};
-        AccountID const high{2};
-        auto const cur = to_currency("USD");
-        Int640 const exact = dec("5.00000000000000000001");
-
-        STObject meta(sfTransactionMetaData);
-        {
-            STArray nodes(sfAffectedNodes);
-
-            // A line converted by this transaction.
-            {
-                STObject node(sfModifiedNode);
-                node.setFieldU16(sfLedgerEntryType, ltRIPPLE_STATE);
-                STObject prev(sfPreviousFields);
-                prev.setFieldAmount(
-                    sfBalance, STAmount{Issue{cur, noAccount()}, 4});
-                STObject fin(sfFinalFields);
-                fin.setFieldAmount(sfLowLimit, STAmount{Issue{cur, low}});
-                fin.setFieldAmount(sfHighLimit, STAmount{Issue{cur, high}});
-                fin[sfBalanceInt] = exact;
-                node.emplace_back(std::move(prev));
-                node.emplace_back(std::move(fin));
-                nodes.push_back(std::move(node));
-            }
-            // A line created with a zero balance: no balance field at all.
-            {
-                STObject node(sfCreatedNode);
-                node.setFieldU16(sfLedgerEntryType, ltRIPPLE_STATE);
-                STObject created(sfNewFields);
-                created.setFieldAmount(sfLowLimit, STAmount{Issue{cur, low}});
-                created.setFieldAmount(
-                    sfHighLimit, STAmount{Issue{cur, high}, 100});
-                node.emplace_back(std::move(created));
-                nodes.push_back(std::move(node));
-            }
-            // Something that is not a trust line.
-            {
-                STObject node(sfModifiedNode);
-                node.setFieldU16(sfLedgerEntryType, ltACCOUNT_ROOT);
-                STObject fin(sfFinalFields);
-                fin.setFieldAmount(sfBalance, STAmount{XRPAmount{10}});
-                node.emplace_back(std::move(fin));
-                nodes.push_back(std::move(node));
-            }
-            meta.setFieldArray(sfAffectedNodes, nodes);
-        }
-
-        auto const view = STAmount{Issue{cur, noAccount()}, 5};
-        auto const zero = STAmount{Issue{cur, noAccount()}};
-
-        for (auto mode : {LegacyBalance::augment, LegacyBalance::replace})
-        {
-            auto const out = withLegacyBalances(meta, mode);
-            auto const& nodes = out.getFieldArray(sfAffectedNodes);
-            if (!BEAST_EXPECT(nodes.size() == 3))
-                continue;
-
-            auto const& prev =
-                nodes[0].peekAtField(sfPreviousFields).downcast<STObject>();
-            auto const& fin =
-                nodes[0].peekAtField(sfFinalFields).downcast<STObject>();
-            BEAST_EXPECT(prev.getFieldAmount(sfBalance).mantissa() != 0);
-            BEAST_EXPECT(!prev.isFieldPresent(sfBalanceInt));
-            BEAST_EXPECT(fin.getFieldAmount(sfBalance) == view);
-            BEAST_EXPECT(
-                fin.isFieldPresent(sfBalanceInt) ==
-                (mode == LegacyBalance::augment));
-
-            auto const& created =
-                nodes[1].peekAtField(sfNewFields).downcast<STObject>();
-            BEAST_EXPECT(created.isFieldPresent(sfBalance));
-            BEAST_EXPECT(created.getFieldAmount(sfBalance) == zero);
-
-            auto const& root =
-                nodes[2].peekAtField(sfFinalFields).downcast<STObject>();
-            BEAST_EXPECT(root.getFieldAmount(sfBalance).native());
-
-            // the result still serializes
-            Serializer s;
-            out.add(s);
-            BEAST_EXPECT(s.size() > 0);
-        }
-
-        // The input is left alone.
-        BEAST_EXPECT(!meta.getFieldArray(sfAffectedNodes)[0]
-                          .peekAtField(sfFinalFields)
-                          .downcast<STObject>()
-                          .isFieldPresent(sfBalance));
+        jv[sfBalanceInt.jsonName] = "1e-97";
+        BEAST_EXPECT(!STParsedJSONObject("test", jv).object);
+        jv[sfBalanceInt.jsonName] = 5;
+        BEAST_EXPECT(!STParsedJSONObject("test", jv).object);
     }
 
     void
@@ -664,7 +470,6 @@ struct STInt640_test : public beast::unit_test::suite
         testAmounts();
         testBalanceRules();
         testField();
-        testMeta();
     }
 };
 

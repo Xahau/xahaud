@@ -30,10 +30,10 @@ TrustLineBase::TrustLineBase(
     std::shared_ptr<SLE const> const& sle,
     AccountID const& viewAccount)
     : key_(sle->key())
-    , mLowLimit(sle->getFieldAmount(sfLowLimit))
-    , mHighLimit(sle->getFieldAmount(sfHighLimit))
+    , mLowLimit(trustLowLimit(*sle))
+    , mHighLimit(trustHighLimit(*sle))
     , mBalance(trustBalance(*sle))
-    , mLockedBalance((*sle)[~sfLockedBalance])
+    , mLockedBalance(trustLockedBalance(*sle))
     , mLockCount((*sle)[~sfLockCount])
     , mFlags(sle->getFieldU32(sfFlags))
     , mViewLowest(mLowLimit.getIssuer() == viewAccount)

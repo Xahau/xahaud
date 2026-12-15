@@ -102,9 +102,9 @@ getStartHint(std::shared_ptr<SLE const> const& sle, AccountID const& accountID)
 {
     if (sle->getType() == ltRIPPLE_STATE)
     {
-        if (sle->getFieldAmount(sfLowLimit).getIssuer() == accountID)
+        if (trustLowAccount(*sle) == accountID)
             return sle->getFieldU64(sfLowNode);
-        else if (sle->getFieldAmount(sfHighLimit).getIssuer() == accountID)
+        else if (trustHighAccount(*sle) == accountID)
             return sle->getFieldU64(sfHighNode);
     }
 
@@ -122,8 +122,8 @@ isRelatedToAccount(
 {
     if (sle->getType() == ltRIPPLE_STATE)
     {
-        return (sle->getFieldAmount(sfLowLimit).getIssuer() == accountID) ||
-            (sle->getFieldAmount(sfHighLimit).getIssuer() == accountID);
+        return (trustLowAccount(*sle) == accountID) ||
+            (trustHighAccount(*sle) == accountID);
     }
     else if (sle->isFieldPresent(sfAccount))
     {
@@ -1068,6 +1068,7 @@ chooseLedgerEntryType(Json::Value const& params)
 #define LEDGER_ENTRY(tag, value, name, rpcName, fields) \
     {jss::name, jss::rpcName, tag},
 
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/detail/ledger_entries.macro>
 
 #undef LEDGER_ENTRY

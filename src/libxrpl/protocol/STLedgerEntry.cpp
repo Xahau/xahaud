@@ -126,10 +126,10 @@ STLedgerEntry::getJson(JsonOptions options) const
 
     ret[jss::index] = to_string(key_);
 
-    // An integer-balance trust line still reports the legacy Balance, so
-    // that nothing reading ledger objects as JSON has to change.
-    if (getType() == ltRIPPLE_STATE && hasIntegerBalance(*this))
-        ret[sfBalance.jsonName] = trustBalance(*this).getJson(options);
+    // A compact trust line still reports the legacy Balance and limits,
+    // so that nothing reading ledger objects as JSON has to change.
+    if (getType() == ltRIPPLE_STATE)
+        addLegacyTrustLineJson(*this, ret, options);
 
     if (getType() == ltMPTOKEN_ISSUANCE)
         ret[jss::mpt_issuance_id] = to_string(

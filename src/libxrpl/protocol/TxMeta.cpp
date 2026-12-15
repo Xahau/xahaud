@@ -239,7 +239,7 @@ Json::Value
 TxMeta::getJson(JsonOptions p) const
 {
     // Trust line nodes report the legacy Balance alongside BalanceInt.
-    return withLegacyBalances(getAsObject()).getJson(p);
+    return withLegacyTrustLines(getAsObject()).getJson(p);
 }
 
 STObject

@@ -150,7 +150,7 @@ fillJsonTx(
         if (stMeta)
         {
             txJson[jss::meta] =
-                withLegacyBalances(*stMeta).getJson(JsonOptions::none);
+                withLegacyTrustLines(*stMeta).getJson(JsonOptions::none);
 
             // If applicable, insert delivered amount
             if (txnType == ttPAYMENT || txnType == ttCHECK_CASH)
@@ -188,7 +188,7 @@ fillJsonTx(
         if (stMeta)
         {
             txJson[jss::metaData] =
-                withLegacyBalances(*stMeta).getJson(JsonOptions::none);
+                withLegacyTrustLines(*stMeta).getJson(JsonOptions::none);
 
             // If applicable, insert delivered amount
             if (txnType == ttPAYMENT || txnType == ttCHECK_CASH)

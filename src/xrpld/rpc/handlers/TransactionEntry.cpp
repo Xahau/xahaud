@@ -106,7 +106,7 @@ doTransactionEntry(RPC::JsonContext& context)
                 (context.apiVersion > 1 ? jss::meta : jss::metadata);
             if (stobj)
                 jvResult[json_meta] =
-                    withLegacyBalances(*stobj).getJson(JsonOptions::none);
+                    withLegacyTrustLines(*stobj).getJson(JsonOptions::none);
             // 'accounts'
             // 'engine_...'
             // 'ledger_...'

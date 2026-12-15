@@ -26,10 +26,10 @@
 namespace ripple {
 namespace test {
 
-/** featureIntegerBalances end to end: trust lines move from the legacy
-    mantissa/exponent sfBalance to the exact sfBalanceInt the first time
-    their balance is written, the arithmetic on them is exact, and everything
-    that reports a balance keeps reporting it the way it always has. */
+/** featureIntegerBalances end to end: trust lines move from the legacy form
+    to the compact one, with its exact integer balance, the first time their
+    balance or a limit is written; the arithmetic on them is exact; and
+    everything that reports a line keeps reporting it the way it always has. */
 class IntegerBalances_test : public beast::unit_test::suite
 {
     enum class Form { none, legacy, integer, broken };
@@ -40,8 +40,20 @@ class IntegerBalances_test : public beast::unit_test::suite
         auto const sle = env.le(keylet::line(holder.id(), iou.issue()));
         if (!sle)
             return Form::none;
-        bool const legacy = sle->isFieldPresent(sfBalance);
-        bool const integer = sle->isFieldPresent(sfBalanceInt);
+        // A line is wholly legacy or wholly compact.
+        bool const legacy = sle->isFieldPresent(sfBalance) &&
+            sle->isFieldPresent(sfLowLimit) &&
+            sle->isFieldPresent(sfHighLimit) &&
+            !sle->isFieldPresent(sfLowAccount) &&
+            !sle->isFieldPresent(sfLineCurrency);
+        bool const integer = sle->isFieldPresent(sfBalanceInt) &&
+            sle->isFieldPresent(sfLowLimitInt) &&
+            sle->isFieldPresent(sfHighLimitInt) &&
+            sle->isFieldPresent(sfLowAccount) &&
+            sle->isFieldPresent(sfHighAccount) &&
+            sle->isFieldPresent(sfLineCurrency) &&
+            !sle->isFieldPresent(sfLowLimit) &&
+            !sle->isFieldPresent(sfHighLimit);
         if (legacy == integer)
             return Form::broken;
         return integer ? Form::integer : Form::legacy;
@@ -115,14 +127,28 @@ class IntegerBalances_test : public beast::unit_test::suite
         BEAST_EXPECT(form(env, alice, USD) == Form::legacy);
         BEAST_EXPECT(form(env, bob, USD) == Form::legacy);
 
-        // Nor does a transaction that leaves the balance alone.
+        // A TrustSet writes a limit, and that converts the line: the
+        // balance is carried over exactly and the limit is the new one.
         env(trust(alice, USD(2000)));
         env.close();
-        BEAST_EXPECT(form(env, alice, USD) == Form::legacy);
+        BEAST_EXPECT(form(env, alice, USD) == Form::integer);
+        BEAST_EXPECT(form(env, bob, USD) == Form::legacy);
+        BEAST_EXPECT(exact(env, alice, USD) == "100");
+        env.require(balance(alice, USD(100)));
+        {
+            auto const jv = env.rpc("account_lines", alice.human());
+            auto const& lines = jv[jss::result][jss::lines];
+            if (BEAST_EXPECT(lines.isArray() && lines.size() == 1))
+            {
+                BEAST_EXPECT(lines[0u][jss::limit] == "2000");
+                BEAST_EXPECT(lines[0u][jss::balance] == "100");
+                BEAST_EXPECT(lines[0u][jss::account] == gw.human());
+            }
+        }
 
-        // The first balance write does, for that line only, and the
+        // So does the first balance write, for that line only, and the
         // metadata shows the hand-over.
-        env(pay(gw, alice, USD(1)));
+        env(pay(gw, bob, USD(1)));
         {
             auto const meta = env.meta();
             bool seen = false;
@@ -137,26 +163,33 @@ class IntegerBalances_test : public beast::unit_test::suite
                         node.peekAtField(sfPreviousFields).downcast<STObject>();
                     auto const& fin =
                         node.peekAtField(sfFinalFields).downcast<STObject>();
-                    BEAST_EXPECT(prev.isFieldPresent(sfBalance));
+                    for (auto const* f :
+                         {&sfBalance, &sfLowLimit, &sfHighLimit})
+                    {
+                        BEAST_EXPECT(prev.isFieldPresent(*f));
+                        BEAST_EXPECT(!fin.isFieldPresent(*f));
+                    }
                     BEAST_EXPECT(!prev.isFieldPresent(sfBalanceInt));
                     BEAST_EXPECT(fin.isFieldPresent(sfBalanceInt));
-                    BEAST_EXPECT(!fin.isFieldPresent(sfBalance));
+                    BEAST_EXPECT(fin.isFieldPresent(sfLowLimitInt));
+                    BEAST_EXPECT(fin.isFieldPresent(sfHighLimitInt));
+                    BEAST_EXPECT(fin.isFieldPresent(sfLowAccount));
+                    BEAST_EXPECT(fin.isFieldPresent(sfHighAccount));
+                    BEAST_EXPECT(fin.isFieldPresent(sfLineCurrency));
                 }
             }
             BEAST_EXPECT(seen);
         }
         env.close();
-        BEAST_EXPECT(form(env, alice, USD) == Form::integer);
-        BEAST_EXPECT(form(env, bob, USD) == Form::legacy);
-        BEAST_EXPECT(exact(env, alice, USD) == "101");
-        env.require(balance(alice, USD(101)), balance(bob, USD(100)));
+        BEAST_EXPECT(form(env, bob, USD) == Form::integer);
+        BEAST_EXPECT(exact(env, bob, USD) == "101");
+        env.require(balance(alice, USD(100)), balance(bob, USD(101)));
 
-        // A payment through the issuer converts both lines it moves.
+        // A payment through the issuer moves both lines exactly.
         env(pay(bob, alice, USD(10)));
         env.close();
-        BEAST_EXPECT(form(env, bob, USD) == Form::integer);
-        BEAST_EXPECT(exact(env, alice, USD) == "111");
-        BEAST_EXPECT(exact(env, bob, USD) == "90");
+        BEAST_EXPECT(exact(env, alice, USD) == "110");
+        BEAST_EXPECT(exact(env, bob, USD) == "91");
 
         // New lines are created in integer form.
         env.trust(USD(1000), carol);
@@ -275,6 +308,23 @@ class IntegerBalances_test : public beast::unit_test::suite
             BEAST_EXPECT(
                 node[sfBalance.fieldName][jss::value] == sign + "1000000");
             BEAST_EXPECT(node[sfBalance.fieldName][jss::currency] == "USD");
+
+            // ... and the limits, in their legacy shape, beside the compact
+            // fields that now hold the line.
+            auto const& mine =
+                node[aliceHigh ? sfHighLimit.fieldName : sfLowLimit.fieldName];
+            auto const& theirs =
+                node[aliceHigh ? sfLowLimit.fieldName : sfHighLimit.fieldName];
+            BEAST_EXPECT(mine[jss::value] == "10000000");
+            BEAST_EXPECT(mine[jss::issuer] == alice.human());
+            BEAST_EXPECT(mine[jss::currency] == "USD");
+            BEAST_EXPECT(theirs[jss::value] == "0");
+            BEAST_EXPECT(theirs[jss::issuer] == gw.human());
+            BEAST_EXPECT(node[sfLineCurrency.fieldName] == "USD");
+            BEAST_EXPECT(
+                node
+                    [aliceHigh ? sfHighAccount.fieldName
+                               : sfLowAccount.fieldName] == alice.human());
             BEAST_EXPECT(
                 node[sfBalanceInt.fieldName] == sign + "1000000.000000000001");
         }
@@ -304,6 +354,8 @@ class IntegerBalances_test : public beast::unit_test::suite
                     seen = true;
                     auto const& fin = node[sfFinalFields.fieldName];
                     auto const& prev = node[sfPreviousFields.fieldName];
+                    BEAST_EXPECT(fin[sfLowLimit.fieldName].isObject());
+                    BEAST_EXPECT(fin[sfHighLimit.fieldName].isObject());
                     BEAST_EXPECT(
                         fin[sfBalance.fieldName][jss::value] ==
                         sign + "1000000");

@@ -28,6 +28,7 @@ cat $RIPPLED_ROOT/protocol/detail/sfields.macro | grep -E '^(TYPED_SFIELD|UNTYPE
     sed 's/UINT512,/23,/g' |
     sed 's/ISSUE,/24,/g' |
     sed 's/XCHAIN_BRIDGE,/25,/g' |
+    sed 's/COMPACT_CURRENCY,/41,/g' |
     sed 's/CURRENCY,/26,/g' |
     sed 's/INT640,/40,/g' |
     grep -Eo '\(([^,]+), *([0-9]+), *([0-9]+)' |

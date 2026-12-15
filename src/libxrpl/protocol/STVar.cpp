@@ -26,6 +26,7 @@
 #include <xrpl/protocol/STBase.h>
 #include <xrpl/protocol/STBitString.h>
 #include <xrpl/protocol/STBlob.h>
+#include <xrpl/protocol/STCompactCurrency.h>
 #include <xrpl/protocol/STCurrency.h>
 #include <xrpl/protocol/STInt640.h>
 #include <xrpl/protocol/STInteger.h>
@@ -230,6 +231,9 @@ STVar::constructST(SerializedTypeID id, int depth, Args&&... args)
             return;
         case STI_INT640:
             construct<STInt640>(std::forward<Args>(args)...);
+            return;
+        case STI_COMPACT_CURRENCY:
+            construct<STCompactCurrency>(std::forward<Args>(args)...);
             return;
         default:
             Throw<std::runtime_error>("Unknown object type");

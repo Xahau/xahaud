@@ -153,9 +153,9 @@ ammLPHolds(
         // If tokens can be escrowed then they can be locked in the trustline
         // which means we must never spend them until the escrow is released.
         if (view.rules().enabled(featurePaychanAndEscrowForTokens) &&
-            sle->isFieldPresent(sfLockedBalance))
+            trustLockedBalance(*sle))
         {
-            STAmount const lockedBalance = sle->getFieldAmount(sfLockedBalance);
+            STAmount const lockedBalance = *trustLockedBalance(*sle);
             STAmount const spendableBalance = amount -
                 (lpAccount > ammAccount ? -lockedBalance : lockedBalance);
 
@@ -452,8 +452,8 @@ isOnlyLiquidityProvider(
             }
             if (sle->getFieldU16(sfLedgerEntryType) != ltRIPPLE_STATE)
                 return Unexpected<TER>(tecINTERNAL);  // LCOV_EXCL_LINE
-            auto const lowLimit = sle->getFieldAmount(sfLowLimit);
-            auto const highLimit = sle->getFieldAmount(sfHighLimit);
+            auto const lowLimit = trustLowLimit(*sle);
+            auto const highLimit = trustHighLimit(*sle);
             auto const isLPTrustline = lowLimit.getIssuer() == lpAccount ||
                 highLimit.getIssuer() == lpAccount;
             auto const isLPTokenTrustline =

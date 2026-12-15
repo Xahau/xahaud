@@ -26,6 +26,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/PublicKey.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/st.h>
 
 namespace ripple {
@@ -245,8 +246,7 @@ ClaimReward::doApply()
         else
         {
             auto const& rewardAccumulatorField =
-                lineSle->getFieldAmount(isHigh ? sfHighLimit : sfLowLimit)
-                    .zeroed();
+                trustLimit(*lineSle, isHigh).zeroed();
 
             // all actual rewards are handled by the hook on the sfIssuer
             // the tt just resets the counters

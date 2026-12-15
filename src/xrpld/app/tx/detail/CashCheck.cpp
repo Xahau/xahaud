@@ -26,6 +26,7 @@
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/TER.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFlags.h>
 
 #include <algorithm>
@@ -405,23 +406,32 @@ CashCheck::doApply()
             if (!sleTrustLine)
                 return tecNO_LINE;
 
-            SF_AMOUNT const& tweakedLimit = destLow ? sfLowLimit : sfHighLimit;
-            STAmount const savedLimit = sleTrustLine->at(tweakedLimit);
+            bool const tweakHigh = !destLow;
+            STAmount const savedLimit = trustLimit(*sleTrustLine, tweakHigh);
 
             // Make sure the tweaked limits are restored when we leave scope.
-            scope_exit fixup(
-                [&psb, &trustLineKey, &tweakedLimit, &savedLimit]() {
-                    if (auto const sleTrustLine = psb.peek(trustLineKey))
-                        sleTrustLine->at(tweakedLimit) = savedLimit;
-                });
+            scope_exit fixup([&psb, &trustLineKey, tweakHigh, &savedLimit]() {
+                if (auto const sleTrustLine = psb.peek(trustLineKey))
+                    setTrustLimit(*sleTrustLine, tweakHigh, savedLimit);
+            });
 
             if (checkCashMakesTrustLine)
             {
                 // Set the trust line limit to the highest possible value
                 // while flow runs.
+                //
+                // The amount has always been written here with the token's
+                // issuer, where a limit carries the account it belongs to.
+                // That was harmless while nothing looked, but under
+                // featureIntegerBalances flow() converts the line, and a
+                // conversion takes the line's accounts from its limits.
                 STAmount const bigAmount(
-                    trustLineIssue, STAmount::cMaxValue, STAmount::cMaxOffset);
-                sleTrustLine->at(tweakedLimit) = bigAmount;
+                    psb.rules().enabled(featureIntegerBalances)
+                        ? savedLimit.issue()
+                        : trustLineIssue,
+                    STAmount::cMaxValue,
+                    STAmount::cMaxOffset);
+                setTrustLimit(*sleTrustLine, tweakHigh, bigAmount);
             }
 
             // Let flow() do the heavy lifting on a check for an IOU.

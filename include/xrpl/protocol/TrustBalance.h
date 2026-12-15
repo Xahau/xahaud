@@ -20,6 +20,8 @@
 #ifndef RIPPLE_PROTOCOL_TRUSTBALANCE_H_INCLUDED
 #define RIPPLE_PROTOCOL_TRUSTBALANCE_H_INCLUDED
 
+#include <xrpl/json/json_value.h>
+#include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Int640.h>
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STObject.h>
@@ -32,26 +34,68 @@ namespace ripple {
 
 class STLedgerEntry;
 
-/** Trust line balance access (featureIntegerBalances).
+/** Trust line field access (featureIntegerBalances).
 
-    A RippleState holds its balance in exactly one of two fields:
+    A RippleState is in one of two forms, never a mixture.
 
-      sfBalance     the legacy STAmount, 16 significant digits
-      sfBalanceInt  an exact count of IOU quanta (STInt640)
+    Legacy form. Three STAmounts, each carrying a currency and an issuer:
 
-    Lines move from the first to the second the first time their balance is
-    written after the amendment; a line that is never written again stays in
-    the legacy form indefinitely. Nothing may therefore read sfBalance from a
-    RippleState directly: an absent optional field reads as a zero *native*
-    amount without complaint. Use the functions here.
+      sfBalance     16 significant digits; issuer noAccount()
+      sfLowLimit    issuer is the low account
+      sfHighLimit   issuer is the high account
+      sfLockedBalance (optional)
 
-    Balances are always from the low account's perspective, as they are on
-    the ledger.
+    The two accounts and the currency exist only as the issuers and currency
+    of the limits, and the currency is stored three or four times.
+
+    Compact form. Everything stated once, and the numbers as counts of IOU
+    quanta (STInt640):
+
+      sfLowAccount, sfHighAccount, sfLineCurrency
+      sfBalanceInt        exact
+      sfLowLimitInt, sfHighLimitInt
+      sfLockedBalanceInt  (optional)
+
+    and sfLowNode / sfHighNode are left out when zero.
+
+    A line moves from the first form to the second, whole, the first time
+    its balance or one of its limits is written after the amendment; new
+    lines are created compact. A line nothing writes to stays in the legacy
+    form indefinitely. So nothing may read these fields from a RippleState
+    directly: an absent optional STAmount reads as a zero *native* amount
+    without complaint. Use the functions here; every one of them works on
+    either form and returns what the legacy field would have held.
+
+    Balances are from the low account's perspective, as on the ledger.
 */
 
-/** True if the object carries sfBalanceInt. */
+//------------------------------------------------------------------------------
+//
+// Form and identity
+
+/** True if the object carries sfBalanceInt. For a whole RippleState this is
+    the same as being in the compact form. */
 bool
 hasIntegerBalance(STObject const& rs);
+
+inline bool
+isCompactTrustLine(STObject const& rs)
+{
+    return hasIntegerBalance(rs);
+}
+
+AccountID
+trustLowAccount(STObject const& rs);
+
+AccountID
+trustHighAccount(STObject const& rs);
+
+Currency
+trustCurrency(STObject const& rs);
+
+//------------------------------------------------------------------------------
+//
+// Balance
 
 /** The exact balance, in quanta, from whichever field is present. */
 Int640
@@ -59,14 +103,12 @@ trustBalanceExact(STObject const& rs);
 
 /** The balance as a legacy amount.
 
-    For a legacy line this is sfBalance itself. For an integer line it is the
+    For a legacy line this is sfBalance itself. For a compact line it is the
     exact balance truncated toward zero to 16 significant digits, with the
     line's currency and noAccount() as issuer, exactly as sfBalance carries.
     Because a balance is never a non-zero value below the smallest legacy
     amount, the result is zero only when the exact balance is zero, and its
     sign is always the exact sign.
-
-    `rs` must be a whole RippleState (it needs sfLowLimit for the currency).
 */
 STAmount
 trustBalance(STObject const& rs);
@@ -89,8 +131,8 @@ trustBalanceDeltaSign(STObject const* from, STObject const* to);
 STAmount
 trustBalanceDelta(STObject const& from, STObject const& to);
 
-/** Store a balance in integer form, dropping sfBalance if it is there.
-    `balance` must already be normalized. */
+/** Store an exact balance. This converts the line to the compact form if it
+    is not in it already. `balance` must already be normalized. */
 void
 setTrustBalance(STObject& rs, Int640 const& balance);
 
@@ -124,34 +166,99 @@ creditTrustBalance(Int640 const& balance, STAmount const& amount);
 
 //------------------------------------------------------------------------------
 //
+// Limits
+
+/** A limit in its legacy shape: the value, the line's currency, and the
+    low (or high) account as issuer. */
+STAmount
+trustLimit(STObject const& rs, bool high);
+
+inline STAmount
+trustLowLimit(STObject const& rs)
+{
+    return trustLimit(rs, false);
+}
+
+inline STAmount
+trustHighLimit(STObject const& rs)
+{
+    return trustLimit(rs, true);
+}
+
+/** Store a limit in whichever form the line is in. This does not convert
+    the line; call compactTrustLine() first where the amendment requires
+    it. */
+void
+setTrustLimit(STObject& rs, bool high, STAmount const& limit);
+
+//------------------------------------------------------------------------------
+//
+// Locked balance
+//
+// Only the representation changes here. A locked balance is still a 16
+// digit quantity maintained with STAmount arithmetic; in a compact line it
+// is stored as the (exact) integer equal to that amount, which saves the
+// forty bytes of currency and issuer a second time.
+
+/** The locked balance in its legacy shape, low account's perspective, or
+    nullopt if the line has none. */
+std::optional<STAmount>
+trustLockedBalance(STObject const& rs);
+
+/** Store a locked balance in whichever form the line is in. */
+void
+setTrustLockedBalance(STObject& rs, STAmount const& locked);
+
+void
+clearTrustLockedBalance(STObject& rs);
+
+//------------------------------------------------------------------------------
+//
+// Conversion
+
+/** Convert a legacy RippleState to the compact form, in place. Does nothing
+    to a line that is already compact.
+
+    @throws std::runtime_error if the line is not well formed (limits in
+    different currencies, a negative limit, a native amount).
+*/
+void
+compactTrustLine(STObject& rs);
+
+//------------------------------------------------------------------------------
+//
 // Legacy presentation
 //
 // Everything that hands a RippleState, or metadata about one, to something
 // outside the transaction engine (RPC JSON, Hooks) presents the legacy
-// sfBalance so existing consumers keep working unchanged.
+// fields so existing consumers keep working unchanged.
 
-enum class LegacyBalance {
-    /** Add sfBalance next to sfBalanceInt. Used for JSON. */
+enum class LegacyView {
+    /** Add the legacy fields next to the compact ones. Used for JSON. */
     augment,
-    /** Swap sfBalanceInt for sfBalance, so the object has the exact shape
-        it had before the amendment. Used for Hooks. */
+    /** Swap the compact fields for the legacy ones, so the object has
+        exactly the shape it had before the amendment. Used for Hooks. */
     replace
 };
 
-/** Give one RippleState, or fragment of one, its legacy sfBalance.
-    Returns false, and changes nothing, if it has no sfBalanceInt. */
-bool
-addLegacyBalance(STObject& rs, Currency const& currency, LegacyBalance mode);
-
 /** Transaction metadata with every RippleState node given its legacy
-    sfBalance. */
+    fields. */
 STObject
-withLegacyBalances(STObject meta, LegacyBalance mode = LegacyBalance::augment);
+withLegacyTrustLines(STObject meta, LegacyView mode = LegacyView::augment);
 
-/** A RippleState as a Hook must see it. Returns `sle` itself unless it is
-    an integer-balance RippleState, in which case a legacy-shaped copy. */
+/** A RippleState as a Hook must see it. Returns `sle` itself unless it is a
+    compact RippleState, in which case a legacy-shaped copy: byte for byte
+    what the line would be had it never been converted, with the balance
+    truncated to 16 digits. */
 std::shared_ptr<STObject const>
 legacyTrustLine(std::shared_ptr<STLedgerEntry const> const& sle);
+
+/** Add the legacy fields of a compact RippleState to its JSON. */
+void
+addLegacyTrustLineJson(
+    STObject const& rs,
+    Json::Value& jv,
+    JsonOptions options);
 
 }  // namespace ripple
 

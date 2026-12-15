@@ -2576,9 +2576,8 @@ Transactor::finishApply(
                                                .downcast<STObject>();
                 // The prior balance is in whichever of sfBalance and
                 // sfBalanceInt the line carried before this transaction.
-                auto const priorBalance = trustBalanceIfPresent(
-                    previousFields,
-                    sle->getFieldAmount(sfLowLimit).getCurrency());
+                auto const priorBalance =
+                    trustBalanceIfPresent(previousFields, trustCurrency(*sle));
                 if (!priorBalance)
                     continue;
 
@@ -2726,7 +2725,7 @@ Transactor::finishApply(
         // Hooks are shown trust line balances in the legacy form only.
         std::shared_ptr<STObject const> proMeta =
             std::make_shared<STObject const>(
-                withLegacyBalances(meta.getAsObject(), LegacyBalance::replace));
+                withLegacyTrustLines(meta.getAsObject(), LegacyView::replace));
 
         // perform callback logic if applicable
         if (ctx_.tx.isFieldPresent(sfEmitDetails))

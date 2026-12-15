@@ -38,8 +38,7 @@ creditLimit(
 
     if (sleRippleState)
     {
-        result = sleRippleState->getFieldAmount(
-            account < issuer ? sfLowLimit : sfHighLimit);
+        result = trustLimit(*sleRippleState, account > issuer);
         result.setIssuer(account);
     }
 

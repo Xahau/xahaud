@@ -399,13 +399,14 @@ SetTrust::doApply()
         // Limits
         //
 
-        sleRippleState->setFieldAmount(
-            !bHigh ? sfLowLimit : sfHighLimit, saLimitAllow);
+        // featureIntegerBalances: writing a limit moves the line to the
+        // compact form.
+        if (view().rules().enabled(featureIntegerBalances))
+            compactTrustLine(*sleRippleState);
+        setTrustLimit(*sleRippleState, bHigh, saLimitAllow);
 
-        saLowLimit =
-            !bHigh ? saLimitAllow : sleRippleState->getFieldAmount(sfLowLimit);
-        saHighLimit =
-            bHigh ? saLimitAllow : sleRippleState->getFieldAmount(sfHighLimit);
+        saLowLimit = !bHigh ? saLimitAllow : trustLowLimit(*sleRippleState);
+        saHighLimit = bHigh ? saLimitAllow : trustHighLimit(*sleRippleState);
 
         //
         // Quality in

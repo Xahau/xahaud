@@ -218,8 +218,8 @@ ApplyViewBase::balanceChanges(ReadView const& view) const
                     newBalance = oldBalance.zeroed();
                     break;
                 case ltRIPPLE_STATE:
-                    lowID = (*before)[sfLowLimit].getIssuer();
-                    highID = (*before)[sfHighLimit].getIssuer();
+                    lowID = trustLowAccount(*before);
+                    highID = trustHighAccount(*before);
                     oldBalance = trustBalance(*before);
                     newBalance = oldBalance.zeroed();
                     break;
@@ -243,8 +243,8 @@ ApplyViewBase::balanceChanges(ReadView const& view) const
                     oldBalance = newBalance.zeroed();
                     break;
                 case ltRIPPLE_STATE:
-                    lowID = (*after)[sfLowLimit].getIssuer();
-                    highID = (*after)[sfHighLimit].getIssuer();
+                    lowID = trustLowAccount(*after);
+                    highID = trustHighAccount(*after);
                     newBalance = trustBalance(*after);
                     oldBalance = newBalance.zeroed();
                     break;
@@ -272,8 +272,8 @@ ApplyViewBase::balanceChanges(ReadView const& view) const
                     newBalance = (*after)[sfBalance];
                     break;
                 case ltRIPPLE_STATE:
-                    lowID = (*after)[sfLowLimit].getIssuer();
-                    highID = (*after)[sfHighLimit].getIssuer();
+                    lowID = trustLowAccount(*after);
+                    highID = trustHighAccount(*after);
                     oldBalance = trustBalance(*before);
                     newBalance = trustBalance(*after);
                     exactDelta = trustBalanceDelta(*before, *after);

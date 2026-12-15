@@ -366,9 +366,9 @@ accountHolds(
         // If tokens can be escrowed then they can be locked in the trustline
         // which means we must never spend them until the escrow is released.
         if (view.rules().enabled(featurePaychanAndEscrowForTokens) &&
-            sle->isFieldPresent(sfLockedBalance))
+            trustLockedBalance(*sle))
         {
-            STAmount const lockedBalance = sle->getFieldAmount(sfLockedBalance);
+            STAmount const lockedBalance = *trustLockedBalance(*sle);
             STAmount const spendableBalance =
                 amount - (account > issuer ? -lockedBalance : lockedBalance);
 
@@ -1122,9 +1122,8 @@ isTrustDefault(
 
     uint32_t const tlFlags = line->getFieldU32(sfFlags);
 
-    AccountID const highAccID =
-        line->getFieldAmount(sfHighLimit).issue().account;
-    AccountID const lowAccID = line->getFieldAmount(sfLowLimit).issue().account;
+    AccountID const highAccID = trustHighAccount(*line);
+    AccountID const lowAccID = trustLowAccount(*line);
 
     AccountID const accID = acc->getAccountID(sfAccount);
 
@@ -1148,10 +1147,10 @@ isTrustDefault(
     if (trustBalance(*line) != beast::zero)
         return false;
 
-    if (line->isFieldPresent(sfLockedBalance))
+    if (trustLockedBalance(*line))
         return false;
 
-    if (line->getFieldAmount(high ? sfHighLimit : sfLowLimit) != beast::zero)
+    if (trustLimit(*line, high) != beast::zero)
         return false;
 
     uint32_t const qualityIn =
@@ -1326,8 +1325,7 @@ rippleCreditIOU(
                     view.read(keylet::account(uSenderID))->getFlags() &
                     lsfDefaultRipple) &&
             !(uFlags & (!bSenderHigh ? lsfLowFreeze : lsfHighFreeze)) &&
-            !sleRippleState->getFieldAmount(
-                !bSenderHigh ? sfLowLimit : sfHighLimit)
+            !trustLimit(*sleRippleState, bSenderHigh)
             // Sender trust limit is 0.
             && !sleRippleState->getFieldU32(
                    !bSenderHigh ? sfLowQualityIn : sfHighQualityIn)
@@ -1808,7 +1806,7 @@ updateTrustLine(
                flags & (!bSenderHigh ? lsfLowNoRipple : lsfHighNoRipple)) !=
             static_cast<bool>(sle->getFlags() & lsfDefaultRipple) &&
         !(flags & (!bSenderHigh ? lsfLowFreeze : lsfHighFreeze)) &&
-        !state->getFieldAmount(!bSenderHigh ? sfLowLimit : sfHighLimit)
+        !trustLimit(*state, bSenderHigh)
         // Sender trust limit is 0.
         && !state->getFieldU32(!bSenderHigh ? sfLowQualityIn : sfHighQualityIn)
         // Sender quality in is 0.
@@ -2213,9 +2211,8 @@ deleteAMMTrustLine(
     if (!sleState || sleState->getType() != ltRIPPLE_STATE)
         return tecINTERNAL;
 
-    auto const& [low, high] = std::minmax(
-        sleState->getFieldAmount(sfLowLimit).getIssuer(),
-        sleState->getFieldAmount(sfHighLimit).getIssuer());
+    auto const& [low, high] =
+        std::minmax(trustLowAccount(*sleState), trustHighAccount(*sleState));
     auto sleLow = view.peek(keylet::account(low));
     auto sleHigh = view.peek(keylet::account(high));
     if (!sleLow || !sleHigh)

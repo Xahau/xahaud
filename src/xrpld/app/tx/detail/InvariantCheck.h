@@ -709,22 +709,27 @@ public:
 };
 
 /**
- * @brief Invariant: a trust line holds its balance in exactly one form.
+ * @brief Invariant: a trust line is wholly in one of its two forms.
  *
- * With featureIntegerBalances a RippleState carries either the legacy
- * sfBalance or the integer sfBalanceInt, never both and never neither, and:
+ * With featureIntegerBalances a RippleState is either in the legacy form
+ * (sfBalance, sfLowLimit, sfHighLimit as STAmounts) or in the compact form
+ * (accounts, currency, integer balance and limits each stated once), never a
+ * mixture and never neither, and:
  *
- * - any transaction that creates a line, or changes a line's balance, leaves
- *   it in integer form (this is the amortised conversion, and the check that
- *   no balance writer was missed);
- * - a line never goes back from integer to legacy form;
- * - an integer balance is zero or at least the smallest legacy amount.
+ * - any transaction that creates a line, or changes a line's balance or one
+ *   of its limits, leaves it compact (this is the amortised conversion, and
+ *   the check that no writer was missed);
+ * - a line never goes back from the compact to the legacy form;
+ * - converting a line, or anything else, never changes whose line it is;
+ * - a compact line is canonical: all its fields present, balance zero or at
+ *   least the smallest legacy amount, limits non-negative, accounts in
+ *   order, no zero directory hints.
  *
- * Without the amendment no line may carry sfBalanceInt at all.
+ * Without the amendment no line may carry any compact field at all.
  */
-class ValidTrustLineBalance
+class ValidTrustLineForm
 {
-    bool integerSeen_ = false;
+    bool compactSeen_ = false;
     bool malformed_ = false;
     bool reverted_ = false;
     bool legacyWrite_ = false;
@@ -796,7 +801,7 @@ using InvariantChecks = std::tuple<
     ValidPermissionedDomain,
     ValidAMM,
     ValidLockedBalance,
-    ValidTrustLineBalance,
+    ValidTrustLineForm,
     ValidAppLoader>;
 
 /**

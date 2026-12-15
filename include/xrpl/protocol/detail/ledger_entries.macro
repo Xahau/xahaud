@@ -422,13 +422,26 @@ LEDGER_ENTRY(ltXCHAIN_OWNED_CLAIM_ID, 0x0071, XChainOwnedClaimID, xchain_owned_c
     \sa keylet::line
  */
 LEDGER_ENTRY(ltRIPPLE_STATE, 0x0072, RippleState, state, ({
-    // Exactly one of sfBalance and sfBalanceInt is present; the
-    // ValidTrustLineBalance invariant enforces it. Read the balance through
-    // xrpl/protocol/TrustBalance.h, never from either field directly.
+    // A trust line is in one of two forms, never a mixture; the
+    // ValidTrustLineForm invariant enforces it. Read and write every field
+    // marked below through xrpl/protocol/TrustBalance.h, never directly.
+    //
+    // Legacy form: the accounts and the currency are the issuers and
+    // currency of the two limits, and the currency is repeated in each
+    // amount.
     {sfBalance,              soeOPTIONAL},
+    {sfLowLimit,             soeOPTIONAL},
+    {sfHighLimit,            soeOPTIONAL},
+    {sfLockedBalance,        soeOPTIONAL},
+    // Compact form (featureIntegerBalances): each stated once.
+    {sfLowAccount,           soeOPTIONAL},
+    {sfHighAccount,          soeOPTIONAL},
+    {sfLineCurrency,         soeOPTIONAL},
     {sfBalanceInt,           soeOPTIONAL},
-    {sfLowLimit,             soeREQUIRED},
-    {sfHighLimit,            soeREQUIRED},
+    {sfLowLimitInt,          soeOPTIONAL},
+    {sfHighLimitInt,         soeOPTIONAL},
+    {sfLockedBalanceInt,     soeOPTIONAL},
+    // Either form. In the compact form a zero node is left out.
     {sfPreviousTxnID,        soeREQUIRED},
     {sfPreviousTxnLgrSeq,    soeREQUIRED},
     {sfLowNode,              soeOPTIONAL},
@@ -437,7 +450,6 @@ LEDGER_ENTRY(ltRIPPLE_STATE, 0x0072, RippleState, state, ({
     {sfHighNode,             soeOPTIONAL},
     {sfHighQualityIn,        soeOPTIONAL},
     {sfHighQualityOut,       soeOPTIONAL},
-    {sfLockedBalance,        soeOPTIONAL},
     {sfLockCount,            soeOPTIONAL},
     {sfHighReward,           soeOPTIONAL},
     {sfLowReward,            soeOPTIONAL},
