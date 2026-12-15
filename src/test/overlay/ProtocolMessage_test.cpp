@@ -365,7 +365,7 @@ class ProtocolMessage_test : public beast::unit_test::suite
             BEAST_EXPECT(m->signature() == set.signature());
         }
     }
-            
+
     static void
     addUnknownField(::google::protobuf::Message& m)
     {

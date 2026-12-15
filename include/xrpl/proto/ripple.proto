@@ -27,7 +27,13 @@ enum MessageType
     mtREPLAY_DELTA_RESPONSE     = 60;
     mtHAVE_TRANSACTIONS         = 63;
     mtTRANSACTIONS              = 64;
-    mtENTROPY_SET               = 65;
+
+    // Xahau-specific message types. Upstream (rippled) numbers its messages
+    // upwards from the low numbers above, so Xahau takes its own from 100
+    // up: a number upstream later assigns to one of its messages must never
+    // mean something else to a Xahau node. Do not use 100 and above for
+    // anything merged from upstream.
+    mtENTROPY_SET               = 100;
 }
 
 // token, iterations, target, challenge = issue demand for proof of work

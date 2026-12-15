@@ -437,6 +437,13 @@ public:
         return phase_;
     }
 
+    /** The sequence of the ledger the current round builds on. */
+    typename Ledger_t::Seq
+    prevLedgerSeq() const
+    {
+        return previousLedger_.seq();
+    }
+
     /** The transaction set of our current position.
 
         @return The set, or nullopt outside the establish phase, when we have
@@ -630,6 +637,16 @@ private:
         round stays in the establish phase, where a set that arrives is
         voted on as usual. A proposing node never waits, and adaptors
         without the hook, or whose hook returns zero, are unaffected.
+
+        "Not proposing" includes validators that are observing because they
+        are not synced, not only tracking servers. If the set arrives in
+        time such a node accepts the agreed ledger rather than one of its own
+        (consensusFail is then false), so it validates in rounds where it
+        would previously not have.
+
+        It waits only while no position whose set it holds, its own
+        included, is held by more peers than the best-supported position it
+        cannot see into.
     */
     bool
     awaitTxSets(std::unique_ptr<std::stringstream> const& clog);
@@ -1911,25 +1928,33 @@ Consensus<Adaptor>::awaitTxSets(std::unique_ptr<std::stringstream> const& clog)
             mode_.get() == ConsensusMode::proposing)
             return false;
 
-        // How many peers hold our position, and how many hold each position
-        // we cannot see into.
-        std::size_t agree = 0;
+        // How many peers hold each position, split into the ones whose set
+        // we hold (ours is always among them) and the ones we cannot see
+        // into.
+        hash_map<typename TxSet_t::ID, std::size_t> held;
         hash_map<typename TxSet_t::ID, std::size_t> unseen;
         for (auto const& it : currPeerPositions_)
         {
             auto const& id = it.second.proposal().position();
-            if (id == result_->position.position())
-                ++agree;
-            else if (acquired_.find(id) == acquired_.end())
+            if (id == result_->position.position() ||
+                acquired_.find(id) != acquired_.end())
+                ++held[id];
+            else
                 ++unseen[id];
         }
 
-        // A set is only worth waiting for if it can change our mind: one
-        // that at least as many peers hold as hold ours.
+        // A set is only worth waiting for if it can change what we would
+        // accept: one that at least as many peers hold as hold any position
+        // whose set we already have. A straggler or two whose sets never
+        // reach us must not hold us up while the sets most peers propose are
+        // in hand.
+        std::size_t heldBest = 0;
+        for (auto const& it : held)
+            heldBest = std::max(heldBest, it.second);
         std::size_t best = 0;
         for (auto const& it : unseen)
             best = std::max(best, it.second);
-        if (best == 0 || best < agree)
+        if (best == 0 || best < heldBest)
             return false;
 
         auto const roundTime = result_->roundTime.read();
@@ -1940,9 +1965,10 @@ Consensus<Adaptor>::awaitTxSets(std::unique_ptr<std::stringstream> const& clog)
             return false;
 
         JLOG(j_.info()) << "Network moved on: waiting for the tx set of "
-                        << best << " peers, " << agree << " hold ours";
+                        << best << " peers, at most " << heldBest
+                        << " hold a set we have";
         CLOG(clog) << "Network moved on: waiting for the tx set of " << best
-                   << " peers, " << agree << " hold ours. ";
+                   << " peers, at most " << heldBest << " hold a set we have. ";
         return true;
     }
     else

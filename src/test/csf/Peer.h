@@ -279,6 +279,10 @@ struct Peer
     //! it behaves exactly like an adaptor without the txSetGrace hook.
     std::chrono::milliseconds txSetWait{0};
 
+    //! Transaction sets this peer never gets hold of, however they reach it.
+    //! Unset, it gets every set that reaches it.
+    std::function<bool(TxSet const&)> dropTxSet;
+
     //! The collectors to report events to
     CollectorRefs& collectors;
 
@@ -853,6 +857,9 @@ struct Peer
     bool
     handle(TxSet const& txs)
     {
+        if (dropTxSet && dropTxSet(txs))
+            return false;
+
         bool const inserted =
             txSets.insert(std::make_pair(txs.id(), txs)).second;
         if (inserted)

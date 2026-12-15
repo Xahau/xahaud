@@ -392,8 +392,8 @@ class RCLEntropySet_test : public beast::unit_test::suite
         auto const p4 = makeSet(f, with(theirs, {e4}));
 
         Assembler a;
-        BEAST_EXPECT(a.round(prev));
-        BEAST_EXPECT(!a.round(prev));
+        BEAST_EXPECT(a.round(prev, seq));
+        BEAST_EXPECT(!a.round(prev, seq));
 
         // Entropy sets with nothing to build them from yet.
         a.push(prev, hashOf(p1), items({e1}));
@@ -451,7 +451,7 @@ class RCLEntropySet_test : public beast::unit_test::suite
         // in the way of the entropy set that is right.
         {
             Assembler b;
-            b.round(prev);
+            b.round(prev, seq);
             b.base(*makeSet(f, ours));
             uint256 const named = sha512Half(hashOf(p1));
             b.push(prev, named, items({e1}));
@@ -470,7 +470,7 @@ class RCLEntropySet_test : public beast::unit_test::suite
         // its set is seen again.
         {
             Assembler b;
-            b.round(prev);
+            b.round(prev, seq);
             auto const first = makeSet(f, ours);
             b.base(*first);
             for (std::uint32_t i = 0; i < Assembler::maxBases; ++i)
@@ -510,7 +510,7 @@ class RCLEntropySet_test : public beast::unit_test::suite
         };
 
         Assembler a;
-        a.round(prev);
+        a.round(prev, seq);
 
         // A server that does not validate: its position holds no ttENTROPY,
         // and nothing can be said about what the round will agree on.
@@ -570,7 +570,7 @@ class RCLEntropySet_test : public beast::unit_test::suite
         // part of the candidate like any other.
         {
             Assembler b;
-            b.round(prev);
+            b.round(prev, seq);
             b.base(*makeSet(f, with(ours, {e1})));
             BEAST_EXPECT(b.build().empty());
             BEAST_EXPECT(b.known() == 1);
@@ -584,7 +584,7 @@ class RCLEntropySet_test : public beast::unit_test::suite
         // Only so many candidates are kept, oldest out first.
         {
             Assembler b;
-            b.round(prev);
+            b.round(prev, seq);
             b.base(*makeSet(f, ours));
 
             std::vector<Blob> entropy;
@@ -627,14 +627,22 @@ class RCLEntropySet_test : public beast::unit_test::suite
         auto const p3 = makeSet(f, with(ours, {e3}));
         auto const merged = hashOf(makeSet(f, with(ours, {e1, e2})));
 
+        // The next round's: a ttENTROPY is for the ledger the round builds.
+        std::vector<Blob> const oursNext{otherTx(seq + 1, 1)};
+        Blob const n1 = entropyTx(seq + 1, 1);
+        Blob const n2 = entropyTx(seq + 1, 2);
+        auto const baseNext = makeSet(f, oursNext);
+        auto const q1 = makeSet(f, with(oursNext, {n1}));
+        auto const q2 = makeSet(f, with(oursNext, {n2}));
+
         {
             Assembler a;
-            a.round(prev);
+            a.round(prev, seq);
             a.base(*base);
 
             // A validator that is ahead of us. Its entropy set is kept for
             // its round, and is no part of ours even though it would fit.
-            a.push(next, hashOf(p1), items({e1}));
+            a.push(next, hashOf(q1), items({n1}));
             BEAST_EXPECT(a.waiting() == 0);
             BEAST_EXPECT(a.known() == 0);
             BEAST_EXPECT(a.build().empty());
@@ -647,16 +655,16 @@ class RCLEntropySet_test : public beast::unit_test::suite
 
             // The next round. What we knew and built is gone, and what was
             // pushed ahead of the round is there from the start.
-            BEAST_EXPECT(a.round(next));
+            BEAST_EXPECT(a.round(next, seq + 1));
             BEAST_EXPECT(a.waiting() == 1);
             BEAST_EXPECT(a.known() == 1);
             BEAST_EXPECT(
                 !a.candidate(hashOf(makeSet(f, with(ours, {e2, e3})))));
             BEAST_EXPECT(a.build().empty());
 
-            a.base(*base);
+            a.base(*baseNext);
             auto const built = a.build();
-            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p1));
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(q1));
 
             // An entropy set for the round we left is not used.
             a.push(prev, hashOf(p2), items({e2}));
@@ -665,7 +673,7 @@ class RCLEntropySet_test : public beast::unit_test::suite
             BEAST_EXPECT(!a.candidate(merged));
 
             // until we are back in it
-            BEAST_EXPECT(a.round(prev));
+            BEAST_EXPECT(a.round(prev, seq));
             a.base(*base);
             BEAST_EXPECT(a.build().size() == 1);
         }
@@ -673,7 +681,7 @@ class RCLEntropySet_test : public beast::unit_test::suite
         // Entropy sets of other rounds never cost us one of ours.
         {
             Assembler a;
-            a.round(prev);
+            a.round(prev, seq);
             a.push(prev, hashOf(p1), items({e1}));
             for (std::size_t i = 0; i < Assembler::maxPending + 10; ++i)
                 a.push(sha512Half(i, prev), sha512Half(prev, i), items({e1}));
@@ -688,14 +696,14 @@ class RCLEntropySet_test : public beast::unit_test::suite
         // in between, is the first still there when its round starts?
         auto const survives = [&](std::size_t others) {
             Assembler a;
-            a.round(prev);
-            a.push(next, hashOf(p1), items({e1}));
+            a.round(prev, seq);
+            a.push(next, hashOf(q1), items({n1}));
             for (std::size_t i = 0; i < others; ++i)
                 a.push(sha512Half(i, prev), sha512Half(prev, i), items({e1}));
-            a.push(next, hashOf(p2), items({e2}));
+            a.push(next, hashOf(q2), items({n2}));
 
-            a.round(next);
-            a.base(*base);
+            a.round(next, seq + 1);
+            a.base(*baseNext);
             auto const built = a.build();
             // the newest one is always there
             BEAST_EXPECT(!built.empty() && built.size() <= 2);
@@ -707,14 +715,115 @@ class RCLEntropySet_test : public beast::unit_test::suite
         // The same content is remembered once, whoever signed it.
         {
             Assembler a;
-            a.round(prev);
-            a.push(next, hashOf(p1), items({e1}));
+            a.round(prev, seq);
+            a.push(next, hashOf(q1), items({n1}));
             for (std::size_t i = 0; i < Assembler::maxPending + 1; ++i)
                 a.push(sha512Half(prev), sha512Half(prev, 1), items({e1}));
 
-            a.round(next);
-            a.base(*base);
+            a.round(next, seq + 1);
+            a.base(*baseNext);
             BEAST_EXPECT(a.build().size() == 1);
+        }
+    }
+
+    void
+    testAssemblerStale()
+    {
+        testcase("Assembler: entropy of another ledger");
+        using namespace entropy_set;
+
+        test::SuiteJournal journal("RCLEntropySet_test", *this);
+        tests::TestNodeFamily f(journal);
+
+        std::uint32_t const seq = 7;
+        uint256 const prev = sha512Half(seq);
+
+        std::vector<Blob> const ours{otherTx(seq, 1), otherTx(seq, 2)};
+        Blob const e1 = entropyTx(seq, 1);
+        Blob const e2 = entropyTx(seq, 2);
+        // A ttENTROPY of the round before, and the set that held it.
+        Blob const old = entropyTx(seq - 1, 3);
+        auto const oldSet = makeSet(f, with({otherTx(seq - 1, 9)}, {old}));
+        auto const hashWith = [&](std::vector<Blob> const& entropy) {
+            return hashOf(makeSet(f, with(ours, entropy)));
+        };
+
+        Assembler a;
+        a.round(prev, seq);
+        BEAST_EXPECT(a.base(*makeSet(f, ours)));
+
+        // A late acquisition for the round before is not a base, and what
+        // it holds is not learned.
+        BEAST_EXPECT(!a.base(*oldSet));
+        BEAST_EXPECT(a.known() == 0);
+
+        // Nor is a stale ttENTROPY pushed for this round.
+        a.push(prev, sha512Half(prev, 1), items({old}));
+        BEAST_EXPECT(a.known() == 0);
+
+        // So the candidate for the merged position is still the right one.
+        a.push(prev, hashWith({e1}), items({e1}));
+        a.push(prev, hashWith({e2}), items({e2}));
+        BEAST_EXPECT(a.build().size() == 2);
+        BEAST_EXPECT(a.known() == 2);
+        BEAST_EXPECT(a.candidate(hashWith({e1, e2})));
+    }
+
+    void
+    testAssemblerOpenBase()
+    {
+        testcase("Assembler: the open ledger");
+        using namespace entropy_set;
+
+        test::SuiteJournal journal("RCLEntropySet_test", *this);
+        tests::TestNodeFamily f(journal);
+
+        std::uint32_t const seq = 7;
+        uint256 const prev = sha512Half(seq);
+
+        std::vector<Blob> const ours{otherTx(seq, 1)};
+        Blob const e1 = entropyTx(seq, 1);
+        Blob const e2 = entropyTx(seq, 2);
+        auto const p1 = makeSet(f, with(ours, {e1}));
+
+        // The open ledger changes with every transaction. However often it
+        // does, it never pushes out a base taken from a peer's set.
+        {
+            Assembler a;
+            a.round(prev, seq);
+            auto const first = makeSet(f, with(ours, {e2}));
+            a.base(*first);
+            for (std::uint32_t i = 1; i < Assembler::maxBases; ++i)
+                a.base(*makeSet(f, with(ours, {otherTx(seq, 100 + i)})));
+            for (std::uint32_t i = 0; i < 4 * Assembler::maxBases; ++i)
+                a.openBase(*makeSet(f, {otherTx(seq, 1000 + i)}));
+
+            a.push(prev, hashOf(p1), items({e1}));
+            auto const built = a.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p1));
+        }
+
+        // There is only one open-ledger base: a new one replaces the last.
+        {
+            Assembler a;
+            a.round(prev, seq);
+            a.openBase(*makeSet(f, ours));
+            a.push(prev, hashOf(p1), items({e1}));
+            BEAST_EXPECT(a.build().size() == 1);
+
+            a.openBase(*makeSet(f, with(ours, {otherTx(seq, 2)})));
+            auto const p2 = makeSet(f, with(ours, {e2}));
+            a.push(prev, hashOf(p2), items({e2}));
+            BEAST_EXPECT(a.build().empty());
+            BEAST_EXPECT(a.waiting() == 1);
+
+            // and the same open ledger again changes nothing
+            a.openBase(*makeSet(f, with(ours, {otherTx(seq, 2)})));
+            BEAST_EXPECT(a.build().empty());
+
+            a.openBase(*makeSet(f, ours));
+            auto const built = a.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p2));
         }
     }
 
@@ -728,6 +837,8 @@ public:
         testAssemblerBases();
         testAssemblerCandidates();
         testAssemblerRounds();
+        testAssemblerStale();
+        testAssemblerOpenBase();
     }
 };
 

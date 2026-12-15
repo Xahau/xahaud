@@ -59,6 +59,20 @@ parse(Slice const& tx, uint256& id)
     }
 }
 
+// Whether a ttENTROPY item is for the ledger with sequence seq.
+bool
+isFor(SHAMapItem const& item, std::uint32_t seq)
+{
+    try
+    {
+        return ledgerSeq(item) == seq;
+    }
+    catch (std::exception const&)
+    {
+        return false;
+    }
+}
+
 }  // namespace
 
 uint256
@@ -185,12 +199,13 @@ uniqueId(uint256 const& digest, Slice const& publicKey, Slice const& signature)
 //------------------------------------------------------------------------------
 
 bool
-Assembler::round(uint256 const& prevLedger)
+Assembler::round(uint256 const& prevLedger, std::uint32_t seq)
 {
-    if (prevLedger == round_)
+    if (prevLedger == round_ && seq == seq_)
         return false;
 
     round_ = prevLedger;
+    seq_ = seq;
     bases_.clear();
     serial_ = 0;
     sets_.clear();
@@ -248,23 +263,32 @@ Assembler::push(uint256 const& prevLedger, uint256 const& setHash, Txns txns)
     pending_.push_back(Pending{prevLedger, setHash, std::move(txns)});
 }
 
-void
+bool
 Assembler::base(SHAMap const& set)
 {
     auto const hash = set.getHash().as_uint256();
+
+    // A set is only taken apart again if its base has since made room for
+    // newer ones.
+    if (auto const it = sets_.find(hash);
+        it != sets_.end() && hasBase(it->second))
+        return true;
+
+    // A set of another round, such as one acquired for the round before
+    // ours that only completed now, is no base for this one: its other
+    // transactions are those of another ledger, and its ttENTROPY would
+    // spoil every candidate.
+    auto const txns = entropyTxns(set);
+    if (std::any_of(txns.begin(), txns.end(), [this](auto const& tx) {
+            return !isFor(*tx, seq_);
+        }))
+        return false;
 
     // We hold the set, so nothing is waiting to build it any more.
     std::erase_if(pending_, [&](auto const& pending) {
         return pending.prevLedger == round_ && pending.setHash == hash;
     });
 
-    // A set is only taken apart again if its base has since made room for
-    // newer ones.
-    if (auto const it = sets_.find(hash);
-        it != sets_.end() && hasBase(it->second))
-        return;
-
-    auto const txns = entropyTxns(set);
     learn(txns);
 
     auto stripped = set.snapShot(true);
@@ -272,14 +296,45 @@ Assembler::base(SHAMap const& set)
         stripped->delItem(tx->key());
     stripped = stripped->snapShot(false);
 
-    auto const baseHash = stripped->getHash().as_uint256();
-    sets_[hash] = baseHash;
-    if (hasBase(baseHash))
-        return;
+    sets_[hash] = stripped->getHash().as_uint256();
+    addBase(std::move(stripped), false);
+    return true;
+}
 
-    if (bases_.size() >= maxBases)
-        bases_.erase(bases_.begin());
-    bases_.push_back(Base{++serial_, std::move(stripped), baseHash});
+void
+Assembler::openBase(SHAMap const& set)
+{
+    // The open ledger holds no pseudo-transactions, but nothing is lost by
+    // making sure.
+    auto stripped = withoutEntropy(set);
+    addBase(std::move(stripped), true);
+}
+
+bool
+Assembler::addBase(std::shared_ptr<SHAMap> stripped, bool open)
+{
+    // There is only ever one open-ledger base. The one it replaces is of an
+    // open ledger that is gone.
+    if (open)
+        std::erase_if(bases_, [](auto const& base) { return base.open; });
+
+    auto const baseHash = stripped->getHash().as_uint256();
+    if (hasBase(baseHash))
+        return false;
+
+    if (!open &&
+        std::count_if(bases_.begin(), bases_.end(), [](auto const& base) {
+            return !base.open;
+        }) >= static_cast<std::ptrdiff_t>(maxBases))
+    {
+        bases_.erase(
+            std::find_if(bases_.begin(), bases_.end(), [](auto const& base) {
+                return !base.open;
+            }));
+    }
+
+    bases_.push_back(Base{++serial_, std::move(stripped), baseHash, 0, open});
+    return true;
 }
 
 std::vector<std::shared_ptr<SHAMap>>
@@ -381,7 +436,10 @@ Assembler::learn(Txns const& txns)
     {
         if (txns_.size() >= maxTxns)
             return;
-        txns_.emplace(tx->key(), tx);
+        // Only this round's: one for another ledger would never be in a set
+        // of this round, and would keep every candidate from matching.
+        if (txns_.count(tx->key()) == 0 && isFor(*tx, seq_))
+            txns_.emplace(tx->key(), tx);
     }
 }
 

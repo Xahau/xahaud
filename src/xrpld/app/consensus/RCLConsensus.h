@@ -115,6 +115,12 @@ class RCLConsensus
         // started on builds on.
         bool rngRound_ = false;
 
+        // Whether rebuildEntropySets is running, and whether it was called
+        // again from within, through the sets it handed over. Only touched
+        // under the consensus lock.
+        bool rebuilding_ = false;
+        bool rebuildAgain_ = false;
+
     public:
         using Ledger_t = RCLCxLedger;
         using NodeID_t = NodeID;
@@ -248,29 +254,42 @@ class RCLConsensus
             name them.
 
             They are built from our own position, from the open ledger while
-            we do not have a position, and from the sets given to
-            addEntropyBase. A set a validator's entropy set named is handed
-            over as if it had been acquired from a peer. A set built on the
-            expectation that validators merge each other's contributions is
-            kept until a position names it (see acquireTxSet). What cannot be
-            built yet stays until a later call can build it or newer entropy
-            sets push it out, and is acquired from peers in the meantime as
-            before.
+            we do not have a position (only on a timer tick, see `tick`),
+            and from the sets given to addEntropyBase. A set a validator's
+           entropy set named is handed over as if it had been acquired from a
+           peer. A set built on the expectation that validators merge each
+           other's contributions is kept until a position names it (see
+           acquireTxSet). What cannot be built yet stays until a later call can
+           build it or newer entropy sets push it out, and is acquired from
+           peers in the meantime as before.
+
+            Sets are handed over only once the building is done. Handing one
+            over calls back into consensus and from there into this function
+            again (NetworkOPs::mapComplete, RCLConsensus::gotTxSet): such a
+            nested call does nothing but ask the caller for another pass.
 
             Must be called under the consensus lock, and not from within a
             call into Consensus.
 
             @param prevLedger The ledger this round builds on
+            @param seq The sequence of the ledger this round builds
             @param ours The transaction set of our position, if we have one
             @param open Whether our ledger is still open
+            @param tick Whether the open ledger may be looked at again. It is
+                        a new view after every transaction applied to it, so
+                        this is only done on a timer tick.
             @param missing The sets peers' positions name that consensus does
                            not hold (see Consensus::missingTxSets)
+            @return Whether a nested call asked for another pass, with
+                    consensus' current state.
         */
-        void
+        bool
         rebuildEntropySets(
             RCLCxLedger::ID const& prevLedger,
+            LedgerIndex seq,
             RCLTxSet const* ours,
             bool open,
+            bool tick,
             std::vector<RCLTxSet::ID> const& missing);
 
         /** featureRNG: how long a server that is not proposing puts off
@@ -680,9 +699,10 @@ private:
     mutable std::recursive_mutex mutex_;
 
     // featureRNG: try the entropy sets we remember against our current
-    // position. Requires mutex_.
+    // position. `tick` on a timer tick only (see
+    // Adaptor::rebuildEntropySets). Requires mutex_.
     void
-    rebuildEntropySets();
+    rebuildEntropySets(bool tick = false);
 
     Adaptor adaptor_;
     Consensus<Adaptor> consensus_;

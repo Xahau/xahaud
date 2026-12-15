@@ -171,16 +171,20 @@ uniqueId(uint256 const& digest, Slice const& publicKey, Slice const& signature);
 
     - the set each entropy set names, from every base it has. A base is the
       transactions other than ttENTROPY of a set of this round: our own
-      position, the open ledger before we have a position, and every set
-      acquired from a peer. A validator whose other transactions are not ours
-      usually shares them with the validators whose sets we did acquire.
+      position, the open ledger before we have a position (in a slot of its
+      own, see openBase), and every set acquired from a peer. A validator whose
+   other transactions are not ours usually shares them with the validators whose
+   sets we did acquire.
     - for every base, that base with every ttENTROPY of the round we have
       seen. This is the position the round converges on once each validator
       has merged the others' contributions, so it is there when the first
       validator proposes it, whether or not the entropy set for it arrives.
 
     Everything is built to a hash, so a base or a transaction that does not
-    belong costs a comparison and nothing else.
+    belong costs a comparison and nothing else. A ttENTROPY is only ever
+    learned for the ledger the round builds: one for any other ledger would
+    end up in every set built for the "nobody has named it yet" case, and
+    none of them could match.
 
     Not thread safe.
 */
@@ -192,7 +196,9 @@ public:
     */
     static constexpr std::size_t maxPending = 256;
 
-    /** The most bases sets are built from. */
+    /** The most bases sets are built from, not counting the open ledger's
+        (see openBase).
+    */
     static constexpr std::size_t maxBases = 8;
 
     /** The most sets kept that no entropy set has named. */
@@ -203,10 +209,13 @@ public:
         Entropy sets pushed for that round before we got to it are put to
         use. What was built for the round we were in is dropped.
 
+        @param prevLedger The ledger the round builds on
+        @param seq The sequence of the ledger the round builds: the only
+                   one a ttENTROPY of the round can be for
         @return Whether we were working on another round.
     */
     bool
-    round(uint256 const& prevLedger);
+    round(uint256 const& prevLedger, std::uint32_t seq);
 
     /** Remember an entropy set a trusted validator pushed, for any round.
 
@@ -227,9 +236,26 @@ public:
         Its transactions other than ttENTROPY become a base, its ttENTROPY
         transactions are added to the ones we know, and an entropy set
         waiting to build it is dropped.
+
+        A set holding a ttENTROPY for another ledger is not of this round (a
+        late acquisition for the round before, say) and is ignored.
+
+        When there are maxBases bases already, the oldest one makes room.
+
+        @return Whether the set is of this round.
+    */
+    bool
+    base(SHAMap const& set);
+
+    /** The open ledger, while we have no position of our own.
+
+        Like base(), but there is only ever one open-ledger base, and it is
+        not counted against maxBases: the open ledger changes with every
+        transaction applied to it, and it must not push out the bases taken
+        from sets peers acquired. A new one replaces the last.
     */
     void
-    base(SHAMap const& set);
+    openBase(SHAMap const& set);
 
     /** Build everything that can be built and has not been.
 
@@ -275,8 +301,15 @@ private:
         uint256 hash;
         // How many of txns_ the candidate we last built from it held.
         std::size_t candidateOf = 0;
+        // Taken from the open ledger (see openBase).
+        bool open = false;
     };
 
+    // Add a base, unless we have it. Returns false if we have it.
+    bool
+    addBase(std::shared_ptr<SHAMap> stripped, bool open);
+
+    // Remember the ttENTROPY transactions of this round among txns.
     void
     learn(Txns const& txns);
 
@@ -285,6 +318,9 @@ private:
 
     // The ledger the round we are working on builds on.
     uint256 round_;
+
+    // The ledger the round we are working on builds.
+    std::uint32_t seq_ = 0;
 
     // Oldest first, for every round.
     std::vector<Pending> pending_;
@@ -298,7 +334,8 @@ private:
     // The sets we hold or have built, and the base of each.
     std::map<uint256, uint256> sets_;
 
-    // Every ttENTROPY transaction seen, by ID. Only ever added to.
+    // Every ttENTROPY transaction seen for seq_, by ID. Only ever added
+    // to.
     std::map<uint256, boost::intrusive_ptr<SHAMapItem const>> txns_;
 
     // Oldest first.

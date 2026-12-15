@@ -144,6 +144,21 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         return set && hashOf(set) == setHash;
     }
 
+    // Whether consensus has taken the set into the round.
+    static bool
+    acquired(jtx::Env& env, uint256 const& setHash)
+    {
+        auto const info = env.app().getOPs().getConsensusInfo();
+        if (!info.isMember("acquired"))
+            return false;
+        for (auto const& id : info["acquired"])
+        {
+            if (id.asString() == to_string(setHash))
+                return true;
+        }
+        return false;
+    }
+
     static ConsensusPhase
     phase(jtx::Env& env)
     {
@@ -538,11 +553,31 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         BEAST_EXPECT(!have(env, hashOf(p3)));
         BEAST_EXPECT(!have(env, hashOf(p4)));
 
+        // A set that no position of this round names, such as a late
+        // acquisition for the round before, is no base for this one, even
+        // if it would do.
+        {
+            auto const stray = makeSet(env, with(theirs, {entropyTx(seq, 5)}));
+            env.app().getInboundTransactions().giveSet(
+                hashOf(stray), stray, true);
+            BEAST_EXPECT(!have(env, hashOf(p4)));
+        }
+
+        // Both propose their sets, which consensus cannot get hold of.
+        propose(env, 3, prev, hashOf(p3));
+        propose(env, 4, prev, hashOf(p4));
+        BEAST_EXPECT(!acquired(env, hashOf(p3)));
+        BEAST_EXPECT(!acquired(env, hashOf(p4)));
+
         // One of them arrives from a peer. What it holds besides ttENTROPY
-        // is what the other is built from.
+        // is what the other is built from. That one is handed to consensus
+        // from within the call that handed over the first, which comes back
+        // to us; it is built all the same, and reaches the round.
         env.app().getInboundTransactions().giveSet(hashOf(p3), p3, true);
         BEAST_EXPECT(have(env, hashOf(p3)));
         BEAST_EXPECT(have(env, hashOf(p4)));
+        BEAST_EXPECT(acquired(env, hashOf(p3)));
+        BEAST_EXPECT(acquired(env, hashOf(p4)));
 
         // And the position the round converges on is ready on their
         // transactions as well as on ours, before anybody has proposed it
@@ -550,7 +585,7 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         auto const merged =
             makeSet(env, with(theirs, sorted(with(ourEntropy, {e3, e4}))));
         BEAST_EXPECT(!have(env, hashOf(merged)));
-        propose(env, 3, prev, hashOf(merged));
+        propose(env, 6, prev, hashOf(merged));
         BEAST_EXPECT(have(env, hashOf(merged)));
 
         BEAST_EXPECT(phase(env) == ConsensusPhase::establish);
