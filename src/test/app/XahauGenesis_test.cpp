@@ -3795,6 +3795,13 @@ struct XahauGenesis_test : public beast::unit_test::suite
             .parentCloseTime;
     }
 
+    // The sfRewardTime a ClaimReward applied to the open ledger will write.
+    NetClock::time_point
+    rewardTime(jtx::Env& env)
+    {
+        return lastClose(env);
+    }
+
     void
     validateTime(NetClock::time_point const& value, std::uint64_t ledgerTime)
     {
@@ -4077,7 +4084,6 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         Env env{
             *this, makeNetworkConfig(21337), features - featureXahauGenesis};
-        bool const has240819 = env.current()->rules().enabled(fix240819);
 
         double const rateDrops = 0.00333333333 * 1'000'000;
         STAmount const feesXRP = XRP(1);
@@ -4134,7 +4140,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         STAmount const preDavid = env.balance(david);
         STAmount const preEdward = env.balance(edward);
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -4156,14 +4162,8 @@ struct XahauGenesis_test : public beast::unit_test::suite
         BEAST_EXPECT(env.balance(edward).value() == preEdward.value());
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
 
         env(claimReward(user, env.master), fee(feesXRP), ter(tecHOOK_REJECTED));
         env.close();
@@ -4183,7 +4183,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         STAmount const preDavid1 = env.balance(david);
         STAmount const preEdward1 = env.balance(edward);
         STAmount const preUser1 = env.balance(user);
-        NetClock::time_point const preTime1 = lastClose(env);
+        NetClock::time_point const preTime1 = rewardTime(env);
         std::uint32_t const preLedger1 = env.current()->seq();
         auto const [acct1, acctSle1] = accountKeyAndSle(*env.current(), user);
 
@@ -4212,7 +4212,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
             user,
             preLedger1,
             preLedger1 + 1,
-            has240819 ? (preUser1 - feesXRP) : postUser1,
+            preUser1 - feesXRP,
             preTime1));
     }
 
@@ -4313,7 +4313,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         STAmount const preDavid = env.balance(david);
         STAmount const preEdward = env.balance(edward);
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -4337,15 +4337,8 @@ struct XahauGenesis_test : public beast::unit_test::suite
         BEAST_EXPECT(env.balance(edward) == preEdward + l1Reward);
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
     }
 
     void
@@ -4448,7 +4441,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
             STAmount const preCarol = env.balance(carol);
             STAmount const preDavid = env.balance(david);
             STAmount const preEdward = env.balance(edward);
-            NetClock::time_point const preTime = lastClose(env);
+            NetClock::time_point const preTime = rewardTime(env);
             std::uint32_t const preLedger = env.current()->seq();
             auto const [acct, acctSle] =
                 accountKeyAndSle(*env.current(), alice);
@@ -4473,13 +4466,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
             // validate account fields
             STAmount const postAlice = preAlice + netReward + l1Reward;
-            bool const has240819 = env.current()->rules().enabled(fix240819);
             BEAST_EXPECT(expectAccountFields(
                 env,
                 alice,
                 preLedger,
                 preLedger + 1,
-                has240819 ? (preAlice - feesXRP) : postAlice,
+                preAlice - feesXRP,
                 preTime));
         }
     }
@@ -4493,7 +4485,6 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         Env env{
             *this, makeNetworkConfig(21337), features - featureXahauGenesis};
-        bool const has240819 = env.current()->rules().enabled(fix240819);
 
         double const rateDrops = 0.00333333333 * 1'000'000;
         STAmount const feesXRP = XRP(1);
@@ -4545,7 +4536,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -4561,14 +4552,8 @@ struct XahauGenesis_test : public beast::unit_test::suite
             rewardUserAmount(*acctSle, preLedger, rateDrops);
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
 
         // opt out of claim rewards
         env(claimReward(user, std::nullopt, 1), fee(feesXRP), ter(tesSUCCESS));
@@ -4578,7 +4563,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // pre claim values
         std::uint32_t const preLedger1 = env.current()->seq();
-        NetClock::time_point const preTime1 = lastClose(env);
+        NetClock::time_point const preTime1 = rewardTime(env);
 
         // opt in for claim rewards
         env(claimReward(user, env.master), fee(feesXRP), ter(tesSUCCESS));
@@ -4593,7 +4578,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
             user,
             preLedger1,
             preLedger1 + 1,
-            has240819 ? (env.balance(user) + feesXRP) : env.balance(user),
+            env.balance(user) + feesXRP,
             preTime1));
     }
 
@@ -4659,7 +4644,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -4675,15 +4660,13 @@ struct XahauGenesis_test : public beast::unit_test::suite
             rewardUserAmount(*acctSle, preLedger, rateDrops);
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         bool const has20261005 = env.current()->rules().enabled(fix20261005);
         BEAST_EXPECT(expectAccountFields(
             env,
             user,
             preLedger,
-            (has240819 && !has20261005) ? preLedger : preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
+            !has20261005 ? preLedger : preLedger + 1,
+            preUser - feesXRP,
             preTime));
     }
 
@@ -4742,7 +4725,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -4758,15 +4741,8 @@ struct XahauGenesis_test : public beast::unit_test::suite
             rewardUserAmount(*acctSle, preLedger, rateDrops);
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
     }
 
     void
@@ -5096,7 +5072,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
             // define pre close values
             STAmount const preUser = env.balance(user);
-            NetClock::time_point const preTime = lastClose(env);
+            NetClock::time_point const preTime = rewardTime(env);
             std::uint32_t const preLedger = env.current()->seq();
             auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5112,14 +5088,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
                 rewardUserAmount(*acctSle, preLedger, rateDrops);
 
             // validate account fields
-            STAmount const postUser = preUser + netReward;
-            bool const has240819 = env.current()->rules().enabled(fix240819);
             BEAST_EXPECT(expectAccountFields(
                 env,
                 user,
                 preLedger,
                 preLedger + 1,
-                has240819 ? (preUser - feesXRP) : postUser,
+                preUser - feesXRP,
                 preTime));
         }
 
@@ -5191,7 +5165,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5203,22 +5177,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (has240819 ? XRP(6.383333) : XRP(6.663333)));
+        BEAST_EXPECT(netReward == XRP(6.383333));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (has240819 ? XRP(2005.383333) : XRP(2005.663333)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(2005.383333));
     }
 
     void
@@ -5285,7 +5252,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5297,7 +5264,6 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
         BEAST_EXPECT(netReward == XRP(3.583333));
@@ -5305,12 +5271,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
         BEAST_EXPECT(postUser == XRP(1002.583323));
     }
 
@@ -5375,7 +5336,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5387,22 +5348,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (has240819 ? XRP(3.606666) : XRP(6.663333)));
+        BEAST_EXPECT(netReward == XRP(3.606666));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (has240819 ? XRP(2002.606666) : XRP(2005.663333)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(2002.606666));
     }
 
     void
@@ -5469,7 +5423,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5481,22 +5435,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (has240819 ? XRP(3.583333) : XRP(6.149999)));
+        BEAST_EXPECT(netReward == XRP(3.583333));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (has240819 ? XRP(1002.583323) : XRP(1005.149989)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(1002.583323));
     }
 
     void
@@ -5557,7 +5504,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5569,22 +5516,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const hasFix = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (hasFix ? XRP(3.329999) : XRP(3.329999)));
+        BEAST_EXPECT(netReward == XRP(3.329999));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            hasFix ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (hasFix ? XRP(1002.329999) : XRP(1002.329999)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(1002.329999));
     }
 
     void
@@ -5648,7 +5588,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
-        NetClock::time_point const preTime = lastClose(env);
+        NetClock::time_point const preTime = rewardTime(env);
         std::uint32_t const preLedger = env.current()->seq();
         auto const [acct, acctSle] = accountKeyAndSle(*env.current(), user);
 
@@ -5660,22 +5600,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const hasFix = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (hasFix ? XRP(3.479999) : XRP(6.663333)));
+        BEAST_EXPECT(netReward == XRP(3.479999));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            hasFix ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (hasFix ? XRP(2002.479999) : XRP(2005.663333)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(2002.479999));
     }
 
     void
@@ -5685,9 +5618,8 @@ struct XahauGenesis_test : public beast::unit_test::suite
         using namespace std::chrono_literals;
         testcase("test fix20261005");
 
-        bool const has240819 = features[fix240819];
         bool const has20261005 = features[fix20261005];
-        bool const nofix = !(has240819 && has20261005);
+        bool const nofix = !has20261005;
 
         Env env{
             *this, makeNetworkConfig(21337), features - featureXahauGenesis};
@@ -5747,7 +5679,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         std::uint32_t const fundMarker =
             env.le(keylet::account(user))->getFieldU32(sfRewardLgrLast);
 
-        bool const markerFrozen = has240819 && !has20261005;
+        bool const markerFrozen = !has20261005;
         if (markerFrozen)
             BEAST_EXPECT(fundMarker == drainMarker);
         else
@@ -5909,7 +5841,6 @@ struct XahauGenesis_test : public beast::unit_test::suite
         auto const sa = supported_amendments();
         testGovernHookWithFeats(sa);
         testRewardHookWithFeats(sa);
-        testRewardHookWithFeats(sa - fix240819);
         testRewardHookWithFeats(sa - fix20261005);
     }
 };
