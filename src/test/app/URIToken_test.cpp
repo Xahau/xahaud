@@ -3297,6 +3297,53 @@ struct URIToken_test : public beast::unit_test::suite
             BEAST_EXPECT(env.balance(bob) == preBob + XRP(1000));
         }
 
+        // XAH sale: fee skipped when the recipient requires deposit
+        // authorization, unless the seller is preauthorized
+        for (bool const preauth : {false, true})
+        {
+            Env env{*this, features};
+            auto const alice = Account("alice");  // URIToken issuer
+            auto const bob = Account("bob");
+            auto const carol = Account("carol");
+            auto const dave = Account("dave");  // fee recipient
+            env.fund(XRP(10000), alice, bob, carol, dave);
+            env.close();
+
+            std::string const uri(17, '?');
+            auto const tid = uritoken::tokenid(alice, uri);
+            auto const tidStr = to_string(tid);
+
+            // Mint with 10% fee, recipient = dave
+            env(uritoken::mint(alice, uri),
+                uritoken::xfee(10000),
+                uritoken::xfee_recipient(dave),
+                uritoken::dest(bob),
+                uritoken::amt(XRP(0)));
+            env.close();
+
+            env(uritoken::buy(bob, tidStr), uritoken::amt(XRP(0)));
+            env.close();
+
+            env(fset(dave, asfDepositAuth));
+            if (preauth)
+                env(deposit::auth(dave, bob));
+            env.close();
+
+            // Bob lists for 1000 XRP
+            env(uritoken::sell(bob, tidStr), uritoken::amt(XRP(1000)));
+            env.close();
+
+            auto const preBob = env.balance(bob);
+            auto const preDave = env.balance(dave);
+            auto const feeAmt = preauth ? XRP(100) : XRP(0);
+
+            env(uritoken::buy(carol, tidStr), uritoken::amt(XRP(1000)));
+            env.close();
+
+            BEAST_EXPECT(env.balance(dave) == preDave + feeAmt);
+            BEAST_EXPECT(env.balance(bob) == preBob + XRP(1000) - feeAmt);
+        }
+
         // IOU sale: fee skipped when recipient has no trust line
         {
             Env env{*this, features};

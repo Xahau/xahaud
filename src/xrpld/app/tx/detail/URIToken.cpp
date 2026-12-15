@@ -87,10 +87,22 @@ payTransferFee(
     if (!(feeAmt > beast::zero))
         return tesSUCCESS;
 
-    if (!view.exists(keylet::account(feeRecipient)))
+    auto const sleRecipient = view.read(keylet::account(feeRecipient));
+    if (!sleRecipient)
     {
         JLOG(j.trace()) << "URIToken: skipping transfer fee - "
                            "recipient account does not exist";
+        return tesSUCCESS;
+    }
+
+    // A designated recipient never agreed to receive the fee, so honour
+    // its DepositAuth: the seller, who sends the fee, must be preauthorized.
+    // The issuer chose the fee itself and is not subject to this check.
+    if (feeRecipient != issuer && (sleRecipient->getFlags() & lsfDepositAuth) &&
+        !view.exists(keylet::depositPreauth(feeRecipient, seller)))
+    {
+        JLOG(j.trace()) << "URIToken: skipping transfer fee - "
+                           "recipient requires deposit authorization";
         return tesSUCCESS;
     }
 
