@@ -34,6 +34,7 @@
 #include <xrpl/protocol/FeeUnits.h>
 #include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/SystemParameters.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/nftPageMask.h>
 
@@ -717,13 +718,14 @@ TransfersNotFrozen::visitEntry(
         return;
     }
 
-    auto const balanceChange = calculateBalanceChange(before, after, isDelete);
-    if (balanceChange.signum() == 0)
+    auto const balanceChangeSign =
+        calculateBalanceChange(before, after, isDelete);
+    if (balanceChangeSign == 0)
     {
         return;
     }
 
-    recordBalanceChanges(after, balanceChange);
+    recordBalanceChanges(after, balanceChangeSign);
 }
 
 bool
@@ -808,33 +810,29 @@ TransfersNotFrozen::isValidEntry(
         (!before || before->getType() == ltRIPPLE_STATE);
 }
 
-STAmount
+int
 TransfersNotFrozen::calculateBalanceChange(
     std::shared_ptr<SLE const> const& before,
     std::shared_ptr<SLE const> const& after,
     bool isDelete)
 {
-    auto const getBalance = [](auto const& line, auto const& other, bool zero) {
-        STAmount amt = line ? line->getFieldAmount(sfBalance)
-                            : other->getFieldAmount(sfBalance).zeroed();
-        return zero ? amt.zeroed() : amt;
-    };
-
     /* Trust lines can be created dynamically by other transactions such as
      * Payment and OfferCreate that cross offers. Such trust line won't be
      * created frozen, but the sender might be, so the starting balance must be
-     * treated as zero.
-     */
-    auto const balanceBefore = getBalance(before, after, false);
-
-    /* Same as above, trust lines can be dynamically deleted, and for frozen
+     * treated as zero: a missing `before` stands for a zero balance.
+     *
+     * Same as above, trust lines can be dynamically deleted, and for frozen
      * trust lines, payments not involving the issuer must be blocked. This is
      * achieved by treating the final balance as zero when isDelete=true to
      * ensure frozen line restrictions are enforced even during deletion.
+     *
+     * Only the sign of the change is used. It is taken from the exact
+     * balances: once a line holds an integer balance, a real change can sit
+     * entirely below the sixteenth digit and would not show in the
+     * difference of two legacy views.
      */
-    auto const balanceAfter = getBalance(after, before, isDelete);
-
-    return balanceAfter - balanceBefore;
+    return trustBalanceDeltaSign(
+        before.get(), isDelete ? nullptr : after.get());
 }
 
 void
@@ -854,10 +852,9 @@ TransfersNotFrozen::recordBalance(Issue const& issue, BalanceChange change)
 void
 TransfersNotFrozen::recordBalanceChanges(
     std::shared_ptr<SLE const> const& after,
-    STAmount const& balanceChange)
+    int balanceChangeSign)
 {
-    auto const balanceChangeSign = balanceChange.signum();
-    auto const currency = after->getFieldAmount(sfBalance).getCurrency();
+    auto const currency = trustBalance(*after).getCurrency();
 
     // Change from low account's perspective, which is trust line default
     recordBalance(
@@ -1966,7 +1963,10 @@ ValidLockedBalance::visitEntry(
         after->isFieldPresent(sfLockedBalance))
     {
         iouIOULockedBalanceAfter_ = (*after)[sfLockedBalance];
-        iouIOUBalanceAfter_ = (*after)[sfBalance];
+        // The 16 digit view is enough here: a locked balance has at most
+        // 16 digits, so it exceeds the exact balance if and only if it
+        // exceeds the view.
+        iouIOUBalanceAfter_ = trustBalance(*after);
     }
 }
 
@@ -1992,6 +1992,95 @@ ValidLockedBalance::finalize(
                                "greater than balance";
             return false;
         }
+    }
+
+    return true;
+}
+
+//------------------------------------------------------------------------------
+
+void
+ValidTrustLineBalance::visitEntry(
+    bool,
+    std::shared_ptr<SLE const> const& before,
+    std::shared_ptr<SLE const> const& after)
+{
+    if (!after || after->getType() != ltRIPPLE_STATE)
+        return;
+
+    bool const legacy = after->isFieldPresent(sfBalance);
+    bool const integer = after->isFieldPresent(sfBalanceInt);
+
+    if (integer)
+        integerSeen_ = true;
+
+    if (legacy == integer)
+    {
+        // both, or neither
+        malformed_ = true;
+        return;
+    }
+
+    if (integer)
+    {
+        // A stored balance is zero or at least the smallest legacy amount.
+        // (STInt640 itself cannot hold anything above the largest.)
+        Int640 const balance = trustBalanceExact(*after);
+        if (balance != 0 &&
+            boost::multiprecision::abs(balance) < int640::minVisible())
+            malformed_ = true;
+        return;
+    }
+
+    // The line is in legacy form. That is fine only if it was already in
+    // legacy form and this transaction did not write its balance.
+    if (!before || before->getType() != ltRIPPLE_STATE)
+        legacyWrite_ = true;
+    else if (before->isFieldPresent(sfBalanceInt))
+        reverted_ = true;
+    else if (
+        before->getFieldAmount(sfBalance) != after->getFieldAmount(sfBalance))
+        legacyWrite_ = true;
+}
+
+bool
+ValidTrustLineBalance::finalize(
+    STTx const&,
+    TER const,
+    XRPAmount const,
+    ReadView const& view,
+    beast::Journal const& j)
+{
+    if (!view.rules().enabled(featureIntegerBalances))
+    {
+        if (integerSeen_)
+        {
+            JLOG(j.fatal()) << "Invariant failed: integer trust line balance "
+                               "without featureIntegerBalances";
+            return false;
+        }
+        return true;
+    }
+
+    if (malformed_)
+    {
+        JLOG(j.fatal()) << "Invariant failed: trust line balance is missing, "
+                           "duplicated or below the smallest legal value";
+        return false;
+    }
+
+    if (reverted_)
+    {
+        JLOG(j.fatal()) << "Invariant failed: integer trust line balance "
+                           "reverted to the legacy form";
+        return false;
+    }
+
+    if (legacyWrite_)
+    {
+        JLOG(j.fatal()) << "Invariant failed: trust line balance written in "
+                           "the legacy form";
+        return false;
     }
 
     return true;

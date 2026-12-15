@@ -53,6 +53,7 @@ class STNumber;
 class STXChainBridge;
 class STVector256;
 class STCurrency;
+class STInt640;
 class Definitions;
 
 #pragma push_macro("XMACRO")
@@ -90,6 +91,10 @@ class Definitions;
     STYPE(STI_ISSUE, 24)                          \
     STYPE(STI_XCHAIN_BRIDGE, 25)                  \
     STYPE(STI_CURRENCY, 26)                       \
+                                                  \
+    /* Xahau types: codes kept clear of the */    \
+    /* upstream allocation above */               \
+    STYPE(STI_INT640, 40)                         \
                                                   \
     /* high-level types */                        \
     /* cannot be serialized inside other types */ \
@@ -354,6 +359,7 @@ using SF_AMOUNT = TypedField<STAmount>;
 using SF_ISSUE = TypedField<STIssue>;
 using SF_CURRENCY = TypedField<STCurrency>;
 using SF_NUMBER = TypedField<STNumber>;
+using SF_INT640 = TypedField<STInt640>;
 using SF_VL = TypedField<STBlob>;
 using SF_VECTOR256 = TypedField<STVector256>;
 using SF_XCHAIN_BRIDGE = TypedField<STXChainBridge>;

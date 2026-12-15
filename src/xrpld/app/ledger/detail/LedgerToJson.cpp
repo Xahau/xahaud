@@ -27,6 +27,7 @@
 #include <xrpld/rpc/MPTokenIssuanceID.h>
 #include <xrpld/rpc/detail/RPCHelpers.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/jss.h>
 
 namespace ripple {
@@ -148,7 +149,8 @@ fillJsonTx(
 
         if (stMeta)
         {
-            txJson[jss::meta] = stMeta->getJson(JsonOptions::none);
+            txJson[jss::meta] =
+                withLegacyBalances(*stMeta).getJson(JsonOptions::none);
 
             // If applicable, insert delivered amount
             if (txnType == ttPAYMENT || txnType == ttCHECK_CASH)
@@ -185,7 +187,8 @@ fillJsonTx(
         RPC::insertDeliverMax(txJson, txnType, fill.context->apiVersion);
         if (stMeta)
         {
-            txJson[jss::metaData] = stMeta->getJson(JsonOptions::none);
+            txJson[jss::metaData] =
+                withLegacyBalances(*stMeta).getJson(JsonOptions::none);
 
             // If applicable, insert delivered amount
             if (txnType == ttPAYMENT || txnType == ttCHECK_CASH)

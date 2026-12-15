@@ -348,7 +348,7 @@ private:
         std::shared_ptr<SLE const> const& before,
         std::shared_ptr<SLE const> const& after);
 
-    STAmount
+    int
     calculateBalanceChange(
         std::shared_ptr<SLE const> const& before,
         std::shared_ptr<SLE const> const& after,
@@ -360,7 +360,7 @@ private:
     void
     recordBalanceChanges(
         std::shared_ptr<SLE const> const& after,
-        STAmount const& balanceChange);
+        int balanceChangeSign);
 
     std::shared_ptr<SLE const>
     findIssuer(AccountID const& issuerID, ReadView const& view);
@@ -709,6 +709,43 @@ public:
 };
 
 /**
+ * @brief Invariant: a trust line holds its balance in exactly one form.
+ *
+ * With featureIntegerBalances a RippleState carries either the legacy
+ * sfBalance or the integer sfBalanceInt, never both and never neither, and:
+ *
+ * - any transaction that creates a line, or changes a line's balance, leaves
+ *   it in integer form (this is the amortised conversion, and the check that
+ *   no balance writer was missed);
+ * - a line never goes back from integer to legacy form;
+ * - an integer balance is zero or at least the smallest legacy amount.
+ *
+ * Without the amendment no line may carry sfBalanceInt at all.
+ */
+class ValidTrustLineBalance
+{
+    bool integerSeen_ = false;
+    bool malformed_ = false;
+    bool reverted_ = false;
+    bool legacyWrite_ = false;
+
+public:
+    void
+    visitEntry(
+        bool,
+        std::shared_ptr<SLE const> const&,
+        std::shared_ptr<SLE const> const&);
+
+    bool
+    finalize(
+        STTx const&,
+        TER const,
+        XRPAmount const,
+        ReadView const&,
+        beast::Journal const&);
+};
+
+/**
  * @brief Invariant: AppLoader objects stay consistent with their owners.
  *
  * An ltAPP_LOADER is in no owner directory, so nothing else would notice it
@@ -759,6 +796,7 @@ using InvariantChecks = std::tuple<
     ValidPermissionedDomain,
     ValidAMM,
     ValidLockedBalance,
+    ValidTrustLineBalance,
     ValidAppLoader>;
 
 /**

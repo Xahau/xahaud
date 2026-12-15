@@ -30,6 +30,7 @@
 #include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/STBitString.h>
 #include <xrpl/protocol/STBlob.h>
+#include <xrpl/protocol/STInt640.h>
 #include <xrpl/protocol/STInteger.h>
 #include <xrpl/protocol/STIssue.h>
 #include <xrpl/protocol/STParsedJSON.h>
@@ -573,6 +574,19 @@ parseLeaf(
             }
 
             break;
+
+        case STI_INT640: {
+            std::optional<Int640> parsed;
+            if (value.isString())
+                parsed = int640::fromDecimal(value.asString());
+            if (!parsed)
+            {
+                error = invalid_data(json_name, fieldName);
+                return ret;
+            }
+            ret = detail::make_stvar<STInt640>(field, *parsed);
+            break;
+        }
 
         case STI_VECTOR256:
             if (!value.isArrayOrNull())

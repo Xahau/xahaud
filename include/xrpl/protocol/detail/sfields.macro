@@ -230,6 +230,9 @@ TYPED_SFIELD(sfGovernanceFlags,          UINT256,   99)
 // number (common)
 TYPED_SFIELD(sfNumber,                   NUMBER,     1)
 
+// 640-bit integer, a count of IOU quanta (featureIntegerBalances)
+TYPED_SFIELD(sfBalanceInt,               INT640,     1)
+
 // currency amount (common)
 TYPED_SFIELD(sfAmount,                   AMOUNT,     1)
 TYPED_SFIELD(sfBalance,                  AMOUNT,     2)

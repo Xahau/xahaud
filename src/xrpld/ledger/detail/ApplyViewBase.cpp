@@ -20,6 +20,7 @@
 #include <xrpld/ledger/detail/ApplyViewBase.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/protocol/STAccount.h>
+#include <xrpl/protocol/TrustBalance.h>
 
 namespace ripple {
 namespace detail {
@@ -194,6 +195,10 @@ ApplyViewBase::balanceChanges(ReadView const& view) const
                     std::shared_ptr<SLE const> const& after) {
         STAmount oldBalance;
         STAmount newBalance;
+        // Set for a modified trust line: the difference of the exact
+        // balances, which newBalance - oldBalance cannot give once either
+        // side is an integer balance wider than 16 digits.
+        std::optional<STAmount> exactDelta;
         AccountID lowID;
         AccountID highID;
 
@@ -215,7 +220,7 @@ ApplyViewBase::balanceChanges(ReadView const& view) const
                 case ltRIPPLE_STATE:
                     lowID = (*before)[sfLowLimit].getIssuer();
                     highID = (*before)[sfHighLimit].getIssuer();
-                    oldBalance = (*before)[sfBalance];
+                    oldBalance = trustBalance(*before);
                     newBalance = oldBalance.zeroed();
                     break;
                 case ltOFFER:
@@ -240,7 +245,7 @@ ApplyViewBase::balanceChanges(ReadView const& view) const
                 case ltRIPPLE_STATE:
                     lowID = (*after)[sfLowLimit].getIssuer();
                     highID = (*after)[sfHighLimit].getIssuer();
-                    newBalance = (*after)[sfBalance];
+                    newBalance = trustBalance(*after);
                     oldBalance = newBalance.zeroed();
                     break;
                 case ltOFFER:
@@ -269,8 +274,9 @@ ApplyViewBase::balanceChanges(ReadView const& view) const
                 case ltRIPPLE_STATE:
                     lowID = (*after)[sfLowLimit].getIssuer();
                     highID = (*after)[sfHighLimit].getIssuer();
-                    oldBalance = (*before)[sfBalance];
-                    newBalance = (*after)[sfBalance];
+                    oldBalance = trustBalance(*before);
+                    newBalance = trustBalance(*after);
+                    exactDelta = trustBalanceDelta(*before, *after);
                     break;
                 case ltOFFER:
                     // TBD
@@ -280,7 +286,7 @@ ApplyViewBase::balanceChanges(ReadView const& view) const
             }
         }
         // The following are now set, put them in the map
-        auto delta = newBalance - oldBalance;
+        auto delta = exactDelta ? *exactDelta : newBalance - oldBalance;
         auto const cur = newBalance.getCurrency();
         result[std::make_tuple(lowID, highID, cur)] = delta;
         auto r = result.emplace(std::make_tuple(lowID, lowID, cur), delta);

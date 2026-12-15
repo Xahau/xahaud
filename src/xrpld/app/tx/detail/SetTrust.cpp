@@ -24,6 +24,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Quality.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/st.h>
 
 namespace {
@@ -391,7 +392,7 @@ SetTrust::doApply()
         // Balances
         //
 
-        saLowBalance = sleRippleState->getFieldAmount(sfBalance);
+        saLowBalance = trustBalance(*sleRippleState);
         saHighBalance = -saLowBalance;
 
         //

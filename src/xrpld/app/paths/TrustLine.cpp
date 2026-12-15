@@ -20,6 +20,7 @@
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/paths/TrustLine.h>
 #include <xrpl/protocol/STAmount.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <cstdint>
 #include <memory>
 
@@ -31,7 +32,7 @@ TrustLineBase::TrustLineBase(
     : key_(sle->key())
     , mLowLimit(sle->getFieldAmount(sfLowLimit))
     , mHighLimit(sle->getFieldAmount(sfHighLimit))
-    , mBalance(sle->getFieldAmount(sfBalance))
+    , mBalance(trustBalance(*sle))
     , mLockedBalance((*sle)[~sfLockedBalance])
     , mLockCount((*sle)[~sfLockCount])
     , mFlags(sle->getFieldU32(sfFlags))

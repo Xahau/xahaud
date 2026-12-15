@@ -23,6 +23,7 @@
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/MPTAmount.h>
 #include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/st.h>
 
@@ -124,7 +125,7 @@ preclaimHelper<Issue>(
     if (!sleRippleState)
         return tecNO_LINE;
 
-    STAmount const balance = (*sleRippleState)[sfBalance];
+    STAmount const balance = trustBalance(*sleRippleState);
 
     // If balance is positive, issuer must have higher address than holder
     if (balance > beast::zero && issuer < holder)

@@ -26,6 +26,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Rules.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/jss.h>
 #include <boost/format.hpp>
 #include <algorithm>
@@ -124,6 +125,11 @@ STLedgerEntry::getJson(JsonOptions options) const
     Json::Value ret(STObject::getJson(options));
 
     ret[jss::index] = to_string(key_);
+
+    // An integer-balance trust line still reports the legacy Balance, so
+    // that nothing reading ledger objects as JSON has to change.
+    if (getType() == ltRIPPLE_STATE && hasIntegerBalance(*this))
+        ret[sfBalance.jsonName] = trustBalance(*this).getJson(options);
 
     if (getType() == ltMPTOKEN_ISSUANCE)
         ret[jss::mpt_issuance_id] = to_string(

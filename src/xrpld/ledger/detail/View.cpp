@@ -26,6 +26,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/Quality.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/st.h>
 #include <optional>
 
@@ -355,7 +356,7 @@ accountHolds(
 
     if (allowBalance)
     {
-        amount = sle->getFieldAmount(sfBalance);
+        amount = trustBalance(*sle);
         if (account > issuer)
         {
             // Put balance in account terms.
@@ -1052,8 +1053,18 @@ trustCreate(
     adjustOwnerCount(view, sleAccount, 1, j);
 
     // ONLY: Create ripple balance.
-    sleRippleState->setFieldAmount(
-        sfBalance, bSetHigh ? -saBalance : saBalance);
+    if (view.rules().enabled(featureIntegerBalances))
+    {
+        // New lines are born in integer form.
+        Int640 const balance =
+            normalizeTrustBalance(int640::fromAmount(saBalance));
+        setTrustBalance(*sleRippleState, bSetHigh ? Int640(-balance) : balance);
+    }
+    else
+    {
+        sleRippleState->setFieldAmount(
+            sfBalance, bSetHigh ? -saBalance : saBalance);
+    }
 
     view.creditHook(
         uSrcAccountID, uDstAccountID, saBalance, saBalance.zeroed());
@@ -1134,7 +1145,7 @@ isTrustDefault(
     if ((acFlags & lsfDefaultRipple) && (tlFlags & fNoRipple))
         return false;
 
-    if (line->getFieldAmount(sfBalance) != beast::zero)
+    if (trustBalance(*line) != beast::zero)
         return false;
 
     if (line->isFieldPresent(sfLockedBalance))
@@ -1193,6 +1204,52 @@ offerDelete(ApplyView& view, std::shared_ptr<SLE> const& sle, beast::Journal j)
     return tesSUCCESS;
 }
 
+// Subtract saAmount from a trust line balance, both in the sender's terms.
+//
+// Before featureIntegerBalances this is `saBalance -= saAmount` and nothing
+// is returned. With it the subtraction is made on the exact balance (see
+// debitTrustBalance), the exact result is returned, in the sender's terms,
+// and saBalance becomes its 16 digit view. That view is zero only if the
+// exact balance is zero and always has the exact sign, so the reserve and
+// deletion logic that follows a debit works on it unchanged.
+static std::optional<Int640>
+debitTrustLine(
+    ReadView const& view,
+    SLE const& sleRippleState,
+    bool bSenderHigh,
+    STAmount& saBalance,
+    STAmount const& saAmount)
+{
+    if (!view.rules().enabled(featureIntegerBalances))
+    {
+        saBalance -= saAmount;
+        return std::nullopt;
+    }
+
+    Int640 exact = trustBalanceExact(sleRippleState);
+    if (bSenderHigh)
+        exact = -exact;
+    exact = debitTrustBalance(exact, saAmount);
+    saBalance = int640::toAmount(exact, saBalance.issue());
+    return exact;
+}
+
+// Write a trust line balance back. saBalance is in the low account's terms.
+// exact, when set, is what debitTrustLine returned (sender's terms), and the
+// line is written in, and so converted to, integer form.
+static void
+storeTrustLineBalance(
+    SLE& sleRippleState,
+    bool bSenderHigh,
+    STAmount const& saBalance,
+    std::optional<Int640> const& exact)
+{
+    if (exact)
+        setTrustBalance(sleRippleState, bSenderHigh ? Int640(-*exact) : *exact);
+    else
+        sleRippleState.setFieldAmount(sfBalance, saBalance);
+}
+
 // Direct send w/o fees:
 // - Redeeming IOUs and/or sending sender's own IOUs.
 // - Create trust line if needed.
@@ -1233,7 +1290,7 @@ rippleCreditIOU(
     // If the line exists, modify it accordingly.
     if (auto const sleRippleState = view.peek(index))
     {
-        STAmount saBalance = sleRippleState->getFieldAmount(sfBalance);
+        STAmount saBalance = trustBalance(*sleRippleState);
 
         if (bSenderHigh)
             saBalance.negate();  // Put balance in sender terms.
@@ -1242,7 +1299,8 @@ rippleCreditIOU(
 
         STAmount const saBefore = saBalance;
 
-        saBalance -= saAmount;
+        auto const exactBalance = debitTrustLine(
+            view, *sleRippleState, bSenderHigh, saBalance, saAmount);
 
         JLOG(j.trace()) << "rippleCreditIOU: " << to_string(uSenderID) << " -> "
                         << to_string(uReceiverID)
@@ -1297,7 +1355,8 @@ rippleCreditIOU(
             saBalance.negate();
 
         // Want to reflect balance to zero even if we are deleting line.
-        sleRippleState->setFieldAmount(sfBalance, saBalance);
+        storeTrustLineBalance(
+            *sleRippleState, bSenderHigh, saBalance, exactBalance);
         // ONLY: Adjust ripple balance.
 
         if (bDelete)
@@ -1801,14 +1860,15 @@ issueIOU(
 
     if (auto state = view.peek(index))
     {
-        STAmount final_balance = state->getFieldAmount(sfBalance);
+        STAmount final_balance = trustBalance(*state);
 
         if (bSenderHigh)
             final_balance.negate();  // Put balance in sender terms.
 
         STAmount const start_balance = final_balance;
 
-        final_balance -= amount;
+        auto const exact_balance =
+            debitTrustLine(view, *state, bSenderHigh, final_balance, amount);
 
         auto const must_delete = updateTrustLine(
             view,
@@ -1827,7 +1887,8 @@ issueIOU(
         // Adjust the balance on the trust line if necessary. We do this even if
         // we are going to delete the line to reflect the correct balance at the
         // time of deletion.
-        state->setFieldAmount(sfBalance, final_balance);
+        storeTrustLineBalance(
+            *state, bSenderHigh, final_balance, exact_balance);
         if (must_delete)
             return trustDelete(
                 view,
@@ -1900,14 +1961,15 @@ redeemIOU(
     if (auto state =
             view.peek(keylet::line(account, issue.account, issue.currency)))
     {
-        STAmount final_balance = state->getFieldAmount(sfBalance);
+        STAmount final_balance = trustBalance(*state);
 
         if (bSenderHigh)
             final_balance.negate();  // Put balance in sender terms.
 
         STAmount const start_balance = final_balance;
 
-        final_balance -= amount;
+        auto const exact_balance =
+            debitTrustLine(view, *state, bSenderHigh, final_balance, amount);
 
         auto const must_delete = updateTrustLine(
             view, state, bSenderHigh, account, start_balance, final_balance, j);
@@ -1920,7 +1982,8 @@ redeemIOU(
         // Adjust the balance on the trust line if necessary. We do this even if
         // we are going to delete the line to reflect the correct balance at the
         // time of deletion.
-        state->setFieldAmount(sfBalance, final_balance);
+        storeTrustLineBalance(
+            *state, bSenderHigh, final_balance, exact_balance);
 
         if (must_delete)
         {

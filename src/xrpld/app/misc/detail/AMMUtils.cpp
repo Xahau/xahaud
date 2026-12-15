@@ -24,6 +24,7 @@
 #include <xrpl/protocol/AMMCore.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/STObject.h>
+#include <xrpl/protocol/TrustBalance.h>
 
 namespace ripple {
 
@@ -142,7 +143,7 @@ ammLPHolds(
     }
     else
     {
-        amount = sle->getFieldAmount(sfBalance);
+        amount = trustBalance(*sle);
         if (lpAccount > ammAccount)
         {
             // Put balance in account terms.
@@ -247,7 +248,7 @@ ammAccountHolds(
              sle &&
              !isFrozen(view, ammAccountID, issue.currency, issue.account))
     {
-        auto amount = (*sle)[sfBalance];
+        auto amount = trustBalance(*sle);
         if (ammAccountID > issue.account)
             amount.negate();
         amount.setIssuer(issue.account);
@@ -285,7 +286,7 @@ deleteAMMTrustLines(
             }
 
             // Trustlines must have zero balance
-            if (sleItem->getFieldAmount(sfBalance) != beast::zero)
+            if (trustBalance(*sleItem) != beast::zero)
             {
                 // LCOV_EXCL_START
                 JLOG(j.error())

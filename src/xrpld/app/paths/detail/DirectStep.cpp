@@ -25,6 +25,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/IOUAmount.h>
 #include <xrpl/protocol/Quality.h>
+#include <xrpl/protocol/TrustBalance.h>
 
 #include <boost/container/flat_set.hpp>
 
@@ -420,7 +421,7 @@ DirectIPaymentStep::check(
 
         if (((*sleSrc)[sfFlags] & lsfRequireAuth) &&
             !((*sleLine)[sfFlags] & authField) &&
-            (*sleLine)[sfBalance] == beast::zero)
+            trustBalance(*sleLine) == beast::zero)
         {
             JLOG(j_.warn())
                 << "DirectStepI: can't receive IOUs from issuer without auth."
