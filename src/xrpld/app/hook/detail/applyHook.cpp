@@ -179,6 +179,11 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
                     issuer,
                     (ut->getFlags() & lsfBurnable) ? tshSTRONG : tshWEAK);
 
+            // the transfer fee recipient is a weak TSH. The field only
+            // exists on tokens minted under featureURITokenTransferFee.
+            if (auto const recipient = (*ut)[~sfTransferFeeRecipient])
+                ADD_TSH(*recipient, tshWEAK);
+
             break;
         }
 
