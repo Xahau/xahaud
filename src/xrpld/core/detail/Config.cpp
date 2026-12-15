@@ -823,6 +823,9 @@ Config::loadFromString(std::string const& fileContents)
                 "Invalid value 'max_diverged_time' in " SECTION_OVERLAY
                 ": the time must be between 60 and 900 seconds, inclusive.");
         }
+
+        LEGACY_GET_OBJECT_BY_HASH = sec.value_or(
+            "legacy_get_object_by_hash", LEGACY_GET_OBJECT_BY_HASH);
     }
 
     if (getSingleSection(

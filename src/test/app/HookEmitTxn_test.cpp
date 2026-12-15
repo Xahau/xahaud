@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <test/app/SetHook_wasm.h>
+#include <test/app/StateHook.h>
 #include <test/jtx.h>
 #include <test/jtx/hook.h>
 #include <test/jtx/xchain_bridge.h>
@@ -842,6 +843,55 @@ private:
 #pragma pop_macro("LEDGER_ENTRY")
     }
 
+    // An emitted txn whose own application is oversize (the destination's
+    // strong hook erases 256 state entries, over 1 MB of metadata) is applied
+    // as tecOVERSIZE and leaves the emitted directory.
+    void
+    testEmittedOversize()
+    {
+        testcase("emitted txn with oversize metadata");
+        using namespace jtx;
+        Env env{*this, supported_amendments()};
+        Account const alice{"alice"}, bob{"bob"};
+        env.fund(XRP(10000), alice);
+        env.fund(XRP(1000000), bob);
+        env.close();
+        installEmitHook(env, alice, [](Json::Value& jv) {
+            // fire on Invoke only (active low, ttHOOK_SET active high)
+            jv[jss::HookOn] =
+                to_string(~(UINT256_BIT[ttINVOKE] | UINT256_BIT[ttHOOK_SET]));
+        });
+        BEAST_EXPECT(installStateHook(env, bob, ttPAYMENT, false));
+
+        env(invoke::invoke(alice),
+            invoke::blob(emitBlob(pay(alice, bob, XRP(1)))),
+            fee(XRP(1)));
+        env.close();
+        auto const invokeMeta = env.meta();
+        if (!BEAST_EXPECT(invokeMeta))
+            return;
+        auto const& emissions = invokeMeta->getFieldArray(sfHookEmissions);
+        if (!BEAST_EXPECT(emissions.size() == 1))
+            return;
+        auto const id = emissions[0].getFieldH256(sfEmittedTxnID);
+        BEAST_EXPECT(env.closed()->exists(keylet::emittedTxn(id)));
+        env.close();
+
+        auto const [txn, meta] = env.closed()->txRead(id);
+        if (BEAST_EXPECT(txn && meta))
+            BEAST_EXPECT(
+                meta->getFieldU8(sfTransactionResult) == TERtoInt(tecOVERSIZE));
+        BEAST_EXPECT(!env.closed()->exists(keylet::emittedTxn(id)));
+        BEAST_EXPECT(
+            env.closed()
+                ->read(keylet::account(bob))
+                ->getFieldU32(sfHookStateCount) == 256);
+
+        // neither re-applied nor reported as an emit failure
+        env.close();
+        BEAST_EXPECT(env.closed()->txs.begin() == env.closed()->txs.end());
+    }
+
 private:
     // This hook is used in HookEmitTxn_test.cpp
     TestHook emit_tx_wasm = wasm[
@@ -968,6 +1018,7 @@ public:
     {
         using namespace test::jtx;
         testCreateLedgerEntry(supported_amendments());
+        testEmittedOversize();
     }
 };
 

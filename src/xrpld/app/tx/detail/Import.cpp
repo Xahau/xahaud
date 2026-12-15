@@ -17,6 +17,7 @@
 */
 //==============================================================================
 
+#include <xrpld/app/misc/ImportHelpers.h>
 #include <xrpld/app/misc/Manifest.h>
 #include <xrpld/app/tx/detail/Import.h>
 #include <xrpld/app/tx/detail/SetSignerList.h>
@@ -27,7 +28,6 @@
 #include <xrpl/json/json_value.h>
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/Feature.h>
-#include <xrpl/protocol/Import.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/STTx.h>
@@ -741,7 +741,10 @@ Import::preflight(PreflightContext const& ctx)
 
     JLOG(ctx.j.trace()) << "totalValidatorCount: " << totalValidatorCount;
 
-    uint64_t quorum = totalValidatorCount * 0.8;
+    // 80% rounded up, as the validator quorum itself is. Rounding down
+    // accepts fewer than 80% whenever the list size is not a multiple of
+    // five, e.g. 4 of 6.
+    uint64_t quorum = (static_cast<uint64_t>(totalValidatorCount) * 4 + 4) / 5;
 
     if (quorum == 0)
     {
