@@ -6943,6 +6943,108 @@ class Import_test : public beast::unit_test::suite
             BEAST_EXPECT(q2 == 4 && v2 == 4);
         }
 
+        // superseded proof hides a valid vote: both alias orders, with the
+        // list in Devin's order (A new, A old) and the reverse list order.
+        // The XPOP has the current signatures of A, B, C and D plus A's old
+        // signature under A's master alias.
+        {
+            auto const check = [&](Signer const& aNew, bool masterFirst) {
+                Json::Value data12{Json::objectValue};
+                data12[nodepub(a.masterPub)] = validation(a, a1);
+                data12[nodepub(aNew.pub)] = validation(a, aNew);
+                data12[nodepub(bs.pub)] = validation(b, bs);
+                data12[nodepub(cs.pub)] = validation(c, cs);
+                data12[nodepub(ds.pub)] = validation(d, ds);
+                for (bool const newFirst : {true, false})
+                {
+                    Json::Value list12{Json::arrayValue};
+                    list12.append(entry(a, newFirst ? aNew : a1));
+                    list12.append(entry(a, newFirst ? a1 : aNew));
+                    list12.append(entry(b, bs));
+                    list12.append(entry(c, cs));
+                    list12.append(entry(d, ds));
+                    auto const [q0, v0] = count(list12, data12, false);
+                    log << "stale alias: master alias "
+                        << (masterFirst ? "first" : "last") << ", list A "
+                        << (newFirst ? "new first" : "old first")
+                        << ": legacy quorum " << q0 << " votes " << v0;
+                    // legacy: 5 rows -> quorum 4. The master alias resolves
+                    // to the later A row's key. If that is the old manifest,
+                    // the stale alias is valid for the old key and A votes
+                    // twice (5). Otherwise the stale alias is checked
+                    // against the new key and rejected; when it sorts first
+                    // it has already claimed the new key, which hides A's
+                    // current vote (3), else A's current vote counts (4).
+                    BEAST_EXPECT(q0 == 4);
+                    BEAST_EXPECT(v0 == (newFirst ? 5 : masterFirst ? 3 : 4));
+                    // fixed: 4 masters -> quorum 4, 4 current votes
+                    auto const [q1, v1] = count(list12, data12, true);
+                    log << ", fixed quorum " << q1 << " votes " << v1
+                        << std::endl;
+                    BEAST_EXPECT(q1 == 4 && v1 == 4);
+                }
+            };
+            Signer aAfter = makeSigner(a, 2);
+            while (!(nodepub(a.masterPub) < nodepub(aAfter.pub)))
+                aAfter = makeSigner(a, 2);
+            check(aAfter, true);
+            Signer aBefore = makeSigner(a, 2);
+            while (!(nodepub(aBefore.pub) < nodepub(a.masterPub)))
+                aBefore = makeSigner(a, 2);
+            check(aBefore, false);
+        }
+
+        // key rotation with historical key reuse: A old used key X, B now
+        // uses X, A new uses Y. The proof has current signatures from X (B),
+        // Y (A), C and D. Both list orders.
+        {
+            auto const shared = randomKeyPair(KeyType::secp256k1);
+            auto const signerWith = [](Val const& v,
+                                       std::pair<PublicKey, SecretKey> const&
+                                           kp,
+                                       int seq) {
+                return Signer{
+                    kp.first,
+                    kp.second,
+                    TrustedPublisherServer::makeManifestString(
+                        v.masterPub, v.masterSec, kp.first, kp.second, seq)};
+            };
+            Signer const aOld = signerWith(a, shared, 1);
+            Signer const bX = signerWith(b, shared, 1);
+            Json::Value data13{Json::objectValue};
+            data13[nodepub(shared.first)] = validation(b, bX);
+            data13[nodepub(a2.pub)] = validation(a, a2);
+            data13[nodepub(cs.pub)] = validation(c, cs);
+            data13[nodepub(ds.pub)] = validation(d, ds);
+            for (bool const oldFirst : {true, false})
+            {
+                Json::Value list13{Json::arrayValue};
+                if (oldFirst)
+                {
+                    list13.append(entry(a, aOld));
+                    list13.append(entry(b, bX));
+                    list13.append(entry(a, a2));
+                }
+                else
+                {
+                    list13.append(entry(a, a2));
+                    list13.append(entry(a, aOld));
+                    list13.append(entry(b, bX));
+                }
+                list13.append(entry(c, cs));
+                list13.append(entry(d, ds));
+                // legacy: 5 rows -> quorum 4, 4 votes
+                auto const [q0, v0] = count(list13, data13, false);
+                log << "key reuse, A " << (oldFirst ? "old" : "new")
+                    << " first: legacy quorum " << q0 << " votes " << v0;
+                BEAST_EXPECT(q0 == 4 && v0 == 4);
+                // fixed: 4 masters -> quorum 4, 4 votes
+                auto const [q1, v1] = count(list13, data13, true);
+                log << ", fixed quorum " << q1 << " votes " << v1 << std::endl;
+                BEAST_EXPECT(q1 == 4 && v1 == 4);
+            }
+        }
+
         // a list without duplicates behaves identically either way
         {
             Json::Value list4{Json::arrayValue};
