@@ -8521,26 +8521,77 @@ private:
         testcase("stakeholder order");
 
         Env env{*this, features};
-        Account const alice{"alice"}, bob{"bob"}, carol{"carol"};
-        env.fund(XRP(1000), alice, bob, carol);
+        Account const alice{"alice"}, bob{"bob"}, carol{"carol"},
+            dave{"dave"};
+        env.fund(XRP(1000), alice, bob, carol, dave);
         env.close();
 
-        auto const tsh = [&](Account const& dest, Account const& inform) {
+        // alice owns a burnable uritoken issued by carol and a non-burnable
+        // uritoken issued by dave
+        auto const mintTo = [&](Account const& issuer, std::uint32_t flags) {
+            std::string const uri(2, '?');
+            auto const tid = uritoken::tokenid(issuer, uri);
+            env(uritoken::mint(issuer, uri),
+                uritoken::dest(alice),
+                uritoken::amt(XRP(1)),
+                txflags(flags),
+                ter(tesSUCCESS));
+            env.close();
+            env(uritoken::buy(alice, strHex(tid)),
+                uritoken::amt(XRP(1)),
+                ter(tesSUCCESS));
+            env.close();
+            return tid;
+        };
+        auto const carolToken = mintTo(carol, tfBurnable);
+        auto const daveToken = mintTo(dave, 0);
+
+        auto const tsh = [&](Account const& dest,
+                             Account const& inform,
+                             std::vector<uint256> const& tokenIds = {}) {
             STTx const tx{ttREMIT, [&](STObject& obj) {
                               obj.setAccountID(sfAccount, alice.id());
                               obj.setAccountID(sfDestination, dest.id());
                               obj.setAccountID(sfInform, inform.id());
+                              if (!tokenIds.empty())
+                                  obj.setFieldV256(
+                                      sfURITokenIDs,
+                                      STVector256{sfURITokenIDs, tokenIds});
                           }};
             return hook::getTransactionalStakeHolders(tx, *env.current());
         };
 
         // destination (strong) is added before inform (weak)
-        auto r = tsh(bob, carol);
-        BEAST_EXPECT(r.size() == 2);
-        if (r.size() == 2)
         {
-            BEAST_EXPECT(r[0].first == bob.id() && r[0].second);
-            BEAST_EXPECT(r[1].first == carol.id() && !r[1].second);
+            auto const r = tsh(bob, carol);
+            BEAST_EXPECT(r.size() == 2);
+            if (r.size() == 2)
+            {
+                BEAST_EXPECT(r[0].first == bob.id() && r[0].second);
+                BEAST_EXPECT(r[1].first == carol.id() && !r[1].second);
+            }
+        }
+
+        // the originating account is never a stakeholder
+        {
+            auto const r = tsh(alice, carol);
+            BEAST_EXPECT(r.size() == 1);
+            if (r.size() == 1)
+                BEAST_EXPECT(r[0].first == carol.id() && !r[0].second);
+        }
+
+        // carol is added weak (inform), then dave weak (non-burnable token
+        // issuer), then carol again strong (burnable token issuer): carol
+        // keeps its first position and the strong flag is OR-ed in
+        {
+            auto const r = tsh(bob, carol, {daveToken, carolToken});
+            BEAST_EXPECT(r.size() == 3);
+            if (r.size() == 3)
+            {
+                BEAST_EXPECT(r[0].first == bob.id() && r[0].second);
+                BEAST_EXPECT(r[1].first == carol.id() && r[1].second);
+                BEAST_EXPECT(r[2].first == dave.id() && !r[2].second);
+            }
         }
     }
 
