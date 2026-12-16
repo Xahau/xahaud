@@ -2925,6 +2925,104 @@ struct Remit_test : public beast::unit_test::suite
     }
 
     void
+    testIssuerReserve(FeatureBitset features)
+    {
+        testcase("remit to issuer reserve");
+        using namespace test::jtx;
+
+        // fixRemitIssuerReserve: an IOU returned to its issuer redeems on the
+        // source's trust line and creates no object, so no trust line reserve
+        // may be charged for it. Without the fix one object reserve per such
+        // entry was taken from the source and paid to the issuer.
+        auto const xah = [](Env const& env, Account const& a) {
+            return env.le(a)->getFieldAmount(sfBalance).xrp();
+        };
+
+        for (bool const withFix : {false, true})
+        {
+            auto const amend =
+                withFix ? features : features - fixRemitIssuerReserve;
+
+            // single entry, with the issuer on either side of the line
+            for (auto const& gwName : {"zzgateway", "aagateway"})
+            {
+                Env env{*this, amend};
+                auto const gw = Account(gwName);
+                auto const alice = Account("mmalice");
+                auto const USD = gw["USD"];
+                env.fund(XRP(10000), alice, gw);
+                env.close();
+                env.trust(USD(100000), alice);
+                env(pay(gw, alice, USD(1000)));
+                env.close();
+
+                auto const base = env.current()->fees().base;
+                auto const inc = env.current()->fees().increment;
+                auto const a0 = xah(env, alice);
+                auto const g0 = xah(env, gw);
+                auto const go0 = ownerDirCount(*env.current(), gw);
+
+                env(remit::remit(alice, gw),
+                    remit::amts({USD(100)}),
+                    ter(tesSUCCESS));
+                env.close();
+
+                auto const over = withFix ? XRPAmount{0} : inc;
+                BEAST_EXPECT(a0 - xah(env, alice) == base + over);
+                BEAST_EXPECT(xah(env, gw) - g0 == over);
+                BEAST_EXPECT(ownerDirCount(*env.current(), gw) == go0);
+                BEAST_EXPECT(!env.le(keylet::line(gw, gw, USD.currency)));
+            }
+
+            // several currencies to the issuer, then XAH plus one IOU
+            {
+                Env env{*this, amend};
+                auto const gw = Account("gateway");
+                auto const alice = Account("alice");
+                std::vector<IOU> const ious = {
+                    gw["USD"], gw["EUR"], gw["GBP"], gw["JPY"], gw["CHF"]};
+                env.fund(XRP(10000), alice, gw);
+                env.close();
+                for (auto const& iou : ious)
+                    env.trust(iou(100000), alice);
+                env.close();
+                for (auto const& iou : ious)
+                    env(pay(gw, alice, iou(1000)));
+                env.close();
+
+                auto const base = env.current()->fees().base;
+                auto const inc = env.current()->fees().increment;
+                std::vector<STAmount> amts;
+                for (auto const& iou : ious)
+                    amts.push_back(iou(100));
+
+                auto a0 = xah(env, alice);
+                auto g0 = xah(env, gw);
+                env(remit::remit(alice, gw),
+                    remit::amts(amts),
+                    ter(tesSUCCESS));
+                env.close();
+                auto const over = withFix
+                    ? XRPAmount{0}
+                    : inc * static_cast<std::int64_t>(ious.size());
+                BEAST_EXPECT(a0 - xah(env, alice) == base + over);
+                BEAST_EXPECT(xah(env, gw) - g0 == over);
+
+                a0 = xah(env, alice);
+                g0 = xah(env, gw);
+                auto const sent = XRP(5).value().xrp();
+                env(remit::remit(alice, gw),
+                    remit::amts({XRP(5), ious[0](50)}),
+                    ter(tesSUCCESS));
+                env.close();
+                auto const over1 = withFix ? XRPAmount{0} : inc;
+                BEAST_EXPECT(a0 - xah(env, alice) == base + sent + over1);
+                BEAST_EXPECT(xah(env, gw) - g0 == sent + over1);
+            }
+        }
+    }
+
+    void
     testWithFeats(FeatureBitset features)
     {
         testEnabled(features);
@@ -2946,6 +3044,7 @@ struct Remit_test : public beast::unit_test::suite
         testURIToken(features);
         testOptionals(features);
         testDestAMM(features);
+        testIssuerReserve(features);
     }
 
 public:
