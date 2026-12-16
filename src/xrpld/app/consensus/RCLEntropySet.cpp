@@ -271,7 +271,7 @@ Assembler::base(SHAMap const& set)
     // A set is only taken apart again if its base has since made room for
     // newer ones.
     if (auto const it = sets_.find(hash);
-        it != sets_.end() && hasBase(it->second))
+        it != sets_.end() && keepBase(it->second))
         return true;
 
     // A set of another round, such as one acquired for the round before
@@ -313,28 +313,59 @@ Assembler::openBase(SHAMap const& set)
 bool
 Assembler::addBase(std::shared_ptr<SHAMap> stripped, bool open)
 {
-    // There is only ever one open-ledger base. The one it replaces is of an
-    // open ledger that is gone.
-    if (open)
-        std::erase_if(bases_, [](auto const& base) { return base.open; });
-
     auto const baseHash = stripped->getHash().as_uint256();
-    if (hasBase(baseHash))
-        return false;
 
-    if (!open &&
-        std::count_if(bases_.begin(), bases_.end(), [](auto const& base) {
-            return !base.open;
-        }) >= static_cast<std::ptrdiff_t>(maxBases))
+    if (open)
     {
-        bases_.erase(
-            std::find_if(bases_.begin(), bases_.end(), [](auto const& base) {
-                return !base.open;
-            }));
+        // There is only ever one open-ledger base. The one it replaces is of
+        // an open ledger that is gone.
+        std::erase_if(bases_, [](auto const& base) { return base.open; });
+        if (hasBase(baseHash))
+            return false;
+    }
+    else
+    {
+        if (keepBase(baseHash))
+            return false;
+        makeRoom();
     }
 
     bases_.push_back(Base{++serial_, std::move(stripped), baseHash, 0, open});
     return true;
+}
+
+bool
+Assembler::keepBase(uint256 const& hash)
+{
+    auto const it =
+        std::find_if(bases_.begin(), bases_.end(), [&](auto const& base) {
+            return base.hash == hash;
+        });
+    if (it == bases_.end())
+        return false;
+
+    if (it->open)
+    {
+        // The open ledger's transactions are those of a set of this round.
+        // From here on they are a base like any other, the newest of them,
+        // and the next open ledger does not replace them. The serial stays
+        // as it is: nothing has to be tried against this base again.
+        Base base = std::move(*it);
+        base.open = false;
+        bases_.erase(it);
+        makeRoom();
+        bases_.push_back(std::move(base));
+    }
+    return true;
+}
+
+void
+Assembler::makeRoom()
+{
+    auto const counted = [](auto const& base) { return !base.open; };
+    if (std::count_if(bases_.begin(), bases_.end(), counted) >=
+        static_cast<std::ptrdiff_t>(maxBases))
+        bases_.erase(std::find_if(bases_.begin(), bases_.end(), counted));
 }
 
 std::vector<std::shared_ptr<SHAMap>>

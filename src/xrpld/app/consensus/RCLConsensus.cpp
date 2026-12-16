@@ -255,9 +255,14 @@ RCLConsensus::Adaptor::propose(RCLCxPeerPos::Proposal const& proposal)
 
     app_.getHashRouter().addSuppression(suppression);
 
-    app_.overlay().broadcast(prop);
-
+    // featureRNG: the entropy set goes out ahead of the proposal that names
+    // its transaction set. A peer that handles them in that order has built
+    // the set by the time the proposal names it, and never asks for it. The
+    // other way round it has started requesting the set from its peers
+    // before it can build it.
     shareEntropySet(proposal);
+
+    app_.overlay().broadcast(prop);
 }
 
 void
@@ -352,9 +357,13 @@ RCLConsensus::Adaptor::rebuildEntropySets(
     }
 
     // Held until the sets are handed over: that is where the nested calls
-    // come from.
+    // come from. If handing one over throws, what a nested call asked for
+    // goes with it, rather than being left for an unrelated later call.
     rebuilding_ = true;
-    auto const restore = scope_exit([this] { rebuilding_ = false; });
+    auto const restore = scope_exit([this] {
+        rebuilding_ = false;
+        rebuildAgain_ = false;
+    });
 
     std::vector<std::pair<std::shared_ptr<SHAMap>, bool>> handOver;
     {
@@ -371,15 +380,19 @@ RCLConsensus::Adaptor::rebuildEntropySets(
             entropySets_.base(*ours->map_);
         }
         else if (
-            open && tick && (entropySets_.waiting() != 0 || !missing.empty()))
+            open && (tick || !entropyOpen_) &&
+            (entropySets_.waiting() != 0 || !missing.empty()))
         {
             // We have not closed, but validators have. Their sets are built
             // from what our position would be if we closed now, so that
-            // they are in place when we do. The open ledger is a new view
-            // after every transaction applied to it, so it is only gone
-            // through on a timer tick, not for every message that reaches
-            // us, and it only ever takes the one slot that Assembler keeps
-            // for it.
+            // they are in place when we do. The first time a round needs
+            // that it is done there and then: waiting for the timer would
+            // leave the set of the first validator to close to be requested
+            // from a peer in every round. After that the open ledger, which
+            // is a new view after every transaction applied to it, is only
+            // gone through again on a timer tick, not for every message
+            // that reaches us, and it only ever takes the one slot that
+            // Assembler keeps for it.
             if (auto const view = app_.openLedger().current();
                 view != entropyOpen_ && view->info().parentHash == prevLedger)
             {

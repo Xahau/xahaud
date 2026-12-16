@@ -172,9 +172,9 @@ uniqueId(uint256 const& digest, Slice const& publicKey, Slice const& signature);
     - the set each entropy set names, from every base it has. A base is the
       transactions other than ttENTROPY of a set of this round: our own
       position, the open ledger before we have a position (in a slot of its
-      own, see openBase), and every set acquired from a peer. A validator whose
-   other transactions are not ours usually shares them with the validators whose
-   sets we did acquire.
+      own, see openBase), and every set acquired from a peer. A validator
+      whose other transactions are not ours usually shares them with the
+      validators whose sets we did acquire.
     - for every base, that base with every ttENTROPY of the round we have
       seen. This is the position the round converges on once each validator
       has merged the others' contributions, so it is there when the first
@@ -242,6 +242,10 @@ public:
 
         When there are maxBases bases already, the oldest one makes room.
 
+        If its base is the one taken from the open ledger, that base is kept
+        from here on like any other: the open ledger moving on no longer
+        replaces it.
+
         @return Whether the set is of this round.
     */
     bool
@@ -252,7 +256,8 @@ public:
         Like base(), but there is only ever one open-ledger base, and it is
         not counted against maxBases: the open ledger changes with every
         transaction applied to it, and it must not push out the bases taken
-        from sets peers acquired. A new one replaces the last.
+        from sets peers acquired. A new one replaces the last, unless a set
+        given to base() has shown the last to be a base of this round.
     */
     void
     openBase(SHAMap const& set);
@@ -308,6 +313,15 @@ private:
     // Add a base, unless we have it. Returns false if we have it.
     bool
     addBase(std::shared_ptr<SHAMap> stripped, bool open);
+
+    // Whether we have the base with this hash. If it is the open ledger's,
+    // it stops being that and is counted against maxBases from here on.
+    bool
+    keepBase(uint256 const& hash);
+
+    // Drop the oldest counted base if there are maxBases of them.
+    void
+    makeRoom();
 
     // Remember the ttENTROPY transactions of this round among txns.
     void

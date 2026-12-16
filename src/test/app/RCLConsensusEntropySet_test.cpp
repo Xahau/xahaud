@@ -296,6 +296,60 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
     }
 
     void
+    testFirstInRound()
+    {
+        testcase("First entropy set of a round");
+        using namespace jtx;
+
+        Env env{*this, envconfig(validator, ""), supported_amendments()};
+        prepare(env);
+
+        auto& ops = env.app().getOPs();
+        auto const prev = env.closed()->info().hash;
+        auto const seq = env.closed()->info().seq + 1;
+        auto const base = openTxns(env);
+
+        auto const e1 = entropyTx(seq, 1);
+        auto const e2 = entropyTx(seq, 2);
+        auto const e3 = entropyTx(seq, 3);
+        if (!BEAST_EXPECT(e1 && e2 && e3))
+            return;
+        auto const h1 = hashOf(makeSet(env, with(base, {e1})));
+
+        // No validator was ahead of us when the round began, so nothing
+        // has asked for the open ledger so far.
+        startRound(env);
+        BEAST_EXPECT(!have(env, h1));
+
+        // The first validator to close does. Its set is built from the
+        // open ledger there and then: by the next timer tick it would have
+        // been requested from a peer.
+        BEAST_EXPECT(ops.processEntropySet(prev, h1, {e1}));
+        BEAST_EXPECT(have(env, h1));
+
+        // The open ledger moves on. It is only gone through again on a
+        // timer tick, so a set that holds the new transaction has to wait,
+        env(pay(Account{"alice"}, Account{"bob"}, XRP(2)));
+        auto const moved = openTxns(env);
+        BEAST_EXPECT(moved.size() == 2);
+        auto const h2 = hashOf(makeSet(env, with(moved, {e2})));
+        BEAST_EXPECT(ops.processEntropySet(prev, h2, {e2}));
+        BEAST_EXPECT(!have(env, h2));
+
+        // while one without it is built as before.
+        auto const h3 = hashOf(makeSet(env, with(base, {e3})));
+        BEAST_EXPECT(ops.processEntropySet(prev, h3, {e3}));
+        BEAST_EXPECT(have(env, h3));
+
+        // On the tick we close, and the set that waited is built from our
+        // position.
+        closeOpenLedger(env);
+        BEAST_EXPECT(have(env, h1));
+        BEAST_EXPECT(have(env, h2));
+        BEAST_EXPECT(have(env, h3));
+    }
+
+    void
     testWithOurPosition()
     {
         testcase("With a position");
@@ -646,6 +700,7 @@ public:
     run() override
     {
         testBeforeOurPosition();
+        testFirstInRound();
         testWithOurPosition();
         testBounded();
         testSameContent();

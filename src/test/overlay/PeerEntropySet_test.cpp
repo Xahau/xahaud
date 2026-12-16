@@ -526,6 +526,21 @@ class PeerEntropySet_test : public beast::unit_test::suite
 
         startRound(env);
 
+        // It goes out ahead of the proposal that names its transaction set,
+        // so that a peer has built the set by the time it is named.
+        {
+            auto const first = [&](TrafficCount::category category) {
+                return std::find_if(
+                    a->sent.begin(), a->sent.end(), [&](auto const& message) {
+                        return message->getCategory() == category;
+                    });
+            };
+            auto const set = first(TrafficCount::category::entropy_set);
+            auto const proposal = first(TrafficCount::category::proposal);
+            BEAST_EXPECT(set != a->sent.end() && proposal != a->sent.end());
+            BEAST_EXPECT(set < proposal);
+        }
+
         auto const sentA = relayed(*a);
         auto const sentB = relayed(*b);
         if (!BEAST_EXPECT(sentA.size() == 1 && sentB.size() == 1))
@@ -657,6 +672,23 @@ class PeerEntropySet_test : public beast::unit_test::suite
                     auto const tx = entropyTx(seq, n);
                     m.add_transactions(tx->data(), tx->size());
                 }
+            },
+            false);
+
+        // A signature for something else. These are of the right shape, for
+        // our round and in order, so the signature is all that stops them:
+        // another set, and other transactions for the same set.
+        rejected(
+            [&](auto& m) {
+                uint256 const other = sha512Half(set);
+                m.set_sethash(other.begin(), other.size());
+            },
+            false);
+        rejected(
+            [&](auto& m) {
+                auto const tx = entropyTx(seq, 3);
+                m.clear_transactions();
+                m.add_transactions(tx->data(), tx->size());
             },
             false);
 

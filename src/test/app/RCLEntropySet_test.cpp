@@ -825,6 +825,62 @@ class RCLEntropySet_test : public beast::unit_test::suite
             auto const built = a.build();
             BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p2));
         }
+
+        // Once a set of the round is known to hold the open ledger's
+        // transactions, they are a base like any other, and the open ledger
+        // moving on does not take them away: whether the set was built from
+        // them and a position then named it,
+        {
+            Assembler a;
+            a.round(prev, seq);
+            a.openBase(*makeSet(f, ours));
+            a.push(prev, hashOf(p1), items({e1}));
+            BEAST_EXPECT(a.build().size() == 1);
+            BEAST_EXPECT(a.base(*p1));
+
+            a.openBase(*makeSet(f, with(ours, {otherTx(seq, 2)})));
+            auto const p2 = makeSet(f, with(ours, {e2}));
+            a.push(prev, hashOf(p2), items({e2}));
+            auto const built = a.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p2));
+        }
+
+        // or was acquired from a peer.
+        {
+            Assembler a;
+            a.round(prev, seq);
+            a.openBase(*makeSet(f, ours));
+            BEAST_EXPECT(a.base(*p1));
+
+            a.openBase(*makeSet(f, with(ours, {otherTx(seq, 2)})));
+            auto const p2 = makeSet(f, with(ours, {e2}));
+            a.push(prev, hashOf(p2), items({e2}));
+            auto const built = a.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p2));
+        }
+
+        // From then on they count against maxBases, as the newest base.
+        {
+            Assembler a;
+            a.round(prev, seq);
+            a.openBase(*makeSet(f, ours));
+            for (std::uint32_t i = 0; i < Assembler::maxBases; ++i)
+                a.base(*makeSet(f, with(ours, {otherTx(seq, 100 + i)})));
+            BEAST_EXPECT(a.base(*p1));
+
+            // The oldest of the others made room for them,
+            a.openBase(*makeSet(f, {otherTx(seq, 1000)}));
+            auto const first = makeSet(f, with(ours, {otherTx(seq, 100), e2}));
+            a.push(prev, hashOf(first), items({e2}));
+            BEAST_EXPECT(a.build().empty());
+
+            // and they go the same way once enough newer ones have come.
+            for (std::uint32_t i = 0; i < Assembler::maxBases; ++i)
+                a.base(*makeSet(f, with(ours, {otherTx(seq, 200 + i)})));
+            auto const p2 = makeSet(f, with(ours, {e2}));
+            a.push(prev, hashOf(p2), items({e2}));
+            BEAST_EXPECT(a.build().empty());
+        }
     }
 
 public:

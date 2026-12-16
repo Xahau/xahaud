@@ -106,9 +106,9 @@ class RCLConsensus
         // consensus lock.
         entropy_set::Assembler entropySets_;
 
-        // The open ledger entropySets_ last took a base from, so that each
-        // one is only gone through once. Only touched under the consensus
-        // lock.
+        // The open ledger entropySets_ last took a base from in this round,
+        // if any, so that each one is only gone through once. Only touched
+        // under the consensus lock.
         std::shared_ptr<OpenView const> entropyOpen_;
 
         // Whether featureRNG is enabled in the ledger the round we were last
@@ -254,14 +254,17 @@ class RCLConsensus
             name them.
 
             They are built from our own position, from the open ledger while
-            we do not have a position (only on a timer tick, see `tick`),
-            and from the sets given to addEntropyBase. A set a validator's
-           entropy set named is handed over as if it had been acquired from a
-           peer. A set built on the expectation that validators merge each
-           other's contributions is kept until a position names it (see
-           acquireTxSet). What cannot be built yet stays until a later call can
-           build it or newer entropy sets push it out, and is acquired from
-           peers in the meantime as before.
+            we do not have a position (when a round first needs it, and
+            after that only on a timer tick, see `tick`), and from the sets
+            given to addEntropyBase. A set a validator's entropy set named is
+            put where the position that names it finds it
+            (InboundTransactions), and is handed to consensus as if it had
+            been acquired from a peer if one already does. A set built on
+            the expectation that validators merge each other's contributions
+            is kept until a position names it (see acquireTxSet). What
+            cannot be built yet stays until a later call can build it or
+            newer entropy sets push it out, and is acquired from peers in
+            the meantime as before.
 
             Sets are handed over only once the building is done. Handing one
             over calls back into consensus and from there into this function
@@ -275,9 +278,10 @@ class RCLConsensus
             @param seq The sequence of the ledger this round builds
             @param ours The transaction set of our position, if we have one
             @param open Whether our ledger is still open
-            @param tick Whether the open ledger may be looked at again. It is
-                        a new view after every transaction applied to it, so
-                        this is only done on a timer tick.
+            @param tick Whether the open ledger may be looked at again
+                        once a base has been taken from it in this round.
+                        It is a new view after every transaction applied to
+                        it, so this is only done on a timer tick.
             @param missing The sets peers' positions name that consensus does
                            not hold (see Consensus::missingTxSets)
             @return Whether a nested call asked for another pass, with
@@ -313,9 +317,9 @@ class RCLConsensus
         std::shared_ptr<SHAMap>
         openTxSet(OpenView const& view) const;
 
-        /** featureRNG: push the ttENTROPY transactions of the position we
-            just proposed, unless another validator has already pushed the
-            same ones for the same position.
+        /** featureRNG: push the ttENTROPY transactions of a position we are
+            proposing, unless another validator has already pushed the same
+            ones for the same position.
         */
         void
         shareEntropySet(RCLCxPeerPos::Proposal const& proposal);
