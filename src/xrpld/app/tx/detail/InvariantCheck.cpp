@@ -673,8 +673,10 @@ NoDeepFreezeTrustLinesWithoutFreeze::visitEntry(
         bool const highFreeze = uFlags & lsfHighFreeze;
         bool const highDeepFreeze = uFlags & lsfHighDeepFreeze;
 
-        deepFreezeWithoutFreeze_ =
+        bool const bad =
             (lowDeepFreeze && !lowFreeze) || (highDeepFreeze && !highFreeze);
+        deepFreezeWithoutFreeze_ = bad;
+        anyDeepFreezeWithoutFreeze_ |= bad;
     }
 }
 
@@ -683,10 +685,15 @@ NoDeepFreezeTrustLinesWithoutFreeze::finalize(
     STTx const&,
     TER const,
     XRPAmount const,
-    ReadView const&,
+    ReadView const& view,
     beast::Journal const& j)
 {
-    if (!deepFreezeWithoutFreeze_)
+    // Before fixDeepFreezeInvariant only the last visited trust line was
+    // considered, so a bad line followed by a good one went unnoticed.
+    bool const failed = view.rules().enabled(fixDeepFreezeInvariant)
+        ? anyDeepFreezeWithoutFreeze_
+        : deepFreezeWithoutFreeze_;
+    if (!failed)
         return true;
 
     JLOG(j.fatal()) << "Invariant failed: a trust line with deep freeze flag "
