@@ -3308,7 +3308,7 @@ class Import_test : public beast::unit_test::suite
         // w/ seed -> dne (bad signer)
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this, network::makeNetworkVLConfig(21337, keys), features};
 
             // confirm total coins header
             auto const initCoins = env.current()->info().drops;
@@ -3360,7 +3360,7 @@ class Import_test : public beast::unit_test::suite
         // w/ seed -> dne
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this, network::makeNetworkVLConfig(21337, keys), features};
 
             auto const feeDrops = env.current()->fees().base;
 
@@ -3421,7 +3421,7 @@ class Import_test : public beast::unit_test::suite
         // w/ regular key other -> dne (bad signer)
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this, network::makeNetworkVLConfig(21337, keys), features};
 
             // confirm total coins header
             auto const initCoins = env.current()->info().drops;
@@ -3473,7 +3473,7 @@ class Import_test : public beast::unit_test::suite
         // w/ regular key -> dne
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this, network::makeNetworkVLConfig(21337, keys), features};
 
             auto const feeDrops = env.current()->fees().base;
 
@@ -3539,7 +3539,7 @@ class Import_test : public beast::unit_test::suite
         // w/ signer list -> dne
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this, network::makeNetworkVLConfig(21337, keys), features};
 
             auto const feeDrops = env.current()->fees().base;
 
@@ -3611,7 +3611,7 @@ class Import_test : public beast::unit_test::suite
         // w/ seed -> funded
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this, network::makeNetworkVLConfig(21337, keys), features};
 
             auto const feeDrops = env.current()->fees().base;
 
@@ -3668,7 +3668,7 @@ class Import_test : public beast::unit_test::suite
         // w/ regular key -> funded
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this, network::makeNetworkVLConfig(21337, keys), features};
 
             auto const feeDrops = env.current()->fees().base;
 
@@ -3729,7 +3729,7 @@ class Import_test : public beast::unit_test::suite
         // w/ signers -> funded
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this, network::makeNetworkVLConfig(21337, keys), features};
 
             auto const feeDrops = env.current()->fees().base;
 
@@ -6795,6 +6795,152 @@ class Import_test : public beast::unit_test::suite
             // fixed: 4 distinct -> quorum 4, 3 votes
             auto const [q1, v1] = count(list3, data3, true);
             BEAST_EXPECT(q1 == 4 && v1 == 3);
+        }
+
+        // fixImportQuorumDedupe matches the manifest by the decoded master
+        // key: an older manifest listed in upper case does not hide a newer
+        // one listed in lower case
+        {
+            auto const lowerEntry = [&](Val const& v, Signer const& s) {
+                Json::Value e = entry(v, s);
+                std::string hex = e[jss::validation_public_key].asString();
+                std::transform(hex.begin(), hex.end(), hex.begin(), ::tolower);
+                e[jss::validation_public_key] = hex;
+                return e;
+            };
+            Json::Value list5{Json::arrayValue};
+            list5.append(entry(a, a1));
+            list5.append(lowerEntry(a, a2));
+            list5.append(entry(b, bs));
+            list5.append(entry(c, cs));
+            list5.append(entry(d, ds));
+            Json::Value data5{Json::objectValue};
+            data5[nodepub(a2.pub)] = validation(a, a2);
+            data5[nodepub(bs.pub)] = validation(b, bs);
+            data5[nodepub(cs.pub)] = validation(c, cs);
+            data5[nodepub(ds.pub)] = validation(d, ds);
+            // fixed: 4 masters, the newer key a2 counts
+            auto const [q1, v1] = count(list5, data5, true);
+            BEAST_EXPECT(q1 == 4 && v1 == 4);
+            // ... and the superseded a1 does not
+            data5.removeMember(nodepub(a2.pub));
+            data5[nodepub(a1.pub)] = validation(a, a1);
+            auto const [q2, v2] = count(list5, data5, true);
+            BEAST_EXPECT(q2 == 4 && v2 == 3);
+        }
+
+        // a row for an already listed master without a manifest does not
+        // add to the denominator; rows that identify no master still count
+        // once each, even when their key strings are identical
+        {
+            Val const e = makeVal();
+            Signer const es = makeSigner(e, 1);
+            Json::Value list6{Json::arrayValue};
+            list6.append(entry(a, a2));
+            list6.append(entry(b, bs));
+            list6.append(entry(c, cs));
+            list6.append(entry(d, ds));
+            list6.append(entry(e, es));
+            Json::Value noManifest{Json::objectValue};
+            noManifest[jss::validation_public_key] = strHex(a.masterPub);
+            list6.append(noManifest);
+            Json::Value data6{Json::objectValue};
+            data6[nodepub(a2.pub)] = validation(a, a2);
+            data6[nodepub(bs.pub)] = validation(b, bs);
+            data6[nodepub(cs.pub)] = validation(c, cs);
+            data6[nodepub(ds.pub)] = validation(d, ds);
+            // legacy: 6 rows -> quorum 5, 4 votes
+            auto const [q0, v0] = count(list6, data6, false);
+            BEAST_EXPECT(q0 == 5 && v0 == 4);
+            // fixed: 5 masters -> quorum 4, 4 votes
+            auto const [q1, v1] = count(list6, data6, true);
+            BEAST_EXPECT(q1 == 4 && v1 == 4);
+
+            Json::Value list7{Json::arrayValue};
+            list7.append(entry(a, a2));
+            list7.append(entry(b, bs));
+            list7.append(entry(c, cs));
+            list7.append(entry(d, ds));
+            Json::Value bad{Json::objectValue};
+            bad[jss::validation_public_key] = "ZZ";
+            bad[jss::manifest] = "ZZ";
+            list7.append(bad);
+            list7.append(bad);
+            // 6 rows either way -> quorum 5, 4 votes
+            for (bool const dedupe : {false, true})
+            {
+                auto const [q, v] = count(list7, data6, dedupe);
+                BEAST_EXPECT(q == 5 && v == 4);
+            }
+        }
+
+        // a signing key superseded for one master is kept while another
+        // master still selects it, and counted once
+        {
+            auto const shared = randomKeyPair(KeyType::secp256k1);
+            auto const signerWith = [](Val const& v,
+                                       std::pair<PublicKey, SecretKey> const&
+                                           kp,
+                                       int seq) {
+                return Signer{
+                    kp.first,
+                    kp.second,
+                    TrustedPublisherServer::makeManifestString(
+                        v.masterPub, v.masterSec, kp.first, kp.second, seq)};
+            };
+            Signer const aS = signerWith(a, shared, 1);
+            Signer const bS = signerWith(b, shared, 1);
+            Json::Value list8{Json::arrayValue};
+            list8.append(entry(a, aS));
+            list8.append(entry(b, bS));
+            list8.append(entry(a, a2));
+            list8.append(entry(c, cs));
+            list8.append(entry(d, ds));
+            Json::Value data8{Json::objectValue};
+            data8[nodepub(a2.pub)] = validation(a, a2);
+            data8[nodepub(shared.first)] = validation(b, bS);
+            data8[nodepub(cs.pub)] = validation(c, cs);
+            data8[nodepub(ds.pub)] = validation(d, ds);
+            auto const [q1, v1] = count(list8, data8, true);
+            BEAST_EXPECT(q1 == 4 && v1 == 4);
+
+            // two masters sharing one signing key give one vote
+            Json::Value list9{Json::arrayValue};
+            list9.append(entry(a, aS));
+            list9.append(entry(b, bS));
+            list9.append(entry(c, cs));
+            list9.append(entry(d, ds));
+            Json::Value data9{Json::objectValue};
+            data9[nodepub(a.masterPub)] = validation(a, aS);
+            data9[nodepub(b.masterPub)] = validation(b, bS);
+            data9[nodepub(cs.pub)] = validation(c, cs);
+            data9[nodepub(ds.pub)] = validation(d, ds);
+            auto const [q2, v2] = count(list9, data9, true);
+            BEAST_EXPECT(q2 == 4 && v2 == 3);
+        }
+
+        // a stale vote keyed by the master that sorts before the current
+        // signing key does not hide the valid vote by that signing key
+        {
+            Signer aNew = makeSigner(a, 3);
+            while (!(nodepub(a.masterPub) < nodepub(aNew.pub)))
+                aNew = makeSigner(a, 3);
+            Json::Value list10{Json::arrayValue};
+            list10.append(entry(a, a1));
+            list10.append(entry(a, aNew));
+            list10.append(entry(b, bs));
+            list10.append(entry(c, cs));
+            list10.append(entry(d, ds));
+            Json::Value data10{Json::objectValue};
+            data10[nodepub(a.masterPub)] = validation(a, a1);
+            data10[nodepub(aNew.pub)] = validation(a, aNew);
+            data10[nodepub(bs.pub)] = validation(b, bs);
+            data10[nodepub(cs.pub)] = validation(c, cs);
+            auto const [q1, v1] = count(list10, data10, true);
+            BEAST_EXPECT(q1 == 4 && v1 == 3);
+            data10[nodepub(ds.pub)] = validation(d, ds);
+            auto const [q2, v2] = count(list10, data10, true);
+            BEAST_EXPECT(q2 == 4 && v2 == 4);
         }
 
         // a list without duplicates behaves identically either way

@@ -152,117 +152,187 @@ Import::countXpopValidations(
     std::map<std::string /* master pubkey */, std::string /* nodepub */>
         validatorsMaster;
 
-    // fixImportQuorumDedupe: list keys already seen, and the manifest
-    // sequence of the signing key kept for each master
-    std::set<std::string> seenListKeys;
-    std::map<std::string /* master nodepub */, std::uint32_t> masterSequence;
-
     uint64_t totalValidatorCount{0};
 
-    // parse the validator list
-    for (auto const& val : validatorList)
+    if (dedupeMasters)
     {
-        totalValidatorCount++;
-
-        if (!val.isObject() || !val.isMember(jss::validation_public_key) ||
-            !val[jss::validation_public_key].isString() ||
-            !val.isMember(jss::manifest) || !val[jss::manifest].isString())
+        // fixImportQuorumDedupe: each recognised master key is one entry in
+        // the quorum denominator and has at most one signing key, the one
+        // from its verified manifest with the highest sequence (first wins on
+        // a tie). Duplicate entries are collapsed rather than rejecting the
+        // whole XPOP: the burn on the source chain cannot be undone, so a
+        // quirk in a publisher-signed list must not strand it.
+        struct Selected
         {
-            JLOG(j.warn()) << "Import: unl blob contained invalid "
-                              "validator entry, skipping "
-                           << txid;
-            continue;
-        }
+            std::uint32_t sequence;
+            PublicKey signingKey;
+        };
+        std::set<PublicKey> listedMasters;
+        std::map<PublicKey /* master */, Selected> selected;
 
-        if (dedupeMasters)
+        for (auto const& val : validatorList)
         {
-            // fixImportQuorumDedupe: a validator listed more than once is
-            // counted once in the quorum denominator. Its entries are
-            // collapsed (see below) rather than rejecting the whole XPOP:
-            // the burn on the source chain cannot be undone, so a quirk in a
-            // publisher-signed list must not strand it.
-            std::string listKey = val[jss::validation_public_key].asString();
-            if (auto const raw = strUnHex(listKey))
-                listKey = strHex(*raw);
-            if (!seenListKeys.insert(listKey).second)
+            totalValidatorCount++;
+
+            // rows that identify no master count once each, as before
+            if (!val.isObject() || !val.isMember(jss::validation_public_key) ||
+                !val[jss::validation_public_key].isString())
+            {
+                JLOG(j.warn()) << "Import: unl blob contained invalid "
+                                  "validator entry, skipping "
+                               << txid;
+                continue;
+            }
+
+            std::optional<Blob> const ret =
+                strUnHex(val[jss::validation_public_key].asString());
+
+            if (!ret || !publicKeyType(makeSlice(*ret)))
+            {
+                JLOG(j.warn()) << "Import: unl blob contained an invalid "
+                                  "validator key, skipping "
+                               << val[jss::validation_public_key].asString()
+                               << " " << txid;
+                continue;
+            }
+
+            // dedupe on the decoded key, whatever the hex case and whether or
+            // not this row carries a usable manifest
+            PublicKey const master{makeSlice(*ret)};
+            if (!listedMasters.insert(master).second)
             {
                 JLOG(j.warn())
-                    << "Import: unl blob listed validator " << listKey
+                    << "Import: unl blob listed validator " << strHex(master)
                     << " more than once, collapsing duplicate "
                        "entry "
                     << txid;
                 totalValidatorCount--;
             }
-        }
 
-        std::optional<Blob> const ret =
-            strUnHex(val[jss::validation_public_key].asString());
-
-        if (!ret || !publicKeyType(makeSlice(*ret)))
-        {
-            JLOG(j.warn()) << "Import: unl blob contained an invalid "
-                              "validator key, skipping "
-                           << val[jss::validation_public_key].asString() << " "
-                           << txid;
-            continue;
-        }
-
-        auto const m =
-            deserializeManifest(base64_decode(val[jss::manifest].asString()));
-
-        if (!m || !m->signingKey)
-        {
-            JLOG(j.warn())
-                << "Import: unl blob contained an invalid manifest, skipping "
-                << txid;
-            continue;
-        }
-
-        if (strHex(m->masterKey) != val[jss::validation_public_key])
-        {
-            JLOG(j.warn()) << "Import: unl blob list entry manifest master "
-                              "key did not match master key, skipping "
-                           << txid;
-            continue;
-        }
-
-        if (!m->verify())
-        {
-            JLOG(j.warn()) << "Import: unl blob list entry manifest "
-                              "signature invalid, skipping "
-                           << txid;
-            continue;
-        }
-
-        std::string const nodepub =
-            toBase58(TokenType::NodePublic, *m->signingKey);
-        std::string const nodemaster =
-            toBase58(TokenType::NodePublic, m->masterKey);
-
-        if (dedupeMasters)
-        {
-            // fixImportQuorumDedupe: at most one signing key per master, the
-            // one from the manifest with the highest sequence (first wins on
-            // a tie), so a duplicated master cannot vote twice.
-            if (auto const prev = validatorsMaster.find(nodemaster);
-                prev != validatorsMaster.end())
+            if (!val.isMember(jss::manifest) || !val[jss::manifest].isString())
             {
-                if (m->sequence <= masterSequence[nodemaster])
-                {
-                    JLOG(j.warn())
-                        << "Import: unl blob listed master " << nodemaster
-                        << " again with an older or equal "
-                           "manifest sequence, ignoring "
-                        << txid;
-                    continue;
-                }
-                validators.erase(prev->second);
+                JLOG(j.warn()) << "Import: unl blob contained invalid "
+                                  "validator entry, skipping "
+                               << txid;
+                continue;
             }
-            masterSequence[nodemaster] = m->sequence;
+
+            auto const m = deserializeManifest(
+                base64_decode(val[jss::manifest].asString()));
+
+            if (!m || !m->signingKey)
+            {
+                JLOG(j.warn()) << "Import: unl blob contained an invalid "
+                                  "manifest, skipping "
+                               << txid;
+                continue;
+            }
+
+            if (m->masterKey != master)
+            {
+                JLOG(j.warn()) << "Import: unl blob list entry manifest master "
+                                  "key did not match master key, skipping "
+                               << txid;
+                continue;
+            }
+
+            if (!m->verify())
+            {
+                JLOG(j.warn()) << "Import: unl blob list entry manifest "
+                                  "signature invalid, skipping "
+                               << txid;
+                continue;
+            }
+
+            if (auto const prev = selected.find(master);
+                prev != selected.end() && m->sequence <= prev->second.sequence)
+            {
+                JLOG(j.warn())
+                    << "Import: unl blob listed master " << strHex(master)
+                    << " again with an older or equal "
+                       "manifest sequence, ignoring "
+                    << txid;
+                continue;
+            }
+
+            selected.insert_or_assign(
+                master, Selected{m->sequence, *m->signingKey});
         }
 
-        validators[nodepub] = strHex(*m->signingKey);
-        validatorsMaster[nodemaster] = nodepub;
+        // build the signing key index only from the final selection, so a
+        // key superseded for one master is kept if another master still
+        // selects it (and is then counted once)
+        for (auto const& [master, sel] : selected)
+        {
+            std::string const nodepub =
+                toBase58(TokenType::NodePublic, sel.signingKey);
+            validators[nodepub] = strHex(sel.signingKey);
+            validatorsMaster[toBase58(TokenType::NodePublic, master)] = nodepub;
+        }
+    }
+    else
+    {
+        // parse the validator list
+        for (auto const& val : validatorList)
+        {
+            totalValidatorCount++;
+
+            if (!val.isObject() || !val.isMember(jss::validation_public_key) ||
+                !val[jss::validation_public_key].isString() ||
+                !val.isMember(jss::manifest) || !val[jss::manifest].isString())
+            {
+                JLOG(j.warn()) << "Import: unl blob contained invalid "
+                                  "validator entry, skipping "
+                               << txid;
+                continue;
+            }
+
+            std::optional<Blob> const ret =
+                strUnHex(val[jss::validation_public_key].asString());
+
+            if (!ret || !publicKeyType(makeSlice(*ret)))
+            {
+                JLOG(j.warn()) << "Import: unl blob contained an invalid "
+                                  "validator key, skipping "
+                               << val[jss::validation_public_key].asString()
+                               << " " << txid;
+                continue;
+            }
+
+            auto const m = deserializeManifest(
+                base64_decode(val[jss::manifest].asString()));
+
+            if (!m || !m->signingKey)
+            {
+                JLOG(j.warn()) << "Import: unl blob contained an invalid "
+                                  "manifest, skipping "
+                               << txid;
+                continue;
+            }
+
+            if (strHex(m->masterKey) != val[jss::validation_public_key])
+            {
+                JLOG(j.warn()) << "Import: unl blob list entry manifest master "
+                                  "key did not match master key, skipping "
+                               << txid;
+                continue;
+            }
+
+            if (!m->verify())
+            {
+                JLOG(j.warn()) << "Import: unl blob list entry manifest "
+                                  "signature invalid, skipping "
+                               << txid;
+                continue;
+            }
+
+            std::string const nodepub =
+                toBase58(TokenType::NodePublic, *m->signingKey);
+            std::string const nodemaster =
+                toBase58(TokenType::NodePublic, m->masterKey);
+            validators[nodepub] = strHex(*m->signingKey);
+            validatorsMaster[nodemaster] = nodepub;
+        }
     }
 
     JLOG(j.trace()) << "totalValidatorCount: " << totalValidatorCount;
@@ -296,7 +366,8 @@ Import::countXpopValidations(
             if (regular != validatorsMaster.end() &&
                 validators.find(regular->second) != validators.end())
             {
-                used_key.emplace(nodepub);
+                if (!dedupeMasters)
+                    used_key.emplace(nodepub);
                 nodepub = regular->second;
             }
 
@@ -318,7 +389,11 @@ Import::countXpopValidations(
                 continue;
             }
 
-            used_key.emplace(nodepub);
+            // fixImportQuorumDedupe: the key is marked as used only once its
+            // vote is accepted (below), so a stale or invalid entry that
+            // sorts first cannot hide a valid vote by the same signing key
+            if (!dedupeMasters)
+                used_key.emplace(nodepub);
 
             // process the validation message
             try
@@ -371,6 +446,8 @@ Import::countXpopValidations(
                     continue;
                 }
 
+                if (dedupeMasters)
+                    used_key.emplace(nodepub);
                 validationCount++;
             }
             catch (...)
