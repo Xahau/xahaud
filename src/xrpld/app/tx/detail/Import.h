@@ -80,6 +80,25 @@ public:
             beast::Journal const& j,
             Json::Value const* xpop = 0);
 
+    /** Count the validations in an XPOP against the 80% quorum of the
+        validator list it carries.
+
+        @param validatorList the "validators" array of the decoded UNL blob
+        @param validationData the XPOP validation "data" object
+        @param ledgerHash the ledger hash recomputed from the XPOP
+        @param dedupeMasters fixImportQuorumDedupe: count each master key
+               once, both in the quorum denominator and in the tally
+        @return {quorum, validationCount}
+    */
+    static std::pair<std::uint64_t, std::uint64_t>
+    countXpopValidations(
+        Json::Value const& validatorList,
+        Json::Value const& validationData,
+        uint256 const& ledgerHash,
+        bool dedupeMasters,
+        uint256 const& txid,
+        beast::Journal const& j);
+
     explicit Import(ApplyContext& ctx) : Transactor(ctx)
     {
     }
