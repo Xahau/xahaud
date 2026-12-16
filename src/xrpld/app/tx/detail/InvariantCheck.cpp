@@ -401,11 +401,11 @@ NoZeroEscrow::finalize(
     beast::Journal const& j)
 {
     // bypass this invariant check for IOU escrows
-    if (bad_ && rv.rules().enabled(featurePaychanAndEscrowForTokens) &&
-        txn.isFieldPresent(sfTransactionType))
+    if (bad_ && rv.rules().enabled(featurePaychanAndEscrowForTokens))
     {
         TxType const& tt = txn.getTxnType();
-        if (tt == ttESCROW_CANCEL || tt == ttESCROW_FINISH)
+        if (tt == ttESCROW_CANCEL || tt == ttESCROW_FINISH ||
+            (tt == ttREMARKS_SET && rv.rules().enabled(fixRemarkIOUEscrow)))
             return true;
 
         if (txn.isFieldPresent(sfAmount) &&
