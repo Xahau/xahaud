@@ -225,7 +225,11 @@ public:
             std::string featureName = featureToName(feature);
             std::optional<uint256> featureHash =
                 getRegisteredFeature(featureName);
-            if (featureHash.has_value())
+
+            if (featureHash.has_value() &&
+                // If an unsupported amendment is set here, an error will occur
+                // in AmendmentTableImpl::enable().
+                ripple::detail::supportedAmendments().contains(featureName))
             {
                 std::string hashString = to_string(featureHash.value());
                 jsonValue["ledger"]["accountState"][1]["Amendments"].append(
@@ -3661,8 +3665,8 @@ public:
 
             for (auto fix : {true, false})
             {
-                auto feature = supported_amendments() - featureHookOnV2 -
-                    featureHookOnV2_1;
+                auto feature =
+                    testable_amendments() - featureHookOnV2 - featureHookOnV2_1;
                 if (fix)
                     feature = feature | featureHookOnV2_1;
                 else
@@ -14822,7 +14826,14 @@ public:
         testcase("Test util_keylet");
         using namespace jtx;
 
-        Env env{*this, features};
+        FeatureBitset supportedFeatures;
+        foreachFeature(features, [&](uint256 const& feature) {
+            std::string featureName = featureToName(feature);
+            if (ripple::detail::supportedAmendments().contains(featureName))
+                supportedFeatures.set(featureToBitsetIndex(feature));
+        });
+
+        Env env{*this, supportedFeatures};
 
         auto const alice = Account{"alice"};
         auto const bob = Account{"bob"};
@@ -17123,7 +17134,7 @@ public:
     run(std::uint32_t instance, bool last = false)
     {
         using namespace test::jtx;
-        static FeatureBitset const all{supported_amendments()};
+        static FeatureBitset const all{testable_amendments()};
 
         static std::array<FeatureBitset, 4> const feats{
             all,
