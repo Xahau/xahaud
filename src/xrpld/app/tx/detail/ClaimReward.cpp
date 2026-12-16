@@ -128,15 +128,14 @@ ClaimReward::preclaim(PreclaimContext const& ctx)
     if (!sle)
         return terNO_ACCOUNT;
 
-    std::optional<uint32_t> flags = ctx.tx[~sfFlags];
+    auto const flags = ctx.tx.getFlags();
     std::optional<AccountID const> issuer = ctx.tx[~sfIssuer];
 
     // fixClaimRewardOptOutFlags: tfOptOut is a bit, so other (valid) flags such
     // as tfFullyCanonicalSig must not hide it.
-    bool const isOptOut = flags &&
-        (ctx.view.rules().enabled(fixClaimRewardOptOutFlags)
-             ? (*flags & tfOptOut) != 0
-             : *flags == tfOptOut);
+    bool const isOptOut = ctx.view.rules().enabled(fixClaimRewardOptOutFlags)
+        ? (flags & tfOptOut) != 0
+        : flags == tfOptOut;
     if ((issuer && isOptOut) || (!issuer && !isOptOut))
         return temMALFORMED;
 
@@ -209,12 +208,11 @@ ClaimReward::doApply()
     if (!sle)
         return tefINTERNAL;
 
-    std::optional<uint32_t> flags = ctx_.tx[~sfFlags];
+    auto const flags = ctx_.tx.getFlags();
 
-    bool const isOptOut = flags &&
-        (view().rules().enabled(fixClaimRewardOptOutFlags)
-             ? (*flags & tfOptOut) != 0
-             : *flags == tfOptOut);
+    bool const isOptOut = view().rules().enabled(fixClaimRewardOptOutFlags)
+        ? (flags & tfOptOut) != 0
+        : flags == tfOptOut;
 
     uint32_t lgrCur = view().seq();
     uint32_t lgrFirst = lgrCur;
