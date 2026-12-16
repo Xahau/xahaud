@@ -7045,6 +7045,53 @@ class Import_test : public beast::unit_test::suite
             }
         }
 
+        // a verified revocation manifest for a master outranks its earlier
+        // manifests, so the revoked signing key cannot vote. The legacy path
+        // skips revocations and still counts the revoked key.
+        {
+            STObject st(sfGeneric);
+            st[sfSequence] = std::numeric_limits<std::uint32_t>::max();
+            st[sfPublicKey] = a.masterPub;
+            sign(
+                st,
+                HashPrefix::manifest,
+                *publicKeyType(a.masterPub),
+                a.masterSec,
+                sfMasterSignature);
+            Serializer ser;
+            st.add(ser);
+            Json::Value revoke{Json::objectValue};
+            revoke[jss::validation_public_key] = strHex(a.masterPub);
+            revoke[jss::manifest] = base64_encode(
+                std::string(static_cast<char const*>(ser.data()), ser.size()));
+
+            Json::Value data11{Json::objectValue};
+            data11[nodepub(a2.pub)] = validation(a, a2);
+            data11[nodepub(bs.pub)] = validation(b, bs);
+            data11[nodepub(cs.pub)] = validation(c, cs);
+            data11[nodepub(ds.pub)] = validation(d, ds);
+
+            for (bool const revokeFirst : {false, true})
+            {
+                Json::Value list11{Json::arrayValue};
+                if (revokeFirst)
+                    list11.append(revoke);
+                list11.append(entry(a, a2));
+                if (!revokeFirst)
+                    list11.append(revoke);
+                list11.append(entry(b, bs));
+                list11.append(entry(c, cs));
+                list11.append(entry(d, ds));
+
+                // legacy: 5 rows -> quorum 4, a2 still counts
+                auto const [q0, v0] = count(list11, data11, false);
+                BEAST_EXPECT(q0 == 4 && v0 == 4);
+                // fixed: 4 masters -> quorum 4, a is revoked -> 3 votes
+                auto const [q1, v1] = count(list11, data11, true);
+                BEAST_EXPECT(q1 == 4 && v1 == 3);
+            }
+        }
+
         // a list without duplicates behaves identically either way
         {
             Json::Value list4{Json::arrayValue};

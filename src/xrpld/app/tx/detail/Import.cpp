@@ -165,7 +165,8 @@ Import::countXpopValidations(
         struct Selected
         {
             std::uint32_t sequence;
-            PublicKey signingKey;
+            // unset when the selected manifest revokes the master key
+            std::optional<PublicKey> signingKey;
         };
         std::set<PublicKey> listedMasters;
         std::map<PublicKey /* master */, Selected> selected;
@@ -220,7 +221,10 @@ Import::countXpopValidations(
             auto const m = deserializeManifest(
                 base64_decode(val[jss::manifest].asString()));
 
-            if (!m || !m->signingKey)
+            // a revocation (no signing key, maximum sequence) is verified and
+            // selected like any other manifest: it outranks every other
+            // sequence, so a revoked master keeps no signing key
+            if (!m || (!m->signingKey && !m->revoked()))
             {
                 JLOG(j.warn()) << "Import: unl blob contained an invalid "
                                   "manifest, skipping "
@@ -256,7 +260,7 @@ Import::countXpopValidations(
             }
 
             selected.insert_or_assign(
-                master, Selected{m->sequence, *m->signingKey});
+                master, Selected{m->sequence, m->signingKey});
         }
 
         // build the signing key index only from the final selection, so a
@@ -264,9 +268,15 @@ Import::countXpopValidations(
         // selects it (and is then counted once)
         for (auto const& [master, sel] : selected)
         {
+            if (!sel.signingKey)
+            {
+                JLOG(j.warn()) << "Import: unl blob revoked master "
+                               << strHex(master) << ", it cannot vote " << txid;
+                continue;
+            }
             std::string const nodepub =
-                toBase58(TokenType::NodePublic, sel.signingKey);
-            validators[nodepub] = strHex(sel.signingKey);
+                toBase58(TokenType::NodePublic, *sel.signingKey);
+            validators[nodepub] = strHex(*sel.signingKey);
             validatorsMaster[toBase58(TokenType::NodePublic, master)] = nodepub;
         }
     }
