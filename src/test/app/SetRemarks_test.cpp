@@ -427,7 +427,12 @@ struct SetRemarks_test : public beast::unit_test::suite
         using namespace jtx;
 
         // setup env
-        Env env{*this, features};
+        Env env{
+            *this,
+            envconfig(),
+            features,
+            nullptr,
+            beast::severities::kDisabled};
         auto const alice = Account("alice");
         auto const bob = Account("bob");
         auto const gw = Account("gw");
@@ -470,6 +475,21 @@ struct SetRemarks_test : public beast::unit_test::suite
             env(remarks::setRemarks(alice, id, marks), fee(XRP(1)));
             env.close();
             validateRemarks(*env.current(), id, marks);
+        }
+        // ltESCROW (IOU)
+        {
+            auto const fixed = features[fixRemarkIOUEscrow];
+            using namespace std::literals::chrono_literals;
+            auto const id = keylet::escrow(alice, env.seq(alice)).key;
+            env(escrow(alice, bob, USD(10)),
+                finish_time(env.now() + 1s),
+                fee(XRP(1)));
+            auto const expected =
+                fixed ? ter(tesSUCCESS) : ter(tecINVARIANT_FAILED);
+            env(remarks::setRemarks(alice, id, marks), fee(XRP(1)), expected);
+            env.close();
+            if (fixed)
+                validateRemarks(*env.current(), id, marks);
         }
         // ltTICKET
         {
@@ -587,6 +607,7 @@ struct SetRemarks_test : public beast::unit_test::suite
         testPreclaimInvalid(features);
         testDoApplyInvalid(features);
         testDelete(features);
+        testLedgerObjects(features - fixRemarkIOUEscrow);
         testLedgerObjects(features);
     }
 
