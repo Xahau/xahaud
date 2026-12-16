@@ -6051,8 +6051,8 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
             env.close();
 
             auto const escrowSeq = env.seq(buyer);
-            env(escrow(buyer, broker, gwXAU(locked)),
-                finish_time(env.now() + 1s));
+            env(escrow::create(buyer, broker, gwXAU(locked)),
+                escrow::finish_time(env.now() + 1s));
             env.close();
 
             if (mode == Mode::buyOffer)
@@ -6072,7 +6072,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
             // The escrow can be finished if the buyer still holds its tokens.
             if (balanceAfter >= locked)
             {
-                env(finish(broker, buyer, escrowSeq));
+                env(escrow::finish(broker, buyer, escrowSeq));
                 env.close();
                 BEAST_EXPECT(
                     env.balance(buyer, gwXAU) == gwXAU(balanceAfter - locked));
