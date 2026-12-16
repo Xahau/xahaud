@@ -25,6 +25,7 @@
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Quality.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/st.h>
 
@@ -150,8 +151,8 @@ getRemarksIssuer(T const& sleO)
 
         case ltRIPPLE_STATE: {
             // remarks can only be attached to a trustline by the issuer
-            AccountID lowAcc = sleO->getFieldAmount(sfLowLimit).getIssuer();
-            AccountID highAcc = sleO->getFieldAmount(sfHighLimit).getIssuer();
+            AccountID lowAcc = trustLowAccount(*sleO);
+            AccountID highAcc = trustHighAccount(*sleO);
 
             STAmount bal = sleO->getFieldAmount(sfBalance);
 

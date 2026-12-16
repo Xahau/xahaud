@@ -24,6 +24,7 @@
 #include <xrpl/protocol/AMMCore.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/STObject.h>
+#include <xrpl/protocol/TrustBalance.h>
 
 namespace ripple {
 
@@ -142,7 +143,7 @@ ammLPHolds(
     }
     else
     {
-        amount = sle->getFieldAmount(sfBalance);
+        amount = trustBalance(*sle);
         if (lpAccount > ammAccount)
         {
             // Put balance in account terms.
@@ -152,9 +153,9 @@ ammLPHolds(
         // If tokens can be escrowed then they can be locked in the trustline
         // which means we must never spend them until the escrow is released.
         if (view.rules().enabled(featurePaychanAndEscrowForTokens) &&
-            sle->isFieldPresent(sfLockedBalance))
+            trustLockedBalance(*sle))
         {
-            STAmount const lockedBalance = sle->getFieldAmount(sfLockedBalance);
+            STAmount const lockedBalance = *trustLockedBalance(*sle);
             STAmount const spendableBalance = amount -
                 (lpAccount > ammAccount ? -lockedBalance : lockedBalance);
 
@@ -247,7 +248,7 @@ ammAccountHolds(
              sle &&
              !isFrozen(view, ammAccountID, issue.currency, issue.account))
     {
-        auto amount = (*sle)[sfBalance];
+        auto amount = trustBalance(*sle);
         if (ammAccountID > issue.account)
             amount.negate();
         amount.setIssuer(issue.account);
@@ -285,7 +286,7 @@ deleteAMMTrustLines(
             }
 
             // Trustlines must have zero balance
-            if (sleItem->getFieldAmount(sfBalance) != beast::zero)
+            if (trustBalance(*sleItem) != beast::zero)
             {
                 // LCOV_EXCL_START
                 JLOG(j.error())
@@ -451,8 +452,8 @@ isOnlyLiquidityProvider(
             }
             if (sle->getFieldU16(sfLedgerEntryType) != ltRIPPLE_STATE)
                 return Unexpected<TER>(tecINTERNAL);  // LCOV_EXCL_LINE
-            auto const lowLimit = sle->getFieldAmount(sfLowLimit);
-            auto const highLimit = sle->getFieldAmount(sfHighLimit);
+            auto const lowLimit = trustLowLimit(*sle);
+            auto const highLimit = trustHighLimit(*sle);
             auto const isLPTrustline = lowLimit.getIssuer() == lpAccount ||
                 highLimit.getIssuer() == lpAccount;
             auto const isLPTokenTrustline =

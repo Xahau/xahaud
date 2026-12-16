@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <test/jtx/balance.h>
+#include <xrpl/protocol/TrustBalance.h>
 
 namespace ripple {
 namespace test {
@@ -47,7 +48,7 @@ balance::operator()(Env& env) const
         }
         else if (env.test.expect(sle))
         {
-            auto amount = sle->getFieldAmount(sfBalance);
+            auto amount = trustBalance(*sle);
             amount.setIssuer(value_.issue().account);
             if (account_.id() > value_.issue().account)
                 amount.negate();

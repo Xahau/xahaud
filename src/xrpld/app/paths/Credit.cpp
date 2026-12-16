@@ -21,6 +21,7 @@
 #include <xrpl/protocol/AmountConversions.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/STAmount.h>
+#include <xrpl/protocol/TrustBalance.h>
 
 namespace ripple {
 
@@ -37,8 +38,7 @@ creditLimit(
 
     if (sleRippleState)
     {
-        result = sleRippleState->getFieldAmount(
-            account < issuer ? sfLowLimit : sfHighLimit);
+        result = trustLimit(*sleRippleState, account > issuer);
         result.setIssuer(account);
     }
 
@@ -74,7 +74,7 @@ creditBalance(
 
     if (sleRippleState)
     {
-        result = sleRippleState->getFieldAmount(sfBalance);
+        result = trustBalance(*sleRippleState);
         if (account < issuer)
             result.negate();
         result.setIssuer(account);

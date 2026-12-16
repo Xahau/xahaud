@@ -90,10 +90,7 @@ public:
     getAffectedAccounts() const;
 
     Json::Value
-    getJson(JsonOptions p) const
-    {
-        return getAsObject().getJson(p);
-    }
+    getJson(JsonOptions p) const;
     void
     addRaw(Serializer&, TER, std::uint32_t index);
 

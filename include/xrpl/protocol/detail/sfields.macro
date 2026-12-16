@@ -230,6 +230,15 @@ TYPED_SFIELD(sfGovernanceFlags,          UINT256,   99)
 // number (common)
 TYPED_SFIELD(sfNumber,                   NUMBER,     1)
 
+// 640-bit integer, a count of IOU quanta (featureIntegerBalances)
+TYPED_SFIELD(sfBalanceInt,               INT640,     1)
+TYPED_SFIELD(sfLowLimitInt,              INT640,     2)
+TYPED_SFIELD(sfHighLimitInt,             INT640,     3)
+TYPED_SFIELD(sfLockedBalanceInt,         INT640,     4)
+
+// compact currency (featureIntegerBalances)
+TYPED_SFIELD(sfLineCurrency,             COMPACT_CURRENCY, 1)
+
 // currency amount (common)
 TYPED_SFIELD(sfAmount,                   AMOUNT,     1)
 TYPED_SFIELD(sfBalance,                  AMOUNT,     2)
@@ -330,6 +339,8 @@ TYPED_SFIELD(sfAttestationRewardAccount, ACCOUNT,   21)
 TYPED_SFIELD(sfLockingChainDoor,         ACCOUNT,   22)
 TYPED_SFIELD(sfIssuingChainDoor,         ACCOUNT,   23)
 TYPED_SFIELD(sfSubject,                  ACCOUNT,   24)
+TYPED_SFIELD(sfLowAccount,               ACCOUNT,   97)
+TYPED_SFIELD(sfHighAccount,              ACCOUNT,   98)
 TYPED_SFIELD(sfInform,                   ACCOUNT,   99)
 
 // vector of 256-bit

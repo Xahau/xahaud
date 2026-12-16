@@ -7,6 +7,7 @@
 #include <xrpld/ledger/ApplyViewImpl.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STParsedJSON.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <algorithm>
 #include <limits>
 
@@ -2340,7 +2341,10 @@ HookAPI::slot_set(Bytes const& data, uint32_t slot_no) const
         if (!sle)
             return Unexpected(DOESNT_EXIST);
 
-        slot_value = sle;
+        // A trust line holding an integer balance (featureIntegerBalances)
+        // is slotted in the legacy shape, sfBalance and all, so that Hooks
+        // read it exactly as they always have.
+        slot_value = legacyTrustLine(sle);
     }
     else if (data.size() == 32)
     {

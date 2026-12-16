@@ -34,6 +34,7 @@
 #include <xrpl/protocol/FeeUnits.h>
 #include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/SystemParameters.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/nftPageMask.h>
 
@@ -635,9 +636,8 @@ NoXRPTrustLines::visitEntry(
         // checking the issue directly here instead of
         // relying on .native() just in case native somehow
         // were systematically incorrect
-        xrpTrustLine_ =
-            after->getFieldAmount(sfLowLimit).issue() == xrpIssue() ||
-            after->getFieldAmount(sfHighLimit).issue() == xrpIssue();
+        xrpTrustLine_ = trustLowLimit(*after).issue() == xrpIssue() ||
+            trustHighLimit(*after).issue() == xrpIssue();
     }
 }
 
@@ -717,13 +717,14 @@ TransfersNotFrozen::visitEntry(
         return;
     }
 
-    auto const balanceChange = calculateBalanceChange(before, after, isDelete);
-    if (balanceChange.signum() == 0)
+    auto const balanceChangeSign =
+        calculateBalanceChange(before, after, isDelete);
+    if (balanceChangeSign == 0)
     {
         return;
     }
 
-    recordBalanceChanges(after, balanceChange);
+    recordBalanceChanges(after, balanceChangeSign);
 }
 
 bool
@@ -808,33 +809,29 @@ TransfersNotFrozen::isValidEntry(
         (!before || before->getType() == ltRIPPLE_STATE);
 }
 
-STAmount
+int
 TransfersNotFrozen::calculateBalanceChange(
     std::shared_ptr<SLE const> const& before,
     std::shared_ptr<SLE const> const& after,
     bool isDelete)
 {
-    auto const getBalance = [](auto const& line, auto const& other, bool zero) {
-        STAmount amt = line ? line->getFieldAmount(sfBalance)
-                            : other->getFieldAmount(sfBalance).zeroed();
-        return zero ? amt.zeroed() : amt;
-    };
-
     /* Trust lines can be created dynamically by other transactions such as
      * Payment and OfferCreate that cross offers. Such trust line won't be
      * created frozen, but the sender might be, so the starting balance must be
-     * treated as zero.
-     */
-    auto const balanceBefore = getBalance(before, after, false);
-
-    /* Same as above, trust lines can be dynamically deleted, and for frozen
+     * treated as zero: a missing `before` stands for a zero balance.
+     *
+     * Same as above, trust lines can be dynamically deleted, and for frozen
      * trust lines, payments not involving the issuer must be blocked. This is
      * achieved by treating the final balance as zero when isDelete=true to
      * ensure frozen line restrictions are enforced even during deletion.
+     *
+     * Only the sign of the change is used. It is taken from the exact
+     * balances: once a line holds an integer balance, a real change can sit
+     * entirely below the sixteenth digit and would not show in the
+     * difference of two legacy views.
      */
-    auto const balanceAfter = getBalance(after, before, isDelete);
-
-    return balanceAfter - balanceBefore;
+    return trustBalanceDeltaSign(
+        before.get(), isDelete ? nullptr : after.get());
 }
 
 void
@@ -854,20 +851,17 @@ TransfersNotFrozen::recordBalance(Issue const& issue, BalanceChange change)
 void
 TransfersNotFrozen::recordBalanceChanges(
     std::shared_ptr<SLE const> const& after,
-    STAmount const& balanceChange)
+    int balanceChangeSign)
 {
-    auto const balanceChangeSign = balanceChange.signum();
-    auto const currency = after->getFieldAmount(sfBalance).getCurrency();
+    auto const currency = trustBalance(*after).getCurrency();
 
     // Change from low account's perspective, which is trust line default
     recordBalance(
-        {currency, after->getFieldAmount(sfHighLimit).getIssuer()},
-        {after, balanceChangeSign});
+        {currency, trustHighAccount(*after)}, {after, balanceChangeSign});
 
     // Change from high account's perspective, which reverses the sign.
     recordBalance(
-        {currency, after->getFieldAmount(sfLowLimit).getIssuer()},
-        {after, -balanceChangeSign});
+        {currency, trustLowAccount(*after)}, {after, -balanceChangeSign});
 }
 
 std::shared_ptr<SLE const>
@@ -911,8 +905,7 @@ TransfersNotFrozen::validateIssuerChanges(
     {
         for (auto const& change : actors)
         {
-            bool const high =
-                change.line->getFieldAmount(sfLowLimit).getIssuer() ==
+            bool const high = trustLowAccount(*change.line) ==
                 issuer->getAccountID(sfAccount);
 
             if (!validateFrozenState(
@@ -1963,10 +1956,13 @@ ValidLockedBalance::visitEntry(
     std::shared_ptr<SLE const> const& after)
 {
     if (after && after->getType() == ltRIPPLE_STATE &&
-        after->isFieldPresent(sfLockedBalance))
+        trustLockedBalance(*after))
     {
-        iouIOULockedBalanceAfter_ = (*after)[sfLockedBalance];
-        iouIOUBalanceAfter_ = (*after)[sfBalance];
+        iouIOULockedBalanceAfter_ = *trustLockedBalance(*after);
+        // The 16 digit view is enough here: a locked balance has at most
+        // 16 digits, so it exceeds the exact balance if and only if it
+        // exceeds the view.
+        iouIOUBalanceAfter_ = trustBalance(*after);
     }
 }
 
@@ -1992,6 +1988,155 @@ ValidLockedBalance::finalize(
                                "greater than balance";
             return false;
         }
+    }
+
+    return true;
+}
+
+//------------------------------------------------------------------------------
+
+void
+ValidTrustLineForm::visitEntry(
+    bool,
+    std::shared_ptr<SLE const> const& before,
+    std::shared_ptr<SLE const> const& after)
+{
+    if (!after || after->getType() != ltRIPPLE_STATE)
+        return;
+
+    static SField const* const legacyFields[] = {
+        &sfBalance, &sfLowLimit, &sfHighLimit, &sfLockedBalance};
+    static SField const* const compactFields[] = {
+        &sfBalanceInt,
+        &sfLowLimitInt,
+        &sfHighLimitInt,
+        &sfLockedBalanceInt,
+        &sfLowAccount,
+        &sfHighAccount,
+        &sfLineCurrency};
+    auto const has = [&after](SField const* f) {
+        return after->isFieldPresent(*f);
+    };
+
+    bool const anyLegacy =
+        std::any_of(std::begin(legacyFields), std::end(legacyFields), has);
+    bool const anyCompact =
+        std::any_of(std::begin(compactFields), std::end(compactFields), has);
+
+    if (anyCompact)
+        compactSeen_ = true;
+
+    // One form or the other, whole.
+    if (anyLegacy == anyCompact)
+    {
+        malformed_ = true;
+        return;
+    }
+
+    bool const hadLine = before && before->getType() == ltRIPPLE_STATE;
+
+    if (anyCompact)
+    {
+        // Everything but the locked balance is mandatory.
+        for (auto const* f : compactFields)
+        {
+            if (f != &sfLockedBalanceInt && !has(f))
+            {
+                malformed_ = true;
+                return;
+            }
+        }
+
+        // A stored balance is zero or at least the smallest legacy amount.
+        // (STInt640 itself cannot hold anything above the largest.)
+        Int640 const balance = trustBalanceExact(*after);
+        if (balance != 0 &&
+            boost::multiprecision::abs(balance) < int640::minVisible())
+            malformed_ = true;
+
+        if (trustLowLimit(*after) < beast::zero ||
+            trustHighLimit(*after) < beast::zero)
+            malformed_ = true;
+
+        if (after->getAccountID(sfLowAccount) >=
+            after->getAccountID(sfHighAccount))
+            malformed_ = true;
+
+        // A zero directory hint is left out.
+        for (auto const* node : {&sfLowNode, &sfHighNode})
+        {
+            if (after->isFieldPresent(*node) && after->getFieldU64(*node) == 0)
+                malformed_ = true;
+        }
+
+        // Whose line it is never changes, in particular not on conversion.
+        if (hadLine &&
+            (trustLowAccount(*before) != trustLowAccount(*after) ||
+             trustHighAccount(*before) != trustHighAccount(*after) ||
+             trustCurrency(*before) != trustCurrency(*after)))
+            malformed_ = true;
+        return;
+    }
+
+    if (!has(&sfBalance) || !has(&sfLowLimit) || !has(&sfHighLimit))
+    {
+        malformed_ = true;
+        return;
+    }
+
+    // The line is in the legacy form. That is fine only if it was already,
+    // and this transaction wrote neither its balance nor a limit.
+    if (!hadLine)
+        legacyWrite_ = true;
+    else if (isCompactTrustLine(*before))
+        reverted_ = true;
+    else if (
+        before->getFieldAmount(sfBalance) != after->getFieldAmount(sfBalance) ||
+        before->getFieldAmount(sfLowLimit) !=
+            after->getFieldAmount(sfLowLimit) ||
+        before->getFieldAmount(sfHighLimit) !=
+            after->getFieldAmount(sfHighLimit))
+        legacyWrite_ = true;
+}
+
+bool
+ValidTrustLineForm::finalize(
+    STTx const&,
+    TER const,
+    XRPAmount const,
+    ReadView const& view,
+    beast::Journal const& j)
+{
+    if (!view.rules().enabled(featureIntegerBalances))
+    {
+        if (compactSeen_)
+        {
+            JLOG(j.fatal()) << "Invariant failed: compact trust line "
+                               "without featureIntegerBalances";
+            return false;
+        }
+        return true;
+    }
+
+    if (malformed_)
+    {
+        JLOG(j.fatal()) << "Invariant failed: trust line is in neither the "
+                           "legacy nor the compact form";
+        return false;
+    }
+
+    if (reverted_)
+    {
+        JLOG(j.fatal()) << "Invariant failed: compact trust line reverted to "
+                           "the legacy form";
+        return false;
+    }
+
+    if (legacyWrite_)
+    {
+        JLOG(j.fatal()) << "Invariant failed: trust line balance or limit "
+                           "written in the legacy form";
+        return false;
     }
 
     return true;
