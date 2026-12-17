@@ -26,6 +26,7 @@
 #include <xrpl/hook/Guard.h>
 #include <xrpl/json/json_reader.h>
 #include <xrpl/json/json_writer.h>
+#include <xrpl/protocol/STParsedJSON.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/jss.h>
 #include <unordered_map>
@@ -95,6 +96,23 @@ using JSSMap =
 
 class SetHook0_test : public beast::unit_test::suite
 {
+private:
+    void
+    testInferOperation(
+        jtx::Env& env,
+        Json::Value const& jv,
+        HookSetOperation op)
+    {
+        SetHookCtx shCtx{
+            .j = env.app().journal("SetHook"),
+            .tx = *(env.tx()),
+            .app = env.app(),
+            .rules = env.current()->rules()};
+        STParsedJSONObject parsed(std::string(jss::tx_json), jv);
+        auto const operation = SetHook::inferOperation(shCtx, *parsed.object);
+        BEAST_EXPECT(operation == op);
+    };
+
 public:
 // This is a large fee, large enough that we can set most small test hooks
 // without running into fee issues we only want to test fee code specifically in
@@ -425,6 +443,7 @@ public:
                 grants[i] = pv;
             }
             iv[jss::HookGrants] = grants;
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO must not include more than 8 grants"),
                 HSFEE,
@@ -442,6 +461,7 @@ public:
                 strHex(std::string(12, 'a'));
             grants[0U][jss::Memo][jss::MemoData] = strHex(std::string(12, 'a'));
             iv[jss::HookGrants] = grants;
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO grant array can only contain HookGrant objects"),
                 HSFEE,
@@ -476,6 +496,7 @@ public:
                 params[i] = pv;
             }
             iv[jss::HookParameters] = params;
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO must not include more than 16 parameters"),
                 HSFEE,
@@ -495,6 +516,7 @@ public:
                     strHex(std::string{"param"});
             }
             iv[jss::HookParameters] = params;
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO must not repeat parameter names"),
                 HSFEE,
@@ -530,6 +552,7 @@ public:
             params[0U][jss::HookParameter][jss::HookParameterValue] =
                 strHex(std::string(257, 'a'));
             iv[jss::HookParameters] = params;
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO must must not contain parameter values longer than 256 "
                   "bytes"),
@@ -548,6 +571,7 @@ public:
                 strHex(std::string(12, 'a'));
             params[0U][jss::Memo][jss::MemoData] = strHex(std::string(12, 'a'));
             iv[jss::HookParameters] = params;
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO parameter array can only contain HookParameter objects"),
                 HSFEE,
@@ -583,6 +607,7 @@ public:
         {
             Json::Value iv = hso_install(accept_hash);
             iv[jss::HookApiVersion] = 0U;
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("Hook Install operation cannot set apiversion"),
                 HSFEE,
@@ -606,6 +631,7 @@ public:
             Json::Value iv = hso_install(uint256(
                 "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBE"
                 "EF"));
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("Hook Install operation cannot set non existent hook hash"),
                 HSFEE,
@@ -616,6 +642,7 @@ public:
         // can set extant hook
         {
             Json::Value iv = hso_install(accept_hash);
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("Hook Install operation can set extant hook hash"),
                 HSFEE,
@@ -626,6 +653,7 @@ public:
         // can't set extant hook over other hook without override flag
         {
             Json::Value iv = hso_install(rollback_hash);
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("Hook Install operation can set extant hook hash"),
                 HSFEE,
@@ -636,6 +664,7 @@ public:
         // can set extant hook over other hook with override flag
         {
             Json::Value iv = hso_install(rollback_hash, hookflags(hsfOVERRIDE));
+            testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("Hook Install operation can set extant hook hash"),
                 HSFEE,
@@ -663,6 +692,7 @@ public:
         {
             Json::Value iv = hso_delete();
             iv[jss::Flags] = 0;
+            testInferOperation(env, iv, hsoDELETE);
             env(sethook(alice, {{iv}}),
                 M("Hook DELETE operation must include hsfOVERRIDE flag"),
                 HSFEE,
@@ -674,6 +704,7 @@ public:
         {
             Json::Value iv = hso_delete();
             iv[jss::Flags] = "2147483648";
+            testInferOperation(env, iv, hsoDELETE);
             env(sethook(alice, {{iv}}),
                 M("Hook DELETE operation must include hsfOVERRIDE flag"),
                 HSFEE,
@@ -761,6 +792,7 @@ public:
             BEAST_REQUIRE(env.le(accept_keylet));
 
             Json::Value iv = hso_delete();
+            testInferOperation(env, iv, hsoDELETE);
             env(sethook(alice, {{iv}}),
                 M("Normal hook DELETE"),
                 HSFEE,
@@ -792,6 +824,7 @@ public:
             // delete third and check
             {
                 Json::Value iv = hso_delete();
+                testInferOperation(env, iv, hsoDELETE);
                 env(sethook(alice, {{{}, {}, iv}}),
                     M("Normal hooki DELETE (third pos)"),
                     HSFEE,
@@ -1341,6 +1374,7 @@ public:
                     hookflags(hsfOVERRIDE),
                     hookon(UINT256_BIT[ttPAYMENT], UINT256_BIT[ttINVOKE]));
             // create
+            testInferOperation(env, jv, hsoCREATE);
             env(sethook(alice, {{jv}}),
                 M("Create: Disabled"),
                 HSFEE,
@@ -1356,6 +1390,7 @@ public:
                 accept_hash,
                 hookon(UINT256_BIT[ttPAYMENT], UINT256_BIT[ttINVOKE]),
                 hookflags(hsfOVERRIDE));
+            testInferOperation(env, jv, hsoINSTALL);
             env(sethook(alice, {{jv}}),
                 M("Install: Disabled"),
                 HSFEE,
@@ -1371,6 +1406,7 @@ public:
             env.close();
             jv = hso_update(
                 hookon(UINT256_BIT[ttPAYMENT], UINT256_BIT[ttINVOKE]));
+            testInferOperation(env, jv, hsoUPDATE);
             env(sethook(alice, {{jv}}),
                 M("Update: Disabled"),
                 HSFEE,
@@ -1651,6 +1687,7 @@ public:
             auto jv = hso_create(
                 accept_wasm,
                 hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
+            testInferOperation(env, jv, hsoCREATE);
             env(sethook(alice, {{jv}}), HSFEE);
             env.close();
 
@@ -1662,6 +1699,7 @@ public:
             jv[jss::HookOn] =
                 "0000000000000000000000000000000000000000000000000000000000"
                 "000000";
+            testInferOperation(env, jv, hsoINSTALL);
             env(sethook(bob, {{jv}}), HSFEE, ter(expected));
             env.close();
 
@@ -1671,6 +1709,7 @@ public:
             jv[jss::HookOn] =
                 "0000000000000000000000000000000000000000000000000000000000"
                 "000000";
+            testInferOperation(env, jv, hsoUPDATE);
             env(sethook(alice, {{jv}}), HSFEE, ter(expected));
             env.close();
         }
@@ -1702,6 +1741,7 @@ public:
                     accept_hash,
                     hookflags(hsfOVERRIDE),
                     hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
+                testInferOperation(env, jv, hsoINSTALL);
                 env(sethook(bob, {{jv}}), HSFEE);
                 env.close();
                 {
@@ -1718,6 +1758,7 @@ public:
                 // Update Hook with HookOn, Incoming/Outgoing to alice
                 jv = hso_update(
                     hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
+                testInferOperation(env, jv, hsoUPDATE);
                 env(sethook(alice, {{jv}}), HSFEE);
                 env.close();
                 {
@@ -1733,6 +1774,7 @@ public:
 
                 // Re-update Hook with HookOn, Incoming/Outgoing to alice
                 jv = hso_update(hookon(~UINT256_BIT[ttINVOKE]));
+                testInferOperation(env, jv, hsoUPDATE);
                 env(sethook(alice, {{jv}}), HSFEE);
                 env.close();
                 {
@@ -1773,6 +1815,7 @@ public:
                 // Install Hook with Incoming/Outgoing to bob
                 jv = hso_install(
                     accept_hash, hookflags(hsfOVERRIDE), hookon(uint256{}));
+                testInferOperation(env, jv, hsoINSTALL);
                 env(sethook(bob, {{jv}}), HSFEE);
                 env.close();
                 {
@@ -1810,6 +1853,7 @@ public:
                 // Re-update Hook with HookOn, Incoming/Outgoing to alice
                 jv = hso_update(
                     hookon(~UINT256_BIT[ttPAYMENT], ~UINT256_BIT[ttINVOKE]));
+                testInferOperation(env, jv, hsoUPDATE);
                 env(sethook(alice, {{jv}}), HSFEE);
                 env.close();
                 {
