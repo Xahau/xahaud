@@ -50,26 +50,16 @@ hook(
 }
 
 Json::Value
-hso_delete(void (*f)(Json::Value& jv))
+hso_delete()
 {
     Json::Value jv;
     jv[jss::CreateCode] = "";
     jv[jss::Flags] = hsfOVERRIDE;
-
-    if (f)
-        f(jv);
-
     return jv;
 }
 
 Json::Value
-hso(std::vector<uint8_t> const& wasmBytes, void (*f)(Json::Value& jv))
-{
-    return hso(strHex(wasmBytes), f);
-}
-
-Json::Value
-hso(std::string const& wasmHex, void (*f)(Json::Value& jv))
+hso(std::string const& wasmHex)
 {
     if (wasmHex.size() == 0)
         throw std::runtime_error(
@@ -84,10 +74,6 @@ hso(std::string const& wasmHex, void (*f)(Json::Value& jv))
         jv[jss::HookNamespace] = to_string(uint256{beast::zero});
         jv[jss::HookApiVersion] = Json::Value{0};
     }
-
-    if (f)
-        f(jv);
-
     return jv;
 }
 

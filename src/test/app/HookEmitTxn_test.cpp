@@ -65,16 +65,16 @@ private:
         return nodeIndex(meta, nodeKind, type).has_value();
     }
 
-    // Installs the emit_tx hook on `account`. `f` may edit the HookSetObject
+    // Installs the emit_tx hook on `account`. `fN` may edit the HookSetObject
     // (e.g. to set HookCanEmit).
     void
     installEmitHook(
         jtx::Env& env,
         jtx::Account const& account,
-        void (*f)(Json::Value&) = nullptr)
+        auto const&... fN)
     {
         using namespace jtx;
-        env(hook(account, {{hso(emit_tx_wasm, f)}}, 0),
+        env(hook(account, {{hso(emit_tx_wasm, fN...)}}, 0),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();

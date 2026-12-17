@@ -23,6 +23,7 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
 #include <xrpld/app/hook/applyHook.h>
+#include <xrpl/basics/strHex.h>
 #include <xrpl/json/json_value.h>
 #include <cstdint>
 #include <map>
@@ -39,14 +40,33 @@ hook(
     std::optional<std::vector<Json::Value>> hooks,
     std::uint32_t flags);
 
+/** Build a HookSetObject that creates a hook from the wasm. */
 Json::Value
-hso(std::vector<uint8_t> const& wasmBytes, void (*f)(Json::Value& jv) = 0);
+hso(std::string const& wasmHex);
+
+/** Build a HookSetObject and apply each modifier to it, in order.
+
+    A modifier is anything callable with the HookSetObject json, e.g.
+    hso(wasm, hookname("41424344"), hookflags(hsfCOLLECT)).
+*/
+/** @{ */
+Json::Value
+hso(std::string const& wasmHex, auto const&... fN)
+{
+    auto jv = hso(wasmHex);
+    (fN(jv), ...);
+    return jv;
+}
 
 Json::Value
-hso(std::string const& wasmHex, void (*f)(Json::Value& jv) = 0);
+hso(std::vector<uint8_t> const& wasmBytes, auto const&... fN)
+{
+    return hso(strHex(wasmBytes), fN...);
+}
+/** @} */
 
 Json::Value
-hso_delete(void (*f)(Json::Value& jv) = 0);
+hso_delete();
 
 class hookname
 {

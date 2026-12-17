@@ -12592,7 +12592,7 @@ public:
                     {{{hso(hook_wasm, overrideFlag)},
                       {},
                       {},
-                      {hso(hook2_wasm, 0)}}},
+                      {hso(hook2_wasm)}}},
                     0),
                 M("set state_set 2"),
                 HSFEE);
