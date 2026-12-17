@@ -37,11 +37,6 @@ namespace test {
 
 class Simulate_test : public beast::unit_test::suite
 {
-    void static overrideFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = 0b00000001U;
-    }
-
     void
     checkBasicReturnValidity(
         Json::Value const& result,
@@ -1110,7 +1105,8 @@ class Simulate_test : public beast::unit_test::suite
                 0x81U, 0x80U, 0x80U, 0x80U, 0x00U, 0x0BU,
             };
 
-            env(hook(alice, {{hso(acceptHook, overrideFlag)}}, 0), fee(XRP(1)));
+            env(hook(alice, {{hso(acceptHook, hookflags(hsfOVERRIDE))}}, 0),
+                fee(XRP(1)));
             env.close();
 
             Json::Value tx;
@@ -1138,7 +1134,7 @@ class Simulate_test : public beast::unit_test::suite
             testcase("simulate Hook rollback");
             env(hook(
                     alice,
-                    {{hso(jtx::genesis::RollbackHook, overrideFlag)}},
+                    {{hso(jtx::genesis::RollbackHook, hookflags(hsfOVERRIDE))}},
                     0),
                 fee(XRP(1)));
             env.close();

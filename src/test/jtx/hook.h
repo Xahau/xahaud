@@ -71,6 +71,19 @@ hso_delete();
 Json::Value
 hso_delete_ns(uint256 const& ns);
 
+/** Set the Flags of a HookSetObject. */
+class hookflags
+{
+    std::uint32_t flags_;
+
+public:
+    explicit hookflags(std::uint32_t flags) : flags_(flags)
+    {
+    }
+    void
+    operator()(Json::Value& jv) const;
+};
+
 class hookname
 {
     std::string name_;

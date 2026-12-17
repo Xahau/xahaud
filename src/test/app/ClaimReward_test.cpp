@@ -27,13 +27,6 @@ namespace ripple {
 namespace test {
 struct ClaimReward_test : public beast::unit_test::suite
 {
-private:
-    // helper
-    void static overrideFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = hsfOVERRIDE;
-    }
-
 public:
     bool
     expectRewards(
@@ -544,7 +537,8 @@ public:
             }
             // Invalid HookOn
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
                 hookObj[jss::HookOn] = to_string(UINT256_BIT[ttCLAIM_REWARD]);
                 env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
                 env.close();
@@ -556,7 +550,8 @@ public:
             }
             // Invalid IncomingHookOn
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
                 hookObj.removeMember(jss::HookOn);
                 hookObj[jss::HookOnIncoming] =
                     to_string(UINT256_BIT[ttCLAIM_REWARD]);
@@ -571,7 +566,8 @@ public:
             }
             // Invalid HookName
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
                 hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
                 hookObj[jss::HookName] = "4142434445";
                 env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
@@ -603,7 +599,8 @@ public:
             }
             // Vaild HookOn
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
                 hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
                 env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
                 env.close();
@@ -615,7 +612,8 @@ public:
             }
             // Vaild IncomingHookOn
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
                 hookObj.removeMember(jss::HookOn);
                 hookObj[jss::HookOnIncoming] =
                     to_string(~UINT256_BIT[ttCLAIM_REWARD]);
@@ -630,7 +628,8 @@ public:
             }
             // Invalid Hooks Array
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
                 hookObj[jss::HookOn] = to_string(UINT256_BIT[ttCLAIM_REWARD]);
                 env(hook(
                         issuer,
@@ -657,9 +656,11 @@ public:
             }
             // Vaild Hooks Array
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
                 hookObj[jss::HookOn] = to_string(UINT256_BIT[ttCLAIM_REWARD]);
-                auto hookObj2 = hso(jtx::genesis::AcceptHook, overrideFlag);
+                auto hookObj2 =
+                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
                 hookObj2[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
                 env(hook(
                         issuer,

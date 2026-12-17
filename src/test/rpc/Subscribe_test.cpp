@@ -1421,16 +1421,11 @@ public:
         0x61U, 0x72U, 0x74U, 0x2EU, 0x22U, 0x00U, 0x22U, 0x74U, 0x73U, 0x68U,
         0x2EU, 0x63U, 0x3AU, 0x20U, 0x45U, 0x6EU, 0x64U, 0x2EU, 0x22U};
 
-    void static overrideFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = 0b00000001U;
-    }
-
     void
     setTSHHook(jtx::Env& env, jtx::Account const& account)
     {
         using namespace test::jtx;
-        env(hook(account, {{hso(TshHook, overrideFlag)}}, 0),
+        env(hook(account, {{hso(TshHook, hookflags(hsfOVERRIDE))}}, 0),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();

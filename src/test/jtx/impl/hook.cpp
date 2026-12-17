@@ -87,6 +87,12 @@ hso(std::string const& wasmHex)
 }
 
 void
+hookflags::operator()(Json::Value& jv) const
+{
+    jv[jss::Flags] = flags_;
+}
+
+void
 hookname::operator()(Env&, JTx& jt) const
 {
     auto& jv = jt.jv;

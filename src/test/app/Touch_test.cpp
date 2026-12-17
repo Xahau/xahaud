@@ -444,7 +444,10 @@ private:
         env.close();
 
         // set mint hook on master
-        env(hook(issuer, {{hso(genesis::MintTestHook, overrideFlag)}}, 0),
+        env(hook(
+                issuer,
+                {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}},
+                0),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();
@@ -829,12 +832,6 @@ private:
         validateTouch(env, alice, {"PaymentChannelFund", "tesSUCCESS"});
     }
 
-    // helper
-    void static overrideFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = hsfOVERRIDE;
-    }
-
     void
     testSetHook(FeatureBitset features)
     {
@@ -850,7 +847,7 @@ private:
         env.close();
 
         // set tsh hook
-        auto hook1 = hso(jtx::genesis::AcceptHook, overrideFlag);
+        auto hook1 = hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
         hook1[jss::HookOn] =
             "00000000000000000000000000000000000000000000000000000000004000"
             "00";
