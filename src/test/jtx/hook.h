@@ -38,11 +38,21 @@ Json::Value
 sethook(Account const& account, std::optional<std::vector<Json::Value>> hooks);
 
 /** Build a HookSetObject that creates a hook from the wasm. */
+
 Json::Value
-hso(std::string const& wasmHex);
+hso_create(std::string const& wasmHex);
 
 Json::Value
 hso_install(uint256 const& hash);
+
+Json::Value
+hso_update();
+
+Json::Value
+hso_delete();
+
+Json::Value
+hso_delete_ns(uint256 const& ns);
 
 /** Build a HookSetObject and apply each modifier to it, in order.
 
@@ -53,7 +63,7 @@ hso_install(uint256 const& hash);
 Json::Value
 hso(std::string const& wasmHex, auto const&... fN)
 {
-    auto jv = hso(wasmHex);
+    auto jv = hso_create(wasmHex);
     (fN(jv), ...);
     return jv;
 }
@@ -65,15 +75,26 @@ hso(std::vector<uint8_t> const& wasmBytes, auto const&... fN)
 }
 
 Json::Value
+hso_create(std::string const& wasmHex, auto const&... fN)
+{
+    auto jv = hso_create(wasmHex);
+    (fN(jv), ...);
+    return jv;
+}
+
+Json::Value
+hso_create(std::vector<uint8_t> const& wasmBytes, auto const&... fN)
+{
+    return hso_create(strHex(wasmBytes), fN...);
+}
+
+Json::Value
 hso_install(uint256 const& hash, auto const&... fN)
 {
     auto jv = hso_install(hash);
     (fN(jv), ...);
     return jv;
 }
-
-Json::Value
-hso_update();
 
 Json::Value
 hso_update(auto const&... fN)
@@ -83,12 +104,6 @@ hso_update(auto const&... fN)
     return jv;
 }
 /** @} */
-
-Json::Value
-hso_delete();
-
-Json::Value
-hso_delete_ns(uint256 const& ns);
 
 /** Set the Flags of a HookSetObject. */
 class hookflags

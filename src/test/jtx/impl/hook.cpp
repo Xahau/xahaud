@@ -46,25 +46,7 @@ sethook(Account const& account, std::optional<std::vector<Json::Value>> hooks)
 }
 
 Json::Value
-hso_delete()
-{
-    Json::Value jv;
-    jv[jss::CreateCode] = "";
-    jv[jss::Flags] = hsfOVERRIDE;
-    return jv;
-}
-
-Json::Value
-hso_delete_ns(uint256 const& ns)
-{
-    Json::Value jv;
-    jv[jss::Flags] = hsfNSDELETE;
-    jv[jss::HookNamespace] = to_string(ns);
-    return jv;
-}
-
-Json::Value
-hso(std::string const& wasmHex)
+hso_create(std::string const& wasmHex)
 {
     if (wasmHex.size() == 0)
         throw std::runtime_error(
@@ -94,6 +76,24 @@ Json::Value
 hso_update()
 {
     Json::Value jv;
+    return jv;
+}
+
+Json::Value
+hso_delete()
+{
+    Json::Value jv;
+    jv[jss::CreateCode] = "";
+    jv[jss::Flags] = hsfOVERRIDE;
+    return jv;
+}
+
+Json::Value
+hso_delete_ns(uint256 const& ns)
+{
+    Json::Value jv;
+    jv[jss::Flags] = hsfNSDELETE;
+    jv[jss::HookNamespace] = to_string(ns);
     return jv;
 }
 
