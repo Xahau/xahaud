@@ -184,10 +184,8 @@ private:
         Account const alice{"alice"};
         env.fund(XRP(10000), alice);
         env.close();
-        installEmitHook(env, alice, [](Json::Value& jv) {
-            // ttHOOK_SET bit is active high (see hook::canHook)
-            jv[jss::HookCanEmit] = std::string(58, '0') + "400000";
-        });
+        // ttHOOK_SET bit is active high (see hook::canHook)
+        installEmitHook(env, alice, hookcanemit(UINT256_BIT[ttHOOK_SET]));
         // position 0 keeps emit_tx, position 1 creates a new definition
         return emitTxn(
             env,

@@ -939,14 +939,12 @@ public:
             keylet::hookState(Account("alice").id(), key, ns);
 
         // create a namespace
-        std::string ns_str =
-            "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFE";
         {
             // create hook
-            Json::Value jv = sethook(alice, {{hso(makestate_wasm)}});
-
-            jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
-            env(jv, M("Create makestate hook"), HSFEE, ter(tesSUCCESS));
+            env(sethook(alice, {{hso(makestate_wasm, hookns(ns))}}),
+                M("Create makestate hook"),
+                HSFEE,
+                ter(tesSUCCESS));
             env.close();
 
             // run hook
@@ -1064,8 +1062,10 @@ public:
             // Install hook on carol
             Json::Value jv = sethook(
                 carol,
-                {{hso(scaled_state_wasm, hookon(UINT256_BIT[ttACCOUNT_SET]))}});
-            jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
+                {{hso(
+                    scaled_state_wasm,
+                    hookon(UINT256_BIT[ttACCOUNT_SET]),
+                    hookns(ns))}});
             env(jv, M("Create scaled state hook"), HSFEE, ter(tesSUCCESS));
             env.close();
 
@@ -2425,8 +2425,7 @@ public:
         // payload too large together with an amendment gated field:
         // the amendment check takes precedence
         {
-            auto jvc = hso(long_wasm);
-            jvc[jss::HookCanEmit] = to_string(uint256{beast::zero});
+            auto jvc = hso(long_wasm, hookcanemit(uint256{beast::zero}));
             env(sethook(alice, {{jvc}}),
                 M("Too large CreateCode with HookCanEmit"),
                 HSFEE,
@@ -2446,9 +2445,9 @@ public:
         {
             Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
+                hookcanemit(uint256{beast::zero})(iv);
             if (hasNamedHooks)
-                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
+                hookname(strHex(std::string{"DEADBEEF"}))(iv);
             iv.removeMember(jss::HookNamespace);
             env(sethook(alice, {{iv}}),
                 M("HSO Create operation must contain namespace"),
@@ -2461,9 +2460,9 @@ public:
         {
             Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
+                hookcanemit(uint256{beast::zero})(iv);
             if (hasNamedHooks)
-                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
+                hookname(strHex(std::string{"DEADBEEF"}))(iv);
             iv.removeMember(jss::HookApiVersion);
             env(sethook(alice, {{iv}}),
                 M("HSO Create operation must contain api version"),
@@ -2477,9 +2476,9 @@ public:
             Json::Value iv = hso_create(accept_wasm);
             iv[jss::HookApiVersion] = 1U;
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
+                hookcanemit(uint256{beast::zero})(iv);
             if (hasNamedHooks)
-                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
+                hookname(strHex(std::string{"DEADBEEF"}))(iv);
             env(sethook(alice, {{iv}}),
                 M("HSO Create operation must contain valid api version"),
                 HSFEE,
@@ -2491,9 +2490,9 @@ public:
         {
             Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
+                hookcanemit(uint256{beast::zero})(iv);
             if (hasNamedHooks)
-                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
+                hookname(strHex(std::string{"DEADBEEF"}))(iv);
             iv.removeMember(jss::HookOn);
 
             env(sethook(alice, {{iv}}),
@@ -2659,9 +2658,9 @@ public:
                 accept_wasm,
                 hookparams({{"AAAAAAAAAAAA", "BBBBBB"}, {"CAFE", "FACADE"}}));
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
+                hookcanemit(uint256{beast::zero})(iv);
             if (hasNamedHooks)
-                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
+                hookname(strHex(std::string{"DEADBEEF"}))(iv);
 
             env(sethook(alice, {{iv}}),
                 M("Create accept"),
@@ -2708,8 +2707,7 @@ public:
 
         // invalid api version in update
         {
-            Json::Value iv = hso_update();
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+            Json::Value iv = hso_update(hookns(uint256{beast::zero}));
             iv[jss::HookApiVersion] = 1U;
             env(sethook(alice, {{iv}}),
                 M("Invalid ApiVersion not allowed in update"),
@@ -10956,11 +10954,13 @@ public:
 
         // change alice's namespace
         {
-            Json::Value json =
-                sethook(alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
-            json[jss::Hooks][0U][jss::Hook][jss::HookNamespace] =
-                "77777777777777777777777777777777777777777777777777777777777777"
-                "77";
+            Json::Value json = sethook(
+                alice,
+                {{hso(
+                    grantor_wasm,
+                    hookflags(hsfOVERRIDE),
+                    hookns(uint256{"7777777777777777777777777777777777777777777"
+                                   "777777777777777777777"}))}});
             env(json, M("set state_foreign_set 9"), HSFEE);
             env.close();
         }
@@ -16109,10 +16109,10 @@ public:
 
             {
                 // same result with no-HookCanEmit
-                Json::Value h = hso(hook_wasm, hookflags(hsfOVERRIDE));
-                h[jss::HookCanEmit] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "400000";
+                Json::Value h =
+                    hso(hook_wasm,
+                        hookflags(hsfOVERRIDE),
+                        hookcanemit(UINT256_BIT[ttHOOK_SET]));
                 env(sethook(acc, {{h}}),
                     M("set hookcanemit"),
                     HSFEE,
@@ -16149,9 +16149,9 @@ public:
             {
                 // install the hook on acc
                 Json::Value hookCanEmitHook =
-                    hso(hook_wasm, hookflags(hsfOVERRIDE));
-                hookCanEmitHook[jss::HookCanEmit] =
-                    to_string(uint256{beast::zero});
+                    hso(hook_wasm,
+                        hookflags(hsfOVERRIDE),
+                        hookcanemit(uint256{beast::zero}));
                 env(sethook(acc, {{hso_delete(), hookCanEmitHook}}),
                     M("test hookcanemit"),
                     HSFEE,
@@ -16188,10 +16188,9 @@ public:
             {
                 // install the hook on acc
                 Json::Value hookCanEmitHook =
-                    hso(hook_wasm, hookflags(hsfOVERRIDE));
-                hookCanEmitHook[jss::HookCanEmit] =
-                    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
-                    "FFFFFFFFFFFFFF";
+                    hso(hook_wasm,
+                        hookflags(hsfOVERRIDE),
+                        hookcanemit(~uint256{beast::zero}));
                 env(sethook(
                         acc, {{hso_delete(), hso_delete(), hookCanEmitHook}}),
                     M("test hookcanemit 3"),

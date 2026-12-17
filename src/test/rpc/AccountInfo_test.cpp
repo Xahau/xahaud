@@ -207,8 +207,8 @@ public:
             hso(genesis::AcceptHook,
                 hookflags(hsfCOLLECT),
                 hookname(strHex(std::string{"ACCT"})),
-                hookparams({{"AA", "BB"}, {"CC", "DD"}}));
-        create[jss::HookNamespace] = to_string(definitionNamespace);
+                hookparams({{"AA", "BB"}, {"CC", "DD"}}),
+                hookns(definitionNamespace));
         env(sethook(alice, {{create, Json::Value{}}}),
             fee(XRP(1)),
             ter(tesSUCCESS));
@@ -279,9 +279,9 @@ public:
             hookname(strHex(std::string{"ACCT"})),
             hookgrants({{hash}}),
             hookon(uint256{5}, uint256{6}),
-            hookparams({{"AA", ""}, {"EE", "FF"}}));
-        update[jss::HookNamespace] = to_string(accountNamespace);
-        update[jss::HookCanEmit] = to_string(uint256{4});
+            hookparams({{"AA", ""}, {"EE", "FF"}}),
+            hookns(accountNamespace),
+            hookcanemit(uint256{4}));
         env(sethook(alice, {{update}}), fee(XRP(1)), ter(tesSUCCESS));
         env.close();
 

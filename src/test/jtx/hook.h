@@ -141,6 +141,32 @@ public:
     operator()(Json::Value& jv) const;
 };
 
+/** Set the HookCanEmit of a HookSetObject. */
+class hookcanemit
+{
+    uint256 can_emit_;
+
+public:
+    explicit hookcanemit(uint256 const& can_emit) : can_emit_(can_emit)
+    {
+    }
+    void
+    operator()(Json::Value& jv) const;
+};
+
+/** Set the HookNamespace of a HookSetObject. */
+class hookns
+{
+    uint256 ns_;
+
+public:
+    explicit hookns(uint256 const& ns) : ns_(ns)
+    {
+    }
+    void
+    operator()(Json::Value& jv) const;
+};
+
 /** Set HookName, on a transaction or on a HookSetObject. */
 class hookname
 {

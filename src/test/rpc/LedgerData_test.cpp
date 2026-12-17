@@ -403,13 +403,13 @@ public:
                     "083B010020012000280084083602004100200020014106200141086A41"
                     "04100110022102200141106A240020020B0B1001004180080B096B6579"
                     "0076616C7565";
-                std::string ns_str =
+                uint256 const hook_ns{
                     "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECA"
-                    "FECAFE";
-                Json::Value jv =
-                    sethook(Account{"bob3"}, {{hso(createCodeHex)}});
-                jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
-                env(jv, fee(100'000'000));
+                    "FECAFE"};
+                env(sethook(
+                        Account{"bob3"},
+                        {{hso(createCodeHex, hookns(hook_ns))}}),
+                    fee(100'000'000));
                 env.close();
                 env(pay(Account{"bob2"}, Account{"bob3"}, XRP(1)), fee(XRP(1)));
                 env.close();

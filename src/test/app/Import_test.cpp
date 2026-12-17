@@ -5490,15 +5490,15 @@ class Import_test : public beast::unit_test::suite
                 "80080B3D526F6C6C6261636B2E633A2043616C6C65642E0022526F6C6C6261"
                 "636B2E633A2043616C6C65642E2200526F6C6C6261636B3A20526F6C6C6261"
                 "636B21";
-            std::string ns_str =
-                "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECA"
-                "FE";
-            Json::Value jv = sethook(issuer, {{hso(createCodeHex)}});
-            jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
-            jv[jss::Hooks][0U][jss::Hook][jss::HookOn] =
-                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFDFFFFFFFFFFFFFFFFFFBFFF"
-                "FF";
-            env(jv, fee(1'000'000));
+            env(sethook(
+                    issuer,
+                    {{hso(
+                        createCodeHex,
+                        hookon(
+                            ~(UINT256_BIT[ttIMPORT] | UINT256_BIT[ttHOOK_SET])),
+                        hookns(uint256{"CAFECAFECAFECAFECAFECAFECAFECAFECAFECAF"
+                                       "ECAFECAFECAFECAFECAFECAFE"}))}}),
+                fee(1'000'000));
             env.close();
 
             auto const preAlice = env.balance(alice);

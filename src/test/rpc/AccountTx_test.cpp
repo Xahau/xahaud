@@ -707,20 +707,16 @@ class AccountTx_test : public beast::unit_test::suite
                 }
                 return uint256{beast::zero};
             };
-            auto installHook = [](test::jtx::Account const& account,
-                                  uint256 const& hookHash) {
-                Json::Value jhv;
-                jhv[jss::Flags] = hsfOVERRIDE;
-                jhv[jss::HookOn] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
-                jhv[jss::HookNamespace] = to_string(uint256{beast::zero});
-                jhv[jss::HookHash] = to_string(hookHash);
-                Json::Value jv = sethook(account, {{jhv}});
-                return jv;
-            };
             uint256 const hid = hh(env, alice);
-            env(installHook(alice, hid), HSFEE, sig(alie));
+            env(sethook(
+                    alice,
+                    {{hso_install(
+                        hid,
+                        hookflags(hsfOVERRIDE),
+                        hookon(uint256{beast::zero}),
+                        hookns(uint256{beast::zero}))}}),
+                HSFEE,
+                sig(alie));
             env.close();
 
             // Delete Hook

@@ -117,6 +117,18 @@ hookon::operator()(Json::Value& jv) const
 }
 
 void
+hookcanemit::operator()(Json::Value& jv) const
+{
+    jv[jss::HookCanEmit] = to_string(can_emit_);
+}
+
+void
+hookns::operator()(Json::Value& jv) const
+{
+    jv[jss::HookNamespace] = to_string(ns_);
+}
+
+void
 hookname::operator()(Env&, JTx& jt) const
 {
     (*this)(jt.jv);
