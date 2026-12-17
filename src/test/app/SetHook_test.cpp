@@ -703,18 +703,10 @@ public:
         for (auto const& [key, value] : JSSMap{
                  {jss::HookGrants, Json::arrayValue},
                  {jss::HookParameters, Json::arrayValue},
-                 {jss::HookOn,
-                  "000000000000000000000000000000000000000000000000000000000000"
-                  "0000"},
-                 {jss::HookOnIncoming,
-                  "000000000000000000000000000000000000000000000000000000000000"
-                  "0000"},
-                 {jss::HookOnOutgoing,
-                  "000000000000000000000000000000000000000000000000000000000000"
-                  "0000"},
-                 {jss::HookCanEmit,
-                  "000000000000000000000000000000000000000000000000000000000000"
-                  "0000"},
+                 {jss::HookOn, to_string(uint256{beast::zero})},
+                 {jss::HookOnIncoming, to_string(uint256{beast::zero})},
+                 {jss::HookOnOutgoing, to_string(uint256{beast::zero})},
+                 {jss::HookCanEmit, to_string(uint256{beast::zero})},
                  {jss::HookApiVersion, "0"},
                  {jss::HookNamespace, to_string(uint256{beast::zero})},
                  {jss::HookName, strHex(std::string{"DEADBEEF"})},
@@ -899,18 +891,10 @@ public:
         for (auto const& [key, value] : JSSMap{
                  {jss::HookGrants, Json::arrayValue},
                  {jss::HookParameters, Json::arrayValue},
-                 {jss::HookOn,
-                  "000000000000000000000000000000000000000000000000000000000000"
-                  "0000"},
-                 {jss::HookOnIncoming,
-                  "000000000000000000000000000000000000000000000000000000000000"
-                  "0000"},
-                 {jss::HookOnOutgoing,
-                  "000000000000000000000000000000000000000000000000000000000000"
-                  "0000"},
-                 {jss::HookCanEmit,
-                  "000000000000000000000000000000000000000000000000000000000000"
-                  "0000"},
+                 {jss::HookOn, to_string(uint256{beast::zero})},
+                 {jss::HookOnIncoming, to_string(uint256{beast::zero})},
+                 {jss::HookOnOutgoing, to_string(uint256{beast::zero})},
+                 {jss::HookCanEmit, to_string(uint256{beast::zero})},
                  {jss::HookApiVersion, "0"},
                  {jss::HookName, strHex(std::string{"DEADBEEF"})},
              })
@@ -1479,18 +1463,14 @@ public:
                 auto jv = hso_by_index(i);
                 jv.removeMember(jss::HookOn);
 
-                jv[key] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                jv[key] = to_string(uint256{beast::zero});
                 env(sethook(alice, {{jv}}),
                     M("Only Incomig/Outgoing HookOn"),
                     HSFEE,
                     (i == 0 || features[featureHookOnV2_1]) ? ter(temMALFORMED)
                                                             : ter(tesSUCCESS));
 
-                jv[jss::HookOn] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                jv[jss::HookOn] = to_string(uint256{beast::zero});
                 env(sethook(alice, {{jv}}),
                     M("One Incomig/Outgoing HookOn and HookOn"),
                     HSFEE,
@@ -1507,9 +1487,7 @@ public:
                                                         : ter(tesSUCCESS));
 
             // HookOn and both Fields
-            jv[jss::HookOn] =
-                "0000000000000000000000000000000000000000000000000000000000"
-                "000000";
+            jv[jss::HookOn] = to_string(uint256{beast::zero});
             env(sethook(alice, {{jv}}),
                 M("HookOn and both Fields"),
                 HSFEE,
@@ -1681,9 +1659,7 @@ public:
                 accept_hash,
                 hookflags(hsfOVERRIDE),
                 hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
-            jv[jss::HookOn] =
-                "0000000000000000000000000000000000000000000000000000000000"
-                "000000";
+            jv[jss::HookOn] = to_string(uint256{beast::zero});
             testInferOperation(env, jv, hsoINSTALL);
             env(sethook(bob, {{jv}}), HSFEE, ter(expected));
             env.close();
@@ -1691,9 +1667,7 @@ public:
             // 3. Update Hook with HookOn, Incoming/Outgoing to alice
             jv = hso_update(
                 hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
-            jv[jss::HookOn] =
-                "0000000000000000000000000000000000000000000000000000000000"
-                "000000";
+            jv[jss::HookOn] = to_string(uint256{beast::zero});
             testInferOperation(env, jv, hsoUPDATE);
             env(sethook(alice, {{jv}}), HSFEE, ter(expected));
             env.close();
@@ -2478,9 +2452,7 @@ public:
         // the amendment check takes precedence
         {
             auto jvc = hso(long_wasm);
-            jvc[jss::HookCanEmit] =
-                "0000000000000000000000000000000000000000000000000000000000"
-                "000000";
+            jvc[jss::HookCanEmit] = to_string(uint256{beast::zero});
             env(sethook(alice, {{jvc}}),
                 M("Too large CreateCode with HookCanEmit"),
                 HSFEE,
@@ -2500,9 +2472,7 @@ public:
         {
             Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             iv.removeMember(jss::HookNamespace);
@@ -2517,9 +2487,7 @@ public:
         {
             Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             iv.removeMember(jss::HookApiVersion);
@@ -2535,9 +2503,7 @@ public:
             Json::Value iv = hso_create(accept_wasm);
             iv[jss::HookApiVersion] = 1U;
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             env(sethook(alice, {{iv}}),
@@ -2551,9 +2517,7 @@ public:
         {
             Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             iv.removeMember(jss::HookOn);
@@ -2579,12 +2543,11 @@ public:
         // hook hash present with well-formed / malformed parameters
         for (auto const nameLen : {32, 33})
         {
-            Json::Value jv = sethook(alice, {{hso(accept_wasm)}});
-            auto& hook = jv[jss::Hooks][0U][jss::Hook];
-            hook[jss::HookHash] = to_string(uint256{beast::zero});
-            hook[jss::HookParameters][0U][jss::HookParameter]
-                [jss::HookParameterName] = strHex(std::string(nameLen, 'a'));
-            env(jv,
+            Json::Value jv = hso(accept_wasm);
+            jv[jss::HookHash] = to_string(uint256{beast::zero});
+            jv[jss::HookParameters][0U][jss::HookParameter]
+              [jss::HookParameterName] = strHex(std::string(nameLen, 'a'));
+            env(sethook(alice, {{jv}}),
                 M("Cannot have both CreateCode and HookHash (with params)"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2721,9 +2684,7 @@ public:
         {
             Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
-                iv[jss::HookCanEmit] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             iv[jss::HookParameters] = Json::Value{Json::arrayValue};
@@ -2894,12 +2855,8 @@ public:
         // reset hookon, hookcanemit, and namespace to defaults
         {
             for (auto const& [key, value] : JSSMap{
-                     {jss::HookOn,
-                      "00000000000000000000000000000000000000000000000000000000"
-                      "00000000"},
-                     {jss::HookCanEmit,
-                      "00000000000000000000000000000000000000000000000000000000"
-                      "00000000"},
+                     {jss::HookOn, to_string(uint256{beast::zero})},
+                     {jss::HookCanEmit, to_string(uint256{beast::zero})},
                      {jss::HookNamespace, to_string(uint256{beast::zero})},
                      {jss::HookName, strHex(std::string{"DEADBEEF"})},
                  })
@@ -16347,8 +16304,7 @@ public:
                 Json::Value hookCanEmitHook =
                     hso(hook_wasm, hookflags(hsfOVERRIDE));
                 hookCanEmitHook[jss::HookCanEmit] =
-                    "00000000000000000000000000000000000000000000000000"
-                    "00000000000000";
+                    to_string(uint256{beast::zero});
                 env(sethook(acc, {{hso_delete(), hookCanEmitHook}}),
                     M("test hookcanemit"),
                     HSFEE,
