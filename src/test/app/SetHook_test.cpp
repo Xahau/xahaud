@@ -993,12 +993,9 @@ public:
             if (!hasNamedHooks && key == jss::HookName)
                 continue;
 
-            Json::Value iv;
+            Json::Value iv = hso_delete_ns(uint256{beast::zero});
             iv[key] = value;
-            iv[jss::Flags] = hsfNSDELETE;
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv,
+            env(ripple::test::jtx::hook(alice, {{iv}}, 0),
                 M("Hook NSDELETE operation cannot include: grants, params, "
                   "hookon, hookonincoming, hookonoutgoing, hookcanemit, "
                   "apiversion, hookname"),
@@ -1093,11 +1090,10 @@ public:
 
         // delete the namespace
         {
-            Json::Value iv;
-            iv[jss::Flags] = hsfNSDELETE;
-            iv[jss::HookNamespace] = ns_str;
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, M("Normal NSDELETE operation"), HSFEE, ter(tesSUCCESS));
+            env(ripple::test::jtx::hook(alice, {{hso_delete_ns(ns)}}, 0),
+                M("Normal NSDELETE operation"),
+                HSFEE,
+                ter(tesSUCCESS));
             env.close();
 
             // ensure the hook is still installed
@@ -1212,11 +1208,9 @@ public:
             }
 
             // Delete namespace to clean up state
-            Json::Value iv;
-            iv[jss::Flags] = hsfNSDELETE;
-            iv[jss::HookNamespace] = ns_str;
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, M("Delete namespace"), HSFEE);
+            env(ripple::test::jtx::hook(carol, {{hso_delete_ns(ns)}}, 0),
+                M("Delete namespace"),
+                HSFEE);
             env.close();
 
             // Verify state cleanup
@@ -1296,16 +1290,10 @@ public:
 
         // delete the namespace pass 1
         {
-            Json::Value jv;
-            jv[jss::Account] = alice.human();
-            jv[jss::TransactionType] = jss::SetHook;
-            jv[jss::Flags] = 0;
-            jv[jss::Hooks] = Json::Value{Json::arrayValue};
-            Json::Value iv;
-            iv[jss::Flags] = hsfNSDELETE;
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, HSFEE, ter(tesPARTIAL));
+            env(ripple::test::jtx::hook(
+                    alice, {{hso_delete_ns(uint256{beast::zero})}}, 0),
+                HSFEE,
+                ter(tesPARTIAL));
             env.close();
 
             // ensure the directory is still there
@@ -1316,16 +1304,10 @@ public:
         }
 
         // delete the namespace pass 2
-        Json::Value jv;
-        jv[jss::Account] = alice.human();
-        jv[jss::TransactionType] = jss::SetHook;
-        jv[jss::Flags] = 0;
-        jv[jss::Hooks] = Json::Value{Json::arrayValue};
-        Json::Value iv;
-        iv[jss::Flags] = hsfNSDELETE;
-        iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-        jv[jss::Hooks][0U][jss::Hook] = iv;
-        env(jv, HSFEE, ter(tesSUCCESS));
+        env(ripple::test::jtx::hook(
+                alice, {{hso_delete_ns(uint256{beast::zero})}}, 0),
+            HSFEE,
+            ter(tesSUCCESS));
         env.close();
 
         // ensure the directory is gone
@@ -1445,17 +1427,9 @@ public:
         env.close();
 
         auto const deleteHook = [&env](Account const& account) {
-            Json::Value jv;
-            jv[jss::Account] = account.human();
-            jv[jss::TransactionType] = jss::SetHook;
-            jv[jss::Flags] = 0;
-            jv[jss::Hooks] = Json::Value{Json::arrayValue};
-            Json::Value iv;
-            iv[jss::CreateCode] = "";
-            iv[jss::Flags] = hsfOVERRIDE;
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-
-            env(jv, M("hook DELETE"), HSFEE);
+            env(ripple::test::jtx::hook(account, {{hso_delete()}}, 0),
+                M("hook DELETE"),
+                HSFEE);
             env.close();
         };
 
@@ -3001,12 +2975,10 @@ public:
 
         // must not specify NSDELETE unless also Namespace
         {
-            Json::Value iv;
-            iv[jss::Flags] = hsfNSDELETE;
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
+            Json::Value iv = hso_delete_ns(uint256{beast::zero});
+            iv.removeMember(jss::HookNamespace);
 
-            env(jv,
+            env(ripple::test::jtx::hook(alice, {{iv}}, 0),
                 M("NSDELETE flag not allowed on update unless HookNamespace "
                   "also present"),
                 HSFEE,

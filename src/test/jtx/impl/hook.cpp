@@ -59,6 +59,15 @@ hso_delete()
 }
 
 Json::Value
+hso_delete_ns(uint256 const& ns)
+{
+    Json::Value jv;
+    jv[jss::Flags] = hsfNSDELETE;
+    jv[jss::HookNamespace] = to_string(ns);
+    return jv;
+}
+
+Json::Value
 hso(std::string const& wasmHex)
 {
     if (wasmHex.size() == 0)

@@ -68,6 +68,9 @@ hso(std::vector<uint8_t> const& wasmBytes, auto const&... fN)
 Json::Value
 hso_delete();
 
+Json::Value
+hso_delete_ns(uint256 const& ns);
+
 class hookname
 {
     std::string name_;
