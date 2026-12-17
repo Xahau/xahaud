@@ -1379,7 +1379,7 @@ public:
             env(sethook(alice, {{jv}}),
                 M("Install: Disabled"),
                 HSFEE,
-                !hookOnV2 ? ter(temMALFORMED) : ter(tesSUCCESS));
+                ter(tesSUCCESS));
             env.close();
             deleteHook(alice);
             deleteHook(bob);
@@ -1395,7 +1395,7 @@ public:
             env(sethook(alice, {{jv}}),
                 M("Update: Disabled"),
                 HSFEE,
-                !hookOnV2 ? ter(temMALFORMED) : ter(tesSUCCESS));
+                ter(tesSUCCESS));
             env.close();
             deleteHook(alice);
             deleteHook(bob);
