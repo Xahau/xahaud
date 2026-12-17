@@ -1375,9 +1375,7 @@ public:
         {
             auto jv = hso(accept_wasm);
             jv.removeMember(jss::HookOn);
-            jv[jss::HookOnOutgoing] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "02";
+            jv[jss::HookOnOutgoing] = to_string(uint256{2});
             env(sethook(alice, {{jv}}),
                 M("Create with only HookOnOutgoing"),
                 HSFEE,
@@ -1387,12 +1385,8 @@ public:
         // create with HookOn, HookOnIncoming and HookOnOutgoing
         {
             auto jv = hso(accept_wasm);
-            jv[jss::HookOnIncoming] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "01";
-            jv[jss::HookOnOutgoing] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "02";
+            jv[jss::HookOnIncoming] = to_string(uint256{1});
+            jv[jss::HookOnOutgoing] = to_string(uint256{2});
             env(sethook(alice, {{jv}}),
                 M("Create with HookOn, HookOnIncoming and HookOnOutgoing"),
                 HSFEE,
@@ -2728,12 +2722,8 @@ public:
             grants[0U][jss::HookGrant][jss::HookHash] = accept_hash_str;
 
             for (auto const& [key, value] : JSSMap{
-                     {jss::HookOn,
-                      "00000000000000000000000000000000000000000000000000000000"
-                      "00000001"},
-                     {jss::HookCanEmit,
-                      "00000000000000000000000000000000000000000000000000000000"
-                      "00000001"},
+                     {jss::HookOn, to_string(uint256{1})},
+                     {jss::HookCanEmit, to_string(uint256{1})},
                      {jss::HookNamespace,
                       "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFE"
                       "CAFECAFE"},
@@ -2775,9 +2765,7 @@ public:
             {
                 BEAST_REQUIRE(hooks[0].isFieldPresent(sfHookCanEmit));
                 BEAST_EXPECT(
-                    hooks[0].getFieldH256(sfHookCanEmit) ==
-                    ripple::uint256("000000000000000000000000000000000000000000"
-                                    "0000000000000000000001"));
+                    hooks[0].getFieldH256(sfHookCanEmit) == ripple::uint256{1});
             }
 
             auto const ns = uint256::fromVoid(
@@ -3030,12 +3018,8 @@ public:
             grants[0U][jss::HookGrant][jss::HookHash] = accept_hash_str;
 
             for (auto const& [key, value] : JSSMap{
-                     {jss::HookOn,
-                      "00000000000000000000000000000000000000000000000000000000"
-                      "00000001"},
-                     {jss::HookCanEmit,
-                      "00000000000000000000000000000000000000000000000000000000"
-                      "00000001"},
+                     {jss::HookOn, to_string(uint256{1})},
+                     {jss::HookCanEmit, to_string(uint256{1})},
                      {jss::HookNamespace,
                       "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFE"
                       "CAFECAFE"},
@@ -10798,8 +10782,7 @@ public:
 
         std::string const invid = std::string(24, '0') + strHex(alice.id());
 
-        auto const one = ripple::uint256(
-            "0000000000000000000000000000000000000000000000000000000000000001");
+        auto const one = ripple::uint256{1};
 
         // ensure there's no way the state or directory exist before we start
         {
@@ -10817,9 +10800,7 @@ public:
         // invoiceid) should definitely fail
         {
             Json::Value json = pay(cho, bob, XRP(1));
-            json[jss::InvoiceID] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "01";
+            json[jss::InvoiceID] = to_string(uint256{1});
             env(json,
                 fee(XRP(1)),
                 M("test state_foreign_set 6a"),
@@ -11530,9 +11511,7 @@ public:
             {
                 auto const before = touchCount();
                 Json::Value json = pay(cho, bob, XRP(1));
-                json[jss::InvoiceID] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000001";
+                json[jss::InvoiceID] = to_string(uint256{1});
                 env(json,
                     fee(XRP(1)),
                     M("touch: rejected"),

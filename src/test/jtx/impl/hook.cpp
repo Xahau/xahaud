@@ -56,8 +56,7 @@ hso_create(std::string const& wasmHex)
     Json::Value jv;
     jv[jss::CreateCode] = wasmHex;
     {
-        jv[jss::HookOn] =
-            "0000000000000000000000000000000000000000000000000000000000000000";
+        jv[jss::HookOn] = to_string(uint256{beast::zero});
         jv[jss::HookNamespace] = to_string(uint256{beast::zero});
         jv[jss::HookApiVersion] = Json::Value{0};
     }
