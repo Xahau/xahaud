@@ -93,6 +93,19 @@ hookflags::operator()(Json::Value& jv) const
 }
 
 void
+hookon::operator()(Json::Value& jv) const
+{
+    if (on_)
+        jv[jss::HookOn] = to_string(*on_);
+    else
+    {
+        jv.removeMember(jss::HookOn);
+        jv[jss::HookOnIncoming] = to_string(*on_incoming_);
+        jv[jss::HookOnOutgoing] = to_string(*on_outgoing_);
+    }
+}
+
+void
 hookname::operator()(Env&, JTx& jt) const
 {
     (*this)(jt.jv);

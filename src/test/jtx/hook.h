@@ -84,6 +84,28 @@ public:
     operator()(Json::Value& jv) const;
 };
 
+/** Set the HookOn of a HookSetObject. */
+class hookon
+{
+    std::optional<uint256> on_;
+    std::optional<uint256> on_incoming_;
+    std::optional<uint256> on_outgoing_;
+
+public:
+    hookon(uint256 const& on)
+        : on_(on), on_incoming_(std::nullopt), on_outgoing_(std::nullopt)
+    {
+    }
+    hookon(uint256 const& on_incoming, uint256 const& on_outgoing)
+        : on_(std::nullopt)
+        , on_incoming_(on_incoming)
+        , on_outgoing_(on_outgoing)
+    {
+    }
+    void
+    operator()(Json::Value& jv) const;
+};
+
 /** Set HookName, on a transaction or on a HookSetObject. */
 class hookname
 {

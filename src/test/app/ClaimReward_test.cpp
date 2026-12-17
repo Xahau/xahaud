@@ -537,10 +537,14 @@ public:
             }
             // Invalid HookOn
             {
-                auto hookObj =
-                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
-                hookObj[jss::HookOn] = to_string(UINT256_BIT[ttCLAIM_REWARD]);
-                env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
+                env(hook(
+                        issuer,
+                        {{hso(
+                            jtx::genesis::AcceptHook,
+                            hookflags(hsfOVERRIDE),
+                            hookon(UINT256_BIT[ttCLAIM_REWARD]))}},
+                        0),
+                    fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),
@@ -551,11 +555,9 @@ public:
             // Invalid IncomingHookOn
             {
                 auto hookObj =
-                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
-                hookObj.removeMember(jss::HookOn);
-                hookObj[jss::HookOnIncoming] =
-                    to_string(UINT256_BIT[ttCLAIM_REWARD]);
-                hookObj[jss::HookOnOutgoing] = to_string(uint256{});
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(UINT256_BIT[ttCLAIM_REWARD], uint256{}));
                 env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
                 env.close();
 
@@ -566,11 +568,15 @@ public:
             }
             // Invalid HookName
             {
-                auto hookObj =
-                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
-                hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-                hookObj[jss::HookName] = "4142434445";
-                env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
+                env(hook(
+                        issuer,
+                        {{hso(
+                            jtx::genesis::AcceptHook,
+                            hookflags(hsfOVERRIDE),
+                            hookon(~UINT256_BIT[ttCLAIM_REWARD]),
+                            hookname("4142434445"))}},
+                        0),
+                    fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),
@@ -599,10 +605,14 @@ public:
             }
             // Vaild HookOn
             {
-                auto hookObj =
-                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
-                hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-                env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
+                env(hook(
+                        issuer,
+                        {{hso(
+                            jtx::genesis::AcceptHook,
+                            hookflags(hsfOVERRIDE),
+                            hookon(~UINT256_BIT[ttCLAIM_REWARD]))}},
+                        0),
+                    fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),
@@ -613,11 +623,9 @@ public:
             // Vaild IncomingHookOn
             {
                 auto hookObj =
-                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
-                hookObj.removeMember(jss::HookOn);
-                hookObj[jss::HookOnIncoming] =
-                    to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-                hookObj[jss::HookOnOutgoing] = to_string(uint256{});
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD], uint256{}));
                 env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
                 env.close();
 
@@ -629,8 +637,9 @@ public:
             // Invalid Hooks Array
             {
                 auto hookObj =
-                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
-                hookObj[jss::HookOn] = to_string(UINT256_BIT[ttCLAIM_REWARD]);
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(UINT256_BIT[ttCLAIM_REWARD]));
                 env(hook(
                         issuer,
                         {{
@@ -657,11 +666,13 @@ public:
             // Vaild Hooks Array
             {
                 auto hookObj =
-                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
-                hookObj[jss::HookOn] = to_string(UINT256_BIT[ttCLAIM_REWARD]);
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(UINT256_BIT[ttCLAIM_REWARD]));
                 auto hookObj2 =
-                    hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
-                hookObj2[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD]));
                 env(hook(
                         issuer,
                         {{
@@ -881,9 +892,13 @@ public:
             env.fund(XRP(10000), user, gw, issuer);
             env(fset(gw, asfDefaultRipple));
 
-            auto hookObj = hso(jtx::genesis::AcceptHook);
-            hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-            env(hook(gw, {{hookObj}}, 0), fee(XRP(1)));
+            env(hook(
+                    gw,
+                    {{hso(
+                        jtx::genesis::AcceptHook,
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD]))}},
+                    0),
+                fee(XRP(1)));
             env.close();
 
             env(trust(user, gw["USD"](1000000)), fee(XRP(1)));
@@ -948,9 +963,13 @@ public:
             env(fset(gw, asfDefaultRipple));
             env.close();
 
-            auto hookObj = hso(jtx::genesis::AcceptHook);
-            hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-            env(hook(gw, {{hookObj}}, 0), fee(XRP(1)));
+            env(hook(
+                    gw,
+                    {{hso(
+                        jtx::genesis::AcceptHook,
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD]))}},
+                    0),
+                fee(XRP(1)));
             env.close();
 
             env(trust(user, gw["USD"](1000000)));
@@ -1006,9 +1025,13 @@ public:
                 env.fund(XRP(10000), user, gw, issuer);
                 env(fset(gw, asfDefaultRipple));
 
-                auto hookObj = hso(jtx::genesis::AcceptHook);
-                hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-                env(hook(gw, {{hookObj}}, 0), fee(XRP(1)));
+                env(hook(
+                        gw,
+                        {{hso(
+                            jtx::genesis::AcceptHook,
+                            hookon(~UINT256_BIT[ttCLAIM_REWARD]))}},
+                        0),
+                    fee(XRP(1)));
                 env.close();
 
                 env(trust(user, gw["USD"](1000000)), fee(XRP(1)));
@@ -1079,9 +1102,13 @@ public:
             env(fset(gw, asfDefaultRipple));
             env.close();
 
-            auto hookObj = hso(jtx::genesis::AcceptHook);
-            hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-            env(hook(gw, {{hookObj}}, 0), fee(XRP(1)));
+            env(hook(
+                    gw,
+                    {{hso(
+                        jtx::genesis::AcceptHook,
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD]))}},
+                    0),
+                fee(XRP(1)));
             env.close();
 
             // Use a near-max IOU balance at exponent 80. When

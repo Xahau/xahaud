@@ -847,11 +847,15 @@ private:
         env.close();
 
         // set tsh hook
-        auto hook1 = hso(jtx::genesis::AcceptHook, hookflags(hsfOVERRIDE));
-        hook1[jss::HookOn] =
-            "00000000000000000000000000000000000000000000000000000000004000"
-            "00";
-        env(hook(alice, {{hook1}}, 0), fee(XRP(1)), ter(tesSUCCESS));
+        env(hook(
+                alice,
+                {{hso(
+                    jtx::genesis::AcceptHook,
+                    hookflags(hsfOVERRIDE),
+                    hookon(UINT256_BIT[ttHOOK_SET]))}},
+                0),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
         env.close();
 
         // verify touch

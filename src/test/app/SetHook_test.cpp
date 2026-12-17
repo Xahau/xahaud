@@ -1173,11 +1173,11 @@ public:
             BEAST_EXPECT(!env.le(carol)->isFieldPresent(sfHookStateCount));
 
             // Install hook on carol
-            Json::Value jv =
-                ripple::test::jtx::hook(carol, {{hso(scaled_state_wasm)}}, 0);
+            Json::Value jv = hook(
+                carol,
+                {{hso(scaled_state_wasm, hookon(UINT256_BIT[ttACCOUNT_SET]))}},
+                0);
             jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
-            jv[jss::Hooks][0U][jss::Hook][jss::HookOn] =
-                to_string(UINT256_BIT[ttACCOUNT_SET]);
             env(jv, M("Create scaled state hook"), HSFEE, ter(tesSUCCESS));
             env.close();
 
@@ -1430,14 +1430,10 @@ public:
 
         // Disabled
         {
-            auto jv = hso(accept_wasm);
-            jv.removeMember(jss::HookOn);
-            jv[jss::HookOnIncoming] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "01";
-            jv[jss::HookOnOutgoing] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "02";
+            auto jv =
+                hso(accept_wasm,
+                    hookflags(hsfOVERRIDE),
+                    hookon(UINT256_BIT[ttPAYMENT], UINT256_BIT[ttINVOKE]));
             // create
             env(ripple::test::jtx::hook(alice, {{jv}}, 0),
                 M("Create: Disabled"),
@@ -1539,16 +1535,15 @@ public:
                     HSFEE);
                 env.close();
             }
-            auto jv = hso(accept_wasm);
-            jv[jss::Flags] = hsfOVERRIDE;
-            jv.removeMember(jss::HookOn);
 
             for (auto const& key : {jss::HookOnIncoming, jss::HookOnOutgoing})
             {
+                auto jv = hso(accept_wasm, hookflags(hsfOVERRIDE));
+                jv.removeMember(jss::HookOn);
+
                 jv[key] =
                     "0000000000000000000000000000000000000000000000000000000000"
-                    "0000"
-                    "00";
+                    "000000";
                 env(ripple::test::jtx::hook(alice, {{jv}}, 0),
                     M("Only Incomig/Outgoing HookOn"),
                     HSFEE,
@@ -1556,38 +1551,32 @@ public:
 
                 jv[jss::HookOn] =
                     "0000000000000000000000000000000000000000000000000000000000"
-                    "0000"
-                    "00";
+                    "000000";
                 env(ripple::test::jtx::hook(alice, {{jv}}, 0),
                     M("One Incomig/Outgoing HookOn and HookOn"),
                     HSFEE,
                     ter(temMALFORMED));
-                jv.removeMember(key);
-                jv.removeMember(jss::HookOn);
             }
             // Incoming == Outgoing
-            jv[jss::HookOnIncoming] =
-                "0000000000000000000000000000000000000000000000000000000000"
-                "000123";
-            jv[jss::HookOnOutgoing] =
-                "0000000000000000000000000000000000000000000000000000000000"
-                "000123";
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice,
+                    {{hso(
+                        accept_wasm,
+                        hookflags(hsfOVERRIDE),
+                        hookon(
+                            UINT256_BIT[ttPAYMENT], UINT256_BIT[ttPAYMENT]))}},
+                    0),
                 M("Incoming == Outgoing"),
                 ter(temMALFORMED));
-            jv.removeMember(jss::HookOnIncoming);
-            jv.removeMember(jss::HookOnOutgoing);
 
             // HookOn and both Fields
+            auto jv =
+                hso(accept_wasm,
+                    hookflags(hsfOVERRIDE),
+                    hookon(UINT256_BIT[ttPAYMENT], UINT256_BIT[ttINVOKE]));
             jv[jss::HookOn] =
                 "0000000000000000000000000000000000000000000000000000000000"
                 "000000";
-            jv[jss::HookOnIncoming] =
-                "0000000000000000000000000000000000000000000000000000000000"
-                "000001";
-            jv[jss::HookOnOutgoing] =
-                "0000000000000000000000000000000000000000000000000000000000"
-                "000002";
             env(ripple::test::jtx::hook(alice, {{jv}}, 0),
                 M("HookOn and both Fields"),
                 ter(temMALFORMED));
@@ -1605,14 +1594,9 @@ public:
             if (i == 1)
             {
                 // HookOn from Hook Object (definition: incoming/outgoing)
-                auto jv = hso(accept_wasm);
-                jv.removeMember(jss::HookOn);
-                jv[jss::HookOnIncoming] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
-                jv[jss::HookOnOutgoing] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000001";
+                auto jv = hso(
+                    accept_wasm,
+                    hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
                 env(ripple::test::jtx::hook(alice, {{jv}}, 0),
                     M("Execution: Install"),
                     HSFEE);
@@ -1628,15 +1612,10 @@ public:
                 env.close();
             }
 
-            auto jv = hso(accept_wasm);
-            jv.removeMember(jss::HookOn);
-            jv[jss::Flags] = hsfOVERRIDE;
-            jv[jss::HookOnIncoming] =
-                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffffbfff"
-                "ff";  // Invoke high
-            jv[jss::HookOnOutgoing] =
-                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffbfff"
-                "fe";  // Payment high
+            auto jv =
+                hso(accept_wasm,
+                    hookflags(hsfOVERRIDE),
+                    hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
             env(ripple::test::jtx::hook(alice, {{jv}}, 0),
                 M("Execution: Install"),
                 HSFEE);
@@ -1673,26 +1652,26 @@ public:
         {
             // sfHookOn from Hook Object (definition: incoming/outgoing)
             {
-                auto jv = hso(accept_wasm);
-                jv.removeMember(jss::HookOn);
-                jv[jss::HookOnIncoming] =
-                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                    "bfffff";  // Invoke high
-                jv[jss::HookOnOutgoing] =
-                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                    "bffffe";  // Payment high
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                env(ripple::test::jtx::hook(
+                        alice,
+                        {{hso(
+                            accept_wasm,
+                            hookon(
+                                ~UINT256_BIT[ttINVOKE],
+                                ~UINT256_BIT[ttPAYMENT]))}},
+                        0),
                     M("Execution: Install"),
                     HSFEE);
                 env.close();
             }
 
-            auto jv = hso(accept_wasm);
-            jv[jss::Flags] = hsfOVERRIDE;
-            jv[jss::HookOn] =
-                "0000000000000000000000000000000000000000000000000000000000"
-                "000000";
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice,
+                    {{hso(
+                        accept_wasm,
+                        hookflags(hsfOVERRIDE),
+                        hookon(uint256{}))}},
+                    0),
                 M("Execution: Install"),
                 HSFEE);
             env.close();
@@ -1762,14 +1741,9 @@ public:
             }
 
             // 1. Create Hook with HookOnIncoming/Outgoing to alice
-            auto jv = hso(accept_wasm);
-            jv.removeMember(jss::HookOn);
-            jv[jss::HookOnIncoming] =
-                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                "bfffff";  // Invoke high
-            jv[jss::HookOnOutgoing] =
-                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                "bffffe";  // Payment high
+            auto jv =
+                hso(accept_wasm,
+                    hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
             env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
             env.close();
 
@@ -1824,11 +1798,7 @@ public:
                 env.close();
 
                 // Create Hook with HookOn to alice
-                auto jv = hso(accept_wasm);
-                jv.removeMember(jss::HookOn);
-                jv[jss::HookOn] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                auto jv = hso(accept_wasm, hookon(uint256{}));
                 env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
                 env.close();
 
@@ -1912,14 +1882,9 @@ public:
                 env.close();
 
                 // Create Hook with HookOn to alice
-                auto jv = hso(accept_wasm);
-                jv.removeMember(jss::HookOn);
-                jv[jss::HookOnIncoming] =
-                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                    "bfffff";  // Invoke high
-                jv[jss::HookOnOutgoing] =
-                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                    "bffffe";  // Payment high
+                auto jv = hso(
+                    accept_wasm,
+                    hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
                 env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
                 env.close();
 
@@ -1996,14 +1961,9 @@ public:
 
         // Fee RPC
         {
-            auto jv = hso(accept_wasm);
-            jv.removeMember(jss::HookOn);
-            jv[jss::HookOnIncoming] =
-                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                "bfffff";  // Invoke high
-            jv[jss::HookOnOutgoing] =
-                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                "bffffe";  // Payment high
+            auto jv =
+                hso(accept_wasm,
+                    hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
             env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
             env.close();
 
@@ -13047,11 +13007,10 @@ public:
             BEAST_EXPECT(!env.le(gary)->isFieldPresent(sfHookStateCount));
 
             // Install hook on carol
-            Json::Value jv =
-                ripple::test::jtx::hook(gary, {{hso(scaled_state_wasm)}}, 0);
-            // jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
-            jv[jss::Hooks][0U][jss::Hook][jss::HookOn] =
-                to_string(UINT256_BIT[ttACCOUNT_SET]);
+            Json::Value jv = ripple::test::jtx::hook(
+                gary,
+                {{hso(scaled_state_wasm, hookon(UINT256_BIT[ttACCOUNT_SET]))}},
+                0);
             env(jv, M("Create scaled state hook"), HSFEE, ter(tesSUCCESS));
             env.close();
             EXPECT_HOOK_FEE(scaled_state, 227);
@@ -13153,12 +13112,14 @@ public:
                 HASH_WASM(extended_state_reserve_hook);
 
                 // install the hook on gary
-                Json::Value jv = hso(
-                    extended_state_reserve_hook_wasm, hookflags(hsfOVERRIDE));
-                jv[jss::HookOn] =
-                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                    "bfffff";  // only invoke high
-                env(ripple::test::jtx::hook(hank, {{jv}}, 0), HSFEE);
+                env(hook(
+                        hank,
+                        {{hso(
+                            extended_state_reserve_hook_wasm,
+                            hookflags(hsfOVERRIDE),
+                            hookon(~UINT256_BIT[ttINVOKE]))}},
+                        0),
+                    HSFEE);
                 env.close();
                 EXPECT_HOOK_FEE(extended_state_reserve_hook, 95);
 
@@ -13177,9 +13138,10 @@ public:
                 env(pay(hank, Account{"master"}, payAmount), fee(XRP(1)));
                 env.close();
 
-                // invoke the hook from alice
-                Json::Value invokeJv5 = invoke::invoke(caller, hank, "");
-                env(invokeJv5, M("test state_set 15"), fee(XRP(1)));
+                // invoke the hook from caller
+                env(invoke::invoke(caller, hank, ""),
+                    M("test state_set 15"),
+                    fee(XRP(1)));
                 env.close();
             }
         }

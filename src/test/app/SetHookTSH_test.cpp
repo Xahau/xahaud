@@ -5743,11 +5743,15 @@ private:
                 addWeakTSH(env, account);
 
             // set tsh hook
-            auto hook1 = hso(TshHook, hookflags(hsfOVERRIDE));
-            hook1[jss::HookOn] =
-                "00000000000000000000000000000000000000000000000000000000004000"
-                "00";
-            env(hook(account, {{hook1}}, 0), fee(XRP(1)), ter(tesSUCCESS));
+            env(hook(
+                    account,
+                    {{hso(
+                        TshHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(UINT256_BIT[ttHOOK_SET]))}},
+                    0),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // set tsh hook
