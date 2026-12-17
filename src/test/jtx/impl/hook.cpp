@@ -91,6 +91,13 @@ hso(std::string const& wasmHex, void (*f)(Json::Value& jv))
     return jv;
 }
 
+void
+hookname::operator()(Env&, JTx& jt) const
+{
+    auto& jv = jt.jv;
+    jv[jss::HookName] = name_;
+}
+
 // Helper function to create HookContext with external stateMap
 hook::HookContext
 makeStubHookContext(

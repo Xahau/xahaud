@@ -2099,9 +2099,8 @@ public:
                 features[featureNamedHooks] ? ter(temMALFORMED)
                                             : ter(temDISABLED));
 
-            auto jvi = invoke::invoke(alice);
-            jvi[jss::HookName] = name;
-            env(jvi,
+            env(invoke::invoke(alice),
+                hookname(name),
                 M("Call named hook with the invalid hook name"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2375,12 +2374,14 @@ public:
 
         // Call named hook with the wrong hook name
         {
-            auto jv = invoke::invoke(alice);
-            jv[jss::HookName] = "41424345";
-            auto expectedFee =
-                calculateBaseFee(*env.current(), *env.jt(jv).stx);
+            auto const name = hookname("41424345");
+            auto expectedFee = calculateBaseFee(
+                *env.current(), *env.jt(invoke::invoke(alice), name).stx);
             BEAST_EXPECT(expectedFee == drops(19));
-            env(jv, M("Call named hook with the wrong hook name"), HSFEE);
+            env(invoke::invoke(alice),
+                name,
+                M("Call named hook with the wrong hook name"),
+                HSFEE);
             env.close();
             // execute only non-named hook
             auto const hookExecutions =
@@ -2392,12 +2393,14 @@ public:
 
         // Call named hook with the correct hook name
         {
-            auto jv = invoke::invoke(alice);
-            jv[jss::HookName] = "41424344";
-            auto expectedFee =
-                calculateBaseFee(*env.current(), *env.jt(jv).stx);
+            auto const name = hookname("41424344");
+            auto expectedFee = calculateBaseFee(
+                *env.current(), *env.jt(invoke::invoke(alice), name).stx);
             BEAST_EXPECT(expectedFee == drops(28));
-            env(jv, M("Call named hook with the correct hook name"), HSFEE);
+            env(invoke::invoke(alice),
+                name,
+                M("Call named hook with the correct hook name"),
+                HSFEE);
             env.close();
             // execute both named and non-named hooks
             auto const hookExecutions =
@@ -2431,9 +2434,10 @@ public:
 
         // Call named hook with the wrong hook name
         {
-            auto jv = trust(bob, USD(1000));
-            jv[jss::HookName] = "41424345";
-            env(jv, M("Call named hook with the wrong hook name"), HSFEE);
+            env(trust(bob, USD(1000)),
+                hookname("41424345"),
+                M("Call named hook with the wrong hook name"),
+                HSFEE);
             env.close();
             // execute only non-named hook
             auto const hookExecutions =
@@ -2445,9 +2449,10 @@ public:
 
         // Call named hook with the correct hook name
         {
-            auto jv = invoke::invoke(alice);
-            jv[jss::HookName] = "41424344";
-            env(jv, M("Call named hook with the correct hook name"), HSFEE);
+            env(invoke::invoke(alice),
+                hookname("41424344"),
+                M("Call named hook with the correct hook name"),
+                HSFEE);
             env.close();
             // execute both named and non-named hooks
             auto const hookExecutions =
@@ -2493,11 +2498,9 @@ public:
             env.fund(XRP(10000), alice);
             // execute both named and non-named hooks
 
-            auto jv = invoke::invoke(alice);
-            jv[jss::HookName] = "";
-
             auto const expected = fix ? ter(temMALFORMED) : ter(tesSUCCESS);
-            env(jv,
+            env(invoke::invoke(alice),
+                hookname(""),
                 M("Call named hook with the wrong hook name (size == 0)"),
                 HSFEE,
                 ter(expected));
@@ -2510,9 +2513,8 @@ public:
             Env env{*this, features};
             env.fund(XRP(10000), alice);
 
-            auto jv = invoke::invoke(alice);
-            jv[jss::HookName] = "EFBFBF41";
-            env(jv,
+            env(invoke::invoke(alice),
+                hookname("EFBFBF41"),
                 M("Call named hook with a noncharacter in the hook name"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2524,9 +2526,8 @@ public:
             Env env{*this, features};
             env.fund(XRP(10000), alice);
 
-            auto jv = invoke::invoke(alice);
-            jv[jss::HookName] = "414243E0";
-            env(jv,
+            env(invoke::invoke(alice),
+                hookname("414243E0"),
                 M("Call named hook with a truncated hook name"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2535,9 +2536,8 @@ public:
 
         // Call named hook with the wrong hook name (size > 0)
         {
-            auto jv = invoke::invoke(alice);
-            jv[jss::HookName] = "41424345";
-            env(jv,
+            env(invoke::invoke(alice),
+                hookname("41424345"),
                 M("Call named hook with the wrong hook name (size > 0)"),
                 HSFEE);
             env.close();
@@ -2547,9 +2547,10 @@ public:
 
         // Call named hook with the correct hook name
         {
-            auto jv = invoke::invoke(alice);
-            jv[jss::HookName] = "41424344";
-            env(jv, M("Call named hook with the correct hook name"), HSFEE);
+            env(invoke::invoke(alice),
+                hookname("41424344"),
+                M("Call named hook with the correct hook name"),
+                HSFEE);
             env.close();
             // execute both named and non-named hooks
             BEAST_EXPECT(env.meta()->isFieldPresent(sfHookEmissions));

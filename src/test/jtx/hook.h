@@ -21,6 +21,7 @@
 #define RIPPLE_TEST_JTX_HOOK_H_INCLUDED
 
 #include <test/jtx/Account.h>
+#include <test/jtx/Env.h>
 #include <xrpld/app/hook/applyHook.h>
 #include <xrpl/json/json_value.h>
 #include <cstdint>
@@ -46,6 +47,18 @@ hso(std::string const& wasmHex, void (*f)(Json::Value& jv) = 0);
 
 Json::Value
 hso_delete(void (*f)(Json::Value& jv) = 0);
+
+class hookname
+{
+    std::string name_;
+
+public:
+    hookname(std::string const& name) : name_(name)
+    {
+    }
+    void
+    operator()(Env&, JTx& jt) const;
+};
 
 struct StubHookResult
 {
