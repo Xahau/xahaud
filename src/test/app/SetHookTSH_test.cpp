@@ -7854,15 +7854,10 @@ private:
             setTSHHook(env, account, true);
 
             // invoke
-            auto tx = invoke::invoke(account);
-            tx[jss::HookParameters] = Json::Value{Json::arrayValue};
-            tx[jss::HookParameters][0U] = Json::Value{};
-            tx[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
-            tx[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterName] = "414157";
-            tx[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterValue] = "01";
-            env(tx, fee(XRP(2)), ter(tesSUCCESS));
+            env(invoke::invoke(account),
+                hookparams({{"414157", "01"}}),
+                fee(XRP(2)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered

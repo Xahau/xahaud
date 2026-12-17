@@ -128,6 +128,40 @@ hookname::operator()(Json::Value& jv) const
     jv[jss::HookName] = name_;
 }
 
+void
+hookparams::operator()(Env&, JTx& jt) const
+{
+    (*this)(jt.jv);
+}
+
+void
+hookparams::operator()(Json::Value& jv) const
+{
+    Json::Value params{Json::arrayValue};
+    for (auto const& p : params_)
+    {
+        auto& pv = params.append(Json::objectValue)[jss::HookParameter];
+        pv[jss::HookParameterName] = p.name;
+        if (p.value)
+            pv[jss::HookParameterValue] = *p.value;
+    }
+    jv[jss::HookParameters] = params;
+}
+
+void
+hookgrants::operator()(Json::Value& jv) const
+{
+    Json::Value grants{Json::arrayValue};
+    for (auto const& g : grants_)
+    {
+        auto& gv = grants.append(Json::objectValue)[jss::HookGrant];
+        gv[jss::HookHash] = to_string(g.hash);
+        if (g.authorize)
+            gv[jss::Authorize] = g.authorize->human();
+    }
+    jv[jss::HookGrants] = grants;
+}
+
 // Helper function to create HookContext with external stateMap
 hook::HookContext
 makeStubHookContext(

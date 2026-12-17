@@ -64,12 +64,14 @@ setMintHook(jtx::Account const& account)
 }
 
 Json::Value
-setAcceptHook(jtx::Account const& account)
+setAcceptHook(jtx::Account const& account, std::vector<jtx::hookparam> params)
 {
     return sethook(
         account,
         {{hso_create(
-            genesis::AcceptHook, hookflags(hsfOVERRIDE | hsfCOLLECT))}});
+            genesis::AcceptHook,
+            hookflags(hsfOVERRIDE | hsfCOLLECT),
+            hookparams(params))}});
 }
 
 std::string

@@ -22,6 +22,7 @@
 
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
+#include <test/jtx/hook.h>
 
 namespace ripple {
 namespace test {
@@ -186,7 +187,7 @@ Json::Value
 setMintHook(jtx::Account const& account);
 
 Json::Value
-setAcceptHook(jtx::Account const& account);
+setAcceptHook(jtx::Account const& account, std::vector<jtx::hookparam> params);
 
 std::string
 makeBlob(std::vector<std::tuple<

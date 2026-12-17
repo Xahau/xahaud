@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ripple {
@@ -153,6 +154,59 @@ public:
     void
     operator()(Env&, JTx& jt) const;
     /** Set the HookName on a HookSetObject. */
+    void
+    operator()(Json::Value& jv) const;
+};
+
+/** One entry of a HookParameters array. Name and value are hex strings.
+    Without a value the entry carries only HookParameterName. */
+struct hookparam
+{
+    std::string name;
+    std::optional<std::string> value = std::nullopt;
+};
+
+/** Set HookParameters, on a transaction or on a HookSetObject.
+
+    hookparams({{"CAFE", "FACADE"}, {"AA"}}) sets two parameters, the second
+    without a value. hookparams() sets an empty array.
+
+    To apply it to json directly from a named vector write
+    hookparams{v}(jv); the statement hookparams(v)(jv); declares v.
+*/
+class hookparams
+{
+    std::vector<hookparam> params_;
+
+public:
+    hookparams(std::vector<hookparam> params = {}) : params_(std::move(params))
+    {
+    }
+    /** Set the HookParameters on a transaction. */
+    void
+    operator()(Env&, JTx& jt) const;
+    /** Set the HookParameters on a HookSetObject. */
+    void
+    operator()(Json::Value& jv) const;
+};
+
+/** One entry of a HookGrants array. */
+struct hookgrant
+{
+    uint256 hash;
+    std::optional<Account> authorize = std::nullopt;
+};
+
+/** Set the HookGrants of a HookSetObject. hookgrants() sets an empty array.
+ */
+class hookgrants
+{
+    std::vector<hookgrant> grants_;
+
+public:
+    hookgrants(std::vector<hookgrant> grants = {}) : grants_(std::move(grants))
+    {
+    }
     void
     operator()(Json::Value& jv) const;
 };

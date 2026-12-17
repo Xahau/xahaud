@@ -417,17 +417,11 @@ public:
 
         // check too many grants
         {
-            Json::Value iv = hso_install(uint256{beast::zero});
-            Json::Value grants{Json::arrayValue};
+            std::vector<hookgrant> grants;
             for (uint32_t i = 0; i < 9; ++i)
-            {
-                Json::Value pv;
-                Json::Value piv;
-                piv[jss::HookHash] = to_string(uint256{i});
-                pv[jss::HookGrant] = piv;
-                grants[i] = pv;
-            }
-            iv[jss::HookGrants] = grants;
+                grants.push_back({uint256{i}});
+            Json::Value iv =
+                hso_install(uint256{beast::zero}, hookgrants(grants));
             testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO must not include more than 8 grants"),
@@ -467,20 +461,13 @@ public:
 
         // check too many parameters
         {
-            Json::Value iv = hso_install(uint256{beast::zero});
-            Json::Value params{Json::arrayValue};
+            std::vector<hookparam> params;
             for (uint32_t i = 0; i < 17; ++i)
-            {
-                Json::Value pv;
-                Json::Value piv;
-                piv[jss::HookParameterName] =
-                    strHex("param" + std::to_string(i));
-                piv[jss::HookParameterValue] =
-                    strHex("value" + std::to_string(i));
-                pv[jss::HookParameter] = piv;
-                params[i] = pv;
-            }
-            iv[jss::HookParameters] = params;
+                params.push_back(
+                    {strHex("param" + std::to_string(i)),
+                     strHex("value" + std::to_string(i))});
+            Json::Value iv =
+                hso_install(uint256{beast::zero}, hookparams(params));
             testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO must not include more than 16 parameters"),
@@ -491,16 +478,11 @@ public:
 
         // check repeat parameters
         {
-            Json::Value iv = hso_install(uint256{beast::zero});
-            Json::Value params{Json::arrayValue};
+            std::vector<hookparam> params;
             for (uint32_t i = 0; i < 2; ++i)
-            {
-                params[i] = Json::Value{};
-                params[i][jss::HookParameter] = Json::Value{};
-                params[i][jss::HookParameter][jss::HookParameterName] =
-                    strHex(std::string{"param"});
-            }
-            iv[jss::HookParameters] = params;
+                params.push_back({strHex(std::string{"param"})});
+            Json::Value iv =
+                hso_install(uint256{beast::zero}, hookparams(params));
             testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO must not repeat parameter names"),
@@ -511,13 +493,9 @@ public:
 
         // check too long parameter name
         {
-            Json::Value iv = hso_install(uint256{beast::zero});
-            Json::Value params{Json::arrayValue};
-            params[0U] = Json::Value{};
-            params[0U][jss::HookParameter] = Json::Value{};
-            params[0U][jss::HookParameter][jss::HookParameterName] =
-                strHex(std::string(33, 'a'));
-            iv[jss::HookParameters] = params;
+            Json::Value iv = hso_install(
+                uint256{beast::zero},
+                hookparams({{strHex(std::string(33, 'a'))}}));
             env(sethook(alice, {{iv}}),
                 M("HSO must must not contain parameter names longer than 32 "
                   "bytes"),
@@ -528,15 +506,11 @@ public:
 
         // check too long parameter value
         {
-            Json::Value iv = hso_install(uint256{beast::zero});
-            Json::Value params{Json::arrayValue};
-            params[0U] = Json::Value{};
-            params[0U][jss::HookParameter] = Json::Value{};
-            params[0U][jss::HookParameter][jss::HookParameterName] =
-                strHex(std::string(32, 'a'));
-            params[0U][jss::HookParameter][jss::HookParameterValue] =
-                strHex(std::string(257, 'a'));
-            iv[jss::HookParameters] = params;
+            Json::Value iv = hso_install(
+                uint256{beast::zero},
+                hookparams(
+                    {{strHex(std::string(32, 'a')),
+                      strHex(std::string(257, 'a'))}}));
             testInferOperation(env, iv, hsoINSTALL);
             env(sethook(alice, {{iv}}),
                 M("HSO must must not contain parameter values longer than 256 "
@@ -2543,10 +2517,9 @@ public:
         // hook hash present with well-formed / malformed parameters
         for (auto const nameLen : {32, 33})
         {
-            Json::Value jv = hso(accept_wasm);
+            Json::Value jv = hso(
+                accept_wasm, hookparams({{strHex(std::string(nameLen, 'a'))}}));
             jv[jss::HookHash] = to_string(uint256{beast::zero});
-            jv[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterName] = strHex(std::string(nameLen, 'a'));
             env(sethook(alice, {{jv}}),
                 M("Cannot have both CreateCode and HookHash (with params)"),
                 HSFEE,
@@ -2682,25 +2655,13 @@ public:
 
         // first create the hook
         {
-            Json::Value iv = hso_create(accept_wasm);
+            Json::Value iv = hso_create(
+                accept_wasm,
+                hookparams({{"AAAAAAAAAAAA", "BBBBBB"}, {"CAFE", "FACADE"}}));
             if (hasHookCanEmit)
                 iv[jss::HookCanEmit] = to_string(uint256{beast::zero});
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
-            iv[jss::HookParameters] = Json::Value{Json::arrayValue};
-            iv[jss::HookParameters][0U] = Json::Value{};
-            iv[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
-            iv[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterName] = "AAAAAAAAAAAA";
-            iv[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterValue] = "BBBBBB";
-
-            iv[jss::HookParameters][1U] = Json::Value{};
-            iv[jss::HookParameters][1U][jss::HookParameter] = Json::Value{};
-            iv[jss::HookParameters][1U][jss::HookParameter]
-              [jss::HookParameterName] = "CAFE";
-            iv[jss::HookParameters][1U][jss::HookParameter]
-              [jss::HookParameterValue] = "FACADE";
 
             env(sethook(alice, {{iv}}),
                 M("Create accept"),
@@ -2900,28 +2861,8 @@ public:
             {{0xCAU, 0xFEU}, {0xBAU, 0xBEU}},
             {{0xAAU}, {0xBBU, 0xCCU}}};
         {
-            Json::Value iv = hso_update();
-            iv[jss::HookParameters] = Json::Value{Json::arrayValue};
-            iv[jss::HookParameters][0U] = Json::Value{};
-            iv[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
-            iv[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterName] = "FEEDFACE";
-            iv[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterValue] = "F00D";
-
-            iv[jss::HookParameters][1U] = Json::Value{};
-            iv[jss::HookParameters][1U][jss::HookParameter] = Json::Value{};
-            iv[jss::HookParameters][1U][jss::HookParameter]
-              [jss::HookParameterName] = "A0";
-            iv[jss::HookParameters][1U][jss::HookParameter]
-              [jss::HookParameterValue] = "B0";
-
-            iv[jss::HookParameters][2U] = Json::Value{};
-            iv[jss::HookParameters][2U][jss::HookParameter] = Json::Value{};
-            iv[jss::HookParameters][2U][jss::HookParameter]
-              [jss::HookParameterName] = "AA";
-            iv[jss::HookParameters][2U][jss::HookParameter]
-              [jss::HookParameterValue] = "BBCC";
+            Json::Value iv = hso_update(hookparams(
+                {{"FEEDFACE", "F00D"}, {"A0", "B0"}, {"AA", "BBCC"}}));
 
             env(sethook(alice, {{iv}}),
                 M("Add three parameters"),
@@ -2964,12 +2905,7 @@ public:
 
         // try to reset CAFE parameter to default
         {
-            Json::Value iv = hso_update();
-            iv[jss::HookParameters] = Json::Value{Json::arrayValue};
-            iv[jss::HookParameters][0U] = Json::Value{};
-            iv[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
-            iv[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterName] = "CAFE";
+            Json::Value iv = hso_update(hookparams({{"CAFE"}}));
 
             env(sethook(alice, {{iv}}),
                 M("Reset cafe param to default using Absent Value"),
@@ -3016,14 +2952,7 @@ public:
         // now re-add CAFE parameter but this time as an explicit blank (Empty
         // value)
         {
-            Json::Value iv = hso_update();
-            iv[jss::HookParameters] = Json::Value{Json::arrayValue};
-            iv[jss::HookParameters][0U] = Json::Value{};
-            iv[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
-            iv[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterName] = "CAFE";
-            iv[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterValue] = "";
+            Json::Value iv = hso_update(hookparams({{"CAFE", ""}}));
 
             env(sethook(alice, {{iv}}),
                 M("Set cafe param to blank using Empty Value"),
@@ -3070,8 +2999,7 @@ public:
         // try to delete all parameters (reset to defaults) using EMA (Empty
         // Parameters Array)
         {
-            Json::Value iv = hso_update();
-            iv[jss::HookParameters] = Json::Value{Json::arrayValue};
+            Json::Value iv = hso_update(hookparams());
 
             env(sethook(alice, {{iv}}),
                 M("Unset all params on hook"),
@@ -3153,16 +3081,8 @@ public:
                     ter(tesSUCCESS));
             }
 
-            Json::Value grants{Json::arrayValue};
-            grants[0U][jss::HookGrant] = Json::Value{};
-            grants[0U][jss::HookGrant][jss::HookHash] = rollback_hash_str;
-            grants[0U][jss::HookGrant][jss::Authorize] = bob.human();
-
-            grants[1U][jss::HookGrant] = Json::Value{};
-            grants[1U][jss::HookGrant][jss::HookHash] = accept_hash_str;
-
-            Json::Value iv = hso_update();
-            iv[jss::HookGrants] = grants;
+            Json::Value iv =
+                hso_update(hookgrants({{rollback_hash, bob}, {accept_hash}}));
 
             env(sethook(alice, {{{}, iv}}), M("Add grants"), HSFEE);
             env.close();
@@ -3202,12 +3122,7 @@ public:
 
         // update grants
         {
-            Json::Value grants{Json::arrayValue};
-            grants[0U][jss::HookGrant] = Json::Value{};
-            grants[0U][jss::HookGrant][jss::HookHash] = makestate_hash_str;
-
-            Json::Value iv = hso_update();
-            iv[jss::HookGrants] = grants;
+            Json::Value iv = hso_update(hookgrants({{makestate_hash}}));
 
             env(sethook(alice, {{{}, iv}}), M("update grants"), HSFEE);
             env.close();
@@ -3236,8 +3151,7 @@ public:
 
         // use an empty grants array to reset the grants
         {
-            Json::Value iv = hso_update();
-            iv[jss::HookGrants] = Json::arrayValue;
+            Json::Value iv = hso_update(hookgrants());
 
             env(sethook(alice, {{{}, iv}}), M("clear grants"), HSFEE);
             env.close();
@@ -4231,15 +4145,10 @@ public:
         invoke[jss::TransactionType] = "Invoke";
         invoke[jss::Account] = alice.human();
 
-        Json::Value params{Json::arrayValue};
-        params[0U][jss::HookParameter][jss::HookParameterName] =
-            strHex(std::string("bob"));
-        params[0U][jss::HookParameter][jss::HookParameterValue] =
-            strHex(bob.id());
-
-        invoke[jss::HookParameters] = params;
-
-        env(invoke, M("test emit"), fee(XRP(1)));
+        env(invoke,
+            hookparams({{strHex(std::string("bob")), strHex(bob.id())}}),
+            M("test emit"),
+            fee(XRP(1)));
 
         std::optional<uint256> emithash;
         {
@@ -4616,15 +4525,10 @@ public:
         invoke[jss::TransactionType] = "Invoke";
         invoke[jss::Account] = alice.human();
 
-        Json::Value params{Json::arrayValue};
-        params[0U][jss::HookParameter][jss::HookParameterName] =
-            strHex(std::string("bob"));
-        params[0U][jss::HookParameter][jss::HookParameterValue] =
-            strHex(bob.id());
-
-        invoke[jss::HookParameters] = params;
-
-        env(invoke, M("test emit"), fee(XRP(1)));
+        env(invoke,
+            hookparams({{strHex(std::string("bob")), strHex(bob.id())}}),
+            M("test emit"),
+            fee(XRP(1)));
 
         std::optional<uint256> emithash;
         {
@@ -7954,18 +7858,12 @@ public:
         )[test.hook]"];
         HASH_WASM(hook);
 
-        Json::Value iv = hso_create(hook_wasm);
-        Json::Value params{Json::arrayValue};
+        std::vector<hookparam> params;
         for (uint32_t i = 0; i < 16; ++i)
-        {
-            Json::Value pv;
-            Json::Value piv;
-            piv[jss::HookParameterName] = strHex("param" + std::to_string(i));
-            piv[jss::HookParameterValue] = strHex("value" + std::to_string(i));
-            pv[jss::HookParameter] = piv;
-            params[i] = pv;
-        }
-        iv[jss::HookParameters] = params;
+            params.push_back(
+                {strHex("param" + std::to_string(i)),
+                 strHex("value" + std::to_string(i))});
+        Json::Value iv = hso_create(hook_wasm, hookparams(params));
         env(sethook(alice, {{iv}}),
             M("set hook_param"),
             HSFEE,
@@ -8134,34 +8032,22 @@ public:
         HASH_WASM(checker);
         HASH_WASM(setter);
 
-        Json::Value iv = hso_create(setter_wasm);
-        Json::Value checkerpv;
-        {
-            Json::Value piv;
-            piv[jss::HookParameterName] = strHex(std::string("checker"));
-            piv[jss::HookParameterValue] = checker_hash_str;
-            checkerpv[jss::HookParameter] = piv;
-        }
+        hookparam const checkerparam{
+            strHex(std::string("checker")), checker_hash_str};
 
-        Json::Value params{Json::arrayValue};
+        std::vector<hookparam> params;
         for (uint32_t i = 0; i < 4; ++i)
-        {
-            Json::Value pv;
-            Json::Value piv;
-            piv[jss::HookParameterName] = strHex("param" + std::to_string(i));
-            piv[jss::HookParameterValue] = strHex(std::string("value0"));
-            pv[jss::HookParameter] = piv;
-            params[i] = pv;
-        }
-        params[4U] = checkerpv;
+            params.push_back(
+                {strHex("param" + std::to_string(i)),
+                 strHex(std::string("value0"))});
+        params.push_back(checkerparam);
 
-        iv[jss::HookParameters] = params;
+        Json::Value iv = hso_create(setter_wasm, hookparams(params));
 
         Json::Value iv2 = iv;
 
         iv2[jss::CreateCode] = strHex(checker_wasm);
-        iv2[jss::HookParameters] = Json::Value{Json::arrayValue};
-        iv2[jss::HookParameters][0u] = checkerpv;
+        hookparams({checkerparam})(iv2);
 
         env(sethook(alice, {{iv, {}, {}, iv2}}),
             M("set hook_param_set"),
@@ -9416,19 +9302,13 @@ public:
         invoke[jss::Account] = bob.human();
         invoke[jss::Destination] = alice.human();
 
-        Json::Value params{Json::arrayValue};
+        std::vector<hookparam> params;
         for (uint32_t i = 0; i < 16; ++i)
-        {
-            Json::Value pv;
-            Json::Value piv;
-            piv[jss::HookParameterName] = strHex("param" + std::to_string(i));
-            piv[jss::HookParameterValue] = strHex("value" + std::to_string(i));
-            pv[jss::HookParameter] = piv;
-            params[i] = pv;
-        }
-        invoke[jss::HookParameters] = params;
+            params.push_back(
+                {strHex("param" + std::to_string(i)),
+                 strHex("value" + std::to_string(i))});
 
-        env(invoke, M("test otxn_param"), fee(XRP(1)));
+        env(invoke, hookparams(params), M("test otxn_param"), fee(XRP(1)));
         env.close();
     }
 
@@ -10893,16 +10773,14 @@ public:
 
         // install the grantor hook on alice
         {
-            Json::Value grants{Json::arrayValue};
-            grants[0U][jss::HookGrant] = Json::Value{};
-            grants[0U][jss::HookGrant][jss::HookHash] = grantee_hash_str;
-            grants[0U][jss::HookGrant][jss::Authorize] = bob.human();
-
-            Json::Value json =
-                sethook(alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
-            json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
-
-            env(json, M("set state_foreign_set"), HSFEE);
+            env(sethook(
+                    alice,
+                    {{hso(
+                        grantor_wasm,
+                        hookflags(hsfOVERRIDE),
+                        hookgrants({{grantee_hash, bob}}))}}),
+                M("set state_foreign_set"),
+                HSFEE);
             env.close();
             EXPECT_HOOK_FEE(grantor, 103);
         }
@@ -11037,15 +10915,14 @@ public:
 
         // remove sfAuthorize from alice grants
         {
-            Json::Value grants{Json::arrayValue};
-            grants[0U][jss::HookGrant] = Json::Value{};
-            grants[0U][jss::HookGrant][jss::HookHash] = grantee_hash_str;
-
-            Json::Value json =
-                sethook(alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
-            json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
-
-            env(json, M("set state_foreign_set 7"), HSFEE);
+            env(sethook(
+                    alice,
+                    {{hso(
+                        grantor_wasm,
+                        hookflags(hsfOVERRIDE),
+                        hookgrants({{grantee_hash}}))}}),
+                M("set state_foreign_set 7"),
+                HSFEE);
             env.close();
         }
 
@@ -11157,16 +11034,14 @@ public:
 
         // install the grantor hook on eve
         {
-            Json::Value grants{Json::arrayValue};
-            grants[0U][jss::HookGrant] = Json::Value{};
-            grants[0U][jss::HookGrant][jss::HookHash] = exhaustion_hash_str;
-            grants[0U][jss::HookGrant][jss::Authorize] = bob.human();
-
-            Json::Value json =
-                sethook(eve, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
-            json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
-
-            env(json, M("set state_foreign_set 11"), HSFEE);
+            env(sethook(
+                    eve,
+                    {{hso(
+                        grantor_wasm,
+                        hookflags(hsfOVERRIDE),
+                        hookgrants({{exhaustion_hash, bob}}))}}),
+                M("set state_foreign_set 11"),
+                HSFEE);
             env.close();
         }
 
@@ -11528,22 +11403,17 @@ public:
 
             // alice grants each grantee hook the right to write her state
             {
-                Json::Value grants{Json::arrayValue};
-                auto const grant = [&](std::string const& hash,
-                                       Account const& grantee) {
-                    Json::Value g;
-                    g[jss::HookGrant][jss::HookHash] = hash;
-                    g[jss::HookGrant][jss::Authorize] = grantee.human();
-                    grants.append(g);
-                };
-                grant(grantee_hash_str, bob);
-                grant(weak_grantee_hash_str, dan);
-                grant(cbak_grantee_hash_str, eve);
-
-                Json::Value json = sethook(
-                    alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
-                json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
-                env(json, M("touch: set grantor"), HSFEE);
+                env(sethook(
+                        alice,
+                        {{hso(
+                            grantor_wasm,
+                            hookflags(hsfOVERRIDE),
+                            hookgrants(
+                                {{grantee_hash, bob},
+                                 {weak_grantee_hash, dan},
+                                 {cbak_grantee_hash, eve}}))}}),
+                    M("touch: set grantor"),
+                    HSFEE);
             }
             env(sethook(bob, {{hso(grantee_wasm, hookflags(hsfOVERRIDE))}}),
                 M("touch: set grantee"),
@@ -11553,16 +11423,16 @@ public:
                 M("touch: set weak grantee"),
                 HSFEE);
             {
-                Json::Value params{Json::arrayValue};
-                params[0U][jss::HookParameter][jss::HookParameterName] =
-                    strHex(std::string("G"));
-                params[0U][jss::HookParameter][jss::HookParameterValue] =
-                    strHex(alice.id());
-
-                Json::Value json = sethook(
-                    eve, {{hso(cbak_grantee_wasm, hookflags(hsfOVERRIDE))}});
-                json[jss::Hooks][0U][jss::Hook][jss::HookParameters] = params;
-                env(json, M("touch: set callback grantee"), HSFEE);
+                env(sethook(
+                        eve,
+                        {{hso(
+                            cbak_grantee_wasm,
+                            hookflags(hsfOVERRIDE),
+                            hookparams(
+                                {{strHex(std::string("G")),
+                                  strHex(alice.id())}}))}}),
+                    M("touch: set callback grantee"),
+                    HSFEE);
             }
             env.close();
 
@@ -11755,13 +11625,8 @@ public:
             {
                 auto const before = touchCount();
                 auto const prev = prevTxnID();
-                Json::Value params{Json::arrayValue};
-                params[0U][jss::HookParameter][jss::HookParameterName] =
-                    strHex(std::string("D"));
-                params[0U][jss::HookParameter][jss::HookParameterValue] = "01";
-                Json::Value json = payTo(cho, dan, XRP(1));
-                json[jss::HookParameters] = params;
-                env(json,
+                env(payTo(cho, dan, XRP(1)),
+                    hookparams({{strHex(std::string("D")), "01"}}),
                     fee(XRP(1)),
                     M("touch: weak delete of a missing key"),
                     ter(tesSUCCESS));
@@ -11912,17 +11777,11 @@ public:
 
             // invoke the hook with cho (rollback after alice's hooks have
             // executed)
-            Json::Value payJv1 = pay(alice, cho, XRP(1));
-            {
-                Json::Value params{Json::arrayValue};
-                params[0U][jss::HookParameter][jss::HookParameterName] =
-                    strHex(std::string("SIZE"));
-                params[0U][jss::HookParameter][jss::HookParameterValue] =
-                    features[featureExtendedHookState] ? "0108" /* 2049 */
-                                                       : "0101" /* 257 */;
-                payJv1[jss::HookParameters] = params;
-            }
-            env(payJv1,
+            env(pay(alice, cho, XRP(1)),
+                hookparams(
+                    {{strHex(std::string("SIZE")),
+                      features[featureExtendedHookState] ? "0108" /* 2049 */
+                                                         : "0101" /* 257 */}}),
                 M("test state_set 1 rollback"),
                 fee(XRP(1)),
                 ter(tecHOOK_REJECTED));
@@ -11937,17 +11796,13 @@ public:
             BEAST_EXPECT(!state1);
 
             // invoke the hook from bob to alice, this will work
-            Json::Value payJv2 = pay(bob, alice, XRP(1));
-            {
-                Json::Value params{Json::arrayValue};
-                params[0U][jss::HookParameter][jss::HookParameterName] =
-                    strHex(std::string("SIZE"));
-                params[0U][jss::HookParameter][jss::HookParameterValue] =
-                    features[featureExtendedHookState] ? "0108" /* 2049 */
-                                                       : "0101" /* 257 */;
-                payJv2[jss::HookParameters] = params;
-            }
-            env(payJv2, M("test state_set 1"), fee(XRP(1)));
+            env(pay(bob, alice, XRP(1)),
+                hookparams(
+                    {{strHex(std::string("SIZE")),
+                      features[featureExtendedHookState] ? "0108" /* 2049 */
+                                                         : "0101" /* 257 */}}),
+                M("test state_set 1"),
+                fee(XRP(1)));
             env.close();
         }
 
@@ -13638,11 +13493,7 @@ public:
                 auto buildTx = [&](std::string value) {
                     auto payJv = pay(bob, alice, XRP(1));
 
-                    Json::Value params{Json::arrayValue};
-                    auto& param = params[0U][jss::HookParameter];
-                    param[jss::HookParameterName] = strHex(std::string("V"));
-                    param[jss::HookParameterValue] = value;
-                    payJv[jss::HookParameters] = params;
+                    hookparams({{strHex(std::string("V")), value}})(payJv);
                     return payJv;
                 };
 
@@ -13783,14 +13634,10 @@ public:
                     HSFEE);
                 env.close();
 
-                auto payJv = pay(bob, alice, XRP(1));
-                Json::Value params{Json::arrayValue};
-                auto& param = params[0U][jss::HookParameter];
-                param[jss::HookParameterName] = strHex(std::string("V"));
-                param[jss::HookParameterValue] = "E1";
-                payJv[jss::HookParameters] = params;
-
-                env(payJv, M("test sto_validate short buffer"), fee(XRP(1)));
+                env(pay(bob, alice, XRP(1)),
+                    hookparams({{strHex(std::string("V")), "E1"}}),
+                    M("test sto_validate short buffer"),
+                    fee(XRP(1)));
                 env.close();
 
                 auto const result =

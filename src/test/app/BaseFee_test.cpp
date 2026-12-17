@@ -29,24 +29,10 @@ namespace test {
 
 class BaseFee_test : public beast::unit_test::suite
 {
-    Json::Value
-    addTxParams(Json::Value jv)
-    {
-        jv[jss::HookParameters] = Json::Value{Json::arrayValue};
-        jv[jss::HookParameters][0U] = Json::Value{};
-        jv[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
-        jv[jss::HookParameters][0U][jss::HookParameter]
-          [jss::HookParameterName] = "CAFE";
-        jv[jss::HookParameters][0U][jss::HookParameter]
-          [jss::HookParameterValue] = "DEADBEEF";
-        return jv;
-    }
-
     void
     testRPCCall(jtx::Env& env, Json::Value tx, std::string expected)
     {
-        auto const jv = addTxParams(tx);
-        auto const jtx = env.jt(jv);
+        auto const jtx = env.jt(tx, jtx::hookparams({{"CAFE", "DEADBEEF"}}));
 
         auto const feeDrops = env.current()->fees().base;
 
@@ -504,17 +490,7 @@ class BaseFee_test : public beast::unit_test::suite
         env.close();
 
         // build tx
-        auto tx = genesis::setAcceptHook(account);
-
-        // add hook params
-        tx[jss::Hooks][0u][jss::Hook][jss::HookParameters] =
-            Json::Value{Json::arrayValue};
-        tx[jss::Hooks][0u][jss::Hook][jss::HookParameters][0U] = Json::Value{};
-        Json::Value& hookParams =
-            tx[jss::Hooks][0u][jss::Hook][jss::HookParameters][0U];
-        hookParams[jss::HookParameter] = Json::Value{};
-        hookParams[jss::HookParameter][jss::HookParameterName] = "CAFE";
-        hookParams[jss::HookParameter][jss::HookParameterValue] = "DEADBEEF";
+        auto tx = genesis::setAcceptHook(account, {{"CAFE", "DEADBEEF"}});
 
         // verify hooks fee
         testRPCCall(env, tx, "73022");
