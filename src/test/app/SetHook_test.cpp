@@ -2059,9 +2059,8 @@ public:
                  "DEADBEEF",                            // not utf-8
              })
         {
-            auto jvh = hso(accept_wasm);
-            jvh[jss::HookName] = name;
-            env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(accept_wasm, hookname(name))}}, 0),
                 M("Hook name must be between 8 and 32 hex characters and be a "
                   "valid UTF-8 string"),
                 HSFEE,
@@ -2086,9 +2085,8 @@ public:
             env.close();
 
             // Create with hook name
-            auto jvh = hso(accept_wasm);
-            jvh[jss::HookName] = "41424344";
-            env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(accept_wasm, hookname("41424344"))}}, 0),
                 M("Create named hook"),
                 HSFEE);
             env.close();
@@ -2112,8 +2110,8 @@ public:
             }
 
             // install with hook name
-            jvh[jss::HookName] = "41424344";
-            env(ripple::test::jtx::hook(bob, {{jvh}}, 0),
+            env(ripple::test::jtx::hook(
+                    bob, {{hso(accept_wasm, hookname("41424344"))}}, 0),
                 M("Install named hook"),
                 HSFEE);
             env.close();
@@ -2129,8 +2127,7 @@ public:
             }
 
             // install without hook name
-            jvh.removeMember(jss::HookName);
-            env(ripple::test::jtx::hook(charlie, {{jvh}}, 0),
+            env(ripple::test::jtx::hook(charlie, {{hso(accept_wasm)}}, 0),
                 M("Install non-named hook"),
                 HSFEE);
             env.close();
@@ -2144,9 +2141,10 @@ public:
             }
 
             // Update named hook to non-named hook
-            jvh[jss::HookName] = "";
-            jvh[jss::Flags] = hsfOVERRIDE;
-            env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice,
+                    {{hso(accept_wasm, hookname(""), hookflags(hsfOVERRIDE))}},
+                    0),
                 M("Update named hook to non-named hook"),
                 HSFEE);
             env.close();
@@ -2160,9 +2158,13 @@ public:
             }
 
             // Update named hook to named hook
-            jvh[jss::HookName] = "4142434445";
-            jvh[jss::Flags] = hsfOVERRIDE;
-            env(ripple::test::jtx::hook(bob, {{jvh}}, 0),
+            env(ripple::test::jtx::hook(
+                    bob,
+                    {{hso(
+                        accept_wasm,
+                        hookname("4142434445"),
+                        hookflags(hsfOVERRIDE))}},
+                    0),
                 M("Update non-named hook to named hook"),
                 HSFEE);
             env.close();
@@ -2179,9 +2181,13 @@ public:
             }
 
             // Update non-named hook to named hook
-            jvh[jss::HookName] = "41424344";
-            jvh[jss::Flags] = hsfOVERRIDE;
-            env(ripple::test::jtx::hook(charlie, {{jvh}}, 0),
+            env(ripple::test::jtx::hook(
+                    charlie,
+                    {{hso(
+                        accept_wasm,
+                        hookname("41424344"),
+                        hookflags(hsfOVERRIDE))}},
+                    0),
                 M("Update non-named hook to named hook"),
                 HSFEE);
             env.close();
@@ -2205,9 +2211,8 @@ public:
             env.close();
 
             // Create with hook name
-            auto jvh = hso(accept_wasm);
-            jvh[jss::HookName] = "41424344";
-            env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(accept_wasm, hookname("41424344"))}}, 0),
                 M("Create named hook"),
                 HSFEE);
             env.close();
@@ -2310,12 +2315,11 @@ public:
         }
 
         // Install named hook
-        auto jvh = hso(accept_wasm);
-        jvh[jss::HookName] = "41424344";
-        jvh[jss::Flags] = hsfCOLLECT;
-        auto jvh2 = hso(accept2_wasm);
-        jvh2[jss::Flags] = hsfCOLLECT;
-        env(ripple::test::jtx::hook(alice, {{jvh, jvh2}}, 0),
+        env(ripple::test::jtx::hook(
+                alice,
+                {{hso(accept_wasm, hookname("41424344"), hookflags(hsfCOLLECT)),
+                  hso(accept2_wasm, hookflags(hsfCOLLECT))}},
+                0),
             M("Install named hook"),
             HSFEE);
         env.close();
@@ -2438,10 +2442,13 @@ public:
         //
         // Callback Execution
         //
-        jvh = hso(emit_invoke_wasm);
-        jvh[jss::HookName] = "41424344";
-        jvh[jss::Flags] = hsfOVERRIDE;
-        env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+        env(ripple::test::jtx::hook(
+                alice,
+                {{hso(
+                    emit_invoke_wasm,
+                    hookname("41424344"),
+                    hookflags(hsfOVERRIDE))}},
+                0),
             M("Install named callback hook"),
             HSFEE);
         env.close();

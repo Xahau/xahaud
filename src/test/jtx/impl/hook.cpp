@@ -95,7 +95,12 @@ hookflags::operator()(Json::Value& jv) const
 void
 hookname::operator()(Env&, JTx& jt) const
 {
-    auto& jv = jt.jv;
+    (*this)(jt.jv);
+}
+
+void
+hookname::operator()(Json::Value& jv) const
+{
     jv[jss::HookName] = name_;
 }
 

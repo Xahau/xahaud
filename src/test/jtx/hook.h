@@ -84,6 +84,7 @@ public:
     operator()(Json::Value& jv) const;
 };
 
+/** Set HookName, on a transaction or on a HookSetObject. */
 class hookname
 {
     std::string name_;
@@ -92,8 +93,12 @@ public:
     hookname(std::string const& name) : name_(name)
     {
     }
+    /** Set the HookName on a transaction. */
     void
     operator()(Env&, JTx& jt) const;
+    /** Set the HookName on a HookSetObject. */
+    void
+    operator()(Json::Value& jv) const;
 };
 
 struct StubHookResult
