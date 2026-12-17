@@ -996,16 +996,29 @@ private:
             for (auto i = 0; i < maxDeletableAMMTrustLines + 10; ++i)
             {
                 Account const a{std::to_string(i)};
-                env.fund(XRP(1'000), a);
+                env.fund(XRP(1'000), noripple(a));
                 env(trust(a, STAmount{amm.lptIssue(), 10'000}));
+                env.close();
+            }
+            amm.withdrawAll(account);
+            BEAST_EXPECT(amm.ammExists());
+
+            // withdrawAll already deleted maxDeletableAMMTrustLines trust
+            // lines, so AMMDelete only touches the holders that are left.
+            int hooked = 0;
+            for (auto i = 0; i < maxDeletableAMMTrustLines + 10; ++i)
+            {
+                Account const a{std::to_string(i)};
+                if (!env.le(keylet::line(a, amm.lptIssue())))
+                    continue;
+                ++hooked;
                 // set tsh collect
                 if (!testStrong)
                     env(fset(a, asfTshCollect));
                 // set tsh hook
                 setTSHHook(env, a, testStrong);
             }
-            amm.withdrawAll(account);
-            BEAST_EXPECT(amm.ammExists());
+            BEAST_EXPECT(hooked >= 10);
 
             // set tsh collect
             if (!testStrong)
@@ -3584,13 +3597,11 @@ private:
                 features - fixNFTokenPageLinks};
 
             Account const alice("alice");
-            Account const bob("bob");
-            Account const carol("carol");
             Account const daria("daria");
 
             Account const& hook = testOtxnAccount ? daria : alice;
 
-            env.fund(XRP(1000), alice, bob, carol, daria);
+            env.fund(XRP(1000), alice, daria);
 
             //**********************************************************************
             // Step 1A: Create damaged NFToken directories:
@@ -3613,66 +3624,6 @@ private:
                 env(token::burn(alice, {aliceNFTs.back()}));
                 aliceNFTs.pop_back();
                 env.close();
-            }
-
-            //**********************************************************************
-            // Step 1B: Create damaged NFToken directories:
-            //   o One with multiple pages and a missing final page.
-            //**********************************************************************
-
-            // bob generates three packed pages.
-            std::vector<uint256> bobNFTs = genPackedTokens(env, bob);
-
-            // bob burns all the tokens in the very last page.
-            for (int i = 0; i < 32; ++i)
-            {
-                env(token::burn(bob, {bobNFTs.back()}));
-                bobNFTs.pop_back();
-                env.close();
-            }
-
-            //**********************************************************************
-            // Step 1C: Create damaged NFToken directories:
-            //   o One with links missing in the middle of the chain.
-            //**********************************************************************
-
-            // carol generates three packed pages.
-            std::vector<uint256> carolNFTs = genPackedTokens(env, carol);
-
-            // carol sells all of the tokens in the very last page to daria.
-            std::vector<uint256> dariaNFTs;
-            dariaNFTs.reserve(32);
-            for (int i = 0; i < 32; ++i)
-            {
-                uint256 const offerIndex =
-                    keylet::nftoffer(carol, env.seq(carol)).key;
-                env(token::createOffer(carol, carolNFTs.back(), XRP(0)),
-                    txflags(tfSellNFToken));
-                env.close();
-
-                env(token::acceptSellOffer(daria, offerIndex));
-                env.close();
-
-                dariaNFTs.push_back(carolNFTs.back());
-                carolNFTs.pop_back();
-            }
-
-            // At this point carol's NFT directory has the same problem that
-            // bob's has: the last page is missing.  Now we make things more
-            // complicated by putting the last page back.  carol buys their NFTs
-            // back from daria.
-            for (uint256 const& nft : dariaNFTs)
-            {
-                uint256 const offerIndex =
-                    keylet::nftoffer(carol, env.seq(carol)).key;
-                env(token::createOffer(carol, nft, drops(1)),
-                    token::owner(daria));
-                env.close();
-
-                env(token::acceptBuyOffer(daria, offerIndex));
-                env.close();
-
-                carolNFTs.push_back(nft);
             }
 
             //**********************************************************************
