@@ -588,13 +588,9 @@ public:
             // The sfHooks entry keeps an STI_NOTPRESENT placeholder for
             // sfHookName, which preclaim must treat as "no name".
             {
-                Json::Value jv;
-                jv[jss::Account] = issuer.human();
-                jv[jss::TransactionType] = jss::SetHook;
-                jv[jss::Flags] = 0;
-                jv[jss::Hooks] = Json::Value{Json::arrayValue};
-                jv[jss::Hooks][0U][jss::Hook][jss::HookName] = "";
-                env(jv, fee(XRP(1)));
+                env(ripple::test::jtx::hook(
+                        issuer, {{hso_update(hookname(""))}}, 0),
+                    fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),

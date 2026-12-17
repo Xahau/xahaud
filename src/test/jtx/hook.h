@@ -44,6 +44,9 @@ hook(
 Json::Value
 hso(std::string const& wasmHex);
 
+Json::Value
+hso_install(uint256 const& hash);
+
 /** Build a HookSetObject and apply each modifier to it, in order.
 
     A modifier is anything callable with the HookSetObject json, e.g.
@@ -62,6 +65,25 @@ Json::Value
 hso(std::vector<uint8_t> const& wasmBytes, auto const&... fN)
 {
     return hso(strHex(wasmBytes), fN...);
+}
+
+Json::Value
+hso_install(uint256 const& hash, auto const&... fN)
+{
+    auto jv = hso_install(hash);
+    (fN(jv), ...);
+    return jv;
+}
+
+Json::Value
+hso_update();
+
+Json::Value
+hso_update(auto const&... fN)
+{
+    auto jv = hso_update();
+    (fN(jv), ...);
+    return jv;
 }
 /** @} */
 

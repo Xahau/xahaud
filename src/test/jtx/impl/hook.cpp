@@ -86,6 +86,21 @@ hso(std::string const& wasmHex)
     return jv;
 }
 
+Json::Value
+hso_install(uint256 const& hash)
+{
+    Json::Value jv;
+    jv[jss::HookHash] = to_string(hash);
+    return jv;
+}
+
+Json::Value
+hso_update()
+{
+    Json::Value jv;
+    return jv;
+}
+
 void
 hookflags::operator()(Json::Value& jv) const
 {

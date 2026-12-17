@@ -1748,32 +1748,22 @@ public:
             env.close();
 
             // 2. Install Hook with HookOn, Incoming/Outgoing to bob
-            jv = Json::Value{};
-            jv[jss::HookHash] = accept_hash_str;
-            jv[jss::Flags] = hsfOVERRIDE;
+            jv = hso_install(
+                accept_hash,
+                hookflags(hsfOVERRIDE),
+                hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
             jv[jss::HookOn] =
                 "0000000000000000000000000000000000000000000000000000000000"
                 "000000";
-            jv[jss::HookOnIncoming] =
-                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                "bfffff";  // Invoke high
-            jv[jss::HookOnOutgoing] =
-                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                "bffffe";  // Payment high
             env(ripple::test::jtx::hook(bob, {{jv}}, 0), HSFEE, ter(expected));
             env.close();
 
             // 3. Update Hook with HookOn, Incoming/Outgoing to alice
-            jv = Json::Value{};
+            jv = hso_update(
+                hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
             jv[jss::HookOn] =
                 "0000000000000000000000000000000000000000000000000000000000"
                 "000000";
-            jv[jss::HookOnIncoming] =
-                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                "bfffff";  // Invoke high
-            jv[jss::HookOnOutgoing] =
-                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                "bffffe";  // Payment high
             env(ripple::test::jtx::hook(alice, {{jv}}, 0),
                 HSFEE,
                 ter(expected));
@@ -1803,15 +1793,10 @@ public:
                 env.close();
 
                 // Install Hook with Incoming/Outgoing to bob
-                jv = Json::Value{};
-                jv[jss::HookHash] = accept_hash_str;
-                jv[jss::Flags] = hsfOVERRIDE;
-                jv[jss::HookOnIncoming] =
-                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                    "bfffff";  // Invoke high
-                jv[jss::HookOnOutgoing] =
-                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                    "bffffe";  // Payment high
+                jv = hso_install(
+                    accept_hash,
+                    hookflags(hsfOVERRIDE),
+                    hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
                 env(ripple::test::jtx::hook(bob, {{jv}}, 0), HSFEE);
                 env.close();
                 {
@@ -1826,13 +1811,8 @@ public:
                 }
 
                 // Update Hook with HookOn, Incoming/Outgoing to alice
-                jv = Json::Value{};
-                jv[jss::HookOnIncoming] =
-                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                    "bfffff";  // Invoke high
-                jv[jss::HookOnOutgoing] =
-                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                    "bffffe";  // Payment high
+                jv = hso_update(
+                    hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
                 env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
                 env.close();
                 {
@@ -1847,10 +1827,7 @@ public:
                 }
 
                 // Re-update Hook with HookOn, Incoming/Outgoing to alice
-                jv = Json::Value{};
-                jv[jss::HookOn] =
-                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                    "bfffff";
+                jv = hso_update(hookon(~UINT256_BIT[ttINVOKE]));
                 env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
                 env.close();
                 {
@@ -1889,12 +1866,8 @@ public:
                 env.close();
 
                 // Install Hook with Incoming/Outgoing to bob
-                jv = Json::Value{};
-                jv[jss::HookHash] = accept_hash_str;
-                jv[jss::Flags] = hsfOVERRIDE;
-                jv[jss::HookOn] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                jv = hso_install(
+                    accept_hash, hookflags(hsfOVERRIDE), hookon(uint256{}));
                 env(ripple::test::jtx::hook(bob, {{jv}}, 0), HSFEE);
                 env.close();
                 {
@@ -1909,10 +1882,8 @@ public:
                 }
 
                 // Update Hook with HookOn, Incoming/Outgoing to alice
-                jv = Json::Value{};
-                jv[jss::HookOn] =
-                    "0000000000000000000000000000000000000000000000000000000000"
-                    "000000";
+                jv = hso_update(hookon(uint256{}));
+
                 env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
                 env.close();
                 {
@@ -1932,13 +1903,8 @@ public:
                 }
 
                 // Re-update Hook with HookOn, Incoming/Outgoing to alice
-                jv = Json::Value{};
-                jv[jss::HookOnIncoming] =
-                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
-                    "bffff0";  // Invoke high
-                jv[jss::HookOnOutgoing] =
-                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                    "bffff1";  // Payment high
+                jv = hso_update(
+                    hookon(~UINT256_BIT[ttPAYMENT], ~UINT256_BIT[ttINVOKE]));
                 env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
                 env.close();
                 {
