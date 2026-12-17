@@ -406,8 +406,8 @@ public:
                 std::string ns_str =
                     "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECA"
                     "FECAFE";
-                Json::Value jv = ripple::test::jtx::hook(
-                    Account{"bob3"}, {{hso(createCodeHex)}}, 0);
+                Json::Value jv =
+                    sethook(Account{"bob3"}, {{hso(createCodeHex)}});
                 jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
                 env(jv, fee(100'000'000));
                 env.close();

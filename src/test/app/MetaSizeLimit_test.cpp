@@ -251,7 +251,7 @@ class MetaSizeLimit_test : public beast::unit_test::suite
         std::vector<Json::Value> hooks)
     {
         hooks.insert(hooks.begin(), pad, Json::Value{Json::objectValue});
-        return jtx::hook(acct, hooks, 0);
+        return jtx::sethook(acct, hooks);
     }
 
     // Create definitions ids [first, first + n) on `acct`, at most
@@ -349,7 +349,7 @@ class MetaSizeLimit_test : public beast::unit_test::suite
             hooks.push_back(installHook(i, 0));
         env(chain(alice, 0, hooks), fee(XRP(1000)));
         env.close();
-        env(hook(bob, std::vector<Json::Value>(chainLen, hso_delete()), 0),
+        env(sethook(bob, std::vector<Json::Value>(chainLen, hso_delete())),
             fee(XRP(1000)));
         env.close();
     }

@@ -74,7 +74,7 @@ private:
         auto const&... fN)
     {
         using namespace jtx;
-        env(hook(account, {{hso(emit_tx_wasm, fN...)}}, 0),
+        env(sethook(account, {{hso(emit_tx_wasm, fN...)}}),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();
@@ -192,7 +192,7 @@ private:
         return emitTxn(
             env,
             alice,
-            hook(alice, {{Json::objectValue, hso(makestate_wasm)}}, 0));
+            sethook(alice, {{Json::objectValue, hso(makestate_wasm)}}));
     }
 
     void
@@ -582,7 +582,7 @@ private:
         installEmitHook(env, alice);
         // bob's hook runs as a strong TSH of the emitted Invoke and writes
         // state
-        env(hook(bob, {{hso(makestate_wasm)}}, 0), fee(XRP(1)));
+        env(sethook(bob, {{hso(makestate_wasm)}}), fee(XRP(1)));
         env.close();
 
         auto jv = invoke::invoke(alice);

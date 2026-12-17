@@ -35,10 +35,7 @@ namespace test {
 namespace jtx {
 
 Json::Value
-hook(
-    Account const& account,
-    std::optional<std::vector<Json::Value>> hooks,
-    std::uint32_t flags);
+sethook(Account const& account, std::optional<std::vector<Json::Value>> hooks);
 
 /** Build a HookSetObject that creates a hook from the wasm. */
 Json::Value

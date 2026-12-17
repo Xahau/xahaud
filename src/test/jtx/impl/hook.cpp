@@ -30,15 +30,11 @@ namespace test {
 namespace jtx {
 
 Json::Value
-hook(
-    Account const& account,
-    std::optional<std::vector<Json::Value>> hooks,
-    std::uint32_t flags)
+sethook(Account const& account, std::optional<std::vector<Json::Value>> hooks)
 {
     Json::Value jv;
     jv[jss::Account] = account.human();
     jv[jss::TransactionType] = jss::SetHook;
-    jv[jss::Flags] = flags;
 
     if (hooks)
     {

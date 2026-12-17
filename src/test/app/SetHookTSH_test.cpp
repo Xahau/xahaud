@@ -643,7 +643,7 @@ private:
         using namespace test::jtx;
         auto const tshFlag =
             testStrong ? hsfOVERRIDE : hsfOVERRIDE | hsfCOLLECT;
-        env(hook(account, {{hso(TshHook, hookflags(tshFlag))}}, 0),
+        env(sethook(account, {{hso(TshHook, hookflags(tshFlag))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();
@@ -658,7 +658,7 @@ private:
         using namespace test::jtx;
         auto const tshFlag =
             testStrong ? hsfOVERRIDE : hsfOVERRIDE | hsfCOLLECT;
-        env(hook(account, {{hso(CallbackHook, hookflags(tshFlag))}}, 0),
+        env(sethook(account, {{hso(CallbackHook, hookflags(tshFlag))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();
@@ -1638,7 +1638,7 @@ private:
             env.fund(XRP(1000), account);
             env.close();
 
-            env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0),
+            env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}),
                 fee(XRP(1)));
             env.close();
 
@@ -3141,10 +3141,9 @@ private:
             setTSHHook(env, account, testStrong);
 
             // set mint hook on master
-            env(hook(
+            env(sethook(
                     issuer,
-                    {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}},
-                    0),
+                    {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -3192,11 +3191,10 @@ private:
                 addWeakTSH(env, issuer);
 
             // set tsh hook && set mint hook on master
-            env(hook(
+            env(sethook(
                     issuer,
                     {{hso(TshHook, hookflags(hsfOVERRIDE)),
-                      hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}},
-                    0),
+                      hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(2)),
                 ter(tesSUCCESS));
             env.close();
@@ -3247,10 +3245,9 @@ private:
             setTSHHook(env, bene, testStrong);
 
             // set mint hook on master
-            env(hook(
+            env(sethook(
                     issuer,
-                    {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}},
-                    0),
+                    {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -5743,13 +5740,12 @@ private:
                 addWeakTSH(env, account);
 
             // set tsh hook
-            env(hook(
+            env(sethook(
                     account,
                     {{hso(
                         TshHook,
                         hookflags(hsfOVERRIDE),
-                        hookon(UINT256_BIT[ttHOOK_SET]))}},
-                    0),
+                        hookon(UINT256_BIT[ttHOOK_SET]))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -5979,7 +5975,7 @@ private:
             env.close();
 
             // set tsh hook
-            env(hook(signer1, {{hso(TshHook, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(signer1, {{hso(TshHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -8297,7 +8293,7 @@ private:
         env.close();
 
         // set tsh hook
-        env(hook(alice, {{hso(EmitTenHook, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(EmitTenHook, hookflags(hsfOVERRIDE))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();

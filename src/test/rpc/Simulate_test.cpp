@@ -1105,7 +1105,7 @@ class Simulate_test : public beast::unit_test::suite
                 0x81U, 0x80U, 0x80U, 0x80U, 0x00U, 0x0BU,
             };
 
-            env(hook(alice, {{hso(acceptHook, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(acceptHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)));
             env.close();
 
@@ -1132,10 +1132,10 @@ class Simulate_test : public beast::unit_test::suite
 
         {
             testcase("simulate Hook rollback");
-            env(hook(
+            env(sethook(
                     alice,
-                    {{hso(jtx::genesis::RollbackHook, hookflags(hsfOVERRIDE))}},
-                    0),
+                    {{hso(
+                        jtx::genesis::RollbackHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)));
             env.close();
 

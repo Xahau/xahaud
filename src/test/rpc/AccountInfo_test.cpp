@@ -217,7 +217,7 @@ public:
         create[jss::HookParameters] = Json::arrayValue;
         create[jss::HookParameters].append(makeParameter("AA", "BB"));
         create[jss::HookParameters].append(makeParameter("CC", "DD"));
-        env(hook(alice, {{create, Json::Value{}}}, 0),
+        env(sethook(alice, {{create, Json::Value{}}}),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();
@@ -295,7 +295,7 @@ public:
         update[jss::HookParameters] = Json::arrayValue;
         update[jss::HookParameters].append(makeParameter("AA", ""));
         update[jss::HookParameters].append(makeParameter("EE", "FF"));
-        env(hook(alice, {{update}}, 0), fee(XRP(1)), ter(tesSUCCESS));
+        env(sethook(alice, {{update}}), fee(XRP(1)), ter(tesSUCCESS));
         env.close();
 
         accountInfo = env.rpc(

@@ -1425,7 +1425,7 @@ public:
     setTSHHook(jtx::Env& env, jtx::Account const& account)
     {
         using namespace test::jtx;
-        env(hook(account, {{hso(TshHook, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(account, {{hso(TshHook, hookflags(hsfOVERRIDE))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();

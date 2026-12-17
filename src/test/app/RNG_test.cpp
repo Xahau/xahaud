@@ -423,7 +423,7 @@ class RNG_test : public beast::unit_test::suite
         Account const account{"hook" + std::to_string(++hookAccounts_)};
         env.fund(XRP(10000), account);
         env.close();
-        env(hook(account, {{hso(wasm)}}, 0), fee(XRP(100)));
+        env(sethook(account, {{hso(wasm)}}), fee(XRP(100)));
         env.close();
         env(pay(payer, account, XRP(1)), fee(XRP(1)));
         env.close();
@@ -442,10 +442,10 @@ class RNG_test : public beast::unit_test::suite
         env.close();
 
         // the Hook API functions are not available to SetHook
-        env(hook(alice, {{hso(dice6Wasm)}}, 0),
+        env(sethook(alice, {{hso(dice6Wasm)}}),
             fee(XRP(100)),
             ter(temMALFORMED));
-        env(hook(alice, {{hso(utilRandom32Wasm)}}, 0),
+        env(sethook(alice, {{hso(utilRandom32Wasm)}}),
             fee(XRP(100)),
             ter(temMALFORMED));
 
@@ -770,7 +770,7 @@ class RNG_test : public beast::unit_test::suite
 
         // Two Hooks on alice, each drawing once. bob pays alice twice in one
         // ledger.
-        env(hook(alice, {{hso(diceMaxWasm), hso(diceMaxWasm)}}, 0),
+        env(sethook(alice, {{hso(diceMaxWasm), hso(diceMaxWasm)}}),
             fee(XRP(100)));
         env.close();
 
@@ -831,8 +831,8 @@ class RNG_test : public beast::unit_test::suite
             Account const drawer{"drawer"};
             env.fund(XRP(10000), roller, drawer);
             env.close();
-            env(hook(roller, {{hso(diceRollbackWasm)}}, 0), fee(XRP(100)));
-            env(hook(drawer, {{hso(diceMaxWasm)}}, 0), fee(XRP(100)));
+            env(sethook(roller, {{hso(diceRollbackWasm)}}), fee(XRP(100)));
+            env(sethook(drawer, {{hso(diceMaxWasm)}}), fee(XRP(100)));
             env.close();
 
             env(pay(bob, roller, XRP(1)), fee(XRP(1)), ter(tecHOOK_REJECTED));

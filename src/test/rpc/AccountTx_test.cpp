@@ -669,8 +669,7 @@ class AccountTx_test : public beast::unit_test::suite
                     "00020AB5800001B1800001017F230041106B220124002001200036020C"
                     "410022002000420010001A41012200200010011A200141106A24004200"
                     "0B";
-                Json::Value jv =
-                    ripple::test::jtx::hook(account, {{hso(createHookHex)}}, 0);
+                Json::Value jv = sethook(account, {{hso(createHookHex)}});
                 return jv;
             };
             env(createHook(alice), HSFEE, sig(alie));
@@ -688,7 +687,7 @@ class AccountTx_test : public beast::unit_test::suite
                     "0B";
                 Json::Value jhv = hso(updateHookHex);
                 jhv[jss::Flags] = hsfOVERRIDE;
-                Json::Value jv = ripple::test::jtx::hook(account, {{jhv}}, 0);
+                Json::Value jv = sethook(account, {{jhv}});
                 return jv;
             };
             env(updateHook(alice), HSFEE, sig(alie));
@@ -717,7 +716,7 @@ class AccountTx_test : public beast::unit_test::suite
                     "000000";
                 jhv[jss::HookNamespace] = to_string(uint256{beast::zero});
                 jhv[jss::HookHash] = to_string(hookHash);
-                Json::Value jv = ripple::test::jtx::hook(account, {{jhv}}, 0);
+                Json::Value jv = sethook(account, {{jhv}});
                 return jv;
             };
             uint256 const hid = hh(env, alice);
@@ -726,8 +725,7 @@ class AccountTx_test : public beast::unit_test::suite
 
             // Delete Hook
             auto deleteHook = [](test::jtx::Account const& account) {
-                Json::Value jv =
-                    ripple::test::jtx::hook(account, {{hso_delete()}}, 0);
+                Json::Value jv = sethook(account, {{hso_delete()}});
                 return jv;
             };
             env(deleteHook(alice), HSFEE, sig(alie));

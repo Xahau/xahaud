@@ -353,7 +353,7 @@ class UnreadableEmit_test : public beast::unit_test::suite
             "tpl",
             smuggle ? smuggleTpl(alice, bob, carol)
                     : poisonTpl(alice, bob, carol));
-        env(ripple::test::jtx::hook(alice, {{h}}, 0), fee(100'000'000));
+        env(sethook(alice, {{h}}), fee(100'000'000));
         env.close();
 
         Json::Value jv;
@@ -393,7 +393,7 @@ class UnreadableEmit_test : public beast::unit_test::suite
         Json::Value h = hso(kCbHex, override);
         addParam(h, 0, "tpl", poisonTpl(alice, bob, carol));
         addParam(h, 1, "okk", cleanTpl(bob));
-        env(ripple::test::jtx::hook(alice, {{h}}, 0), fee(100'000'000));
+        env(sethook(alice, {{h}}), fee(100'000'000));
         env.close();
 
         auto const before = env.balance(bob);

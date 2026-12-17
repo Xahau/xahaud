@@ -211,7 +211,7 @@ private:
         env.fund(XRP(1000), alice);
         env.close();
 
-        env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0), fee(XRP(1)));
+        env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}), fee(XRP(1)));
         env.close();
 
         // claim reward
@@ -444,10 +444,8 @@ private:
         env.close();
 
         // set mint hook on master
-        env(hook(
-                issuer,
-                {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}},
-                0),
+        env(sethook(
+                issuer, {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();
@@ -847,13 +845,12 @@ private:
         env.close();
 
         // set tsh hook
-        env(hook(
+        env(sethook(
                 alice,
                 {{hso(
                     jtx::genesis::AcceptHook,
                     hookflags(hsfOVERRIDE),
-                    hookon(UINT256_BIT[ttHOOK_SET]))}},
-                0),
+                    hookon(UINT256_BIT[ttHOOK_SET]))}}),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();

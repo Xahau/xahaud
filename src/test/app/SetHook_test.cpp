@@ -272,14 +272,12 @@ public:
         }
         env.close();
 
-        env(ripple::test::jtx::hook(
-                alice, {{hso(accept_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(accept_wasm, hookflags(hsfOVERRIDE))}}),
             HSFEE,
             ter(tesSUCCESS));
         env.close();
 
-        env(ripple::test::jtx::hook(
-                alice, {{hso(accept_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(accept_wasm, hookflags(hsfOVERRIDE))}}),
             HSFEE,
             ter(tesSUCCESS));
         env.close();
@@ -310,8 +308,7 @@ public:
 
         // RH TODO: does it matter that passing malformed txn here gives back
         // temMALFORMED (and not disabled)?
-        env(ripple::test::jtx::hook(
-                alice, {{hso(accept_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(accept_wasm, hookflags(hsfOVERRIDE))}}),
             M("Hooks Disabled"),
             HSFEE,
             ter(temDISABLED));
@@ -330,17 +327,17 @@ public:
 
         // Test outer structure
 
-        env(ripple::test::jtx::hook(alice, {}, 0),
+        env(sethook(alice, {}),
             M("Must have a hooks field"),
             HSFEE,
             ter(temMALFORMED));
 
-        env(ripple::test::jtx::hook(alice, std::vector<Json::Value>{}, 0),
+        env(sethook(alice, std::vector<Json::Value>{}),
             M("Must have a non-empty hooks field"),
             HSFEE,
             ter(temMALFORMED));
 
-        env(ripple::test::jtx::hook(
+        env(sethook(
                 alice,
                 {{hso(accept_wasm),
                   hso(accept_wasm),
@@ -352,8 +349,7 @@ public:
                   hso(accept_wasm),
                   hso(accept_wasm),
                   hso(accept_wasm),
-                  hso(accept_wasm)}},
-                0),
+                  hso(accept_wasm)}}),
             M("Must have fewer than 11 entries"),
             HSFEE,
             ter(temMALFORMED));
@@ -395,8 +391,7 @@ public:
             env.fund(XRP(10000), alice);
             env.close();
 
-            Json::Value jv =
-                ripple::test::jtx::hook(alice, {{{hso_delete()}}}, 0);
+            Json::Value jv = sethook(alice, {{{hso_delete()}}});
             jv[jss::Flags] = tfUniversalMask;
 
             env(jv,
@@ -602,8 +597,7 @@ public:
 
         // create a hook that we can then install
         {
-            env(ripple::test::jtx::hook(
-                    bob, {{hso(accept_wasm), hso(rollback_wasm)}}, 0),
+            env(sethook(bob, {{hso(accept_wasm), hso(rollback_wasm)}}),
                 M("First set = tesSUCCESS"),
                 HSFEE,
                 ter(tesSUCCESS));
@@ -814,8 +808,7 @@ public:
         // create and delete single hook
         {
             {
-                Json::Value jv =
-                    ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0);
+                Json::Value jv = sethook(alice, {{hso(accept_wasm)}});
                 env(jv, M("Normal accept create"), HSFEE, ter(tesSUCCESS));
                 env.close();
             }
@@ -842,13 +835,12 @@ public:
         {
             // create
             {
-                Json::Value jv = ripple::test::jtx::hook(
+                Json::Value jv = sethook(
                     alice,
                     {{hso(accept_wasm),
                       hso(makestate_wasm),
                       hso(rollback_wasm),
-                      hso(accept2_wasm)}},
-                    0);
+                      hso(accept2_wasm)}});
                 env(jv, M("Create four"), HSFEE, ter(tesSUCCESS));
                 env.close();
             }
@@ -988,7 +980,7 @@ public:
 
             Json::Value iv = hso_delete_ns(uint256{beast::zero});
             iv[key] = value;
-            env(ripple::test::jtx::hook(alice, {{iv}}, 0),
+            env(sethook(alice, {{iv}}),
                 M("Hook NSDELETE operation cannot include: grants, params, "
                   "hookon, hookonincoming, hookonoutgoing, hookcanemit, "
                   "apiversion, hookname"),
@@ -1053,8 +1045,7 @@ public:
             "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFE";
         {
             // create hook
-            Json::Value jv =
-                ripple::test::jtx::hook(alice, {{hso(makestate_wasm)}}, 0);
+            Json::Value jv = sethook(alice, {{hso(makestate_wasm)}});
 
             jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
             env(jv, M("Create makestate hook"), HSFEE, ter(tesSUCCESS));
@@ -1083,7 +1074,7 @@ public:
 
         // delete the namespace
         {
-            env(ripple::test::jtx::hook(alice, {{hso_delete_ns(ns)}}, 0),
+            env(sethook(alice, {{hso_delete_ns(ns)}}),
                 M("Normal NSDELETE operation"),
                 HSFEE,
                 ter(tesSUCCESS));
@@ -1173,10 +1164,9 @@ public:
             BEAST_EXPECT(!env.le(carol)->isFieldPresent(sfHookStateCount));
 
             // Install hook on carol
-            Json::Value jv = hook(
+            Json::Value jv = sethook(
                 carol,
-                {{hso(scaled_state_wasm, hookon(UINT256_BIT[ttACCOUNT_SET]))}},
-                0);
+                {{hso(scaled_state_wasm, hookon(UINT256_BIT[ttACCOUNT_SET]))}});
             jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
             env(jv, M("Create scaled state hook"), HSFEE, ter(tesSUCCESS));
             env.close();
@@ -1201,7 +1191,7 @@ public:
             }
 
             // Delete namespace to clean up state
-            env(ripple::test::jtx::hook(carol, {{hso_delete_ns(ns)}}, 0),
+            env(sethook(carol, {{hso_delete_ns(ns)}}),
                 M("Delete namespace"),
                 HSFEE);
             env.close();
@@ -1267,8 +1257,7 @@ public:
         env.fund(XRP(10000000), bob);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook, hookflags(hsfOVERRIDE))}}),
             M("set state_set_max"),
             HSFEE);
         env.close();
@@ -1284,8 +1273,7 @@ public:
 
         // delete the namespace pass 1
         {
-            env(ripple::test::jtx::hook(
-                    alice, {{hso_delete_ns(uint256{beast::zero})}}, 0),
+            env(sethook(alice, {{hso_delete_ns(uint256{beast::zero})}}),
                 HSFEE,
                 ter(tesPARTIAL));
             env.close();
@@ -1298,8 +1286,7 @@ public:
         }
 
         // delete the namespace pass 2
-        env(ripple::test::jtx::hook(
-                alice, {{hso_delete_ns(uint256{beast::zero})}}, 0),
+        env(sethook(alice, {{hso_delete_ns(uint256{beast::zero})}}),
             HSFEE,
             ter(tesSUCCESS));
         env.close();
@@ -1356,8 +1343,7 @@ public:
             "2";
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook, hookflags(hsfOVERRIDE))}}),
             M("set fix_page_cap"),
             HSFEE);
         env.close();
@@ -1422,9 +1408,7 @@ public:
         env.close();
 
         auto const deleteHook = [&env](Account const& account) {
-            env(ripple::test::jtx::hook(account, {{hso_delete()}}, 0),
-                M("hook DELETE"),
-                HSFEE);
+            env(sethook(account, {{hso_delete()}}), M("hook DELETE"), HSFEE);
             env.close();
         };
 
@@ -1435,19 +1419,19 @@ public:
                     hookflags(hsfOVERRIDE),
                     hookon(UINT256_BIT[ttPAYMENT], UINT256_BIT[ttINVOKE]));
             // create
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+            env(sethook(alice, {{jv}}),
                 M("Create: Disabled"),
                 HSFEE,
                 !hookOnV2 ? ter(temMALFORMED) : ter(tesSUCCESS));
             deleteHook(alice);
 
             // install
-            env(ripple::test::jtx::hook(bob, {{hso(accept_wasm)}}, 0),
+            env(sethook(bob, {{hso(accept_wasm)}}),
                 M("Install: Disabled prepare"),
                 HSFEE);
             env.close();
             jv[jss::Flags] = hsfOVERRIDE;
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+            env(sethook(alice, {{jv}}),
                 M("Install: Disabled"),
                 HSFEE,
                 !hookOnV2 ? ter(temMALFORMED) : ter(tesSUCCESS));
@@ -1456,12 +1440,12 @@ public:
             deleteHook(bob);
 
             // update
-            env(ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0),
+            env(sethook(alice, {{hso(accept_wasm)}}),
                 M("Update: Disabled prepare"),
                 HSFEE);
             env.close();
             jv[jss::Flags] = hsfOVERRIDE;
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+            env(sethook(alice, {{jv}}),
                 M("Update: Disabled"),
                 HSFEE,
                 !hookOnV2 ? ter(temMALFORMED) : ter(tesSUCCESS));
@@ -1476,7 +1460,7 @@ public:
             jv.removeMember(jss::HookOn);
             jv.removeMember(jss::HookOnIncoming);
             jv.removeMember(jss::HookOnOutgoing);
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+            env(sethook(alice, {{jv}}),
                 M("Create with no hookOn fields"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -1489,7 +1473,7 @@ public:
             jv[jss::HookOnOutgoing] =
                 "00000000000000000000000000000000000000000000000000000000000000"
                 "02";
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+            env(sethook(alice, {{jv}}),
                 M("Create with only HookOnOutgoing"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -1504,7 +1488,7 @@ public:
             jv[jss::HookOnOutgoing] =
                 "00000000000000000000000000000000000000000000000000000000000000"
                 "02";
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+            env(sethook(alice, {{jv}}),
                 M("Create with HookOn, HookOnIncoming and HookOnOutgoing"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -1522,7 +1506,7 @@ public:
             if (i == 1)
             {
                 // Install
-                env(ripple::test::jtx::hook(bob, {{hso(accept_wasm)}}, 0),
+                env(sethook(bob, {{hso(accept_wasm)}}),
                     M("Install: prepare"),
                     HSFEE);
                 env.close();
@@ -1530,7 +1514,7 @@ public:
             if (i == 2)
             {
                 // Update
-                env(ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0),
+                env(sethook(alice, {{hso(accept_wasm)}}),
                     M("Update: prepare"),
                     HSFEE);
                 env.close();
@@ -1544,7 +1528,7 @@ public:
                 jv[key] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                env(sethook(alice, {{jv}}),
                     M("Only Incomig/Outgoing HookOn"),
                     HSFEE,
                     ter(temMALFORMED));
@@ -1552,20 +1536,19 @@ public:
                 jv[jss::HookOn] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                env(sethook(alice, {{jv}}),
                     M("One Incomig/Outgoing HookOn and HookOn"),
                     HSFEE,
                     ter(temMALFORMED));
             }
             // Incoming == Outgoing
-            env(ripple::test::jtx::hook(
+            env(sethook(
                     alice,
                     {{hso(
                         accept_wasm,
                         hookflags(hsfOVERRIDE),
                         hookon(
-                            UINT256_BIT[ttPAYMENT], UINT256_BIT[ttPAYMENT]))}},
-                    0),
+                            UINT256_BIT[ttPAYMENT], UINT256_BIT[ttPAYMENT]))}}),
                 M("Incoming == Outgoing"),
                 ter(temMALFORMED));
 
@@ -1577,7 +1560,7 @@ public:
             jv[jss::HookOn] =
                 "0000000000000000000000000000000000000000000000000000000000"
                 "000000";
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+            env(sethook(alice, {{jv}}),
                 M("HookOn and both Fields"),
                 ter(temMALFORMED));
             deleteHook(alice);
@@ -1597,18 +1580,14 @@ public:
                 auto jv = hso(
                     accept_wasm,
                     hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
-                    M("Execution: Install"),
-                    HSFEE);
+                env(sethook(alice, {{jv}}), M("Execution: Install"), HSFEE);
                 env.close();
             }
             if (i == 2)
             {
                 // HookOn from Hook Object (definition: HookOn)
                 auto jv = hso(accept_wasm);
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
-                    M("Execution: Install"),
-                    HSFEE);
+                env(sethook(alice, {{jv}}), M("Execution: Install"), HSFEE);
                 env.close();
             }
 
@@ -1616,9 +1595,7 @@ public:
                 hso(accept_wasm,
                     hookflags(hsfOVERRIDE),
                     hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
-                M("Execution: Install"),
-                HSFEE);
+            env(sethook(alice, {{jv}}), M("Execution: Install"), HSFEE);
             env.close();
 
             auto hookExecuted = [this, &env]() -> bool {
@@ -1652,26 +1629,24 @@ public:
         {
             // sfHookOn from Hook Object (definition: incoming/outgoing)
             {
-                env(ripple::test::jtx::hook(
+                env(sethook(
                         alice,
                         {{hso(
                             accept_wasm,
                             hookon(
                                 ~UINT256_BIT[ttINVOKE],
-                                ~UINT256_BIT[ttPAYMENT]))}},
-                        0),
+                                ~UINT256_BIT[ttPAYMENT]))}}),
                     M("Execution: Install"),
                     HSFEE);
                 env.close();
             }
 
-            env(ripple::test::jtx::hook(
+            env(sethook(
                     alice,
                     {{hso(
                         accept_wasm,
                         hookflags(hsfOVERRIDE),
-                        hookon(uint256{}))}},
-                    0),
+                        hookon(uint256{}))}}),
                 M("Execution: Install"),
                 HSFEE);
             env.close();
@@ -1730,7 +1705,7 @@ public:
                     "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
                     "bfffff";
 
-                env(ripple::test::jtx::hook(alice, {{noopJv}}, 0),
+                env(sethook(alice, {{noopJv}}),
                     M("Lone direction HookOn NOOP"),
                     HSFEE,
                     ter(expected));
@@ -1744,7 +1719,7 @@ public:
             auto jv =
                 hso(accept_wasm,
                     hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+            env(sethook(alice, {{jv}}), HSFEE);
             env.close();
 
             // 2. Install Hook with HookOn, Incoming/Outgoing to bob
@@ -1755,7 +1730,7 @@ public:
             jv[jss::HookOn] =
                 "0000000000000000000000000000000000000000000000000000000000"
                 "000000";
-            env(ripple::test::jtx::hook(bob, {{jv}}, 0), HSFEE, ter(expected));
+            env(sethook(bob, {{jv}}), HSFEE, ter(expected));
             env.close();
 
             // 3. Update Hook with HookOn, Incoming/Outgoing to alice
@@ -1764,9 +1739,7 @@ public:
             jv[jss::HookOn] =
                 "0000000000000000000000000000000000000000000000000000000000"
                 "000000";
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
-                HSFEE,
-                ter(expected));
+            env(sethook(alice, {{jv}}), HSFEE, ter(expected));
             env.close();
         }
 
@@ -1789,7 +1762,7 @@ public:
 
                 // Create Hook with HookOn to alice
                 auto jv = hso(accept_wasm, hookon(uint256{}));
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env(sethook(alice, {{jv}}), HSFEE);
                 env.close();
 
                 // Install Hook with Incoming/Outgoing to bob
@@ -1797,7 +1770,7 @@ public:
                     accept_hash,
                     hookflags(hsfOVERRIDE),
                     hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
-                env(ripple::test::jtx::hook(bob, {{jv}}, 0), HSFEE);
+                env(sethook(bob, {{jv}}), HSFEE);
                 env.close();
                 {
                     auto const hooksObj = env.le(keylet::hook(bob));
@@ -1813,7 +1786,7 @@ public:
                 // Update Hook with HookOn, Incoming/Outgoing to alice
                 jv = hso_update(
                     hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env(sethook(alice, {{jv}}), HSFEE);
                 env.close();
                 {
                     auto const hooksObj = env.le(keylet::hook(alice));
@@ -1828,7 +1801,7 @@ public:
 
                 // Re-update Hook with HookOn, Incoming/Outgoing to alice
                 jv = hso_update(hookon(~UINT256_BIT[ttINVOKE]));
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env(sethook(alice, {{jv}}), HSFEE);
                 env.close();
                 {
                     auto const hooksObj = env.le(keylet::hook(alice));
@@ -1862,13 +1835,13 @@ public:
                 auto jv = hso(
                     accept_wasm,
                     hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env(sethook(alice, {{jv}}), HSFEE);
                 env.close();
 
                 // Install Hook with Incoming/Outgoing to bob
                 jv = hso_install(
                     accept_hash, hookflags(hsfOVERRIDE), hookon(uint256{}));
-                env(ripple::test::jtx::hook(bob, {{jv}}, 0), HSFEE);
+                env(sethook(bob, {{jv}}), HSFEE);
                 env.close();
                 {
                     auto const hooksObj = env.le(keylet::hook(bob));
@@ -1884,7 +1857,7 @@ public:
                 // Update Hook with HookOn, Incoming/Outgoing to alice
                 jv = hso_update(hookon(uint256{}));
 
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env(sethook(alice, {{jv}}), HSFEE);
                 env.close();
                 {
                     auto const hooksObj = env.le(keylet::hook(alice));
@@ -1905,7 +1878,7 @@ public:
                 // Re-update Hook with HookOn, Incoming/Outgoing to alice
                 jv = hso_update(
                     hookon(~UINT256_BIT[ttPAYMENT], ~UINT256_BIT[ttINVOKE]));
-                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env(sethook(alice, {{jv}}), HSFEE);
                 env.close();
                 {
                     auto const hooksObj = env.le(keylet::hook(alice));
@@ -1930,7 +1903,7 @@ public:
             auto jv =
                 hso(accept_wasm,
                     hookon(~UINT256_BIT[ttINVOKE], ~UINT256_BIT[ttPAYMENT]));
-            env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+            env(sethook(alice, {{jv}}), HSFEE);
             env.close();
 
             {
@@ -1985,8 +1958,7 @@ public:
                  "DEADBEEF",                            // not utf-8
              })
         {
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(accept_wasm, hookname(name))}}, 0),
+            env(sethook(alice, {{hso(accept_wasm, hookname(name))}}),
                 M("Hook name must be between 8 and 32 hex characters and be a "
                   "valid UTF-8 string"),
                 HSFEE,
@@ -2011,8 +1983,7 @@ public:
             env.close();
 
             // Create with hook name
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(accept_wasm, hookname("41424344"))}}, 0),
+            env(sethook(alice, {{hso(accept_wasm, hookname("41424344"))}}),
                 M("Create named hook"),
                 HSFEE);
             env.close();
@@ -2036,8 +2007,7 @@ public:
             }
 
             // install with hook name
-            env(ripple::test::jtx::hook(
-                    bob, {{hso(accept_wasm, hookname("41424344"))}}, 0),
+            env(sethook(bob, {{hso(accept_wasm, hookname("41424344"))}}),
                 M("Install named hook"),
                 HSFEE);
             env.close();
@@ -2053,7 +2023,7 @@ public:
             }
 
             // install without hook name
-            env(ripple::test::jtx::hook(charlie, {{hso(accept_wasm)}}, 0),
+            env(sethook(charlie, {{hso(accept_wasm)}}),
                 M("Install non-named hook"),
                 HSFEE);
             env.close();
@@ -2067,10 +2037,9 @@ public:
             }
 
             // Update named hook to non-named hook
-            env(ripple::test::jtx::hook(
+            env(sethook(
                     alice,
-                    {{hso(accept_wasm, hookname(""), hookflags(hsfOVERRIDE))}},
-                    0),
+                    {{hso(accept_wasm, hookname(""), hookflags(hsfOVERRIDE))}}),
                 M("Update named hook to non-named hook"),
                 HSFEE);
             env.close();
@@ -2084,13 +2053,12 @@ public:
             }
 
             // Update named hook to named hook
-            env(ripple::test::jtx::hook(
+            env(sethook(
                     bob,
                     {{hso(
                         accept_wasm,
                         hookname("4142434445"),
-                        hookflags(hsfOVERRIDE))}},
-                    0),
+                        hookflags(hsfOVERRIDE))}}),
                 M("Update non-named hook to named hook"),
                 HSFEE);
             env.close();
@@ -2107,13 +2075,12 @@ public:
             }
 
             // Update non-named hook to named hook
-            env(ripple::test::jtx::hook(
+            env(sethook(
                     charlie,
                     {{hso(
                         accept_wasm,
                         hookname("41424344"),
-                        hookflags(hsfOVERRIDE))}},
-                    0),
+                        hookflags(hsfOVERRIDE))}}),
                 M("Update non-named hook to named hook"),
                 HSFEE);
             env.close();
@@ -2137,8 +2104,7 @@ public:
             env.close();
 
             // Create with hook name
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(accept_wasm, hookname("41424344"))}}, 0),
+            env(sethook(alice, {{hso(accept_wasm, hookname("41424344"))}}),
                 M("Create named hook"),
                 HSFEE);
             env.close();
@@ -2241,11 +2207,10 @@ public:
         }
 
         // Install named hook
-        env(ripple::test::jtx::hook(
+        env(sethook(
                 alice,
                 {{hso(accept_wasm, hookname("41424344"), hookflags(hsfCOLLECT)),
-                  hso(accept2_wasm, hookflags(hsfCOLLECT))}},
-                0),
+                  hso(accept2_wasm, hookflags(hsfCOLLECT))}}),
             M("Install named hook"),
             HSFEE);
         env.close();
@@ -2368,13 +2333,12 @@ public:
         //
         // Callback Execution
         //
-        env(ripple::test::jtx::hook(
+        env(sethook(
                 alice,
                 {{hso(
                     emit_invoke_wasm,
                     hookname("41424344"),
-                    hookflags(hsfOVERRIDE))}},
-                0),
+                    hookflags(hsfOVERRIDE))}}),
             M("Install named callback hook"),
             HSFEE);
         env.close();
@@ -2502,12 +2466,12 @@ public:
             auto const bob = Account{"bob"};
             env.fund(XRP(10000), bob);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hookFill)}}, 0),
+            env(sethook(alice, {{hso(hookFill)}}),
                 M(withFix ? "hookFill - with fix" : "hookFill - zonder fix"),
                 HSFEE,
                 withFix ? ter(temMALFORMED) : ter(tesSUCCESS));
 
-            env(ripple::test::jtx::hook(bob, {{hso(hookCopy)}}, 0),
+            env(sethook(bob, {{hso(hookCopy)}}),
                 M(withFix ? "hookCopy - with fix" : "hookCopy - zonder fix"),
                 HSFEE,
                 withFix ? ter(temMALFORMED) : ter(tesSUCCESS));
@@ -2536,12 +2500,12 @@ public:
 
         // test normal create and missing override flag
         {
-            env(ripple::test::jtx::hook(bob, {{hso(accept_wasm)}}, 0),
+            env(sethook(bob, {{hso(accept_wasm)}}),
                 M("First set = tesSUCCESS"),
                 HSFEE,
                 ter(tesSUCCESS));
 
-            env(ripple::test::jtx::hook(bob, {{hso(accept_wasm)}}, 0),
+            env(sethook(bob, {{hso(accept_wasm)}}),
                 M("Second set = tecREQUIRES_FLAG"),
                 HSFEE,
                 ter(tecREQUIRES_FLAG));
@@ -2556,7 +2520,7 @@ public:
 
         // payload too large
         {
-            env(ripple::test::jtx::hook(alice, {{hso(long_wasm)}}, 0),
+            env(sethook(alice, {{hso(long_wasm)}}),
                 M("If CreateCode is present, then it must be less than 64kib"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2570,7 +2534,7 @@ public:
             jvc[jss::HookCanEmit] =
                 "0000000000000000000000000000000000000000000000000000000000"
                 "000000";
-            env(ripple::test::jtx::hook(alice, {{jvc}}, 0),
+            env(sethook(alice, {{jvc}}),
                 M("Too large CreateCode with HookCanEmit"),
                 HSFEE,
                 hasHookCanEmit ? ter(temMALFORMED) : ter(temDISABLED));
@@ -2578,7 +2542,7 @@ public:
 
             auto jvn = hso(long_wasm);
             jvn[jss::HookName] = strHex(std::string{"DEADBEEF"});
-            env(ripple::test::jtx::hook(alice, {{jvn}}, 0),
+            env(sethook(alice, {{jvn}}),
                 M("Too large CreateCode with HookName"),
                 HSFEE,
                 hasNamedHooks ? ter(temMALFORMED) : ter(temDISABLED));
@@ -2682,8 +2646,7 @@ public:
 
         // hook hash present
         {
-            Json::Value jv =
-                ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0);
+            Json::Value jv = sethook(alice, {{hso(accept_wasm)}});
             Json::Value iv = jv[jss::Hooks][0U];
             iv[jss::Hook][jss::HookHash] = to_string(uint256{beast::zero});
             jv[jss::Hooks][0U] = iv;
@@ -2697,8 +2660,7 @@ public:
         // hook hash present with well-formed / malformed parameters
         for (auto const nameLen : {32, 33})
         {
-            Json::Value jv =
-                ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0);
+            Json::Value jv = sethook(alice, {{hso(accept_wasm)}});
             auto& hook = jv[jss::Hooks][0U][jss::Hook];
             hook[jss::HookHash] = to_string(uint256{beast::zero});
             hook[jss::HookParameters][0U][jss::HookParameter]
@@ -2712,8 +2674,7 @@ public:
 
         // correctly formed
         {
-            Json::Value jv =
-                ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0);
+            Json::Value jv = sethook(alice, {{hso(accept_wasm)}});
             env(jv, M("Normal accept"), HSFEE, ter(tesSUCCESS));
             env.close();
 
@@ -2743,8 +2704,7 @@ public:
 
         // add a second hook
         {
-            Json::Value jv =
-                ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0);
+            Json::Value jv = sethook(alice, {{hso(accept_wasm)}});
             Json::Value iv = jv[jss::Hooks][0U];
             jv[jss::Hooks][0U] = Json::Value{};
             jv[jss::Hooks][0U][jss::Hook] = Json::Value{};
@@ -2782,7 +2742,7 @@ public:
 
         // test override
         {
-            env(hook(alice, {{hso(rollback_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(rollback_wasm, hookflags(hsfOVERRIDE))}}),
                 M("Rollback override"),
                 HSFEE,
                 ter(tesSUCCESS));
@@ -2906,7 +2866,7 @@ public:
             Json::Value iv = hso_delete_ns(uint256{beast::zero});
             iv.removeMember(jss::HookNamespace);
 
-            env(ripple::test::jtx::hook(alice, {{iv}}, 0),
+            env(sethook(alice, {{iv}}),
                 M("NSDELETE flag not allowed on update unless HookNamespace "
                   "also present"),
                 HSFEE,
@@ -3342,7 +3302,7 @@ public:
         {
             {
                 // add a second hook
-                env(ripple::test::jtx::hook(alice, {{{}, hso(accept_wasm)}}, 0),
+                env(sethook(alice, {{{}, hso(accept_wasm)}}),
                     M("Add second hook"),
                     HSFEE,
                     ter(tesSUCCESS));
@@ -3478,7 +3438,7 @@ public:
         std::uint32_t const aliceSeq{env.seq(alice)};
         env.require(owners(alice, 10));
 
-        env(ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0),
+        env(sethook(alice, {{hso(accept_wasm)}}),
             HSFEE,
             ticket::use(aliceTicketSeq++),
             ter(tesSUCCESS));
@@ -3601,12 +3561,12 @@ public:
         auto const alice = Account{"alice"};
         env.fund(XRP(10000), alice);
 
-        env(ripple::test::jtx::hook(alice, {{hso(noguard_wasm)}}, 0),
+        env(sethook(alice, {{hso(noguard_wasm)}}),
             M("Must import guard"),
             HSFEE,
             ter(temMALFORMED));
 
-        env(ripple::test::jtx::hook(alice, {{hso(illegalfunc_wasm)}}, 0),
+        env(sethook(alice, {{hso(illegalfunc_wasm)}}),
             M("Must only contain hook and cbak"),
             HSFEE,
             ter(temMALFORMED));
@@ -3637,7 +3597,7 @@ public:
             BEAST_EXPECT(
                 logStream.str().find("did not import _g") != std::string::npos);
 
-            env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+            env(sethook(alice, {{hso(wasm)}}),
                 M("Must import guard: no import section"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -3745,7 +3705,7 @@ public:
                     log.str().find("memory of at least one page") !=
                     std::string::npos);
 
-                env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+                env(sethook(alice, {{hso(wasm)}}),
                     M("Must declare a memory of at least one page"),
                     HSFEE,
                     ter(temMALFORMED));
@@ -3765,7 +3725,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        env(ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0),
+        env(sethook(alice, {{hso(accept_wasm)}}),
             M("Install Accept Hook"),
             HSFEE);
         env.close();
@@ -3787,7 +3747,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        env(ripple::test::jtx::hook(alice, {{hso(rollback_wasm)}}, 0),
+        env(sethook(alice, {{hso(rollback_wasm)}}),
             M("Install Rollback Hook"),
             HSFEE);
         env.close();
@@ -3842,7 +3802,7 @@ public:
                 env.fund(XRP(10000), alice);
                 env.fund(XRP(10000), bob);
 
-                env(ripple::test::jtx::hook(alice, {{hso(hook_wasm)}}, 0),
+                env(sethook(alice, {{hso(hook_wasm)}}),
                     M("Install OOB exit hook"),
                     HSFEE);
                 env.close();
@@ -3918,7 +3878,7 @@ public:
                   (export "hook" (func 2)))
             )[test.hook]"];
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook)}}, 0),
+            env(sethook(alice, {{hso(hook)}}),
                 M("Loop 1 no guards"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -3963,7 +3923,7 @@ public:
             )[test.hook]"];
 
             HASH_WASM(hook);
-            env(ripple::test::jtx::hook(alice, {{hso(hook_wasm)}}, 0),
+            env(sethook(alice, {{hso(hook_wasm)}}),
                 M("Loop 1 with guards"),
                 HSFEE);
             env.close();
@@ -3990,8 +3950,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("Loop 2 in C"),
                 HSFEE);
             env.close();
@@ -4037,8 +3996,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("Loop 3 in C"),
                 HSFEE);
             env.close();
@@ -4084,8 +4042,7 @@ public:
             }
             )[test.hook]"];
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("Loop 4 in C"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -4428,8 +4385,7 @@ public:
         )[test.hook]"];
 
         HASH_WASM(hook);
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set emit"),
             HSFEE);
         env.close();
@@ -4815,8 +4771,7 @@ public:
         }
         )[test.hook]"];
 
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook, hookflags(hsfOVERRIDE))}}),
             M("set emit"),
             HSFEE);
         env.close();
@@ -5114,8 +5069,7 @@ public:
 
         HASH_WASM(hook);
 
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set emit failure callback"),
             HSFEE);
         env.close();
@@ -5282,8 +5236,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set etxn_details"),
             HSFEE);
         env.close();
@@ -5370,9 +5323,7 @@ public:
             hsobj[jss::HookOn] =
                 "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFBFFF"
                 "FE";  // payment high
-            env(ripple::test::jtx::hook(alice, {{hsobj}}, 0),
-                M("set etxn_fee_base"),
-                HSFEE);
+            env(sethook(alice, {{hsobj}}), M("set etxn_fee_base"), HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 77);
 
@@ -5453,8 +5404,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set etxn_nonce"),
             HSFEE);
         env.close();
@@ -5506,8 +5456,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set etxn_reserve"),
             HSFEE);
         env.close();
@@ -5550,8 +5499,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set fee_base"),
             HSFEE);
         env.close();
@@ -5685,8 +5633,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_compare"),
                 HSFEE);
             env.close();
@@ -5887,8 +5834,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_divide"),
                 HSFEE);
             env.close();
@@ -6019,8 +5965,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_int"),
                 HSFEE);
             env.close();
@@ -6110,8 +6055,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_invert"),
                 HSFEE);
             env.close();
@@ -6196,8 +6140,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_log"),
                 HSFEE);
             env.close();
@@ -6328,8 +6271,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_mantissa"),
                 HSFEE);
             env.close();
@@ -6486,8 +6428,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_mulratio"),
                 HSFEE);
             env.close();
@@ -6788,8 +6729,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_multiply"),
                 HSFEE);
             env.close();
@@ -6861,8 +6801,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_negate"),
                 HSFEE);
             env.close();
@@ -6905,8 +6844,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_one"),
                 HSFEE);
             env.close();
@@ -6986,8 +6924,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_root"),
                 HSFEE);
             env.close();
@@ -7065,8 +7002,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_set"),
                 HSFEE);
             env.close();
@@ -7181,8 +7117,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_sign"),
                 HSFEE);
             env.close();
@@ -7389,8 +7324,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_sto"),
                 HSFEE);
             env.close();
@@ -7534,8 +7468,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_sto_set"),
                 HSFEE);
             env.close();
@@ -7717,8 +7650,7 @@ public:
             )[test.hook]"];
             HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set float_sum"),
                 HSFEE);
             env.close();
@@ -7772,8 +7704,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set hook_account"),
                 HSFEE);
             env.close();
@@ -7805,8 +7736,7 @@ public:
             }
 
             // install the same hook bob
-            env(ripple::test::jtx::hook(
-                    bob, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(bob, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set hook_account 2"),
                 HSFEE);
             env.close();
@@ -7900,8 +7830,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set hook_again"),
             HSFEE);
         env.close();
@@ -7973,8 +7902,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set hook_hash"),
                 HSFEE);
             env.close();
@@ -8035,8 +7963,7 @@ public:
             HASH_WASM(hook2);
 
             // install a slightly different hook on bob
-            env(ripple::test::jtx::hook(
-                    bob, {{hso(hook2_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(bob, {{hso(hook2_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set hook_hash 2"),
                 HSFEE);
             env.close();
@@ -8463,13 +8390,12 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice in all four spots
-        env(ripple::test::jtx::hook(
+        env(sethook(
                 alice,
                 {{hso(hook_wasm),
                   hso(hook_wasm),
                   hso(hook_wasm),
-                  hso(hook_wasm)}},
-                0),
+                  hso(hook_wasm)}}),
             M("set hook_pos"),
             HSFEE,
             ter(tesSUCCESS));
@@ -8585,13 +8511,12 @@ public:
         HASH_WASM(pos);
 
         // install the hook on alice in one places
-        env(ripple::test::jtx::hook(
+        env(sethook(
                 alice,
                 {{hso(skip_wasm),
                   hso(pos_wasm),
                   hso(pos_wasm),
-                  hso(skip_wasm)}},
-                0),
+                  hso(skip_wasm)}}),
             M("set hook_skip"),
             HSFEE,
             ter(tesSUCCESS));
@@ -8715,8 +8640,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set ledger_keylet"),
             HSFEE);
         env.close();
@@ -8767,8 +8691,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set ledger_last_hash"),
             HSFEE);
         env.close();
@@ -8831,8 +8754,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set ledger_last_time"),
             HSFEE);
         env.close();
@@ -8917,8 +8839,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set ledger_nonce"),
             HSFEE);
         env.close();
@@ -9003,8 +8924,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set ledger_seq"),
             HSFEE);
         env.close();
@@ -9103,8 +9023,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set meta_slot"),
             HSFEE);
         env.close();
@@ -9219,8 +9138,7 @@ public:
         HASH_WASM(hook);
 
         // before featureHooksUpdate1
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set xpop_slot (disabled)"),
             HSFEE,
             ter(temMALFORMED));
@@ -9230,8 +9148,7 @@ public:
         env.close();
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set xpop_slot"),
             HSFEE);
         env.close();
@@ -9325,8 +9242,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set otxn_field"),
             HSFEE);
         env.close();
@@ -9411,8 +9327,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set otxn_id"),
             HSFEE);
         env.close();
@@ -9496,8 +9411,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set otxn_slot"),
             HSFEE);
         env.close();
@@ -9559,8 +9473,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set otxn_type"),
             HSFEE);
         env.close();
@@ -9678,8 +9591,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set otxn_param"),
             HSFEE);
         env.close();
@@ -9812,8 +9724,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set slot"),
             HSFEE);
         env.close();
@@ -9873,8 +9784,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set slot_clear"),
             HSFEE);
         env.close();
@@ -9941,8 +9851,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set slot_count"),
             HSFEE);
         env.close();
@@ -10019,8 +9928,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set slot_float"),
             HSFEE);
         env.close();
@@ -10135,9 +10043,7 @@ public:
             env.fund(XRP(10000), alice, bob);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(alice, {{hso(hook_wasm)}}, 0),
-                M("set slot_set"),
-                HSFEE);
+            env(sethook(alice, {{hso(hook_wasm)}}), M("set slot_set"), HSFEE);
             env.close();
             EXPECT_HOOK_FEE(hook, 11645);
 
@@ -10227,8 +10133,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set slot_size"),
             HSFEE);
         env.close();
@@ -10351,8 +10256,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set slot_subarray"),
             HSFEE);
         env.close();
@@ -10474,8 +10378,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set slot_subfield"),
             HSFEE);
         env.close();
@@ -10616,8 +10519,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set slot_subfield"),
             HSFEE);
         env.close();
@@ -10703,8 +10605,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set state"),
                 HSFEE);
             env.close();
@@ -10762,8 +10663,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set state 2"),
                 HSFEE);
             env.close();
@@ -10831,8 +10731,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set state_foreign"),
                 HSFEE);
             env.close();
@@ -10924,8 +10823,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on bob
-            env(ripple::test::jtx::hook(
-                    bob, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(bob, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set state_foreign 2"),
                 HSFEE);
             env.close();
@@ -11015,8 +10913,7 @@ public:
         env.fund(XRP(10000000), bob);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(ns_maxHook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(ns_maxHook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set state_foreign_set_max"),
             HSFEE);
         env.close();
@@ -11188,8 +11085,8 @@ public:
             grants[0U][jss::HookGrant][jss::HookHash] = grantee_hash_str;
             grants[0U][jss::HookGrant][jss::Authorize] = bob.human();
 
-            Json::Value json = ripple::test::jtx::hook(
-                alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}}, 0);
+            Json::Value json =
+                sethook(alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
             json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
 
             env(json, M("set state_foreign_set"), HSFEE);
@@ -11200,8 +11097,8 @@ public:
         // install the grantee hook on bob
         {
             // invoice ID contains the grantor account
-            Json::Value json = ripple::test::jtx::hook(
-                bob, {{hso(grantee_wasm, hookflags(hsfOVERRIDE))}}, 0);
+            Json::Value json =
+                sethook(bob, {{hso(grantee_wasm, hookflags(hsfOVERRIDE))}});
             env(json, M("set state_foreign_set 2"), HSFEE);
             env.close();
             EXPECT_HOOK_FEE(grantee, 234);
@@ -11309,8 +11206,8 @@ public:
         // install grantee hook on david
         {
             // invoice ID contains the grantor account
-            Json::Value json = ripple::test::jtx::hook(
-                david, {{hso(grantee_wasm, hookflags(hsfOVERRIDE))}}, 0);
+            Json::Value json =
+                sethook(david, {{hso(grantee_wasm, hookflags(hsfOVERRIDE))}});
             env(json, M("set state_foreign_set 5"), HSFEE);
             env.close();
         }
@@ -11331,8 +11228,8 @@ public:
             grants[0U][jss::HookGrant] = Json::Value{};
             grants[0U][jss::HookGrant][jss::HookHash] = grantee_hash_str;
 
-            Json::Value json = ripple::test::jtx::hook(
-                alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}}, 0);
+            Json::Value json =
+                sethook(alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
             json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
 
             env(json, M("set state_foreign_set 7"), HSFEE);
@@ -11369,8 +11266,8 @@ public:
 
         // change alice's namespace
         {
-            Json::Value json = ripple::test::jtx::hook(
-                alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}}, 0);
+            Json::Value json =
+                sethook(alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
             json[jss::Hooks][0U][jss::Hook][jss::HookNamespace] =
                 "77777777777777777777777777777777777777777777777777777777777777"
                 "77";
@@ -11452,8 +11349,8 @@ public:
             grants[0U][jss::HookGrant][jss::HookHash] = exhaustion_hash_str;
             grants[0U][jss::HookGrant][jss::Authorize] = bob.human();
 
-            Json::Value json = ripple::test::jtx::hook(
-                eve, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}}, 0);
+            Json::Value json =
+                sethook(eve, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
             json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
 
             env(json, M("set state_foreign_set 11"), HSFEE);
@@ -11462,8 +11359,8 @@ public:
 
         // install exhaustion grantee on bob
         {
-            Json::Value json = ripple::test::jtx::hook(
-                bob, {{hso(exhaustion_wasm, hookflags(hsfOVERRIDE))}}, 0);
+            Json::Value json =
+                sethook(bob, {{hso(exhaustion_wasm, hookflags(hsfOVERRIDE))}});
             env(json, M("set state_foreign_set 12"), HSFEE);
             env.close();
             EXPECT_HOOK_FEE(exhaustion, 10582);
@@ -11830,17 +11727,16 @@ public:
                 grant(weak_grantee_hash_str, dan);
                 grant(cbak_grantee_hash_str, eve);
 
-                Json::Value json = ripple::test::jtx::hook(
-                    alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}}, 0);
+                Json::Value json = sethook(
+                    alice, {{hso(grantor_wasm, hookflags(hsfOVERRIDE))}});
                 json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
                 env(json, M("touch: set grantor"), HSFEE);
             }
-            env(ripple::test::jtx::hook(
-                    bob, {{hso(grantee_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(bob, {{hso(grantee_wasm, hookflags(hsfOVERRIDE))}}),
                 M("touch: set grantee"),
                 HSFEE);
-            env(ripple::test::jtx::hook(
-                    dan, {{hso(weak_grantee_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(
+                    dan, {{hso(weak_grantee_wasm, hookflags(hsfOVERRIDE))}}),
                 M("touch: set weak grantee"),
                 HSFEE);
             {
@@ -11850,8 +11746,8 @@ public:
                 params[0U][jss::HookParameter][jss::HookParameterValue] =
                     strHex(alice.id());
 
-                Json::Value json = ripple::test::jtx::hook(
-                    eve, {{hso(cbak_grantee_wasm, hookflags(hsfOVERRIDE))}}, 0);
+                Json::Value json = sethook(
+                    eve, {{hso(cbak_grantee_wasm, hookflags(hsfOVERRIDE))}});
                 json[jss::Hooks][0U][jss::Hook][jss::HookParameters] = params;
                 env(json, M("touch: set callback grantee"), HSFEE);
             }
@@ -12124,8 +12020,7 @@ public:
         env.fund(XRP(10000), hank);
 
         // install a rollback hook on cho
-        env(ripple::test::jtx::hook(
-                cho, {{hso(rollback_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(cho, {{hso(rollback_wasm, hookflags(hsfOVERRIDE))}}),
             M("set state_set rollback"),
             HSFEE);
         env.close();
@@ -12194,8 +12089,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set state_set 1"),
                 HSFEE);
             env.close();
@@ -12321,8 +12215,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set state_set 1"),
                 HSFEE);
             env.close();
@@ -12516,13 +12409,12 @@ public:
             HASH_WASM(hook2);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
+            env(sethook(
                     alice,
                     {{{hso(hook_wasm, hookflags(hsfOVERRIDE))},
                       {},
                       {},
-                      {hso(hook2_wasm)}}},
-                    0),
+                      {hso(hook2_wasm)}}}),
                 M("set state_set 2"),
                 HSFEE);
             env.close();
@@ -12599,8 +12491,7 @@ public:
             HASH_WASM(hook3);
 
             // install the hook on bob
-            env(ripple::test::jtx::hook(
-                    bob, {{hso(hook3_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(bob, {{hso(hook3_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set state_set 3"),
                 HSFEE);
             env.close();
@@ -12704,13 +12595,12 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice, deleting the other hook
-            env(ripple::test::jtx::hook(
+            env(sethook(
                     alice,
                     {{{hso(hook_wasm, hookflags(hsfOVERRIDE))},
                       {},
                       {},
-                      {hso_delete()}}},
-                    0),
+                      {hso_delete()}}}),
                 M("set state_set 4"),
                 HSFEE);
             env.close();
@@ -12738,8 +12628,7 @@ public:
             BEAST_EXPECT((*env.le("alice"))[sfOwnerCount] == 3);
 
             // delete alice's hook
-            env(ripple::test::jtx::hook(
-                    alice, {{{hso_delete()}, {}, {}, {}}}, 0),
+            env(sethook(alice, {{{hso_delete()}, {}, {}, {}}}),
                 M("set state_set 5 delete"),
                 HSFEE);
             env.close();
@@ -12756,8 +12645,7 @@ public:
 
             // put on a different hook
 
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(rollback_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(rollback_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set state_set rollback2"),
                 HSFEE);
             env.close();
@@ -12822,8 +12710,8 @@ public:
 
         // install the exhaustion hook on eve
         {
-            Json::Value json = ripple::test::jtx::hook(
-                eve, {{hso(exhaustion_wasm, hookflags(hsfOVERRIDE))}}, 0);
+            Json::Value json =
+                sethook(eve, {{hso(exhaustion_wasm, hookflags(hsfOVERRIDE))}});
 
             env(json, M("set state_set 6"), HSFEE);
             env.close();
@@ -12871,13 +12759,12 @@ public:
         // test maximum state modification
         {
             // install the hook into every position on frank
-            env(ripple::test::jtx::hook(
+            env(sethook(
                     frank,
                     {{hso(exhaustion_wasm),
                       hso(exhaustion_wasm),
                       hso(exhaustion_wasm),
-                      hso(exhaustion_wasm)}},
-                    0),
+                      hso(exhaustion_wasm)}}),
                 M("set state_set 11"),
                 HSFEE,
                 ter(tesSUCCESS));
@@ -12973,10 +12860,9 @@ public:
             BEAST_EXPECT(!env.le(gary)->isFieldPresent(sfHookStateCount));
 
             // Install hook on carol
-            Json::Value jv = ripple::test::jtx::hook(
+            Json::Value jv = sethook(
                 gary,
-                {{hso(scaled_state_wasm, hookon(UINT256_BIT[ttACCOUNT_SET]))}},
-                0);
+                {{hso(scaled_state_wasm, hookon(UINT256_BIT[ttACCOUNT_SET]))}});
             env(jv, M("Create scaled state hook"), HSFEE, ter(tesSUCCESS));
             env.close();
             EXPECT_HOOK_FEE(scaled_state, 227);
@@ -13078,13 +12964,12 @@ public:
                 HASH_WASM(extended_state_reserve_hook);
 
                 // install the hook on gary
-                env(hook(
+                env(sethook(
                         hank,
                         {{hso(
                             extended_state_reserve_hook_wasm,
                             hookflags(hsfOVERRIDE),
-                            hookon(~UINT256_BIT[ttINVOKE]))}},
-                        0),
+                            hookon(~UINT256_BIT[ttINVOKE]))}}),
                     HSFEE);
                 env.close();
                 EXPECT_HOOK_FEE(extended_state_reserve_hook, 95);
@@ -13304,8 +13189,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set sto_emplace"),
                 HSFEE);
             env.close();
@@ -13365,8 +13249,7 @@ public:
                 env.fund(XRP(10000), bob);
 
                 // install the hook on alice
-                env(ripple::test::jtx::hook(
-                        alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+                env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                     M("set sto_emplace"),
                     HSFEE);
                 env.close();
@@ -13524,8 +13407,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set sto_erase"),
             HSFEE);
         env.close();
@@ -13602,8 +13484,7 @@ public:
             HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(
-                    alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+            env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                 M("set sto_subarray"),
                 HSFEE);
             env.close();
@@ -13662,10 +13543,8 @@ public:
                     env.close();
 
                     // install the hook on alice
-                    env(ripple::test::jtx::hook(
-                            alice,
-                            {{hso(hook_wasm, hookflags(hsfOVERRIDE))}},
-                            0),
+                    env(sethook(
+                            alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
                         M("set sto_subarray"),
                         HSFEE);
                     env.close();
@@ -13800,8 +13679,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set sto_subfield"),
             HSFEE);
         env.close();
@@ -13888,8 +13766,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set sto_validate"),
             HSFEE);
         env.close();
@@ -13939,8 +13816,7 @@ public:
                     featureHookAPISerializedType240);
 
                 // install the hook on alice
-                env(ripple::test::jtx::hook(
-                        alice, {{hso(hook, hookflags(hsfOVERRIDE))}}, 0),
+                env(sethook(alice, {{hso(hook, hookflags(hsfOVERRIDE))}}),
                     M("set sto_validate"),
                     HSFEE);
                 env.close();
@@ -14089,8 +13965,7 @@ public:
                 env.close();
 
                 // install the hook on alice
-                env(ripple::test::jtx::hook(
-                        alice, {{hso(hook, hookflags(hsfOVERRIDE))}}, 0),
+                env(sethook(alice, {{hso(hook, hookflags(hsfOVERRIDE))}}),
                     M("set sto_validate"),
                     HSFEE);
                 env.close();
@@ -14160,8 +14035,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set trace"),
             HSFEE);
         env.close();
@@ -14207,8 +14081,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set trace_float"),
             HSFEE);
         env.close();
@@ -14254,8 +14127,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set trace_num"),
             HSFEE);
         env.close();
@@ -14525,8 +14397,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set util_accid"),
             HSFEE);
         env.close();
@@ -15209,8 +15080,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set util_keylet"),
             HSFEE);
         env.close();
@@ -15665,8 +15535,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set util_raddr"),
             HSFEE);
         env.close();
@@ -16041,8 +15910,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set util_sha512h"),
             HSFEE);
         env.close();
@@ -16158,8 +16026,7 @@ public:
         HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(
-                alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfOVERRIDE))}}),
             M("set util_verify"),
             HSFEE);
         env.close();
@@ -16554,26 +16421,20 @@ public:
             if (i == 1)
             {
                 Json::Value h = hso(hook_wasm, hookflags(hsfOVERRIDE));
-                env(ripple::test::jtx::hook(hookacc, {{h}}, 0),
-                    M("set hookcanemit"),
-                    HSFEE);
+                env(sethook(hookacc, {{h}}), M("set hookcanemit"), HSFEE);
                 env.close();
                 EXPECT_HOOK_FEE(hook, 755);
             }
             else if (i == 2)
             {
                 Json::Value h = hso(hook_wasm, hookflags(hsfOVERRIDE));
-                env(ripple::test::jtx::hook(acc, {{h}}, 0),
-                    M("set hookcanemit"),
-                    HSFEE);
+                env(sethook(acc, {{h}}), M("set hookcanemit"), HSFEE);
                 env.close();
             }
 
             {
                 Json::Value h = hso(hook_wasm, hookflags(hsfOVERRIDE));
-                env(ripple::test::jtx::hook(acc, {{h}}, 0),
-                    M("set hookcanemit"),
-                    HSFEE);
+                env(sethook(acc, {{h}}), M("set hookcanemit"), HSFEE);
                 env.close();
 
                 // invoke the hook
@@ -16606,7 +16467,7 @@ public:
                 h[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "400000";
-                env(ripple::test::jtx::hook(acc, {{h}}, 0),
+                env(sethook(acc, {{h}}),
                     M("set hookcanemit"),
                     HSFEE,
                     hasFeature ? ter(tesSUCCESS) : ter(temDISABLED));
@@ -16646,7 +16507,7 @@ public:
                 hookCanEmitHook[jss::HookCanEmit] =
                     "00000000000000000000000000000000000000000000000000"
                     "00000000000000";
-                env(ripple::test::jtx::hook(acc, {{jv, hookCanEmitHook}}, 0),
+                env(sethook(acc, {{jv, hookCanEmitHook}}),
                     M("test hookcanemit"),
                     HSFEE,
                     hasFeature ? ter(tesSUCCESS) : ter(temDISABLED));
@@ -16686,8 +16547,7 @@ public:
                 hookCanEmitHook[jss::HookCanEmit] =
                     "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
                     "FFFFFFFFFFFFFF";
-                env(ripple::test::jtx::hook(
-                        acc, {{jv, jv, hookCanEmitHook}}, 0),
+                env(sethook(acc, {{jv, jv, hookCanEmitHook}}),
                     M("test hookcanemit 3"),
                     HSFEE);
                 env.close();

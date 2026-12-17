@@ -142,8 +142,7 @@ public:
                     "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECA"
                     "FECA"
                     "FE";
-                Json::Value jv =
-                    ripple::test::jtx::hook(account, {{hso(createCodeHex)}}, 0);
+                Json::Value jv = sethook(account, {{hso(createCodeHex)}});
                 jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
                 return jv;
             };
