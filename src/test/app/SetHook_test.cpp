@@ -301,17 +301,7 @@ public:
         env.close();
 
         // delete hook
-        Json::Value jv;
-        jv[jss::Account] = alice.human();
-        jv[jss::TransactionType] = jss::SetHook;
-        jv[jss::Flags] = 0;
-        jv[jss::Hooks] = Json::Value{Json::arrayValue};
-        Json::Value iv;
-        iv[jss::Flags] = 1;
-        iv[jss::CreateCode] = "";
-        jv[jss::Hooks][0U][jss::Hook] = iv;
-
-        env(jv, HSFEE, ter(tesSUCCESS));
+        env(sethook(alice, {{hso_delete()}}), HSFEE, ter(tesSUCCESS));
         env.close();
     }
 
@@ -373,12 +363,7 @@ public:
             ter(temMALFORMED));
 
         {
-            Json::Value jv;
-            jv[jss::Account] = alice.human();
-            jv[jss::TransactionType] = jss::SetHook;
-            jv[jss::Flags] = 0;
-            jv[jss::Hooks] = Json::Value{Json::arrayValue};
-
+            Json::Value jv = sethook(alice, {{}});
             Json::Value iv;
             iv[jss::MemoData] = "DEADBEEF";
             iv[jss::MemoFormat] = "";
@@ -2086,15 +2071,7 @@ public:
             env.close();
 
             auto const hookNameOnlyUpdate = [&](std::string const& name) {
-                Json::Value jv;
-                jv[jss::Account] = alice.human();
-                jv[jss::TransactionType] = jss::SetHook;
-                jv[jss::Flags] = 0;
-                jv[jss::Hooks] = Json::Value{Json::arrayValue};
-                Json::Value iv;
-                iv[jss::HookName] = name;
-                jv[jss::Hooks][0U][jss::Hook] = iv;
-                return jv;
+                return sethook(alice, {{hso_update(hookname(name))}});
             };
 
             // Rename: update carrying only a non-empty sfHookName
@@ -2488,12 +2465,6 @@ public:
             env.close();
         }
 
-        Json::Value jv;
-        jv[jss::Account] = alice.human();
-        jv[jss::TransactionType] = jss::SetHook;
-        jv[jss::Flags] = 0;
-        jv[jss::Hooks] = Json::Value{Json::arrayValue};
-
         // payload too large
         {
             env(sethook(alice, {{hso(long_wasm)}}),
@@ -2527,22 +2498,15 @@ public:
 
         // namespace missing
         {
-            Json::Value iv;
-            iv[jss::CreateCode] = strHex(accept_wasm);
-            iv[jss::HookApiVersion] = 0U;
-            iv[jss::HookOn] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
+            Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-
-            env(jv,
+            iv.removeMember(jss::HookNamespace);
+            env(sethook(alice, {{iv}}),
                 M("HSO Create operation must contain namespace"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2551,22 +2515,15 @@ public:
 
         // api version missing
         {
-            Json::Value iv;
-            iv[jss::CreateCode] = strHex(accept_wasm);
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-            iv[jss::HookOn] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
+            Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-
-            env(jv,
+            iv.removeMember(jss::HookApiVersion);
+            env(sethook(alice, {{iv}}),
                 M("HSO Create operation must contain api version"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2575,23 +2532,15 @@ public:
 
         // api version wrong
         {
-            Json::Value iv;
-            iv[jss::CreateCode] = strHex(accept_wasm);
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+            Json::Value iv = hso_create(accept_wasm);
             iv[jss::HookApiVersion] = 1U;
-            iv[jss::HookOn] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
             if (hasHookCanEmit)
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-
-            env(jv,
+            env(sethook(alice, {{iv}}),
                 M("HSO Create operation must contain valid api version"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2600,20 +2549,16 @@ public:
 
         // hookon missing
         {
-            Json::Value iv;
-            iv[jss::CreateCode] = strHex(accept_wasm);
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-            iv[jss::HookApiVersion] = 0U;
+            Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
             if (hasNamedHooks)
                 iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
+            iv.removeMember(jss::HookOn);
 
-            env(jv,
+            env(sethook(alice, {{iv}}),
                 M("HSO Create operation must contain hookon"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2622,11 +2567,9 @@ public:
 
         // hook hash present
         {
-            Json::Value jv = sethook(alice, {{hso(accept_wasm)}});
-            Json::Value iv = jv[jss::Hooks][0U];
-            iv[jss::Hook][jss::HookHash] = to_string(uint256{beast::zero});
-            jv[jss::Hooks][0U] = iv;
-            env(jv,
+            Json::Value iv = hso_create(accept_wasm);
+            iv[jss::HookHash] = to_string(uint256{beast::zero});
+            env(sethook(alice, {{iv}}),
                 M("Cannot have both CreateCode and HookHash"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2680,12 +2623,7 @@ public:
 
         // add a second hook
         {
-            Json::Value jv = sethook(alice, {{hso(accept_wasm)}});
-            Json::Value iv = jv[jss::Hooks][0U];
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = Json::Value{};
-            jv[jss::Hooks][1U] = iv;
-            env(jv,
+            env(sethook(alice, {{{}, hso(accept_wasm)}}),
                 M("Normal accept, second position"),
                 HSFEE,
                 ter(tesSUCCESS));
@@ -2779,21 +2717,9 @@ public:
         auto const bob = Account{"bob"};
         env.fund(XRP(10000), bob);
 
-        Json::Value jv;
-        jv[jss::Account] = alice.human();
-        jv[jss::TransactionType] = jss::SetHook;
-        jv[jss::Flags] = 0;
-        jv[jss::Hooks] = Json::Value{Json::arrayValue};
-
         // first create the hook
         {
-            Json::Value iv;
-            iv[jss::CreateCode] = strHex(accept_wasm);
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-            iv[jss::HookApiVersion] = 0U;
-            iv[jss::HookOn] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
+            Json::Value iv = hso_create(accept_wasm);
             if (hasHookCanEmit)
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
@@ -2815,9 +2741,10 @@ public:
             iv[jss::HookParameters][1U][jss::HookParameter]
               [jss::HookParameterValue] = "FACADE";
 
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, M("Create accept"), HSFEE, ter(tesSUCCESS));
+            env(sethook(alice, {{iv}}),
+                M("Create accept"),
+                HSFEE,
+                ter(tesSUCCESS));
             env.close();
         }
 
@@ -2825,12 +2752,8 @@ public:
 
         // must not specify override flag
         {
-            Json::Value iv;
-            iv[jss::Flags] = hsfOVERRIDE;
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-
-            env(jv,
+            Json::Value iv = hso_update(hookflags(hsfOVERRIDE));
+            env(sethook(alice, {{iv}}),
                 M("Override flag not allowed on update"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2852,12 +2775,9 @@ public:
 
         // api version not allowed in update
         {
-            Json::Value iv;
+            Json::Value iv = hso_update();
             iv[jss::HookApiVersion] = 0U;
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-
-            env(jv,
+            env(sethook(alice, {{iv}}),
                 M("ApiVersion not allowed in update"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2866,13 +2786,10 @@ public:
 
         // invalid api version in update
         {
-            Json::Value iv;
+            Json::Value iv = hso_update();
             iv[jss::HookNamespace] = to_string(uint256{beast::zero});
             iv[jss::HookApiVersion] = 1U;
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-
-            env(jv,
+            env(sethook(alice, {{iv}}),
                 M("Invalid ApiVersion not allowed in update"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2911,12 +2828,13 @@ public:
                 if (!hasNamedHooks && key == jss::HookName)
                     continue;
 
-                Json::Value iv;
+                Json::Value iv = hso_update();
                 iv[key] = value;
-                jv[jss::Hooks][0U] = Json::Value{};
-                jv[jss::Hooks][0U][jss::Hook] = iv;
 
-                env(jv, M("Normal update"), HSFEE, ter(tesSUCCESS));
+                env(sethook(alice, {{iv}}),
+                    M("Normal update"),
+                    HSFEE,
+                    ter(tesSUCCESS));
                 env.close();
             }
 
@@ -2992,12 +2910,13 @@ public:
                 if (!hasNamedHooks && key == jss::HookName)
                     continue;
 
-                Json::Value iv;
+                Json::Value iv = hso_update();
                 iv[key] = value;
-                jv[jss::Hooks][0U] = Json::Value{};
-                jv[jss::Hooks][0U][jss::Hook] = iv;
 
-                env(jv, M("Reset to default"), HSFEE, ter(tesSUCCESS));
+                env(sethook(alice, {{iv}}),
+                    M("Reset to default"),
+                    HSFEE,
+                    ter(tesSUCCESS));
                 env.close();
             }
 
@@ -3024,7 +2943,7 @@ public:
             {{0xCAU, 0xFEU}, {0xBAU, 0xBEU}},
             {{0xAAU}, {0xBBU, 0xCCU}}};
         {
-            Json::Value iv;
+            Json::Value iv = hso_update();
             iv[jss::HookParameters] = Json::Value{Json::arrayValue};
             iv[jss::HookParameters][0U] = Json::Value{};
             iv[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
@@ -3047,9 +2966,10 @@ public:
             iv[jss::HookParameters][2U][jss::HookParameter]
               [jss::HookParameterValue] = "BBCC";
 
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, M("Add three parameters"), HSFEE, ter(tesSUCCESS));
+            env(sethook(alice, {{iv}}),
+                M("Add three parameters"),
+                HSFEE,
+                ter(tesSUCCESS));
             env.close();
 
             // ensure hook still exists
@@ -3087,16 +3007,14 @@ public:
 
         // try to reset CAFE parameter to default
         {
-            Json::Value iv;
+            Json::Value iv = hso_update();
             iv[jss::HookParameters] = Json::Value{Json::arrayValue};
             iv[jss::HookParameters][0U] = Json::Value{};
             iv[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
             iv[jss::HookParameters][0U][jss::HookParameter]
               [jss::HookParameterName] = "CAFE";
 
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv,
+            env(sethook(alice, {{iv}}),
                 M("Reset cafe param to default using Absent Value"),
                 HSFEE,
                 ter(tesSUCCESS));
@@ -3141,7 +3059,7 @@ public:
         // now re-add CAFE parameter but this time as an explicit blank (Empty
         // value)
         {
-            Json::Value iv;
+            Json::Value iv = hso_update();
             iv[jss::HookParameters] = Json::Value{Json::arrayValue};
             iv[jss::HookParameters][0U] = Json::Value{};
             iv[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
@@ -3150,9 +3068,7 @@ public:
             iv[jss::HookParameters][0U][jss::HookParameter]
               [jss::HookParameterValue] = "";
 
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv,
+            env(sethook(alice, {{iv}}),
                 M("Set cafe param to blank using Empty Value"),
                 HSFEE,
                 ter(tesSUCCESS));
@@ -3197,12 +3113,13 @@ public:
         // try to delete all parameters (reset to defaults) using EMA (Empty
         // Parameters Array)
         {
-            Json::Value iv;
+            Json::Value iv = hso_update();
             iv[jss::HookParameters] = Json::Value{Json::arrayValue};
 
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, M("Unset all params on hook"), HSFEE, ter(tesSUCCESS));
+            env(sethook(alice, {{iv}}),
+                M("Unset all params on hook"),
+                HSFEE,
+                ter(tesSUCCESS));
             env.close();
 
             // ensure hook still exists
@@ -3250,14 +3167,9 @@ public:
                 if (!hasNamedHooks && key == jss::HookName)
                     continue;
 
-                Json::Value iv;
+                Json::Value iv = hso_update();
                 iv[key] = value;
-                jv[jss::Hooks][0U] = Json::Value{};
-                jv[jss::Hooks][0U][jss::Hook] = Json::Value{};
-                jv[jss::Hooks][1U] = Json::Value{};
-                jv[jss::Hooks][1U][jss::Hook] = iv;
-
-                env(jv,
+                env(sethook(alice, {{{}, iv}}),
                     M("Invalid update on non existent hook"),
                     HSFEE,
                     ter(tecNO_ENTRY));
@@ -3292,13 +3204,10 @@ public:
             grants[1U][jss::HookGrant] = Json::Value{};
             grants[1U][jss::HookGrant][jss::HookHash] = accept_hash_str;
 
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = Json::objectValue;
-            jv[jss::Hooks][1U] = Json::Value{};
-            jv[jss::Hooks][1U][jss::Hook] = Json::Value{};
-            jv[jss::Hooks][1U][jss::Hook][jss::HookGrants] = grants;
+            Json::Value iv = hso_update();
+            iv[jss::HookGrants] = grants;
 
-            env(jv, M("Add grants"), HSFEE);
+            env(sethook(alice, {{{}, iv}}), M("Add grants"), HSFEE);
             env.close();
 
             // ensure hook still exists
@@ -3340,13 +3249,10 @@ public:
             grants[0U][jss::HookGrant] = Json::Value{};
             grants[0U][jss::HookGrant][jss::HookHash] = makestate_hash_str;
 
-            jv[jss::Hooks][0U] = Json::Value{};
-            jv[jss::Hooks][0U][jss::Hook] = Json::objectValue;
-            jv[jss::Hooks][1U] = Json::Value{};
-            jv[jss::Hooks][1U][jss::Hook] = Json::Value{};
-            jv[jss::Hooks][1U][jss::Hook][jss::HookGrants] = grants;
+            Json::Value iv = hso_update();
+            iv[jss::HookGrants] = grants;
 
-            env(jv, M("update grants"), HSFEE);
+            env(sethook(alice, {{{}, iv}}), M("update grants"), HSFEE);
             env.close();
 
             // ensure hook still exists
@@ -3373,13 +3279,10 @@ public:
 
         // use an empty grants array to reset the grants
         {
-            jv[jss::Hooks][0U] = Json::objectValue;
-            jv[jss::Hooks][0U][jss::Hook] = Json::objectValue;
-            jv[jss::Hooks][1U] = Json::Value{};
-            jv[jss::Hooks][1U][jss::Hook] = Json::Value{};
-            jv[jss::Hooks][1U][jss::Hook][jss::HookGrants] = Json::arrayValue;
+            Json::Value iv = hso_update();
+            iv[jss::HookGrants] = Json::arrayValue;
 
-            env(jv, M("clear grants"), HSFEE);
+            env(sethook(alice, {{{}, iv}}), M("clear grants"), HSFEE);
             env.close();
 
             // ensure hook still exists
@@ -8094,18 +7997,7 @@ public:
         )[test.hook]"];
         HASH_WASM(hook);
 
-        Json::Value jv;
-        jv[jss::Account] = alice.human();
-        jv[jss::TransactionType] = jss::SetHook;
-        jv[jss::Flags] = 0;
-        jv[jss::Hooks] = Json::Value{Json::arrayValue};
-
-        Json::Value iv;
-        iv[jss::CreateCode] = strHex(hook_wasm);
-        iv[jss::HookOn] =
-            "0000000000000000000000000000000000000000000000000000000000000000";
-        iv[jss::HookApiVersion] = 0U;
-        iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+        Json::Value iv = hso_create(hook_wasm);
         Json::Value params{Json::arrayValue};
         for (uint32_t i = 0; i < 16; ++i)
         {
@@ -8117,8 +8009,10 @@ public:
             params[i] = pv;
         }
         iv[jss::HookParameters] = params;
-        jv[jss::Hooks][0U][jss::Hook] = iv;
-        env(jv, M("set hook_param"), HSFEE, ter(tesSUCCESS));
+        env(sethook(alice, {{iv}}),
+            M("set hook_param"),
+            HSFEE,
+            ter(tesSUCCESS));
         env.close();
         EXPECT_HOOK_FEE(hook, 2412);
 
@@ -8283,19 +8177,7 @@ public:
         HASH_WASM(checker);
         HASH_WASM(setter);
 
-        Json::Value jv;
-        jv[jss::Account] = alice.human();
-        jv[jss::TransactionType] = jss::SetHook;
-        jv[jss::Flags] = 0;
-        jv[jss::Hooks] = Json::Value{Json::arrayValue};
-
-        Json::Value iv;
-        iv[jss::CreateCode] = strHex(setter_wasm);
-        iv[jss::HookOn] =
-            "0000000000000000000000000000000000000000000000000000000000000000";
-        iv[jss::HookApiVersion] = 0U;
-        iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-
+        Json::Value iv = hso_create(setter_wasm);
         Json::Value checkerpv;
         {
             Json::Value piv;
@@ -8317,19 +8199,17 @@ public:
         params[4U] = checkerpv;
 
         iv[jss::HookParameters] = params;
-        jv[jss::Hooks][0U][jss::Hook] = iv;
 
-        {
-            iv[jss::CreateCode] = strHex(checker_wasm);
-            Json::Value params{Json::arrayValue};
-            params[0U] = checkerpv;
-            iv[jss::HookParameters] = params;
-            jv[jss::Hooks][3U][jss::Hook] = iv;
-            jv[jss::Hooks][1U][jss::Hook] = Json::objectValue;
-            jv[jss::Hooks][2U][jss::Hook] = Json::objectValue;
-        }
+        Json::Value iv2 = iv;
 
-        env(jv, M("set hook_param_set"), HSFEE, ter(tesSUCCESS));
+        iv2[jss::CreateCode] = strHex(checker_wasm);
+        iv2[jss::HookParameters] = Json::Value{Json::arrayValue};
+        iv2[jss::HookParameters][0u] = checkerpv;
+
+        env(sethook(alice, {{iv, {}, {}, iv2}}),
+            M("set hook_param_set"),
+            HSFEE,
+            ter(tesSUCCESS));
         env.close();
         EXPECT_HOOK_FEE(checker, 475);
         EXPECT_HOOK_FEE(setter, 759);
@@ -16365,24 +16245,10 @@ public:
         bool const hasFeature =
             env.current()->rules().enabled(featureHookCanEmit);
 
-        Json::Value jv;
-        jv[jss::CreateCode] = "";
-        jv[jss::Flags] = hsfOVERRIDE;
-
         auto const deleteHook = [&env](Account const& account) {
-            Json::Value jv;
-            jv[jss::Account] = account.human();
-            jv[jss::TransactionType] = jss::SetHook;
-            jv[jss::Flags] = 0;
-            jv[jss::Hooks] = Json::Value{Json::arrayValue};
-            Json::Value iv;
-            iv[jss::CreateCode] = "";
-            iv[jss::Flags] = hsfOVERRIDE;
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            jv[jss::Hooks][1U][jss::Hook] = iv;
-            jv[jss::Hooks][2U][jss::Hook] = iv;
-
-            env(jv, M("hook DELETE"), HSFEE);
+            env(sethook(account, {{hso_delete(), hso_delete(), hso_delete()}}),
+                M("hook DELETE"),
+                HSFEE);
             env.close();
         };
 
@@ -16483,7 +16349,7 @@ public:
                 hookCanEmitHook[jss::HookCanEmit] =
                     "00000000000000000000000000000000000000000000000000"
                     "00000000000000";
-                env(sethook(acc, {{jv, hookCanEmitHook}}),
+                env(sethook(acc, {{hso_delete(), hookCanEmitHook}}),
                     M("test hookcanemit"),
                     HSFEE,
                     hasFeature ? ter(tesSUCCESS) : ter(temDISABLED));
@@ -16523,7 +16389,8 @@ public:
                 hookCanEmitHook[jss::HookCanEmit] =
                     "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
                     "FFFFFFFFFFFFFF";
-                env(sethook(acc, {{jv, jv, hookCanEmitHook}}),
+                env(sethook(
+                        acc, {{hso_delete(), hso_delete(), hookCanEmitHook}}),
                     M("test hookcanemit 3"),
                     HSFEE);
                 env.close();

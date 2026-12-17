@@ -1061,40 +1061,17 @@ struct XahauGenesis_test : public beast::unit_test::suite
         // 100% vote to install the accept hook at hook position 7
         // create a definition for accept hook first
         {
-            Json::Value tx(Json::objectValue);
-
-            tx[jss::Account] = m21.human();
-            tx[jss::TransactionType] = "SetHook";
-            tx[jss::Hooks] = Json::arrayValue;
-            tx[jss::Hooks][0u] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook][jss::CreateCode] =
-                strHex(jtx::genesis::AcceptHook);
-
-            tx[jss::Hooks][0u][jss::Hook][jss::HookApiVersion] = "0";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookNamespace] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookOn] =
-                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFFFFFFFFFFFFFBFFF"
-                "FF";
+            Json::Value iv = hso_create(
+                jtx::genesis::AcceptHook,
+                hookon(~(UINT256_BIT[ttINVOKE] | UINT256_BIT[ttHOOK_SET])));
 
             // we'll also make a reference anchor for reward and governance
             // hooks here, so they aren't deleted from the ledger in subsequent
             // tests
-            tx[jss::Hooks][1u] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook][jss::HookHash] =
-                strHex(governHookHash);
+            Json::Value iv2 = hso_install(governHookHash);
+            Json::Value iv3 = hso_install(rewardHookHash);
 
-            tx[jss::Hooks][2u] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook][jss::HookHash] =
-                strHex(rewardHookHash);
-
-            env(tx, M(__LINE__), fee(XRP(100)));
+            env(sethook(m21, {{iv, iv2, iv3}}), M(__LINE__), fee(XRP(100)));
             env.close();
 
             BEAST_EXPECT(
@@ -3236,40 +3213,17 @@ struct XahauGenesis_test : public beast::unit_test::suite
         // t2 = { m11, m12, m13, m14, m15 }
 
         {
-            Json::Value tx(Json::objectValue);
-
-            tx[jss::Account] = m21.human();
-            tx[jss::TransactionType] = "SetHook";
-            tx[jss::Hooks] = Json::arrayValue;
-            tx[jss::Hooks][0u] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook][jss::CreateCode] =
-                strHex(jtx::genesis::AcceptHook);
-
-            tx[jss::Hooks][0u][jss::Hook][jss::HookApiVersion] = "0";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookNamespace] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookOn] =
-                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFFFFFFFFFFFFFBFFF"
-                "FF";
+            Json::Value iv = hso_create(
+                jtx::genesis::AcceptHook,
+                hookon(~(UINT256_BIT[ttINVOKE] | UINT256_BIT[ttHOOK_SET])));
 
             // we'll also make a reference anchor for reward and governance
             // hooks here, so they aren't deleted from the ledger in subsequent
             // tests
-            tx[jss::Hooks][1u] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook][jss::HookHash] =
-                strHex(governHookHash);
+            Json::Value iv2 = hso_install(governHookHash);
+            Json::Value iv3 = hso_install(rewardHookHash);
 
-            tx[jss::Hooks][2u] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook][jss::HookHash] =
-                strHex(rewardHookHash);
-
-            env(tx, M(__LINE__), fee(XRP(100)));
+            env(sethook(m21, {{iv, iv2, iv3}}), M(__LINE__), fee(XRP(100)));
             env.close();
 
             BEAST_EXPECT(

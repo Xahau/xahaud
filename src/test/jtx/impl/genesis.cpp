@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <test/jtx/genesis.h>
+#include <test/jtx/hook.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/jss.h>
 
@@ -59,43 +60,16 @@ mint(jtx::Account const& account, std::vector<genesis::GenMint> mints)
 Json::Value
 setMintHook(jtx::Account const& account)
 {
-    using namespace jtx;
-    Json::Value tx;
-    tx[jss::Account] = account.human();
-    tx[jss::TransactionType] = "SetHook";
-    tx[jss::Hooks] = Json::arrayValue;
-    tx[jss::Hooks][0u] = Json::objectValue;
-    tx[jss::Hooks][0u][jss::Hook] = Json::objectValue;
-    tx[jss::Hooks][0u][jss::Hook][jss::HookOn] =
-        "0000000000000000000000000000000000000000000000000000000000000000";
-    tx[jss::Hooks][0u][jss::Hook][jss::HookNamespace] =
-        "0000000000000000000000000000000000000000000000000000000000000000";
-    tx[jss::Hooks][0u][jss::Hook][jss::HookApiVersion] = 0;
-
-    tx[jss::Hooks][0u][jss::Hook][jss::CreateCode] =
-        strHex(genesis::MintTestHook);
-    return tx;
+    return sethook(account, {{hso_create(genesis::MintTestHook)}});
 }
 
 Json::Value
 setAcceptHook(jtx::Account const& account)
 {
-    using namespace jtx;
-    Json::Value tx;
-    tx[jss::Account] = account.human();
-    tx[jss::TransactionType] = "SetHook";
-    tx[jss::Hooks] = Json::arrayValue;
-    tx[jss::Hooks][0u] = Json::objectValue;
-    tx[jss::Hooks][0u][jss::Hook] = Json::objectValue;
-    tx[jss::Hooks][0u][jss::Hook][jss::HookOn] =
-        "0000000000000000000000000000000000000000000000000000000000000000";
-    tx[jss::Hooks][0u][jss::Hook][jss::HookNamespace] =
-        "0000000000000000000000000000000000000000000000000000000000000000";
-    tx[jss::Hooks][0u][jss::Hook][jss::HookApiVersion] = 0;
-    tx[jss::Hooks][0u][jss::Hook][jss::Flags] = 5;
-    tx[jss::Hooks][0u][jss::Hook][jss::CreateCode] =
-        strHex(genesis::AcceptHook);
-    return tx;
+    return sethook(
+        account,
+        {{hso_create(
+            genesis::AcceptHook, hookflags(hsfOVERRIDE | hsfCOLLECT))}});
 }
 
 std::string
