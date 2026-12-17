@@ -2934,10 +2934,6 @@ struct Remit_test : public beast::unit_test::suite
         // source's trust line and creates no object, so no trust line reserve
         // may be charged for it. Without the fix one object reserve per such
         // entry was taken from the source and paid to the issuer.
-        auto const xah = [](Env const& env, Account const& a) {
-            return env.le(a)->getFieldAmount(sfBalance).xrp();
-        };
-
         for (bool const withFix : {false, true})
         {
             auto const amend =
@@ -2958,8 +2954,8 @@ struct Remit_test : public beast::unit_test::suite
 
                 auto const base = env.current()->fees().base;
                 auto const inc = env.current()->fees().increment;
-                auto const a0 = xah(env, alice);
-                auto const g0 = xah(env, gw);
+                auto const a0 = env.balance(alice);
+                auto const g0 = env.balance(gw);
                 auto const go0 = ownerDirCount(*env.current(), gw);
 
                 env(remit::remit(alice, gw),
@@ -2968,8 +2964,8 @@ struct Remit_test : public beast::unit_test::suite
                 env.close();
 
                 auto const over = withFix ? XRPAmount{0} : inc;
-                BEAST_EXPECT(a0 - xah(env, alice) == base + over);
-                BEAST_EXPECT(xah(env, gw) - g0 == over);
+                BEAST_EXPECT(a0 - env.balance(alice) == base + over);
+                BEAST_EXPECT(env.balance(gw) - g0 == over);
                 BEAST_EXPECT(ownerDirCount(*env.current(), gw) == go0);
                 BEAST_EXPECT(!env.le(keylet::line(gw, gw, USD.currency)));
             }
@@ -2996,8 +2992,8 @@ struct Remit_test : public beast::unit_test::suite
                 for (auto const& iou : ious)
                     amts.push_back(iou(100));
 
-                auto a0 = xah(env, alice);
-                auto g0 = xah(env, gw);
+                auto a0 = env.balance(alice);
+                auto g0 = env.balance(gw);
                 env(remit::remit(alice, gw),
                     remit::amts(amts),
                     ter(tesSUCCESS));
@@ -3005,19 +3001,19 @@ struct Remit_test : public beast::unit_test::suite
                 auto const over = withFix
                     ? XRPAmount{0}
                     : inc * static_cast<std::int64_t>(ious.size());
-                BEAST_EXPECT(a0 - xah(env, alice) == base + over);
-                BEAST_EXPECT(xah(env, gw) - g0 == over);
+                BEAST_EXPECT(a0 - env.balance(alice) == base + over);
+                BEAST_EXPECT(env.balance(gw) - g0 == over);
 
-                a0 = xah(env, alice);
-                g0 = xah(env, gw);
+                a0 = env.balance(alice);
+                g0 = env.balance(gw);
                 auto const sent = XRP(5).value().xrp();
                 env(remit::remit(alice, gw),
                     remit::amts({XRP(5), ious[0](50)}),
                     ter(tesSUCCESS));
                 env.close();
                 auto const over1 = withFix ? XRPAmount{0} : inc;
-                BEAST_EXPECT(a0 - xah(env, alice) == base + sent + over1);
-                BEAST_EXPECT(xah(env, gw) - g0 == sent + over1);
+                BEAST_EXPECT(a0 - env.balance(alice) == base + sent + over1);
+                BEAST_EXPECT(env.balance(gw) - g0 == sent + over1);
             }
         }
     }

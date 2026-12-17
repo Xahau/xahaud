@@ -556,9 +556,8 @@ Remit::doApply()
             // (the line between dstAccID and issuerAccID would be a line from
             // the issuer to itself, which never exists). fixRemitIssuerReserve
             // therefore does not charge a reserve in that case.
-            bool const issuerIsDst =
-                sb.rules().enabled(fixRemitIssuerReserve) &&
-                issuerAccID == dstAccID;
+            bool const issuerIsDst = issuerAccID == dstAccID &&
+                sb.rules().enabled(fixRemitIssuerReserve);
 
             if (!issuerIsDst &&
                 !sb.exists(
