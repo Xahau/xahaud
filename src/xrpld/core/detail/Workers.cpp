@@ -24,6 +24,14 @@
 #include <chrono>
 #include <thread>
 
+#ifdef __APPLE__
+#include <pthread.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <system_error>
+#endif
+
 namespace ripple {
 
 Workers::Workers(
@@ -69,11 +77,59 @@ Workers::Workers(
                         // sleepers_ != 0 and wakes us. No lost wakeups.
                         std::unique_lock lock(sleepMutex_);
                         ++sleepers_;
+#ifdef __APPLE__
+                        // macOS libc++ implements std::condition_variable
+                        // with pthread_cond_wait, and its wait is noexcept:
+                        // if pthread_cond_wait fails it throws internally and
+                        // calls std::terminate(). The macOS psynch kernel
+                        // code can spuriously fail __psynch_cvwait under
+                        // heavy park/wake load (returning EBUSY, surfaced as
+                        // EINVAL), which aborted the whole process. Wait on
+                        // the native handles directly and treat EINVAL as a
+                        // spurious wakeup, re-checking the predicate.
+                        // pthread_cond_wait returns with the mutex held even
+                        // when it reports an error.
+                        while (true)
+                        {
+                            t = tail_.load();
+                            h = head_.load();
+                            if (h != t)
+                                break;
+
+                            errno = 0;
+                            int const rc = ::pthread_cond_wait(
+                                sleepCond_.native_handle(),
+                                lock.mutex()->native_handle());
+                            if (rc == 0)
+                                continue;
+                            if (rc == EINVAL)
+                            {
+                                static std::atomic<unsigned int> einvalCount{0};
+                                auto const n = einvalCount.fetch_add(1) + 1;
+                                if (n <= 20 || n % 10000 == 0)
+                                {
+                                    std::fprintf(
+                                        stderr,
+                                        "Workers: pthread_cond_wait returned "
+                                        "EINVAL (errno=%d, occurrence %u); "
+                                        "treating as spurious wakeup\n",
+                                        errno,
+                                        n);
+                                }
+                                continue;
+                            }
+                            throw std::system_error(
+                                rc,
+                                std::generic_category(),
+                                "condition_variable wait failed");
+                        }
+#else
                         sleepCond_.wait(lock, [this, &t, &h] {
                             t = tail_.load();
                             h = head_.load();
                             return h != t;
                         });
+#endif
                         --sleepers_;
                     }
 
