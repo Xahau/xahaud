@@ -324,7 +324,9 @@ public:
     processEntropySet(
         uint256 const& prevLedger,
         uint256 const& setHash,
-        std::vector<boost::intrusive_ptr<SHAMapItem const>> txns) override;
+        std::vector<boost::intrusive_ptr<SHAMapItem const>> txns,
+        std::optional<uint256> const& baseHash,
+        Blob const& baseTxns) override;
 
     // Network state machine.
 
@@ -2354,9 +2356,16 @@ bool
 NetworkOPsImp::processEntropySet(
     uint256 const& prevLedger,
     uint256 const& setHash,
-    std::vector<boost::intrusive_ptr<SHAMapItem const>> txns)
+    std::vector<boost::intrusive_ptr<SHAMapItem const>> txns,
+    std::optional<uint256> const& baseHash,
+    Blob const& baseTxns)
 {
-    return mConsensus.gotEntropySet(prevLedger, setHash, std::move(txns));
+    std::optional<entropy_set::BaseInfo> base;
+    if (baseHash)
+        base = entropy_set::BaseInfo{*baseHash, baseTxns};
+
+    return mConsensus.gotEntropySet(
+        prevLedger, setHash, std::move(txns), std::move(base));
 }
 
 void

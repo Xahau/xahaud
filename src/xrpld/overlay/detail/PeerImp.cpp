@@ -2066,6 +2066,21 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMEntropySet> const& m)
         return;
     }
 
+    // What it says about the rest of the position: a hash, and with the
+    // hash, possibly a list of short IDs.
+    bool baseOK = set.basetxns().empty();
+    if (set.has_basehash())
+    {
+        baseOK = stringIsUint256Sized(set.basehash()) &&
+            entropy_set::validBaseTxns(makeSlice(set.basetxns()));
+    }
+    if (!baseOK)
+    {
+        JLOG(p_journal_.warn()) << "EntropySet: malformed base";
+        fee_.update(Resource::feeMalformedRequest, "entropy set base");
+        return;
+    }
+
     // Entropy sets only exist with featureRNG, and are only of use from
     // validators whose positions we follow.
     if (!app_.getLedgerMaster().getValidatedRules().enabled(featureRNG))
@@ -2083,7 +2098,7 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMEntropySet> const& m)
     for (auto const& tx : set.transactions())
     {
         if (tx.size() > entropy_set::maxTxnBytes ||
-            !entropy_set::looksLikeEntropyTx(makeSlice(tx)))
+            !entropy_set::looksLikeCloseTx(makeSlice(tx)))
         {
             JLOG(p_journal_.warn()) << "EntropySet: not an entropy txn";
             fee_.update(Resource::feeInvalidData, "entropy set txn");
@@ -2100,8 +2115,19 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMEntropySet> const& m)
         txIDs.push_back(id);
     }
 
+    std::optional<entropy_set::BaseInfo> base;
+    if (set.has_basehash())
+    {
+        base = entropy_set::BaseInfo{
+            uint256{set.basehash()},
+            Blob(set.basetxns().begin(), set.basetxns().end())};
+    }
+
     uint256 const digest = entropy_set::digest(
-        uint256{set.previousledger()}, uint256{set.sethash()}, txIDs);
+        uint256{set.previousledger()},
+        uint256{set.sethash()},
+        txIDs,
+        base ? &*base : nullptr);
 
     // Every validator that reaches a position signs the same digest. Note
     // that this peer has the content, so that whichever copy we end up
@@ -3528,7 +3554,7 @@ PeerImp::checkEntropySet(
     }
 
     // The signature covers the IDs we computed from the bytes. Make sure the
-    // bytes are ttENTROPY transactions before anyone downstream sees them.
+    // bytes are close-time transactions before anyone downstream sees them.
     // A trusted validator signed this, so one we cannot read is more likely
     // a newer format than abuse: drop it without charging the peer.
     entropy_set::Txns txns;
@@ -3570,7 +3596,10 @@ PeerImp::checkEntropySet(
     if (!app_.getOPs().processEntropySet(
             uint256{set.previousledger()},
             uint256{set.sethash()},
-            std::move(txns)))
+            std::move(txns),
+            set.has_basehash() ? std::optional<uint256>{uint256{set.basehash()}}
+                               : std::nullopt,
+            Blob(set.basetxns().begin(), set.basetxns().end())))
     {
         JLOG(p_journal_.trace()) << "EntropySet: not for our round";
         return;

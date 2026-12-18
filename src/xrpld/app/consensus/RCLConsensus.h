@@ -229,17 +229,19 @@ class RCLConsensus
 
             @param prevLedger The ledger the validator's position builds on
             @param setHash The transaction set of that position
-            @param txns The ttENTROPY transactions of that set
+            @param txns The close-time transactions of that set
+            @param base What the validator said about the rest of that set
         */
         void
         addEntropySet(
             RCLCxLedger::ID const& prevLedger,
             RCLTxSet::ID const& setHash,
-            entropy_set::Txns txns);
+            entropy_set::Txns txns,
+            std::optional<entropy_set::BaseInfo> base = std::nullopt);
 
         /** featureRNG: a transaction set of this round that we did not make
             ourselves: one that arrived from a peer, or that a position names
-            and we held. Validators' positions differ by their ttENTROPY
+            and we held. Validators' positions differ by their close-time
             transactions and usually by nothing else, so the rest of this set
             is what other sets of the round are built from, as well as the
             rest of our own.
@@ -256,7 +258,10 @@ class RCLConsensus
             They are built from our own position, from the open ledger while
             we do not have a position (when a round first needs it, and
             after that only on a timer tick, see `tick`), and from the sets
-            given to addEntropyBase. A set a validator's entropy set named is
+            given to addEntropyBase. Once we have a position the open ledger
+            is looked at again, on a timer tick, when a validator lists
+            transactions for its base that we have not had in ours: they may
+            have reached us since. A set a validator's entropy set named is
             put where the position that names it finds it
             (InboundTransactions), and is handed to consensus as if it had
             been acquired from a peer if one already does. A set built on
@@ -317,9 +322,12 @@ class RCLConsensus
         std::shared_ptr<SHAMap>
         openTxSet(OpenView const& view) const;
 
-        /** featureRNG: push the ttENTROPY transactions of a position we are
-            proposing, unless another validator has already pushed the same
-            ones for the same position.
+        /** featureRNG: push the close-time transactions of a position we
+            are proposing (its ttENTROPY and vote pseudo-transactions),
+            unless another validator has already pushed the same ones for
+            the same position. With them goes the hash of the rest
+            of the position and, unless this round has had it already, the
+            short IDs of those transactions (see entropy_set::BaseInfo).
         */
         void
         shareEntropySet(RCLCxPeerPos::Proposal const& proposal);
@@ -651,15 +659,16 @@ public:
     void
     gotTxSet(NetClock::time_point const& now, RCLTxSet const& txSet);
 
-    /** featureRNG: a trusted validator pushed the ttENTROPY transactions of
-        one of its positions (see RCLEntropySet.h).
+    /** featureRNG: a trusted validator pushed the close-time transactions
+        of one of its positions (see RCLEntropySet.h).
 
         If they complete a transaction set we can otherwise build from our own
         position, consensus gets that set without requesting it from a peer.
 
         @param prevLedger The ledger the validator's position builds on
         @param setHash The transaction set of that position
-        @param txns The ttENTROPY transactions of that set
+        @param txns The close-time transactions of that set
+        @param base What the validator said about the rest of that set
         @return Whether the position builds on the ledger our round builds
                 on. As with a proposal, only then should it be relayed, so
                 that an old entropy set cannot be flooded again.
@@ -668,7 +677,8 @@ public:
     gotEntropySet(
         RCLCxLedger::ID const& prevLedger,
         RCLTxSet::ID const& setHash,
-        entropy_set::Txns txns);
+        entropy_set::Txns txns,
+        std::optional<entropy_set::BaseInfo> base = std::nullopt);
 
     // @see Consensus::prevLedgerID
     RCLCxLedger::ID

@@ -72,14 +72,15 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         return entropy_set::makeItem(s.slice());
     }
 
-    // Any other transaction a position may hold.
+    // Any other transaction a position may hold: one that comes from the
+    // open ledger, not one a validator adds when it closes.
     static boost::intrusive_ptr<SHAMapItem const>
     otherTx(std::uint32_t seq, std::uint32_t n)
     {
         Serializer s;
-        STTx(ttAMENDMENT, [&](auto& obj) {
+        STTx(ttEMIT_FAILURE, [&](auto& obj) {
             obj.setAccountID(sfAccount, AccountID());
-            obj.setFieldH256(sfAmendment, sha512Half(n));
+            obj.setFieldH256(sfTransactionHash, sha512Half(n));
             obj.setFieldU32(sfLedgerSequence, seq);
         }).add(s);
         return make_shamapitem(entropy_set::txID(s.slice()), s.slice());
@@ -370,7 +371,7 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         auto const ours = ourSet(env);
         if (!ours)
             return;
-        auto const ourEntropy = entropy_set::entropyTxns(*ours);
+        auto const ourEntropy = entropy_set::closeTxns(*ours);
         if (!BEAST_EXPECT(ourEntropy.size() == 1))
             return;
         BEAST_EXPECT(
@@ -564,7 +565,7 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         auto const ours = ourSet(env);
         if (!ours)
             return;
-        BEAST_EXPECT(entropy_set::entropyTxns(*ours).empty());
+        BEAST_EXPECT(entropy_set::closeTxns(*ours).empty());
         BEAST_EXPECT(hashOf(ours) == hashOf(makeSet(env, base)));
 
         auto const txns = sorted({entropyTx(seq, 1), entropyTx(seq, 2)});
@@ -593,7 +594,7 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         auto const ours = ourSet(env);
         if (!ours)
             return;
-        auto const ourEntropy = entropy_set::entropyTxns(*ours);
+        auto const ourEntropy = entropy_set::closeTxns(*ours);
 
         // Two validators hold a transaction we do not. Neither of their
         // sets can be built from our position.
@@ -646,6 +647,77 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
     }
 
     void
+    testNamedBase()
+    {
+        testcase("A base named and listed");
+        using namespace jtx;
+
+        Env env{*this, envconfig(validator, ""), supported_amendments()};
+        prepare(env);
+
+        // A second transaction in our open ledger.
+        {
+            Account const alice{"alice"};
+            Account const bob{"bob"};
+            env(pay(alice, bob, XRP(2)));
+        }
+
+        auto& ops = env.app().getOPs();
+        auto const prev = env.closed()->info().hash;
+        auto const seq = env.closed()->info().seq + 1;
+        auto const base = openTxns(env);
+        if (!BEAST_EXPECT(base.size() == 2))
+            return;
+
+        startRound(env);
+        closeOpenLedger(env);
+
+        uint256 const ourBase = hashOf(makeSet(env, base));
+
+        // An entropy set that names another base than ours is not built
+        // from ours, though the transactions would make the set it names.
+        auto const e3 = entropyTx(seq, 3);
+        auto const p3 = makeSet(env, with(base, {e3}));
+        BEAST_EXPECT(
+            ops.processEntropySet(prev, hashOf(p3), {e3}, sha512Half(ourBase)));
+        BEAST_EXPECT(!have(env, hashOf(p3)));
+
+        // One that names ours is.
+        BEAST_EXPECT(ops.processEntropySet(prev, hashOf(p3), {e3}, ourBase));
+        BEAST_EXPECT(have(env, hashOf(p3)));
+
+        // A validator that closed before either of our transactions reached
+        // it: the empty base needs no list.
+        auto const e4 = entropyTx(seq, 4);
+        auto const p4 = makeSet(env, {e4});
+        BEAST_EXPECT(ops.processEntropySet(prev, hashOf(p4), {e4}, uint256{}));
+        BEAST_EXPECT(have(env, hashOf(p4)));
+
+        // One that closed with the first of them only. Named alone, its
+        // base is not one we hold. Listed, it is put together from the
+        // transactions of ours.
+        auto const e5 = entropyTx(seq, 5);
+        auto const theirBase = makeSet(env, {base[0]});
+        auto const p5 = makeSet(env, {base[0], e5});
+        auto const info = entropy_set::describe(
+            *theirBase, entropy_set::shortIDKey(prev, hashOf(p5)));
+        BEAST_EXPECT(info.txns.size() == entropy_set::shortIDBytes);
+        BEAST_EXPECT(ops.processEntropySet(prev, hashOf(p5), {e5}, info.hash));
+        BEAST_EXPECT(!have(env, hashOf(p5)));
+        BEAST_EXPECT(ops.processEntropySet(
+            prev, hashOf(p5), {e5}, info.hash, info.txns));
+        BEAST_EXPECT(have(env, hashOf(p5)));
+
+        // The next validator on that base names it and nothing more.
+        auto const e6 = entropyTx(seq, 6);
+        auto const p6 = makeSet(env, {base[0], e6});
+        BEAST_EXPECT(ops.processEntropySet(prev, hashOf(p6), {e6}, info.hash));
+        BEAST_EXPECT(have(env, hashOf(p6)));
+
+        BEAST_EXPECT(phase(env) == ConsensusPhase::establish);
+    }
+
+    void
     testTracking()
     {
         testcase("Tracking server");
@@ -669,7 +741,7 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
         auto const ours = ourSet(env);
         if (!ours)
             return;
-        BEAST_EXPECT(entropy_set::entropyTxns(*ours).empty());
+        BEAST_EXPECT(entropy_set::closeTxns(*ours).empty());
 
         // the validators' initial positions
         auto const e1 = entropyTx(seq, 1);
@@ -706,6 +778,7 @@ public:
         testSameContent();
         testNotValidating();
         testOtherBase();
+        testNamedBase();
         testTracking();
     }
 };

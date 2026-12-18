@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -238,6 +239,18 @@ class PeerEntropySet_test : public beast::unit_test::suite
         return m;
     }
 
+    // What the packet says about the base of its position, if anything.
+    // Only for a packet whose base hash is of the right size.
+    static std::optional<entropy_set::BaseInfo>
+    baseOf(protocol::TMEntropySet const& m)
+    {
+        if (!m.has_basehash())
+            return std::nullopt;
+        return entropy_set::BaseInfo{
+            uint256{m.basehash()},
+            Blob(m.basetxns().begin(), m.basetxns().end())};
+    }
+
     // Sign whatever the packet holds now.
     static void
     sign(protocol::TMEntropySet& m, Validator const& v)
@@ -245,11 +258,15 @@ class PeerEntropySet_test : public beast::unit_test::suite
         std::vector<uint256> ids;
         for (auto const& tx : m.transactions())
             ids.push_back(entropy_set::txID(makeSlice(tx)));
+        auto const base = baseOf(m);
         auto const sig = signDigest(
             v.pk,
             v.sk,
             entropy_set::digest(
-                uint256{m.previousledger()}, uint256{m.sethash()}, ids));
+                uint256{m.previousledger()},
+                uint256{m.sethash()},
+                ids,
+                base ? &*base : nullptr));
         m.set_signature(sig.data(), sig.size());
     }
 
@@ -563,9 +580,31 @@ class PeerEntropySet_test : public beast::unit_test::suite
         BEAST_EXPECT(set == setHash(env, openTxns(env), {item}));
         BEAST_EXPECT(have(env, set));
 
+        // It names the rest of our position, and lists it: nobody has in
+        // this round.
+        auto const base = baseOf(m);
+        if (!BEAST_EXPECT(m.has_basehash() && base))
+            return;
+        auto const key = entropy_set::shortIDKey(prev, set);
+        Blob listed;
+        {
+            std::vector<std::uint64_t> ids;
+            for (auto const& tx : openTxns(env))
+                ids.push_back(entropy_set::shortID(key, tx->key()));
+            std::sort(ids.begin(), ids.end());
+            for (auto const id : ids)
+            {
+                for (std::size_t i = entropy_set::shortIDBytes; i-- > 0;)
+                    listed.push_back(static_cast<unsigned char>(id >> (8 * i)));
+            }
+        }
+        BEAST_EXPECT(base->hash == setHash(env, openTxns(env), {}));
+        BEAST_EXPECT(!listed.empty() && base->txns == listed);
+
         BEAST_EXPECT(verifyDigest(
             pk,
-            entropy_set::digest(prev, set, std::vector<uint256>{item->key()}),
+            entropy_set::digest(
+                prev, set, std::vector<uint256>{item->key()}, &*base),
             makeSlice(m.signature()),
             false));
     }
@@ -692,6 +731,37 @@ class PeerEntropySet_test : public beast::unit_test::suite
             },
             false);
 
+        // a base hash of the wrong size
+        rejected(
+            [](auto& m) { m.set_basehash(std::string(31, '\x01')); }, false);
+
+        // a list of the base's transactions without its hash
+        rejected(
+            [](auto& m) { m.set_basetxns(std::string(6, '\x01')); }, false);
+
+        // a list that is not whole short IDs, and one out of order
+        rejected(
+            [](auto& m) {
+                m.set_basehash(std::string(32, '\x01'));
+                m.set_basetxns(std::string(7, '\x01'));
+            },
+            false);
+        rejected(
+            [](auto& m) {
+                m.set_basehash(std::string(32, '\x01'));
+                m.set_basetxns(std::string(12, '\x01'));
+            },
+            false);
+
+        // What is said about the base is signed: the good packet's
+        // signature is not one for a packet that names a base.
+        rejected(
+            [&](auto& m) {
+                uint256 const other = sha512Half(set);
+                m.set_basehash(other.begin(), other.size());
+            },
+            false);
+
         // transactions out of order, and one twice
         rejected([](auto& m) { m.mutable_transactions()->SwapElements(0, 1); });
         rejected([](auto& m) {
@@ -699,12 +769,12 @@ class PeerEntropySet_test : public beast::unit_test::suite
             m.add_transactions(last);
         });
 
-        // something that is not a ttENTROPY
+        // something a validator does not add when it closes
         rejected([&](auto& m) {
             Serializer s;
-            STTx(ttAMENDMENT, [&](auto& obj) {
+            STTx(ttEMIT_FAILURE, [&](auto& obj) {
                 obj.setAccountID(sfAccount, AccountID());
-                obj.setFieldH256(sfAmendment, sha512Half(seq));
+                obj.setFieldH256(sfTransactionHash, sha512Half(seq));
                 obj.setFieldU32(sfLedgerSequence, seq);
             }).add(s);
             m.set_transactions(0, s.data(), s.size());

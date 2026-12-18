@@ -268,7 +268,10 @@ RCLConsensus::Adaptor::propose(RCLCxPeerPos::Proposal const& proposal)
 void
 RCLConsensus::Adaptor::shareEntropySet(RCLCxPeerPos::Proposal const& proposal)
 {
-    if (proposal.isBowOut() || !validatorKeys_.keys)
+    // Entropy sets are part of featureRNG. Without it a position can still
+    // hold close-time transactions, the votes of a flag ledger, but nobody
+    // is listening for them.
+    if (proposal.isBowOut() || !validatorKeys_.keys || !rngRound_)
         return;
 
     // Our positions are given to inboundTransactions_ as we take them.
@@ -282,18 +285,39 @@ RCLConsensus::Adaptor::shareEntropySet(RCLCxPeerPos::Proposal const& proposal)
         return;
     }
 
-    // Empty unless featureRNG is enabled.
-    auto const txns = entropy_set::entropyTxns(*set);
+    auto const parts = entropy_set::split(*set);
+    auto const& txns = parts.txns;
     if (txns.empty() || txns.size() > entropy_set::maxTxns)
         return;
 
-    auto const digest =
-        entropy_set::digest(proposal.prevLedger(), proposal.position(), txns);
+    auto const& prevLedger = proposal.prevLedger();
+    auto const baseHash = parts.base->getHash().as_uint256();
 
-    // The digest names the content, whoever signs it. Nothing to send if a
-    // validator that reached this position before us has already pushed it,
-    // or if we did with an earlier proposal (a close time change keeps the
-    // transaction set).
+    // Nothing to send if a validator that reached this position before us
+    // has pushed it. Whether it listed the transactions of the base or not
+    // is all the same: everybody that got its entropy set knows by now what
+    // the position is made of.
+    auto const content = entropy_set::Assembler::contentOf(
+        prevLedger, proposal.position(), txns, baseHash);
+    if (entropySets_.pushed(prevLedger, content) ||
+        entropySets_.pushed(
+            prevLedger,
+            entropy_set::digest(prevLedger, proposal.position(), txns)))
+        return;
+
+    // The transactions of the base are listed the first time the base is
+    // pushed in a round, by whoever gets to it first. After that its hash
+    // tells everybody which one it is.
+    auto const base = entropy_set::describe(
+        *parts.base,
+        entropy_set::shortIDKey(prevLedger, proposal.position()),
+        !entropySets_.described(prevLedger, baseHash));
+
+    auto const digest =
+        entropy_set::digest(prevLedger, proposal.position(), txns, &base);
+
+    // Nor if we pushed it ourselves with an earlier proposal (a close time
+    // change keeps the transaction set).
     auto const toSkip = app_.getHashRouter().shouldRelay(digest);
     if (!toSkip)
         return;
@@ -301,12 +325,14 @@ RCLConsensus::Adaptor::shareEntropySet(RCLCxPeerPos::Proposal const& proposal)
     auto const& keys = *validatorKeys_.keys;
 
     protocol::TMEntropySet msg;
-    msg.set_previousledger(
-        proposal.prevLedger().begin(), proposal.prevLedger().size());
+    msg.set_previousledger(prevLedger.begin(), prevLedger.size());
     msg.set_sethash(proposal.position().begin(), proposal.position().size());
     for (auto const& tx : txns)
         msg.add_transactions(tx->data(), tx->size());
     msg.set_nodepubkey(keys.publicKey.data(), keys.publicKey.size());
+    msg.set_basehash(base.hash.begin(), base.hash.size());
+    if (!base.txns.empty())
+        msg.set_basetxns(base.txns.data(), base.txns.size());
 
     auto const sig = signDigest(keys.publicKey, keys.secretKey, digest);
     msg.set_signature(sig.data(), sig.size());
@@ -314,8 +340,16 @@ RCLConsensus::Adaptor::shareEntropySet(RCLCxPeerPos::Proposal const& proposal)
     app_.getHashRouter().addSuppression(
         entropy_set::uniqueId(digest, keys.publicKey.slice(), sig));
 
+    entropySets_.sent(
+        prevLedger,
+        content,
+        base.txns.empty() ? std::nullopt : std::optional<uint256>{base.hash});
+
     JLOG(j_.debug()) << "RNG: pushing " << txns.size()
-                     << " entropy txns for position " << proposal.position();
+                     << " entropy txns for position " << proposal.position()
+                     << ", base " << base.hash << " with "
+                     << base.txns.size() / entropy_set::shortIDBytes
+                     << " txns listed";
 
     app_.overlay().foreach(send_if_not(
         std::make_shared<Message>(msg, protocol::mtENTROPY_SET),
@@ -326,9 +360,10 @@ void
 RCLConsensus::Adaptor::addEntropySet(
     RCLCxLedger::ID const& prevLedger,
     RCLTxSet::ID const& setHash,
-    entropy_set::Txns txns)
+    entropy_set::Txns txns,
+    std::optional<entropy_set::BaseInfo> base)
 {
-    entropySets_.push(prevLedger, setHash, std::move(txns));
+    entropySets_.push(prevLedger, setHash, std::move(txns), std::move(base));
 }
 
 void
@@ -376,23 +411,31 @@ RCLConsensus::Adaptor::rebuildEntropySets(
             return false;
 
         if (ours)
-        {
             entropySets_.base(*ours->map_);
-        }
-        else if (
-            open && (tick || !entropyOpen_) &&
-            (entropySets_.waiting() != 0 || !missing.empty()))
+
+        // We have not closed, but validators have. Their sets are built
+        // from what our position would be if we closed now, so that they
+        // are in place when we do. The first time a round needs that it is
+        // done there and then: waiting for the timer would leave the set of
+        // the first validator to close to be requested from a peer in every
+        // round. After that the open ledger, which is a new view after
+        // every transaction applied to it, is only gone through again on a
+        // timer tick, not for every message that reaches us, and it only
+        // ever takes the one slot that Assembler keeps for it.
+        //
+        // Once we have closed, the open ledger goes on taking the
+        // transactions that reach us. A validator that closed after us may
+        // hold some of them, and says so when it lists the transactions of
+        // its base. If one is missing from ours, the open ledger is where it
+        // will turn up.
+        bool lookAtOpen = false;
+        if (ours)
+            lookAtOpen = tick && entropySets_.starved() != 0;
+        else
+            lookAtOpen = open && (tick || !entropyOpen_) &&
+                (entropySets_.waiting() != 0 || !missing.empty());
+        if (lookAtOpen)
         {
-            // We have not closed, but validators have. Their sets are built
-            // from what our position would be if we closed now, so that
-            // they are in place when we do. The first time a round needs
-            // that it is done there and then: waiting for the timer would
-            // leave the set of the first validator to close to be requested
-            // from a peer in every round. After that the open ledger, which
-            // is a new view after every transaction applied to it, is only
-            // gone through again on a timer tick, not for every message
-            // that reaches us, and it only ever takes the one slot that
-            // Assembler keeps for it.
             if (auto const view = app_.openLedger().current();
                 view != entropyOpen_ && view->info().parentHash == prevLedger)
             {
@@ -431,6 +474,8 @@ RCLConsensus::Adaptor::rebuildEntropySets(
         {
             JLOG(j_.debug()) << "RNG: " << waiting
                              << " entropy sets waiting for a base to build on, "
+                             << entropySets_.starved()
+                             << " of them for txns we do not hold, "
                              << entropySets_.known() << " entropy txns known";
         }
     }
@@ -1381,7 +1426,8 @@ bool
 RCLConsensus::gotEntropySet(
     RCLCxLedger::ID const& prevLedger,
     RCLTxSet::ID const& setHash,
-    entropy_set::Txns txns)
+    entropy_set::Txns txns,
+    std::optional<entropy_set::BaseInfo> base)
 {
     try
     {
@@ -1389,7 +1435,8 @@ RCLConsensus::gotEntropySet(
 
         // Keep it even if it is not for our round: it may be for the round
         // we are about to start.
-        adaptor_.addEntropySet(prevLedger, setHash, std::move(txns));
+        adaptor_.addEntropySet(
+            prevLedger, setHash, std::move(txns), std::move(base));
         rebuildEntropySets();
 
         return prevLedger == consensus_.prevLedgerID();

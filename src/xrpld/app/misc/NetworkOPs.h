@@ -151,19 +151,25 @@ public:
     virtual void
     mapComplete(std::shared_ptr<SHAMap> const& map, bool fromAcquire) = 0;
 
-    /** featureRNG: a trusted validator pushed the ttENTROPY transactions of
-        one of its positions (see RCLEntropySet.h).
+    /** featureRNG: a trusted validator pushed the close-time transactions
+        of one of its positions (see RCLEntropySet.h).
 
         @param prevLedger The ledger the validator's position builds on
         @param setHash The transaction set of that position
-        @param txns The ttENTROPY transactions of that set
+        @param txns The close-time transactions of that set
+        @param baseHash The hash of the other transactions of that set as a
+                        transaction set, if the validator gave it
+        @param baseTxns The short IDs of those transactions, if the validator
+                        listed them (see entropy_set::BaseInfo)
         @return Whether the entropy set should be relayed
     */
     virtual bool
     processEntropySet(
         uint256 const& prevLedger,
         uint256 const& setHash,
-        std::vector<boost::intrusive_ptr<SHAMapItem const>> txns) = 0;
+        std::vector<boost::intrusive_ptr<SHAMapItem const>> txns,
+        std::optional<uint256> const& baseHash = std::nullopt,
+        Blob const& baseTxns = {}) = 0;
 
     // network state machine
     virtual bool
