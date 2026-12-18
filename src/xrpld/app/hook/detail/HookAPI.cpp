@@ -1050,6 +1050,24 @@ HookAPI::etxn_nonce() const
 
 using namespace hook_float;
 
+namespace {
+// fixHookUniversalNumber: XFL arithmetic through Number
+inline ripple::Number
+xfl_to_number(uint64_t f)
+{
+    int64_t const man = get_mantissa(f).value();
+    return ripple::Number{is_negative(f) ? -man : man, get_exponent(f).value()};
+}
+
+inline Expected<uint64_t, HookReturnCode>
+number_to_xfl(ripple::Number const& n)
+{
+    int64_t man = n.mantissa();
+    int32_t exp = n.exponent();
+    return normalize_xfl(man, exp);
+}
+}  // namespace
+
 Expected<uint64_t, HookReturnCode>
 HookAPI::float_set(int32_t exponent, int64_t mantissa) const
 {
@@ -1083,6 +1101,12 @@ HookAPI::float_multiply(uint64_t float1, uint64_t float2) const
 {
     if (float1 == 0 || float2 == 0)
         return 0;
+
+    if (useNumber())
+    {
+        NumberRoundModeGuard const rm{Number::towards_zero};
+        return number_to_xfl(xfl_to_number(float1) * xfl_to_number(float2));
+    }
 
     uint64_t man1 = get_mantissa(float1).value();
     int32_t exp1 = get_exponent(float1).value();
@@ -1189,6 +1213,39 @@ HookAPI::float_sum(uint64_t float1, uint64_t float2) const
     int64_t man2 =
         get_mantissa(float2).value() * (is_negative(float2) ? -1LL : 1LL);
     int32_t exp2 = get_exponent(float2).value();
+
+    // fixHookUniversalNumber: Number's addition is not an exact truncation in
+    // any rounding mode, so the sum is computed exactly in 128 bits and
+    // truncated like the other float APIs.
+    if (useNumber())
+    {
+        if (exp1 < exp2)
+        {
+            std::swap(man1, man2);
+            std::swap(exp1, exp2);
+        }
+        // More than 20 digits apart, the smaller operand cannot reach the 16
+        // digits that are kept: only its sign matters.
+        int32_t shift = exp1 - exp2;
+        if (shift > 20)
+        {
+            shift = 20;
+            man2 = man2 < 0 ? -1 : 1;
+        }
+        __int128 sum = man1;
+        for (int32_t i = 0; i < shift; ++i)
+            sum *= 10;
+        sum += man2;
+        int32_t exp = exp1 - shift;
+        // integer division truncates towards zero
+        while (sum > maxMantissa || sum < -maxMantissa)
+        {
+            sum /= 10;
+            ++exp;
+        }
+        int64_t man = static_cast<int64_t>(sum);
+        return normalize_xfl(man, exp);
+    }
 
     try
     {
@@ -2812,6 +2869,12 @@ HookAPI::float_divide_internal(uint64_t float1, uint64_t float2) const
         return Unexpected(DIVISION_BY_ZERO);
     if (float1 == 0)
         return 0;
+
+    if (useNumber())
+    {
+        NumberRoundModeGuard const rm{Number::towards_zero};
+        return number_to_xfl(xfl_to_number(float1) / xfl_to_number(float2));
+    }
 
     // special case: division by 1
     // RH TODO: add more special cases (division by power of 10)

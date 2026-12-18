@@ -175,6 +175,20 @@ make_float(uint64_t mantissa, int32_t exponent, bool neg)
     return out;
 }
 
+// fixHookUniversalNumber: XFL math goes through Number instead of the legacy
+// integer paths. XFL truncates, so every such path pins Number's rounding mode
+// to towards_zero. float_sum truncates as well, but adds in integers: Number's
+// addition does not truncate exactly. It only takes effect together with
+// fixUniversalNumber (the ST Number switch), which float_sum and
+// float_mulratio otherwise follow. Off when no transaction is being applied.
+inline bool
+useNumber()
+{
+    auto const& rules = ripple::getCurrentTransactionRules();
+    return ripple::getSTNumberSwitchover() && rules &&
+        rules->enabled(ripple::fixHookUniversalNumber);
+}
+
 /**
  * This function normalizes the mantissa and exponent passed, if it can.
  * It returns the XFL and mutates the supplied manitssa and exponent.
@@ -202,6 +216,31 @@ normalize_xfl(T& man, int32_t& exp, bool neg = false)
             man *= -1LL;
             neg = true;
         }
+    }
+
+    // fixHookUniversalNumber: normalize through Number, truncating like the
+    // legacy path below.
+    if (useNumber())
+    {
+        try
+        {
+            ripple::NumberRoundModeGuard const rm{ripple::Number::towards_zero};
+            ripple::IOUAmount const amt{
+                ripple::Number{static_cast<int64_t>(man), exp}};
+            man = amt.mantissa();
+            exp = amt == beast::zero ? 0 : amt.exponent();
+        }
+        catch (std::overflow_error const&)
+        {
+            return Unexpected(XFL_OVERFLOW);
+        }
+        auto const ret = make_float(static_cast<uint64_t>(man), exp, neg);
+        if constexpr (sman)
+        {
+            if (neg)
+                man *= -1LL;
+        }
+        return ret;
     }
 
     // mantissa order
