@@ -2211,6 +2211,301 @@ public:
     }
 
     void
+    test_float_universal_number(FeatureBitset features)
+    {
+        testcase("Test float universal number");
+
+        using namespace jtx;
+        using namespace hook_api;
+        using namespace hook;
+
+        auto const alice = Account{"alice"};
+        Env env{*this, features};
+        STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
+        OpenView ov{*env.current()};
+        ApplyContext applyCtx = createApplyContext(env, ov, invokeTx);
+        auto hookCtx =
+            makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+        auto& api = hookCtx.api();
+
+        auto float_exponent = [](uint64_t f) -> int32_t {
+            return ((int32_t)(((f) >> 54U) & 0xFFU)) - 97;
+        };
+
+        // Mirror Transactor::operator(), which scopes the current
+        // transaction rules for the duration of tx application.
+        CurrentTransactionRulesGuard rg(env.current()->rules());
+        bool const hookFix = features[fixHookUniversalNumber];
+        BEAST_EXPECT(
+            env.current()->rules().enabled(fixHookUniversalNumber) == hookFix);
+
+        // float_sum and float_mulratio follow the ST Number switch (stOn,
+        // from fixUniversalNumber) through IOUAmount. When
+        // fixHookUniversalNumber is enabled as well (hookOn), float_set,
+        // float_sto_set, float_multiply and float_divide/float_invert go
+        // through Number, truncating, and float_sum truncates the exact sum.
+        for (bool const stOn : {false, true})
+        {
+            NumberSO stNumberSO{stOn};
+            bool const hookOn = hookFix && stOn;
+
+            // float_set: 17 digits are truncated to a 16 digit mantissa
+            {
+                int64_t const m = 1234567890123456LL;
+                auto const pos = api.float_set(0, 12345678901234567LL);
+                BEAST_EXPECT(pos.has_value());
+                BEAST_EXPECT(api.float_mantissa(pos.value()).value() == m);
+                BEAST_EXPECT(float_exponent(pos.value()) == 1);
+                auto const neg = api.float_set(0, -12345678901234567LL);
+                BEAST_EXPECT(neg.has_value());
+                BEAST_EXPECT(api.float_mantissa(neg.value()).value() == m);
+                BEAST_EXPECT(float_exponent(neg.value()) == 1);
+                BEAST_EXPECT(api.float_sign(neg.value()) == 1);
+            }
+
+            // float_set: 16 nines. Legacy log10(double) rounds the mantissa
+            // order up and returns 1e16 (1000000000000000e1).
+            {
+                auto const r = api.float_set(0, 9999999999999999LL);
+                BEAST_EXPECT(r.has_value());
+                BEAST_EXPECT(
+                    api.float_mantissa(r.value()).value() ==
+                    (hookOn ? 9999999999999999LL : 1000000000000000LL));
+                BEAST_EXPECT(float_exponent(r.value()) == (hookOn ? 0 : 1));
+            }
+
+            // float_set: out-of-range exponents never yield a value. Without
+            // fix20261005 everything is INVALID_FLOAT.
+            {
+                bool const fixCodes =
+                    env.current()->rules().enabled(fix20261005);
+                auto const over = fixCodes ? EXPONENT_OVERSIZED : INVALID_FLOAT;
+                auto const under =
+                    fixCodes ? EXPONENT_UNDERSIZED : INVALID_FLOAT;
+                int32_t constexpr emax = std::numeric_limits<int32_t>::max();
+                int32_t constexpr emin = std::numeric_limits<int32_t>::min();
+                int64_t constexpr big = 1234567890123456789LL;
+
+                BEAST_EXPECT(api.float_set(emax, 1).error() == over);
+                BEAST_EXPECT(api.float_set(emin, big).error() == under);
+                // legacy normalization overflows its int32 exponent on
+                // these two (exp -= adjust), so they are not run there
+                if (hookOn)
+                {
+                    BEAST_EXPECT(api.float_set(emax, big).error() == over);
+                    BEAST_EXPECT(api.float_set(emin, 1).error() == under);
+                }
+                BEAST_EXPECT(api.float_set(200, 1).error() == over);
+                BEAST_EXPECT(api.float_set(-200, 1).error() == under);
+            }
+
+            // float_multiply: 1.7 * 1.111111111111111 = 1.8888888888888887
+            // is truncated, not rounded to 1.888888888888889
+            {
+                auto const op1 = api.float_set(-1, 17).value();
+                auto const op2 = api.float_set(-15, 1111111111111111LL).value();
+                auto const result = api.float_multiply(op1, op2).value();
+                auto const expected = api.float_set(-15, 1888888888888888LL);
+                BEAST_EXPECT(result == expected.value());
+            }
+
+            // float_divide 2/3 and float_invert 3
+            {
+                auto const two = api.float_set(0, 2).value();
+                auto const three = api.float_set(0, 3).value();
+                auto const q = api.float_divide(two, three).value();
+                BEAST_EXPECT(
+                    api.float_mantissa(q).value() ==
+                    (hookOn ? 6666666666666666LL : 6666666666666660LL));
+                BEAST_EXPECT(float_exponent(q) == -16);
+                auto const inv = api.float_invert(three).value();
+                BEAST_EXPECT(
+                    api.float_mantissa(inv).value() ==
+                    (hookOn ? 3333333333333333LL : 3333333333333330LL));
+            }
+
+            // float_divide / float_invert: 1.3111192185319005... and
+            // 3.8518705432981485...e-16 are truncated. The legacy long
+            // division is off by more than a unit.
+            {
+                auto const a = api.float_set(0, 6758635996899128LL).value();
+                auto const b = api.float_set(0, 5154859986315337LL).value();
+                auto const q = api.float_divide(a, b).value();
+                BEAST_EXPECT(
+                    api.float_mantissa(q).value() ==
+                    (hookOn ? 1311119218531900LL : 1311119218531906LL));
+                BEAST_EXPECT(float_exponent(q) == -15);
+                auto const c = api.float_set(0, 2596141248152525LL).value();
+                auto const inv = api.float_invert(c).value();
+                BEAST_EXPECT(
+                    api.float_mantissa(inv).value() ==
+                    (hookOn ? 3851870543298148LL : 3851870543298250LL));
+                BEAST_EXPECT(float_exponent(inv) == -31);
+            }
+
+            // float_sum: IOUAmount rounds to nearest with the ST switch; with
+            // fixHookUniversalNumber the exact sum is truncated.
+            {
+                auto const one = api.float_one();
+                auto const tiny = api.float_set(-17, 66).value();
+                auto const result = api.float_sum(one, tiny).value();
+                BEAST_EXPECT(
+                    result ==
+                    (stOn && !hookOn
+                         ? api.float_set(-15, 1000000000000001LL).value()
+                         : one));
+            }
+            if (hookOn)
+            {
+                auto const xfl = [&](int64_t m, int32_t e) {
+                    return api.float_set(e, m).value();
+                };
+                auto const sum = [&](uint64_t a, uint64_t b) {
+                    return api.float_sum(a, b).value();
+                };
+                int64_t const min = 1000000000000000LL;
+                int64_t const max = 9999999999999999LL;
+                auto const one = api.float_one();
+
+                // an operand too small to reach the kept digits still costs
+                // one unit when the signs differ
+                BEAST_EXPECT(sum(one, xfl(1, -40)) == one);
+                BEAST_EXPECT(sum(one, xfl(-1, -40)) == xfl(max, -16));
+                BEAST_EXPECT(
+                    sum(xfl(-min, -15), xfl(1, -40)) == xfl(-max, -16));
+                BEAST_EXPECT(
+                    sum(xfl(2 * min, -15), xfl(-1, -40)) ==
+                    xfl(2 * min - 1, -15));
+                // below a power of ten the unit is one digit lower
+                BEAST_EXPECT(
+                    sum(one, xfl(-5 * min, -31)) ==
+                    xfl(9999999999999995LL, -16));
+                // cancellation
+                BEAST_EXPECT(sum(one, xfl(-max, -16)) == xfl(min, -31));
+                BEAST_EXPECT(sum(xfl(max, 3), xfl(-max, 3)) == 0);
+                // underflow is zero, overflow an error
+                BEAST_EXPECT(sum(xfl(min + 1, -96), xfl(-min, -96)) == 0);
+                BEAST_EXPECT(
+                    api.float_sum(xfl(max, 80), xfl(max, 80)).error() ==
+                    XFL_OVERFLOW);
+            }
+
+            // float_mulratio(1.0, 2/3)
+            for (uint32_t const up : {0u, 1u})
+            {
+                auto const r = api.float_mulratio(api.float_one(), up, 2, 3);
+                BEAST_EXPECT(r.has_value());
+                BEAST_EXPECT(
+                    api.float_mantissa(r.value()).value() ==
+                    6666666666666666LL + up + (stOn ? 1 : 0));
+                BEAST_EXPECT(float_exponent(r.value()) == -16);
+            }
+
+            // float_sto_set: IOU amounts with exponent -16. A 17 digit
+            // mantissa is truncated in both modes; 16 nines only survive
+            // without the legacy log10.
+            struct StoCase
+            {
+                uint64_t man;
+                int64_t mantissa;
+                int32_t exponent;
+            };
+            for (auto const& c : {
+                     StoCase{12345678901234567ULL, 1234567890123456LL, -15},
+                     StoCase{
+                         9999999999999999ULL,
+                         hookOn ? 9999999999999999LL : 1000000000000000LL,
+                         hookOn ? -16 : -15},
+                 })
+            {
+                int64_t const exp = -16;
+                uint64_t const man = c.man;
+                uint8_t const expField = (uint8_t)(exp + 97);
+
+                Bytes data(8);
+                data[0] = 0b11000000U | (expField >> 2U);
+                data[1] = (uint8_t)(((expField & 0x3U) << 6U) |
+                                    ((man >> 48U) & 0x3FU));
+                data[2] = (uint8_t)((man >> 40U) & 0xFFU);
+                data[3] = (uint8_t)((man >> 32U) & 0xFFU);
+                data[4] = (uint8_t)((man >> 24U) & 0xFFU);
+                data[5] = (uint8_t)((man >> 16U) & 0xFFU);
+                data[6] = (uint8_t)((man >> 8U) & 0xFFU);
+                data[7] = (uint8_t)(man & 0xFFU);
+
+                auto const result = api.float_sto_set(data);
+                BEAST_EXPECT(result.has_value());
+                if (result.has_value())
+                {
+                    BEAST_EXPECT(
+                        api.float_mantissa(result.value()).value() ==
+                        c.mantissa);
+                    BEAST_EXPECT(float_exponent(result.value()) == c.exponent);
+                }
+            }
+
+            // slot_float: an XRP amount is normalized from drops * 10^-6.
+            // 17 digit drops lose their last digit by truncation in both
+            // modes. 16 digits or fewer are exact, except that the legacy
+            // log10 turns 16 nines into 1e16.
+            {
+                struct Case
+                {
+                    int64_t drops;
+                    int64_t mantissa;
+                    int32_t exponent;
+                };
+                for (auto const& c : {
+                         Case{12345678901234567LL, 1234567890123456LL, -5},
+                         Case{12345678901234565LL, 1234567890123456LL, -5},
+                         Case{12345678901234575LL, 1234567890123457LL, -5},
+                         Case{-12345678901234567LL, 1234567890123456LL, -5},
+                         Case{1234567890123456LL, 1234567890123456LL, -6},
+                         Case{10LL, 1000000000000000LL, -20},
+                         Case{
+                             9999999999999999LL,
+                             hookOn ? 9999999999999999LL : 1000000000000000LL,
+                             hookOn ? -6 : -5},
+                     })
+                {
+                    STObject obj(sfGeneric);
+                    obj.setFieldAmount(sfAmount, STAmount{XRPAmount{c.drops}});
+                    auto storage = std::make_shared<STObject const>(obj);
+                    StubHookContext stubCtx{};
+                    stubCtx.slot[1] = {
+                        .storage = storage,
+                        .entry = &storage->getFieldAmount(sfAmount)};
+                    auto slotCtx = makeStubHookContext(
+                        applyCtx, alice.id(), alice.id(), stubCtx);
+                    auto const r = slotCtx.api().slot_float(1);
+                    BEAST_EXPECT(r.has_value());
+                    if (!r.has_value())
+                        continue;
+                    BEAST_EXPECT(
+                        api.float_mantissa(r.value()).value() == c.mantissa);
+                    BEAST_EXPECT(float_exponent(r.value()) == c.exponent);
+                    BEAST_EXPECT(
+                        api.float_sign(r.value()) == (c.drops < 0 ? 1 : 0));
+                }
+            }
+
+            // overflow / underflow
+            {
+                // 1e+95 * 1e+95 -> overflow
+                BEAST_EXPECT(
+                    api.float_multiply(
+                           7801234554605699072LL, 7801234554605699072LL)
+                        .error() == XFL_OVERFLOW);
+
+                // 1e-65 * 1e-65 -> underflow to canonical 0
+                auto const tinyOp =
+                    api.float_set(-80, 1000000000000000LL).value();
+                BEAST_EXPECT(api.float_multiply(tinyOp, tinyOp).value() == 0);
+            }
+        }
+    }
+
+    void
     test_hook_account(FeatureBitset features)
     {
         testcase("Test hook_account");
@@ -5240,6 +5535,11 @@ public:
         test_float_sto(features);
         test_float_sto_set(features);
         test_float_sum(features);
+        test_float_universal_number(features);
+        test_float_universal_number(features - fixHookUniversalNumber);
+        test_float_universal_number(features - fix20261005);
+        test_float_universal_number(
+            features - fix20261005 - fixHookUniversalNumber);
 
         test_hook_account(features);
         test_hook_again(features);
