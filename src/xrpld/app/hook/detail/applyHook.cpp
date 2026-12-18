@@ -11,6 +11,7 @@
 #include <xrpl/basics/Slice.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/ErrorCodes.h>
+#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/st.h>
@@ -3477,12 +3478,10 @@ DEFINE_HOOK_FUNCTION(int32_t, _g, uint32_t id, uint32_t maxitr)
         return RC_ROLLBACK;
     }
 
-    if (hookCtx.guard_map.find(id) == hookCtx.guard_map.end())
-        hookCtx.guard_map[id] = 1;
-    else
-        hookCtx.guard_map[id]++;
+    // operator[] inserts 0 on first sight, so the first call counts 1
+    auto const cnt = ++hookCtx.guard_map[id];
 
-    if (hookCtx.guard_map[id] > maxitr)
+    if (cnt > maxitr)
     {
         if (id > 0xFFFFU)
         {
@@ -3490,13 +3489,13 @@ DEFINE_HOOK_FUNCTION(int32_t, _g, uint32_t id, uint32_t maxitr)
                 << "HookInfo[" << HC_ACC() << "]: Macro guard violation. "
                 << "Src line: " << (id & 0xFFFFU) << " "
                 << "Macro line: " << (id >> 16) << " "
-                << "Iterations: " << hookCtx.guard_map[id];
+                << "Iterations: " << cnt;
         }
         else
         {
             JLOG(j.trace()) << "HookInfo[" << HC_ACC() << "]: Guard violation. "
                             << "Src line: " << id << " "
-                            << "Iterations: " << hookCtx.guard_map[id];
+                            << "Iterations: " << cnt;
         }
         hookCtx.result.exitType = hook_api::ExitType::ROLLBACK;
         hookCtx.result.exitCode = (int64_t)GUARD_VIOLATION;
@@ -3982,13 +3981,13 @@ DEFINE_HOOK_FUNCTION(
         if (kread_len < 1)
             return TOO_SMALL;
 
-        if (kread_len > hook::maxHookParameterKeySize())
+        if (kread_len > maxHookParameterKeySize)
             return TOO_BIG;
 
         if (hread_len != 32)
             return INVALID_ARGUMENT;
 
-        if (read_len > hook::maxHookParameterValueSize())
+        if (read_len > maxHookParameterValueSize)
             return TOO_BIG;
     }
 
