@@ -67,8 +67,9 @@ public:
             storeBatch(*backend, batch);
 
             // Durability on demand: RocksDB drains its write queue and
-            // syncs its WAL; in-memory backends have nothing to wait for;
-            // NuDB commits on its own thread and cannot promise it.
+            // syncs its WAL; mmap commits on the calling thread; in-memory
+            // backends have nothing to wait for; NuDB commits on its own
+            // thread and cannot promise it.
             backend->store(batch.front());
             bool const durable = backend->syncDurable();
             BEAST_EXPECT(durable == (type != "nudb"));
@@ -147,6 +148,10 @@ public:
         testBackend("memory", seedValue);
         testBackend("rwdb", seedValue);
         testBackend("nudb", seedValue);
+
+#if defined(__linux__) || defined(__APPLE__)
+        testBackend("mmap", seedValue);
+#endif
 
 #if RIPPLE_ROCKSDB_AVAILABLE
         testBackend("rocksdb", seedValue);
