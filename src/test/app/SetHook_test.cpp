@@ -15284,6 +15284,9 @@ public:
         auto const alice = Account{"alice"};
         auto const bob = Account{"bob"};
 
+        // KEYLET_TICKET takes a 20 byte account id and a 4 byte ticket
+        // sequence, the same layout as KEYLET_CRON. The hook hands the
+        // keylet (or the error) back to the test through accept().
         TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
@@ -15301,12 +15304,13 @@ public:
                 uint32_t e,
                 uint32_t f
             );
+            #define OUT_OF_BOUNDS -1
             #define INVALID_ARGUMENT -7
             #define KEYLET_TICKET 13
             #define ASSERT(x)\
                 if (!(x))\
                     rollback((uint32_t)#x, sizeof(#x), __LINE__);
-            #define SBUF(x) x,sizeof(x)
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
             int64_t hook(uint32_t reserved)
             {
                 _g(1,1);
@@ -15314,28 +15318,31 @@ public:
                 ASSERT(hook_account(SBUF(acc)) == 20);
 
                 uint8_t buf[34];
-                int64_t e = util_keylet(buf, 34, KEYLET_TICKET, SBUF(acc), 5, 0, 0, 0);
+                int64_t e = util_keylet(SBUF(buf), KEYLET_TICKET, SBUF(acc), 5, 0, 0, 0);
+
+                // without fixUtilKeyletTicket this is INVALID_ARGUMENT
                 if (e != 34)
                     return accept(0, 0, e);
 
-                // non-zero d, e, f are rejected
-                ASSERT(util_keylet(buf, 34, KEYLET_TICKET, SBUF(acc), 5, 1, 0, 0) == INVALID_ARGUMENT);
-                ASSERT(util_keylet(buf, 34, KEYLET_TICKET, SBUF(acc), 5, 0, 1, 0) == INVALID_ARGUMENT);
-                ASSERT(util_keylet(buf, 34, KEYLET_TICKET, SBUF(acc), 5, 0, 0, 1) == INVALID_ARGUMENT);
-                // account id must be 20 bytes
-                ASSERT(util_keylet(buf, 34, KEYLET_TICKET, acc, 19, 5, 0, 0, 0) == INVALID_ARGUMENT);
+                // there is no 32 byte hash form, and d, e, f must be 0
+                ASSERT(util_keylet(SBUF(buf), KEYLET_TICKET, SBUF(acc), (uint32_t)buf, 32, 0, 0) == INVALID_ARGUMENT);
+                ASSERT(util_keylet(SBUF(buf), KEYLET_TICKET, SBUF(acc), 5, 1, 0, 0) == INVALID_ARGUMENT);
+                ASSERT(util_keylet(SBUF(buf), KEYLET_TICKET, SBUF(acc), 5, 0, 1, 0) == INVALID_ARGUMENT);
+                ASSERT(util_keylet(SBUF(buf), KEYLET_TICKET, SBUF(acc), 5, 0, 0, 1) == INVALID_ARGUMENT);
+
+                // the account id must be present, in bounds and 20 bytes
+                ASSERT(util_keylet(SBUF(buf), KEYLET_TICKET, 0, 0, 5, 0, 0, 0) == INVALID_ARGUMENT);
+                ASSERT(util_keylet(SBUF(buf), KEYLET_TICKET, 1000000, 20, 5, 0, 0, 0) == OUT_OF_BOUNDS);
+                ASSERT(util_keylet(SBUF(buf), KEYLET_TICKET, (uint32_t)acc, 19, 5, 0, 0, 0) == INVALID_ARGUMENT);
 
                 return accept(SBUF(buf), e);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         for (auto const hasFix : {true, false})
         {
-            auto f = features;
-            if (!hasFix)
-                f = f - fixUtilKeyletTicket;
-
-            Env env{*this, f};
+            Env env{*this, hasFix ? features : features - fixUtilKeyletTicket};
 
             env.fund(XRP(10000), alice);
             env.fund(XRP(10000), bob);
@@ -15346,6 +15353,7 @@ public:
                 M("set util_keylet ticket"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 211);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)),
@@ -15364,13 +15372,15 @@ public:
 
             if (!hasFix)
             {
-                // INVALID_ARGUMENT (-7), sign-encoded
+                // INVALID_ARGUMENT (-7): negative codes set the top bit
                 BEAST_EXPECT(returnCode == 0x8000000000000007ULL);
                 continue;
             }
 
             BEAST_EXPECT(returnCode == 34);
 
+            // a serialized keylet is the 2 byte ledger entry type, big
+            // endian, followed by the 32 byte key
             auto const kl = keylet::ticket(alice.id(), 5);
             Blob expected;
             expected.push_back((kl.type >> 8) & 0xFFU);
@@ -16993,12 +17003,12 @@ public:
         test_trace_float(features);  //
         test_trace_num(features);    //
 
-        test_util_accid(features);    //
-        test_util_keylet(features);   //
-        test_util_keylet_ticket(features);
-        test_util_raddr(features);    //
-        test_util_sha512h(features);  //
-        test_util_verify(features);   //
+        test_util_accid(features);          //
+        test_util_keylet(features);         //
+        test_util_keylet_ticket(features);  //
+        test_util_raddr(features);          //
+        test_util_sha512h(features);        //
+        test_util_verify(features);         //
     }
 
 public:
