@@ -476,6 +476,64 @@ public:
     }
 
     void
+    testAccountLinesURITokenMarker()
+    {
+        testcase("Entry pointed to by marker is a URI token");
+        using namespace test::jtx;
+        Env env(*this);
+
+        Account const alice{"alice"};
+        Account const becky{"becky"};
+        Account const gw1{"gw1"};
+        env.fund(XRP(10000), alice, becky, gw1);
+        env.close();
+
+        for (int i = 0; i < 64; ++i)
+            env(uritoken::mint(alice, "uri-" + std::to_string(i)));
+        env.close();
+
+        auto const EUR = gw1["EUR"];
+        env(trust(alice, EUR(200)));
+        env(trust(becky, EUR(200)));
+        env.close();
+
+        std::string const tokenIndex =
+            to_string(uritoken::tokenid(alice, "uri-63"));
+        std::string aliceMarker;
+        std::size_t foundLines = 0;
+        Json::Value aliceLines = env.rpc(
+            "json",
+            "account_lines",
+            R"({"account": ")" + alice.human() + R"(", "limit": 1})");
+        BEAST_EXPECT(!aliceLines[jss::result].isMember(jss::error_message));
+        while (aliceLines[jss::result].isMember(jss::marker))
+        {
+            std::string const marker =
+                aliceLines[jss::result][jss::marker].asString();
+            if (marker.substr(0, marker.find(',')) == tokenIndex)
+                aliceMarker = marker;
+            aliceLines = env.rpc(
+                "json",
+                "account_lines",
+                R"({"account": ")" + alice.human() +
+                    R"(", "limit": 1, )"
+                    R"("marker": ")" +
+                    marker + R"("})");
+            BEAST_EXPECT(!aliceLines[jss::result].isMember(jss::error_message));
+            foundLines += aliceLines[jss::result][jss::lines].size();
+        }
+        BEAST_EXPECT(foundLines == 1);
+        BEAST_EXPECT(aliceMarker == tokenIndex + ",1");
+
+        auto const beckyLines = env.rpc(
+            "json",
+            "account_lines",
+            R"({"account": ")" + becky.human() + R"(", "marker": ")" +
+                aliceMarker + R"("})");
+        BEAST_EXPECT(beckyLines[jss::result].isMember(jss::error_message));
+    }
+
+    void
     testAccountLineDelete()
     {
         testcase("Entry pointed to by marker is removed");
@@ -1494,6 +1552,7 @@ public:
     {
         testAccountLines();
         testAccountLinesMarker();
+        testAccountLinesURITokenMarker();
         testAccountLineDelete();
         testAccountLinesWalkMarkers();
         testAccountLines2();
