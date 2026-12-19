@@ -17058,17 +17058,15 @@ public:
         testHookOnV2(features - featureHookOnV2 - featureHookOnV2_1);
         testHookName(features);
 
-        // fixNamedHooksAgainAsWeak only matters where NamedHooks is enabled;
-        // run it with the fix off and on
-        if (features[featureNamedHooks])
+        // fixNamedHooksAgainAsWeak: run with the fix off and on. A HookName
+        // can only be set where NamedHooks is enabled, but HookOn can exclude
+        // a position either way
+        for (auto const& f : {features - fixNamedHooksAgainAsWeak, features})
         {
-            for (auto const& f :
-                 {features - fixNamedHooksAgainAsWeak, features})
-            {
+            if (f[featureNamedHooks])
                 testNamedPosition(f);
-                testHookOnPosition(f);
-                testNormalAgainAsWeak(f);
-            }
+            testHookOnPosition(f);
+            testNormalAgainAsWeak(f);
         }
 
         testFillCopy(features);
