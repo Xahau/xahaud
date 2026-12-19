@@ -2108,7 +2108,7 @@ Transactor::doTSH(
 void
 Transactor::doAgainAsWeak(
     AccountID const& hookAccountID,
-    std::set<uint256> const& hookHashes,
+    AgainAsWeakRequests const& requests,
     hook::HookStateMap& stateMap,
     std::vector<hook::HookResult>& results,
     std::shared_ptr<STObject const> const& provisionalMeta)
@@ -2138,8 +2138,19 @@ Transactor::doAgainAsWeak(
 
         uint256 const& hookHash = hookObj.getFieldH256(sfHookHash);
 
-        if (hookHashes.find(hookObj.getFieldH256(sfHookHash)) ==
-            hookHashes.end())
+        auto const request = requests.find(hookHash);
+        if (request == requests.end())
+            continue;
+
+        // fixNamedHooksAgainAsWeak: the request is made by a hook at a
+        // position in the chain, not by every position that holds the same
+        // hash. Another position with the same hash may carry a HookName or
+        // HookOn that kept it from executing for this transaction at all, and
+        // it must not be run here. This also keeps the set of hooks run
+        // here a subset of what calculateHookChainFee charged for.
+        if (view().rules().enabled(fixNamedHooksAgainAsWeak) &&
+            request->second.find(static_cast<uint8_t>(hook_no - 1)) ==
+                request->second.end())
             continue;
 
         auto const& hookDef = view().read(keylet::hookDefinition(hookHash));
@@ -2273,7 +2284,7 @@ Transactor::operator()()
     // AgainAsWeak map stores information about accounts whose strongly executed
     // hooks request an additional weak execution after the otxn has finished
     // application to the ledger
-    std::map<AccountID, std::set<uint256>> aawMap;
+    std::map<AccountID, AgainAsWeakRequests> aawMap;
 
     std::vector<std::pair<AccountID, bool>> tsh =
         hook::getTransactionalStakeHolders(ctx_.tx, ctx_.view());
@@ -2342,10 +2353,8 @@ Transactor::operator()()
             hook::finalizeHookResult(hookResult, ctx_, isTesSuccess(result));
             if (hookResult.executeAgainAsWeak)
             {
-                if (aawMap.find(hookResult.account) == aawMap.end())
-                    aawMap[hookResult.account] = {hookResult.hookHash};
-                else
-                    aawMap[hookResult.account].emplace(hookResult.hookHash);
+                aawMap[hookResult.account][hookResult.hookHash].insert(
+                    hookResult.hookChainPosition);
             }
         }
     }
@@ -2388,7 +2397,7 @@ ApplyResult
 Transactor::finishApply(
     TER result,
     bool hooksEnabled,
-    std::map<AccountID, std::set<uint256>>& aawMap,
+    std::map<AccountID, AgainAsWeakRequests>& aawMap,
     std::vector<std::pair<AccountID, bool>>& tsh)
 {
     bool applied = isTesSuccess(result);
@@ -2775,8 +2784,8 @@ Transactor::finishApply(
         doTSH(false, tsh, stateMap, weakResults, proMeta);
 
         // execute any hooks that nominated for 'again as weak'
-        for (auto const& [accID, hookHashes] : aawMap)
-            doAgainAsWeak(accID, hookHashes, stateMap, weakResults, proMeta);
+        for (auto const& [accID, requests] : aawMap)
+            doAgainAsWeak(accID, requests, stateMap, weakResults, proMeta);
 
         // write hook results
         {
