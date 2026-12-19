@@ -367,6 +367,7 @@ enum TECcodes : TERUnderlyingType {
     tecARRAY_TOO_LARGE = 197,
     tecLOCKED = 198,
     tecBAD_CREDENTIALS = 199,
+    tecBAD_HOT_PATCH = 200,
     tecLAST_POSSIBLE_ENTRY = 255,
 };
 

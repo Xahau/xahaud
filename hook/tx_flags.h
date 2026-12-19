@@ -108,6 +108,19 @@ enum CronSetFlags : uint32_t {
     tfCronUnset = 0x00000001,
 };
 
+enum HotPatchProposeFlags : uint32_t {
+    tfHotPatchWithdraw = 0x00010000,
+};
+
+enum HotPatchDataFlags : uint32_t {
+    tfHotPatchRestart = 0x00010000,
+};
+
+enum EnableHotPatchFlags : uint32_t {
+    tfHotPatchArm = 0x00040000,
+    tfHotPatchActivate = 0x00080000,
+};
+
 enum AMMClawbackFlags : uint32_t {
     tfClawTwoAssets = 0x00000001,
 };

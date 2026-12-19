@@ -28,6 +28,7 @@
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/misc/AmendmentTable.h>
 #include <xrpld/app/misc/HashRouter.h>
+#include <xrpld/app/misc/HotPatchManager.h>
 #include <xrpld/app/misc/LoadFeeTrack.h>
 #include <xrpld/app/misc/NegativeUNLVote.h>
 #include <xrpld/app/misc/NetworkOPs.h>
@@ -396,6 +397,8 @@ RCLConsensus::Adaptor::onClose(
                 feeVote_->doVoting(prevLedger, validations, initialSet);
                 app_.getAmendmentTable().doVoting(
                     prevLedger, validations, initialSet, j_);
+                app_.getHotPatchManager().doVoting(
+                    prevLedger, validations, initialSet);
             }
         }
         else if (
@@ -1037,6 +1040,9 @@ RCLConsensus::Adaptor::validate(
                 if (!amendments.empty())
                     v.setFieldV256(
                         sfAmendments, STVector256(sfAmendments, amendments));
+
+                // Hot patches
+                app_.getHotPatchManager().doValidation(*ledger.ledger_, v);
             }
         });
 

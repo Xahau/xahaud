@@ -652,6 +652,62 @@ LEDGER_ENTRY(ltMANIFEST, 0x004D, Manifest, manifest_entry, ({
     {sfPreviousTxnLgrSeq,   soeREQUIRED},
 }))
 
+/** featureHotPatch: a hot patch, from proposal until it is superseded.
+
+    The key is derived from sfHotPatchID, which commits to sfAmendment, to
+    sfAmendments and to the ImageID, digest and size of every entry of
+    sfHotPatchImages.
+
+    sfAmendment is the amendment the patch enables when it activates.
+    sfAmendments are amendments that earlier patches enabled and whose code
+    this patch carries forward: a patch is cumulative, and replaces the one
+    before it for each image it has a blob for.
+
+    sfLedgerSequence is the ledger the patch was proposed in until it is
+    armed, and the ledger it was armed in from then on. sfCloseTime is
+    present while the patch holds a majority of validators' votes and has not
+    yet been armed.
+
+    \sa keylet::hotPatch
+ */
+LEDGER_ENTRY(ltHOT_PATCH, 0x4850, HotPatch, hot_patch, ({
+    {sfHotPatchID,          soeREQUIRED},
+    {sfOwner,               soeREQUIRED},
+    {sfLedgerSequence,      soeREQUIRED},
+    {sfAmendment,           soeOPTIONAL},
+    {sfAmendments,          soeOPTIONAL},
+    {sfURI,                 soeOPTIONAL},
+    {sfCloseTime,           soeOPTIONAL},
+    {sfHotPatchImages,      soeREQUIRED},
+    {sfPreviousTxnID,       soeREQUIRED},
+    {sfPreviousTxnLgrSeq,   soeREQUIRED},
+}))
+
+/** featureHotPatch: hotpatch::dataPageSize bytes of one image's blob.
+
+    \sa keylet::hotPatchPage
+ */
+LEDGER_ENTRY(ltHOT_PATCH_PAGE, 0x4847, HotPatchPage, hot_patch_page, ({
+    {sfBlob,                soeREQUIRED},
+    {sfPreviousTxnID,       soeREQUIRED},
+    {sfPreviousTxnLgrSeq,   soeREQUIRED},
+}))
+
+/** featureHotPatch: the patches validators have voted for.
+
+    A singleton. sfHotPatches holds the PatchID of every patch that has a
+    majority, is armed or is active, in the order they got their majority.
+    The patch in force for an image is the last active one that carries a
+    blob for it.
+
+    \sa keylet::hotPatches
+ */
+LEDGER_ENTRY(ltHOT_PATCHES, 0x4853, HotPatches, hot_patches, ({
+    {sfHotPatches,          soeREQUIRED},
+    {sfPreviousTxnID,       soeREQUIRED},
+    {sfPreviousTxnLgrSeq,   soeREQUIRED},
+}))
+
 #undef LEDGER_ENTRY_EXPAND
 #undef LEDGER_ENTRY_DUPLICATE
 

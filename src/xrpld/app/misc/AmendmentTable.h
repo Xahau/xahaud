@@ -80,6 +80,16 @@ public:
     virtual bool
     isSupported(uint256 const& amendment) const = 0;
 
+    /** Record that the code for `amendment` has been hot patched into this
+        process (featureHotPatch), so that the amendment counts as
+        supported from here on.
+
+        The amendment is never voted for on the strength of this: it is
+        enabled by the hot patch that carries it, not by an amendment vote.
+    */
+    virtual void
+    markHotPatched(uint256 const& amendment, std::string const& name) = 0;
+
     /**
      * @brief returns true if one or more amendments on the network
      * have been enabled that this server does not support

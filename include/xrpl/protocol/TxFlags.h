@@ -245,6 +245,24 @@ enum CronSetFlags : uint32_t {
 };
 constexpr std::uint32_t const tfCronSetMask = ~(tfUniversal | tfCronUnset);
 
+// HotPatchPropose Flags:
+enum HotPatchProposeFlags : uint32_t {
+    tfHotPatchWithdraw = 0x00010000,
+};
+constexpr std::uint32_t const tfHotPatchProposeMask = ~(tfUniversal | tfHotPatchWithdraw);
+
+// HotPatchData Flags:
+enum HotPatchDataFlags : uint32_t {
+    tfHotPatchRestart = 0x00010000,
+};
+constexpr std::uint32_t const tfHotPatchDataMask = ~(tfUniversal | tfHotPatchRestart);
+
+// EnableHotPatch flags, in addition to tfGotMajority and tfLostMajority:
+enum EnableHotPatchFlags : uint32_t {
+    tfHotPatchArm = 0x00040000,
+    tfHotPatchActivate = 0x00080000,
+};
+
 // AMM Flags:
 constexpr std::uint32_t tfLPToken                          = 0x00010000;
 constexpr std::uint32_t tfWithdrawAll                      = 0x00020000;

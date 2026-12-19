@@ -96,6 +96,9 @@ enum class HashPrefix : std::uint32_t {
 
     /** Credentials signature */
     credential = detail::make_hash_prefix('C', 'R', 'D'),
+
+    /** Hot patch contents to give PatchID */
+    hotPatch = detail::make_hash_prefix('H', 'P', 'T'),
 };
 
 template <class Hasher>
