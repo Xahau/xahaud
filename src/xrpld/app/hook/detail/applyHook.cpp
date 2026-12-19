@@ -2371,8 +2371,14 @@ DEFINE_HOOK_FUNCTION(
             }
 
                 // keylets that take 20 byte account id, and 4 byte uint
+            case keylet_code::TICKET:
             case keylet_code::CRON: {
-                if (!applyCtx.view().rules().enabled(featureCron))
+                // TICKET had no case here before fixUtilKeyletTicket, so
+                // without the amendment it must stay INVALID_ARGUMENT
+                bool const isTicket = keylet_type == keylet_code::TICKET;
+
+                if (!applyCtx.view().rules().enabled(
+                        isTicket ? fixUtilKeyletTicket : featureCron))
                     return INVALID_ARGUMENT;
 
                 if (a == 0 || b == 0)
@@ -2392,7 +2398,8 @@ DEFINE_HOOK_FUNCTION(
 
                 uint32_t seq = c;
 
-                ripple::Keylet kl = ripple::keylet::cron(seq, id);
+                ripple::Keylet kl = isTicket ? ripple::keylet::ticket(id, seq)
+                                             : ripple::keylet::cron(seq, id);
 
                 return serialize_keylet(kl, memory, write_ptr, write_len);
             }
