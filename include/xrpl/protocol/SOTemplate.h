@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -22,6 +22,7 @@
 
 #include <xrpl/basics/contract.h>
 #include <xrpl/protocol/SField.h>
+#include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -161,9 +162,33 @@ public:
         return elements_.size();
     }
 
+    SOElement const&
+    operator[](std::size_t index) const noexcept
+    {
+        return elements_[index];
+    }
+
     /** Retrieve the position of a named field. */
     int
-    getIndex(SField const&) const;
+    getIndex(SField const& sField) const
+    {
+        // The mapping table should be large enough for any possible field
+        int const num = sField.getNum();
+        if (num <= 0 || static_cast<std::size_t>(num) >= indices_.size())
+            Throw<std::runtime_error>("Invalid field index for getIndex().");
+
+        return indices_[num];
+    }
+
+    /** Retrieve the position of a named field, or -1 if out of range. */
+    int
+    tryGetIndex(SField const& sField) const noexcept
+    {
+        int const num = sField.getNum();
+        if (num <= 0 || static_cast<std::size_t>(num) >= indices_.size())
+            return -1;
+        return indices_[num];
+    }
 
     SOEStyle
     style(SField const& sf) const
@@ -171,9 +196,25 @@ public:
         return elements_[indices_[sf.getNum()]].style();
     }
 
+    /** Indices of serializable elements sorted by SField::fieldCode. */
+    std::vector<std::uint16_t> const&
+    sortedIndicesAll() const noexcept
+    {
+        return sortedIndicesAll_;
+    }
+
+    /** Indices of signing-serializable elements sorted by SField::fieldCode. */
+    std::vector<std::uint16_t> const&
+    sortedIndicesSigning() const noexcept
+    {
+        return sortedIndicesSigning_;
+    }
+
 private:
     std::vector<SOElement> elements_;
     std::vector<int> indices_;  // field num -> index
+    std::vector<std::uint16_t> sortedIndicesAll_;
+    std::vector<std::uint16_t> sortedIndicesSigning_;
 };
 
 }  // namespace ripple

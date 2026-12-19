@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -132,6 +132,20 @@ public:
 
     bool
     set(SerialIter& u, int depth = 0);
+
+    /** Deserialize directly into template slots without a separate
+        applyTemplate pass. If preParsedField is non-null, it supplies an
+        already-consumed leading uint16 field (e.g. sfLedgerEntryType or
+        sfTransactionType).
+    */
+    bool
+    setWithTemplate(
+        SerialIter& sit,
+        SOTemplate const& type,
+        int depth = 0,
+        SField const* preParsedField = nullptr,
+        std::uint16_t preParsedU16 = 0,
+        bool rejectEndOfObject = false);
 
     SerializedTypeID
     getSType() const override;

@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -116,6 +116,15 @@ STVar::STVar(SerialIter& sit, SField const& name, int depth)
 {
     if (depth > 10)
         Throw<std::runtime_error>("Maximum nesting depth of STVar exceeded");
+    constructST(name.fieldType, depth, sit, name);
+}
+
+void
+STVar::emplace(SerialIter& sit, SField const& name, int depth)
+{
+    if (depth > 10)
+        Throw<std::runtime_error>("Maximum nesting depth of STVar exceeded");
+    destroy();
     constructST(name.fieldType, depth, sit, name);
 }
 

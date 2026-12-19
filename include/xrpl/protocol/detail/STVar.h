@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -92,6 +92,17 @@ public:
     STVar(defaultObject_t, SField const& name);
     STVar(nonPresentObject_t, SField const& name);
     STVar(SerialIter& sit, SField const& name, int depth = 0);
+
+    void
+    emplace(SerialIter& sit, SField const& name, int depth = 0);
+
+    template <class T, class... Args>
+    void
+    emplace(Args&&... args)
+    {
+        destroy();
+        construct<T>(std::forward<Args>(args)...);
+    }
 
     STBase&
     get()

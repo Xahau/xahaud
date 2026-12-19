@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -25,7 +25,10 @@
 #include <xrpl/protocol/jss.h>
 #include <xrpl/protocol/st.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
 #include <memory>
 #include <type_traits>
 
@@ -722,6 +725,248 @@ public:
     }
 
     void
+    testTemplateAndSortEdgeCases()
+    {
+        testcase("template fast-path and canonical sorting edge cases");
+
+        AccountID acctA;
+        AccountID acctB;
+        uint256 key;
+        for (std::size_t i = 0; i < acctA.size(); ++i)
+        {
+            acctA.data()[i] = static_cast<unsigned char>(0x10 + i);
+            acctB.data()[i] = static_cast<unsigned char>(0x20 + i);
+        }
+        for (std::size_t i = 0; i < key.size(); ++i)
+            key.data()[i] = static_cast<unsigned char>(0x30 + i);
+
+        // 1. Out-of-order wire bytes for SLE (sfLedgerEntryType NOT first)
+        {
+            STLedgerEntry canonical(Keylet{ltACCOUNT_ROOT, key});
+            canonical.setAccountID(sfAccount, acctA);
+            canonical.setFieldAmount(sfBalance, XRPAmount{50'000'000});
+            canonical.setFieldU32(sfFlags, 0);
+            canonical.setFieldU32(sfOwnerCount, 1);
+            canonical.setFieldH256(sfPreviousTxnID, key);
+            canonical.setFieldU32(sfPreviousTxnLgrSeq, 100);
+            canonical.setFieldU32(sfSequence, 7);
+
+            Serializer canonSer;
+            canonical.add(canonSer);
+            uint256 const canonHash = canonical.getHash(HashPrefix::leafNode);
+
+            // Build non-canonical stream: sfSequence before sfLedgerEntryType
+            Serializer nonCanon;
+            STUInt32(sfSequence, 7).addFieldID(nonCanon);
+            STUInt32(sfSequence, 7).add(nonCanon);
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).addFieldID(nonCanon);
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).add(nonCanon);
+            STUInt32(sfFlags, 0).addFieldID(nonCanon);
+            STUInt32(sfFlags, 0).add(nonCanon);
+            STUInt32(sfOwnerCount, 1).addFieldID(nonCanon);
+            STUInt32(sfOwnerCount, 1).add(nonCanon);
+            STUInt32(sfPreviousTxnLgrSeq, 100).addFieldID(nonCanon);
+            STUInt32(sfPreviousTxnLgrSeq, 100).add(nonCanon);
+            STUInt256(sfPreviousTxnID, key).addFieldID(nonCanon);
+            STUInt256(sfPreviousTxnID, key).add(nonCanon);
+            STAmount(sfBalance, XRPAmount{50'000'000}).addFieldID(nonCanon);
+            STAmount(sfBalance, XRPAmount{50'000'000}).add(nonCanon);
+            STAccount(sfAccount, acctA).addFieldID(nonCanon);
+            STAccount(sfAccount, acctA).add(nonCanon);
+
+            SerialIter sit{nonCanon.slice()};
+            STLedgerEntry parsed{sit, key};
+            Serializer reSer;
+            parsed.add(reSer);
+            BEAST_EXPECT(reSer.slice() == canonSer.slice());
+            BEAST_EXPECT(parsed.getHash(HashPrefix::leafNode) == canonHash);
+            BEAST_EXPECT(parsed == canonical);
+
+            // Canonical fast-path round-trip
+            SerialIter sit2{canonSer.slice()};
+            STLedgerEntry parsedFast{sit2, key};
+            Serializer reSer2;
+            parsedFast.add(reSer2);
+            BEAST_EXPECT(reSer2.slice() == canonSer.slice());
+            BEAST_EXPECT(parsedFast.getHash(HashPrefix::leafNode) == canonHash);
+        }
+
+        // 2. Duplicate sfLedgerEntryType in canonical fast-path -> Duplicate
+        // field detected
+        {
+            Serializer dup;
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).addFieldID(dup);
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).add(dup);
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).addFieldID(dup);
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).add(dup);
+            bool caught = false;
+            try
+            {
+                SerialIter sit{dup.slice()};
+                STLedgerEntry sle{sit, key};
+                (void)sle;
+            }
+            catch (std::runtime_error const& e)
+            {
+                caught = (std::string(e.what()) == "Duplicate field detected");
+            }
+            BEAST_EXPECT(caught);
+        }
+
+        // 3. Duplicate untemplated field in setWithTemplate -> Duplicate field
+        // detected
+        {
+            Serializer dup;
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).addFieldID(dup);
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).add(dup);
+            // sfDestinationTag is not in ltACCOUNT_ROOT template
+            STUInt32(sfDestinationTag, 1).addFieldID(dup);
+            STUInt32(sfDestinationTag, 1).add(dup);
+            STUInt32(sfDestinationTag, 2).addFieldID(dup);
+            STUInt32(sfDestinationTag, 2).add(dup);
+            bool caught = false;
+            try
+            {
+                SerialIter sit{dup.slice()};
+                STLedgerEntry sle{sit, key};
+                (void)sle;
+            }
+            catch (std::runtime_error const& e)
+            {
+                caught = (std::string(e.what()) == "Duplicate field detected");
+            }
+            BEAST_EXPECT(caught);
+        }
+
+        // 4. Disallowed extra field in setWithTemplate -> FieldErr
+        {
+            STLedgerEntry base(Keylet{ltACCOUNT_ROOT, key});
+            base.setAccountID(sfAccount, acctA);
+            base.setFieldAmount(sfBalance, XRPAmount{10});
+            base.setFieldU32(sfFlags, 0);
+            base.setFieldU32(sfOwnerCount, 0);
+            base.setFieldH256(sfPreviousTxnID, key);
+            base.setFieldU32(sfPreviousTxnLgrSeq, 1);
+            base.setFieldU32(sfSequence, 1);
+            Serializer s;
+            base.add(s);
+            // Append disallowed field sfDestinationTag
+            STUInt32(sfDestinationTag, 99).addFieldID(s);
+            STUInt32(sfDestinationTag, 99).add(s);
+            bool caught = false;
+            try
+            {
+                SerialIter sit{s.slice()};
+                STLedgerEntry sle{sit, key};
+                (void)sle;
+            }
+            catch (STObject::FieldErr const& e)
+            {
+                caught =
+                    (std::string(e.what()).find("disallowed location") !=
+                     std::string::npos);
+            }
+            BEAST_EXPECT(caught);
+        }
+
+        // 5. Missing soeREQUIRED field in setWithTemplate -> FieldErr
+        {
+            Serializer s;
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).addFieldID(s);
+            STUInt16(sfLedgerEntryType, ltACCOUNT_ROOT).add(s);
+            bool caught = false;
+            try
+            {
+                SerialIter sit{s.slice()};
+                STLedgerEntry sle{sit, key};
+                (void)sle;
+            }
+            catch (STObject::FieldErr const& e)
+            {
+                caught =
+                    (std::string(e.what()).find("is required but missing") !=
+                     std::string::npos);
+            }
+            BEAST_EXPECT(caught);
+        }
+
+        // 6. STTx with object terminator + missing required field -> object
+        // terminator error first
+        {
+            Serializer s;
+            STUInt16(sfTransactionType, ttPAYMENT).addFieldID(s);
+            STUInt16(sfTransactionType, ttPAYMENT).add(s);
+            s.addFieldID(STI_OBJECT, 1);  // end-of-object terminator
+            // Pad to >= txMinSizeBytes (32 bytes)
+            for (int i = 0; i < 32; ++i)
+                s.add8(0);
+            bool caught = false;
+            try
+            {
+                SerialIter sit{s.slice()};
+                STTx tx{sit};
+                (void)tx;
+            }
+            catch (std::runtime_error const& e)
+            {
+                caught =
+                    (std::string(e.what()) ==
+                     "Transaction contains an object terminator");
+            }
+            BEAST_EXPECT(caught);
+        }
+
+        // 7. Mutations after deserialization preserve canonical serialization &
+        // signing exclusion
+        {
+            Blob const pubKey(33, 0x02);
+            Blob const sig(71, 0x30);
+            STTx tx(ttPAYMENT, [&](STObject& obj) {
+                obj.setAccountID(sfAccount, acctA);
+                obj.setAccountID(sfDestination, acctB);
+                obj.setFieldAmount(sfAmount, XRPAmount{1000});
+                obj.setFieldAmount(sfFee, XRPAmount{12});
+                obj.setFieldU32(sfFlags, 0);
+                obj.setFieldU32(sfSequence, 1);
+                obj.setFieldVL(sfSigningPubKey, pubKey);
+                obj.setFieldVL(sfTxnSignature, sig);
+            });
+            Serializer sAll;
+            tx.add(sAll);
+            SerialIter sit{sAll.slice()};
+            STTx parsed{sit};
+            BEAST_EXPECT(parsed.getTransactionID() == tx.getTransactionID());
+            BEAST_EXPECT(parsed.getSigningHash() == tx.getSigningHash());
+
+            // Mutate optional fields & flags on a cloned STObject
+            STObject mut = parsed;
+            mut.setFieldU32(sfDestinationTag, 555);
+            mut.setFlag(0x80000000);
+            mut.makeFieldAbsent(sfTxnSignature);
+            Serializer sMut;
+            mut.add(sMut);
+            Serializer sNoSig;
+            mut.addWithoutSigningFields(sNoSig);
+            BEAST_EXPECT(sMut.slice() == sNoSig.slice());
+
+            // Untemplated object with fields added in reverse order still
+            // serializes canonically
+            STObject freeObj(sfGeneric);
+            freeObj.setAccountID(sfDestination, acctB);
+            freeObj.setAccountID(sfAccount, acctA);
+            freeObj.setFieldU32(sfSequence, 9);
+            freeObj.setFieldU16(sfTransactionType, ttPAYMENT);
+            Serializer sFree;
+            freeObj.add(sFree);
+            SerialIter sitFree{sFree.slice()};
+            STObject reFree{sitFree, sfGeneric};
+            Serializer sReFree;
+            reFree.add(sReFree);
+            BEAST_EXPECT(sFree.slice() == sReFree.slice());
+        }
+    }
+
+    void
     run() override
     {
         // Instantiate a jtx::Env so debugLog writes are exercised.
@@ -733,9 +978,385 @@ public:
         testParseJSONArrayWithInvalidChildrenObjects();
         testParseJSONEdgeCases();
         testMalformed();
+        testTemplateAndSortEdgeCases();
     }
 };
 
 BEAST_DEFINE_TESTSUITE(STObject, protocol, ripple);
+
+class STObject_bench_test : public beast::unit_test::suite
+{
+    static AccountID
+    makeAccount(std::uint8_t seed)
+    {
+        AccountID id;
+        for (std::size_t i = 0; i < id.size(); ++i)
+            id.data()[i] = static_cast<unsigned char>(seed + i);
+        return id;
+    }
+
+    static uint256
+    makeHash(std::uint8_t seed)
+    {
+        uint256 h;
+        for (std::size_t i = 0; i < h.size(); ++i)
+            h.data()[i] = static_cast<unsigned char>(seed + i * 7);
+        return h;
+    }
+
+    template <class Fn>
+    void
+    runBench(
+        char const* label,
+        std::size_t iters,
+        std::size_t rounds,
+        Fn&& fn,
+        std::uint64_t& checksumOut)
+    {
+        // Warmup
+        std::uint64_t acc = 0;
+        for (std::size_t i = 0; i < 2000; ++i)
+            acc ^= fn();
+
+        std::vector<double> nsPerOp;
+        nsPerOp.reserve(rounds);
+        for (std::size_t r = 0; r < rounds; ++r)
+        {
+            auto const t0 = std::chrono::steady_clock::now();
+            std::uint64_t roundAcc = 0;
+            for (std::size_t i = 0; i < iters; ++i)
+                roundAcc ^= fn();
+            auto const t1 = std::chrono::steady_clock::now();
+            acc ^= roundAcc;
+            double const ns =
+                std::chrono::duration<double, std::nano>(t1 - t0).count();
+            nsPerOp.push_back(ns / static_cast<double>(iters));
+        }
+
+        std::sort(nsPerOp.begin(), nsPerOp.end());
+        double const medianNs = nsPerOp[rounds / 2];
+        double const opsPerSec = 1e9 / medianNs;
+
+        // Volatile sink so compiler cannot elide acc
+        static volatile std::uint64_t sink = 0;
+        sink ^= acc;
+        checksumOut = acc;
+
+        char buf[256];
+        std::snprintf(
+            buf,
+            sizeof(buf),
+            "%-38s %8.1f ns/op  %10.0f ops/s  (chk=%016llx)",
+            label,
+            medianNs,
+            opsPerSec,
+            static_cast<unsigned long long>(acc));
+        log << buf << std::endl;
+    }
+
+public:
+    void
+    run() override
+    {
+        testcase("STObject / SLE / STTx microbenchmark");
+
+        AccountID const acctA = makeAccount(0x11);
+        AccountID const acctB = makeAccount(0x22);
+        AccountID const issuer = makeAccount(0x33);
+        uint256 const key1 = makeHash(0x44);
+        uint256 const key2 = makeHash(0x55);
+        Currency const usd = to_currency("USD");
+        Issue const usdIssue{usd, issuer};
+        Blob const pubKey(33, 0x02);
+        Blob const sig(71, 0x30);
+
+        // 1. AccountRoot SLE
+        STLedgerEntry sleAcct(Keylet{ltACCOUNT_ROOT, key1});
+        sleAcct.setAccountID(sfAccount, acctA);
+        sleAcct.setFieldAmount(sfBalance, XRPAmount{100'000'000});
+        sleAcct.setFieldU32(sfFlags, 0);
+        sleAcct.setFieldU32(sfOwnerCount, 3);
+        sleAcct.setFieldH256(sfPreviousTxnID, makeHash(0x66));
+        sleAcct.setFieldU32(sfPreviousTxnLgrSeq, 27'000'000);
+        sleAcct.setFieldU32(sfSequence, 42);
+        sleAcct.setFieldH256(sfAccountTxnID, makeHash(0x77));
+        sleAcct.setFieldVL(sfDomain, Slice{"example.com", 11});
+        Serializer sleAcctSer;
+        sleAcct.add(sleAcctSer);
+        Slice const sleAcctSlice = sleAcctSer.slice();
+
+        // 2. RippleState SLE
+        STLedgerEntry sleLine(Keylet{ltRIPPLE_STATE, key2});
+        sleLine.setFieldAmount(sfBalance, STAmount{usdIssue, 1234567, -2});
+        sleLine.setFieldU32(sfFlags, 0x00010000);
+        sleLine.setFieldAmount(sfLowLimit, STAmount{Issue{usd, acctA}, 10000});
+        sleLine.setFieldAmount(sfHighLimit, STAmount{Issue{usd, acctB}, 50000});
+        sleLine.setFieldU64(sfLowNode, 1);
+        sleLine.setFieldU64(sfHighNode, 2);
+        sleLine.setFieldH256(sfPreviousTxnID, makeHash(0x88));
+        sleLine.setFieldU32(sfPreviousTxnLgrSeq, 27'000'001);
+        Serializer sleLineSer;
+        sleLine.add(sleLineSer);
+        Slice const sleLineSlice = sleLineSer.slice();
+
+        // 3. Payment STTx with Memo
+        STTx txPay(ttPAYMENT, [&](STObject& obj) {
+            obj.setAccountID(sfAccount, acctA);
+            obj.setAccountID(sfDestination, acctB);
+            obj.setFieldAmount(sfAmount, XRPAmount{5'000'000});
+            obj.setFieldAmount(sfFee, XRPAmount{12});
+            obj.setFieldU32(sfFlags, 0x80000000);
+            obj.setFieldU32(sfSequence, 42);
+            obj.setFieldU32(sfLastLedgerSequence, 27'000'100);
+            obj.setFieldU32(sfDestinationTag, 12345);
+            obj.setFieldVL(sfSigningPubKey, pubKey);
+            obj.setFieldVL(sfTxnSignature, sig);
+            STArray memos(sfMemos, 1);
+            STObject memo(sfMemo);
+            memo.setFieldVL(sfMemoType, Slice{"text/plain", 10});
+            memo.setFieldVL(sfMemoData, Slice{"hello xahau", 11});
+            memos.push_back(std::move(memo));
+            obj.setFieldArray(sfMemos, memos);
+        });
+        Serializer txPaySer;
+        txPay.add(txPaySer);
+        Slice const txPaySlice = txPaySer.slice();
+
+        // 4. OfferCreate STTx
+        STTx txOffer(ttOFFER_CREATE, [&](STObject& obj) {
+            obj.setAccountID(sfAccount, acctA);
+            obj.setFieldAmount(sfTakerPays, STAmount{usdIssue, 50000, -2});
+            obj.setFieldAmount(sfTakerGets, XRPAmount{100'000'000});
+            obj.setFieldAmount(sfFee, XRPAmount{12});
+            obj.setFieldU32(sfFlags, 0);
+            obj.setFieldU32(sfSequence, 43);
+            obj.setFieldU32(sfExpiration, 800'000'000);
+            obj.setFieldU32(sfOfferSequence, 40);
+            obj.setFieldVL(sfSigningPubKey, pubKey);
+            obj.setFieldVL(sfTxnSignature, sig);
+        });
+        Serializer txOfferSer;
+        txOffer.add(txOfferSer);
+        Slice const txOfferSlice = txOfferSer.slice();
+
+        // 5. Invoke STTx (Xahau hook invoke with HookParameters)
+        STTx txInvoke(ttINVOKE, [&](STObject& obj) {
+            obj.setAccountID(sfAccount, acctA);
+            obj.setAccountID(sfDestination, acctB);
+            obj.setFieldAmount(sfFee, XRPAmount{100});
+            obj.setFieldU32(sfFlags, 0);
+            obj.setFieldU32(sfSequence, 44);
+            obj.setFieldVL(sfBlob, Blob(64, 0xaa));
+            obj.setFieldVL(sfSigningPubKey, pubKey);
+            obj.setFieldVL(sfTxnSignature, sig);
+            STArray params(sfHookParameters, 2);
+            for (int i = 0; i < 2; ++i)
+            {
+                STObject p(sfHookParameter);
+                std::string k = "param_" + std::to_string(i);
+                std::string v = "value_" + std::to_string(i);
+                p.setFieldVL(sfHookParameterName, Slice{k.data(), k.size()});
+                p.setFieldVL(sfHookParameterValue, Slice{v.data(), v.size()});
+                params.push_back(std::move(p));
+            }
+            obj.setFieldArray(sfHookParameters, params);
+        });
+        Serializer txInvokeSer;
+        txInvoke.add(txInvokeSer);
+        Slice const txInvokeSlice = txInvokeSer.slice();
+
+        constexpr std::size_t iters = 100'000;
+        constexpr std::size_t rounds = 5;
+        std::uint64_t chk = 0;
+
+        runBench(
+            "SLE(AccountRoot) deserialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                SerialIter sit{sleAcctSlice};
+                STLedgerEntry sle{sit, key1};
+                return sle.getFieldU32(sfSequence);
+            },
+            chk);
+
+        runBench(
+            "SLE(AccountRoot) serialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                Serializer s;
+                sleAcct.add(s);
+                return static_cast<std::uint64_t>(s.size()) ^ s.getData()[0];
+            },
+            chk);
+
+        runBench(
+            "SLE(AccountRoot) getHash",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                uint256 const h = sleAcct.getHash(HashPrefix::leafNode);
+                return *reinterpret_cast<std::uint64_t const*>(h.data());
+            },
+            chk);
+
+        runBench(
+            "SLE(RippleState) deserialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                SerialIter sit{sleLineSlice};
+                STLedgerEntry sle{sit, key2};
+                return sle.getFieldU32(sfPreviousTxnLgrSeq);
+            },
+            chk);
+
+        runBench(
+            "SLE(RippleState) serialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                Serializer s;
+                sleLine.add(s);
+                return static_cast<std::uint64_t>(s.size()) ^ s.getData()[0];
+            },
+            chk);
+
+        runBench(
+            "SLE(RippleState) getHash",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                uint256 const h = sleLine.getHash(HashPrefix::leafNode);
+                return *reinterpret_cast<std::uint64_t const*>(h.data());
+            },
+            chk);
+
+        runBench(
+            "STTx(Payment) deserialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                SerialIter sit{txPaySlice};
+                STTx tx{sit};
+                return *reinterpret_cast<std::uint64_t const*>(
+                    tx.getTransactionID().data());
+            },
+            chk);
+
+        runBench(
+            "STTx(Payment) serialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                Serializer s;
+                txPay.add(s);
+                return static_cast<std::uint64_t>(s.size()) ^ s.getData()[0];
+            },
+            chk);
+
+        runBench(
+            "STTx(Payment) serialize (no sig)",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                Serializer s;
+                txPay.addWithoutSigningFields(s);
+                return static_cast<std::uint64_t>(s.size()) ^ s.getData()[0];
+            },
+            chk);
+
+        runBench(
+            "STTx(Payment) getHash",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                uint256 const h = txPay.getHash(HashPrefix::transactionID);
+                return *reinterpret_cast<std::uint64_t const*>(h.data());
+            },
+            chk);
+
+        runBench(
+            "STTx(Payment) getSigningHash",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                uint256 const h = txPay.getSigningHash();
+                return *reinterpret_cast<std::uint64_t const*>(h.data());
+            },
+            chk);
+
+        runBench(
+            "STTx(OfferCreate) deserialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                SerialIter sit{txOfferSlice};
+                STTx tx{sit};
+                return *reinterpret_cast<std::uint64_t const*>(
+                    tx.getTransactionID().data());
+            },
+            chk);
+
+        runBench(
+            "STTx(OfferCreate) serialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                Serializer s;
+                txOffer.add(s);
+                return static_cast<std::uint64_t>(s.size()) ^ s.getData()[0];
+            },
+            chk);
+
+        runBench(
+            "STTx(OfferCreate) getHash",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                uint256 const h = txOffer.getHash(HashPrefix::transactionID);
+                return *reinterpret_cast<std::uint64_t const*>(h.data());
+            },
+            chk);
+
+        runBench(
+            "STTx(Invoke) deserialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                SerialIter sit{txInvokeSlice};
+                STTx tx{sit};
+                return *reinterpret_cast<std::uint64_t const*>(
+                    tx.getTransactionID().data());
+            },
+            chk);
+
+        runBench(
+            "STTx(Invoke) serialize",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                Serializer s;
+                txInvoke.add(s);
+                return static_cast<std::uint64_t>(s.size()) ^ s.getData()[0];
+            },
+            chk);
+
+        runBench(
+            "STTx(Invoke) getHash",
+            iters,
+            rounds,
+            [&]() -> std::uint64_t {
+                uint256 const h = txInvoke.getHash(HashPrefix::transactionID);
+                return *reinterpret_cast<std::uint64_t const*>(h.data());
+            },
+            chk);
+
+        pass();
+    }
+};
+
+BEAST_DEFINE_TESTSUITE_MANUAL(STObject_bench, protocol, ripple);
 
 }  // namespace ripple

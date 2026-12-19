@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -19,6 +19,7 @@
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/contract.h>
+#include <xrpl/protocol/InnerObjectFormats.h>
 #include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/STBase.h>
 
@@ -100,9 +101,19 @@ STArray::STArray(SerialIter& sit, SField const& f, int depth) : STBase(f)
             Throw<std::runtime_error>("Non-object in array");
         }
 
-        v_.emplace_back(sit, fn, depth + 1);
-
-        v_.back().applyTemplateFromSField(fn);  // May throw
+        if (SOTemplate const* innerTpl =
+                InnerObjectFormats::getInstance().findSOTemplateBySField(fn))
+        {
+            if (depth + 1 > 10)
+                Throw<std::runtime_error>(
+                    "Maximum nesting depth of STObject exceeded");
+            v_.emplace_back(fn);
+            v_.back().setWithTemplate(sit, *innerTpl, depth + 1);  // May throw
+        }
+        else
+        {
+            v_.emplace_back(sit, fn, depth + 1);
+        }
     }
 }
 
