@@ -2371,6 +2371,30 @@ DEFINE_HOOK_FUNCTION(
             }
 
                 // keylets that take 20 byte account id, and 4 byte uint
+            case keylet_code::TICKET: {
+                if (!applyCtx.view().rules().enabled(fixUtilKeyletTicket))
+                    return INVALID_ARGUMENT;
+
+                if (a == 0 || b == 0)
+                    return INVALID_ARGUMENT;
+                if (e != 0 || f != 0 || d != 0)
+                    return INVALID_ARGUMENT;
+
+                uint32_t read_ptr = a, read_len = b;
+
+                if (NOT_IN_BOUNDS(read_ptr, read_len, memory_length))
+                    return OUT_OF_BOUNDS;
+
+                if (read_len != 20)
+                    return INVALID_ARGUMENT;
+
+                ripple::AccountID id = AccountID::fromVoid(memory + read_ptr);
+
+                ripple::Keylet kl = ripple::keylet::ticket(id, c);
+
+                return serialize_keylet(kl, memory, write_ptr, write_len);
+            }
+
             case keylet_code::CRON: {
                 if (!applyCtx.view().rules().enabled(featureCron))
                     return INVALID_ARGUMENT;

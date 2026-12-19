@@ -15276,6 +15276,112 @@ public:
     }
 
     void
+    test_util_keylet_ticket(FeatureBitset features)
+    {
+        testcase("Test util_keylet ticket");
+        using namespace jtx;
+
+        auto const alice = Account{"alice"};
+        auto const bob = Account{"bob"};
+
+        TestHook hook_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_account (uint32_t write_ptr, uint32_t write_len);
+            extern int64_t util_keylet (
+                uint32_t write_ptr,
+                uint32_t write_len,
+                uint32_t keylet_type,
+                uint32_t a,
+                uint32_t b,
+                uint32_t c,
+                uint32_t d,
+                uint32_t e,
+                uint32_t f
+            );
+            #define INVALID_ARGUMENT -7
+            #define KEYLET_TICKET 13
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+            #define SBUF(x) x,sizeof(x)
+            int64_t hook(uint32_t reserved)
+            {
+                _g(1,1);
+                uint8_t acc[20];
+                ASSERT(hook_account(SBUF(acc)) == 20);
+
+                uint8_t buf[34];
+                int64_t e = util_keylet(buf, 34, KEYLET_TICKET, SBUF(acc), 5, 0, 0, 0);
+                if (e != 34)
+                    return accept(0, 0, e);
+
+                // non-zero d, e, f are rejected
+                ASSERT(util_keylet(buf, 34, KEYLET_TICKET, SBUF(acc), 5, 1, 0, 0) == INVALID_ARGUMENT);
+                ASSERT(util_keylet(buf, 34, KEYLET_TICKET, SBUF(acc), 5, 0, 1, 0) == INVALID_ARGUMENT);
+                ASSERT(util_keylet(buf, 34, KEYLET_TICKET, SBUF(acc), 5, 0, 0, 1) == INVALID_ARGUMENT);
+                // account id must be 20 bytes
+                ASSERT(util_keylet(buf, 34, KEYLET_TICKET, acc, 19, 5, 0, 0, 0) == INVALID_ARGUMENT);
+
+                return accept(SBUF(buf), e);
+            }
+        )[test.hook]"];
+
+        for (auto const hasFix : {true, false})
+        {
+            auto f = features;
+            if (!hasFix)
+                f = f - fixUtilKeyletTicket;
+
+            Env env{*this, f};
+
+            env.fund(XRP(10000), alice);
+            env.fund(XRP(10000), bob);
+
+            // install the hook on alice
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+                M("set util_keylet ticket"),
+                HSFEE);
+            env.close();
+
+            // invoke the hook
+            env(pay(bob, alice, XRP(1)),
+                M("test util_keylet ticket"),
+                fee(XRP(1)));
+            env.close();
+
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta);
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+            auto const hookExecutions = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(hookExecutions.size() == 1);
+            auto const& hookExecution = hookExecutions[0];
+            BEAST_REQUIRE(hookExecution.isFieldPresent(sfHookReturnCode));
+            auto const returnCode = hookExecution.getFieldU64(sfHookReturnCode);
+
+            if (!hasFix)
+            {
+                // INVALID_ARGUMENT (-7), sign-encoded
+                BEAST_EXPECT(returnCode == 0x8000000000000007ULL);
+                continue;
+            }
+
+            BEAST_EXPECT(returnCode == 34);
+
+            auto const kl = keylet::ticket(alice.id(), 5);
+            Blob expected;
+            expected.push_back((kl.type >> 8) & 0xFFU);
+            expected.push_back(kl.type & 0xFFU);
+            expected.insert(expected.end(), kl.key.begin(), kl.key.end());
+            BEAST_EXPECT(
+                hookExecution.getFieldVL(sfHookReturnString) == expected);
+        }
+    }
+
+    void
     test_util_raddr(FeatureBitset features)
     {
         testcase("Test util_raddr");
@@ -16889,6 +16995,7 @@ public:
 
         test_util_accid(features);    //
         test_util_keylet(features);   //
+        test_util_keylet_ticket(features);
         test_util_raddr(features);    //
         test_util_sha512h(features);  //
         test_util_verify(features);   //
