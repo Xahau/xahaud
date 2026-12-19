@@ -200,6 +200,10 @@ enum LedgerSpecificFlags {
 
     // ltCREDENTIAL
     lsfAccepted = 0x00010000,
+
+    // ltHOT_PATCH
+    lsfHotPatchArmed = 0x00010000,   // True, voted in: servers apply it
+    lsfHotPatchActive = 0x00020000,  // True, in force
 };
 
 //------------------------------------------------------------------------------

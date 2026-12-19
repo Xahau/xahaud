@@ -39,6 +39,7 @@
 #include <xrpld/app/misc/AmendmentTable.h>
 #include <xrpld/app/misc/DatagramMonitor.h>
 #include <xrpld/app/misc/HashRouter.h>
+#include <xrpld/app/misc/HotPatchManager.h>
 #include <xrpld/app/misc/LoadFeeTrack.h>
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/app/misc/SHAMapStore.h>
@@ -212,6 +213,7 @@ public:
     std::unique_ptr<ValidatorSite> validatorSites_;
     std::unique_ptr<ServerHandler> serverHandler_;
     std::unique_ptr<AmendmentTable> m_amendmentTable;
+    std::unique_ptr<HotPatchManager> hotPatchManager_;
     std::unique_ptr<LoadFeeTrack> mFeeTrack;
     std::unique_ptr<HashRouter> hashRouter_;
     RCLValidations mValidations;
@@ -721,6 +723,12 @@ public:
     getAmendmentTable() override
     {
         return *m_amendmentTable;
+    }
+
+    HotPatchManager&
+    getHotPatchManager() override
+    {
+        return *hotPatchManager_;
     }
 
     LoadFeeTrack&
@@ -1290,6 +1298,17 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
             downVoted,
             logs_->journal("Amendments"),
             ignored);
+
+        // Before any ledger is loaded: a starting server applies the hot
+        // patch for its image from the first validated ledger it sees, and
+        // the ImageID has to be taken from the unpatched image.
+        hotPatchManager_ = make_HotPatchManager(
+            *this,
+            setup_HotPatchManager(
+                config().section("hotpatch"),
+                config().section("hotpatch_accept")),
+            logs_->journal("HotPatch"));
+        hotPatchManager_->start();
     }
 
     Pathfinder::initPathTable();
@@ -1676,6 +1695,8 @@ ApplicationImp::run()
     // The order of these stop calls is delicate.
     // Re-ordering them risks undefined behavior.
     m_loadManager->stop();
+    if (hotPatchManager_)
+        hotPatchManager_->stop();
     m_shaMapStore->stop();
     m_jobQueue->stop();
     if (overlay_)

@@ -151,6 +151,15 @@ InnerObjectFormats::InnerObjectFormats()
             {sfLedgerSequence, soeREQUIRED},
         });
 
+    add(sfHotPatchImage.jsonName,
+        sfHotPatchImage.getCode(),
+        {
+            {sfImageID, soeREQUIRED},
+            {sfDigest, soeREQUIRED},
+            {sfHotPatchSize, soeREQUIRED},
+            {sfHotPatchStored, soeOPTIONAL},
+        });
+
     add(sfAmountEntry.jsonName,
         sfAmountEntry.getCode(),
         {

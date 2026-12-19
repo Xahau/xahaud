@@ -28,6 +28,7 @@
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/AmendmentTable.h>
 #include <xrpld/app/misc/HashRouter.h>
+#include <xrpld/app/misc/HotPatchManager.h>
 #include <xrpld/app/misc/LoadFeeTrack.h>
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/app/misc/SHAMapStore.h>
@@ -289,6 +290,9 @@ LedgerMaster::setValidLedger(std::shared_ptr<Ledger const> const& l)
     app_.getOPs().updateLocalTx(*l);
     app_.getSHAMapStore().onLedgerClosed(getValidatedLedger());
     mLedgerHistory.validatedLedger(l, consensusHash);
+    // First, so that an amendment whose code arrives as a hot patch is
+    // supported by the time the amendment table looks.
+    app_.getHotPatchManager().onValidatedLedger(l);
     app_.getAmendmentTable().doValidatedLedger(l);
 
     using namespace std::chrono_literals;

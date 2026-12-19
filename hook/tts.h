@@ -61,6 +61,8 @@
 #define ttNFTOKEN_MODIFY 70
 #define ttPERMISSIONED_DOMAIN_SET 71
 #define ttPERMISSIONED_DOMAIN_DELETE 72
+#define ttHOT_PATCH_DATA 86
+#define ttHOT_PATCH_PROPOSE 87
 #define ttENTROPY 89
 #define ttMANIFEST_SET 91
 #define ttCRON 92
@@ -76,3 +78,4 @@
 #define ttUNL_MODIFY 102
 #define ttEMIT_FAILURE 103
 #define ttUNL_REPORT 104
+#define ttHOT_PATCH_ENABLE 105

@@ -67,6 +67,8 @@ doFeature(RPC::JsonContext&);
 Json::Value
 doFee(RPC::JsonContext&);
 Json::Value
+doHotPatch(RPC::JsonContext&);
+Json::Value
 doFetchInfo(RPC::JsonContext&);
 Json::Value
 doGatewayBalances(RPC::JsonContext&);
