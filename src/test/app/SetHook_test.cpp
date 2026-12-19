@@ -16243,9 +16243,7 @@ public:
         std::vector<Json::Value> const& hooks)
     {
         using namespace test::jtx;
-        env(ripple::test::jtx::hook(acc, hooks, 0),
-            fee(100'000'000),
-            memo("install", "", ""));
+        env(sethook(acc, hooks), fee(100'000'000), memo("install", "", ""));
         env.close();
     }
 
@@ -16456,7 +16454,8 @@ public:
         installAgainAsWeakHooks(
             env,
             alice,
-            {hso(hook_wasm, overrideFlag), hso(hook_wasm, overrideFlag)});
+            {hso(hook_wasm, hookflags(hsfOVERRIDE)),
+             hso(hook_wasm, hookflags(hsfOVERRIDE))});
         env(pay(alice, bob, XRP(1)), fee(XRP(1)));
         env.close();
         {
