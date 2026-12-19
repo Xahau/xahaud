@@ -31,12 +31,14 @@
 #include <xrpl/json/json_writer.h>
 #include <boost/logic/tribool.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <concepts>
 #include <deque>
 #include <map>
 #include <optional>
 #include <sstream>
+#include <vector>
 
 namespace ripple {
 
@@ -435,6 +437,48 @@ public:
         return phase_;
     }
 
+    /** The sequence of the ledger the current round builds on. */
+    typename Ledger_t::Seq
+    prevLedgerSeq() const
+    {
+        return previousLedger_.seq();
+    }
+
+    /** The transaction set of our current position.
+
+        @return The set, or nullopt outside the establish phase, when we have
+                no position.
+    */
+    std::optional<TxSet_t>
+    ourTxSet() const
+    {
+        if (phase_ != ConsensusPhase::establish || !result_)
+            return std::nullopt;
+        return result_->txns;
+    }
+
+    /** The transaction sets of peers' current positions that we do not
+        hold.
+
+        @return Their IDs, each once. Empty once the round is accepted.
+    */
+    std::vector<typename TxSet_t::ID>
+    missingTxSets() const
+    {
+        std::vector<typename TxSet_t::ID> missing;
+        if (phase_ == ConsensusPhase::accepted)
+            return missing;
+
+        for (auto const& it : currPeerPositions_)
+        {
+            auto const& id = it.second.proposal().position();
+            if (acquired_.find(id) == acquired_.end() &&
+                std::find(missing.begin(), missing.end(), id) == missing.end())
+                missing.push_back(id);
+        }
+        return missing;
+    }
+
     /** Get the Json state of the consensus process.
 
         Called by the consensus_info RPC.
@@ -577,6 +621,40 @@ private:
         transaction to answer). Cleared when we close.
     */
     mutable std::map<typename Tx_t::ID, std::optional<NodeID_t>> forcedOwners_;
+
+    /** Whether to put off accepting a round the network has finished
+        without us (ConsensusState::MovedOn).
+
+        Optional adaptor hook: an adaptor that provides
+        `std::chrono::milliseconds txSetGrace(Ledger_t const&)` names how
+        long a node that is not proposing waits, from the moment it sees the
+        network has moved on, for a transaction set it does not hold that at
+        least as many peers propose as propose its own. featureRNG uses
+        this: every validator's position holds transactions a server can
+        only get from the validators, so a server still missing those sets
+        holds a position that cannot be the one agreed on, and accepting it
+        builds a ledger nobody else has. Until the grace period is over the
+        round stays in the establish phase, where a set that arrives is
+        voted on as usual. A proposing node never waits, and adaptors
+        without the hook, or whose hook returns zero, are unaffected.
+
+        "Not proposing" includes validators that are observing because they
+        are not synced, not only tracking servers. If the set arrives in
+        time such a node accepts the agreed ledger rather than one of its own
+        (consensusFail is then false), so it validates in rounds where it
+        would previously not have.
+
+        It waits only while no position whose set it holds, its own
+        included, is held by more peers than the best-supported position it
+        cannot see into.
+    */
+    bool
+    awaitTxSets(std::unique_ptr<std::stringstream> const& clog);
+
+    /** How long the round had run when we first saw that the network had
+        moved on. Cleared when we close.
+    */
+    std::optional<std::chrono::milliseconds> movedOnAt_;
 
     bool
     haveConsensus(std::unique_ptr<std::stringstream> const& clog);
@@ -1468,6 +1546,7 @@ Consensus<Adaptor>::closeLedger(std::unique_ptr<std::stringstream> const& clog)
     rawCloseTimes_.self = now_;
     forcedTxs_.clear();
     forcedOwners_.clear();
+    movedOnAt_.reset();
 
     result_.emplace(adaptor_.onClose(previousLedger_, now_, mode_.get()));
     result_->roundTime.reset(clock_.now());
@@ -1837,6 +1916,69 @@ Consensus<Adaptor>::mergeForcedTxs(
 
 template <class Adaptor>
 bool
+Consensus<Adaptor>::awaitTxSets(std::unique_ptr<std::stringstream> const& clog)
+{
+    if constexpr (requires(Adaptor& a, Ledger_t const& l) {
+                      {
+                          a.txSetGrace(l)
+                      } -> std::convertible_to<std::chrono::milliseconds>;
+                  })
+    {
+        if (result_->state != ConsensusState::MovedOn ||
+            mode_.get() == ConsensusMode::proposing)
+            return false;
+
+        // How many peers hold each position, split into the ones whose set
+        // we hold (ours is always among them) and the ones we cannot see
+        // into.
+        hash_map<typename TxSet_t::ID, std::size_t> held;
+        hash_map<typename TxSet_t::ID, std::size_t> unseen;
+        for (auto const& it : currPeerPositions_)
+        {
+            auto const& id = it.second.proposal().position();
+            if (id == result_->position.position() ||
+                acquired_.find(id) != acquired_.end())
+                ++held[id];
+            else
+                ++unseen[id];
+        }
+
+        // A set is only worth waiting for if it can change what we would
+        // accept: one that at least as many peers hold as hold any position
+        // whose set we already have. A straggler or two whose sets never
+        // reach us must not hold us up while the sets most peers propose are
+        // in hand.
+        std::size_t heldBest = 0;
+        for (auto const& it : held)
+            heldBest = std::max(heldBest, it.second);
+        std::size_t best = 0;
+        for (auto const& it : unseen)
+            best = std::max(best, it.second);
+        if (best == 0 || best < heldBest)
+            return false;
+
+        auto const roundTime = result_->roundTime.read();
+        if (!movedOnAt_)
+            movedOnAt_ = roundTime;
+
+        if (roundTime - *movedOnAt_ >= adaptor_.txSetGrace(previousLedger_))
+            return false;
+
+        JLOG(j_.info()) << "Network moved on: waiting for the tx set of "
+                        << best << " peers, at most " << heldBest
+                        << " hold a set we have";
+        CLOG(clog) << "Network moved on: waiting for the tx set of " << best
+                   << " peers, at most " << heldBest << " hold a set we have. ";
+        return true;
+    }
+    else
+    {
+        return false;
+    }
+}
+
+template <class Adaptor>
+bool
 Consensus<Adaptor>::haveConsensus(
     std::unique_ptr<std::stringstream> const& clog)
 {
@@ -1884,6 +2026,13 @@ Consensus<Adaptor>::haveConsensus(
     if (result_->state == ConsensusState::No)
     {
         CLOG(clog) << "No consensus. ";
+        return false;
+    }
+
+    // The network moved on, but what it agreed on may still reach us.
+    if (awaitTxSets(clog))
+    {
+        result_->state = ConsensusState::No;
         return false;
     }
 

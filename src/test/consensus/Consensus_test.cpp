@@ -1114,6 +1114,211 @@ public:
     }
 
     void
+    testAwaitTxSets()
+    {
+        using namespace csf;
+        using namespace std::chrono;
+        testcase("await tx sets");
+
+        // As with featureRNG: five validators, each with a transaction only
+        // it holds that forced inclusion puts into the ledger, so that the
+        // set they agree on is one nobody held when the round began. One
+        // tracking server follows them, holds none of those transactions,
+        // and takes a while to get hold of a transaction set.
+        auto const owner = [](Tx const& tx) -> std::optional<PeerID> {
+            return PeerID{tx.id() / 1000 - 1};
+        };
+
+        struct Outcome
+        {
+            bool synchronized;
+            std::size_t branches;
+            std::size_t closeJumps;
+            std::size_t validatedJumps;
+        };
+
+        auto const run = [&](milliseconds grace, milliseconds txSetDelay) {
+            ConsensusParms const parms{};
+            Sim sim;
+            PeerGroup validators = sim.createGroup(5);
+            PeerGroup tracking = sim.createGroup(1);
+            auto const delay =
+                round<milliseconds>(0.2 * parms.ledgerGRANULARITY);
+            validators.trustAndConnect(validators, delay);
+            tracking.trustAndConnect(validators, delay);
+
+            for (Peer* p : validators)
+            {
+                p->txOwner = owner;
+                // a proposing node never waits, whatever it is told
+                p->txSetWait = grace;
+                p->openTxs.insert(
+                    Tx{(static_cast<std::uint32_t>(p->id) + 1) * 1000 + 1});
+            }
+
+            Peer* const tracker = tracking[0];
+            tracker->runAsValidator = false;
+            tracker->txOwner = owner;
+            tracker->txSetWait = grace;
+            tracker->delays.recvTxSet = txSetDelay;
+
+            JumpCollector jumps;
+            sim.collectors.add(jumps);
+
+            // Long enough for a server that fell behind to catch up again.
+            sim.run(40s);
+
+            return Outcome{
+                sim.synchronized(),
+                sim.branches(),
+                jumps.closeJumps.size(),
+                jumps.fullyValidatedJumps.size()};
+        };
+
+        // The sets reach the tracking server in time. It builds the ledger
+        // the validators build, whether or not it is prepared to wait.
+        for (auto const grace : {0ms, 2000ms})
+        {
+            auto const o = run(grace, 0ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 0 && o.validatedJumps == 0);
+        }
+
+        // The validators have validated their ledger by the time the sets
+        // reach the tracking server. Without the grace period it accepts
+        // the set it holds, builds a ledger of its own and has to switch to
+        // the validators' chain afterwards.
+        {
+            auto const o = run(0ms, 3000ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 1);
+        }
+
+        // With it, the sets arrive while it waits, and it builds the ledger
+        // the validators built.
+        {
+            auto const o = run(2000ms, 3000ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 0 && o.validatedJumps == 0);
+        }
+
+        // It does not wait for ever. If the sets take longer than the grace
+        // period it goes ahead as it would have, and recovers the same way.
+        {
+            auto const o = run(2000ms, 8000ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 1);
+        }
+    }
+
+    // When one peer accepted which ledgers.
+    struct AcceptCollector
+    {
+        csf::PeerID who;
+        std::vector<std::pair<csf::SimTime, csf::Ledger::ID>> accepted;
+
+        template <class E>
+        void
+        on(csf::PeerID, csf::SimTime, E const&)
+        {
+        }
+
+        void
+        on(csf::PeerID id, csf::SimTime when, csf::AcceptLedger const& e)
+        {
+            if (id == who)
+                accepted.emplace_back(when, e.ledger.id());
+        }
+    };
+
+    void
+    testAwaitTxSetsStraggler()
+    {
+        using namespace csf;
+        using namespace std::chrono;
+        testcase("await tx sets: straggler");
+
+        // As in testAwaitTxSets, five validators each force a transaction
+        // of their own into the ledger, and a tracking server follows them.
+        // It also trusts a sixth validator, whose position always holds a
+        // transaction of its own that nobody else takes, and whose sets
+        // never reach the tracking server. The sets the other five propose
+        // do, in good time. One straggler like that is no reason to put off
+        // accepting what the network moved on with.
+        //
+        // A tracking server that holds the set most validators propose
+        // follows their votes on it and usually has their position by the
+        // time the network moves on, so this guards against a straggler
+        // adding delay rather than pinning down the case awaitTxSets weighs
+        // it against the other sets we hold for.
+        auto const owner = [](Tx const& tx) -> std::optional<PeerID> {
+            return PeerID{tx.id() / 1000 - 1};
+        };
+
+        struct Outcome
+        {
+            std::vector<std::pair<SimTime, Ledger::ID>> accepted;
+            std::size_t closeJumps;
+        };
+
+        auto const run = [&](milliseconds grace) {
+            ConsensusParms const parms{};
+            Sim sim;
+            PeerGroup validators = sim.createGroup(5);
+            PeerGroup tracking = sim.createGroup(1);
+            PeerGroup straggling = sim.createGroup(1);
+            auto const delay =
+                round<milliseconds>(0.2 * parms.ledgerGRANULARITY);
+            validators.trustAndConnect(validators, delay);
+            straggling.trustAndConnect(validators + straggling, delay);
+            tracking.trustAndConnect(validators + straggling, delay);
+
+            for (Peer* p : validators + straggling)
+            {
+                p->txOwner = owner;
+                p->txSetWait = grace;
+                p->openTxs.insert(
+                    Tx{(static_cast<std::uint32_t>(p->id) + 1) * 1000 + 1});
+            }
+
+            Peer* const straggler = straggling[0];
+            Tx const stragglers{
+                (static_cast<std::uint32_t>(straggler->id) + 1) * 1000 + 1};
+
+            Peer* const tracker = tracking[0];
+            tracker->runAsValidator = false;
+            tracker->txOwner = owner;
+            tracker->txSetWait = grace;
+            tracker->dropTxSet = [stragglers](TxSet const& txs) {
+                return txs.exists(stragglers.id());
+            };
+
+            AcceptCollector accepts{tracker->id, {}};
+            sim.collectors.add(accepts);
+            JumpCollector jumps;
+            sim.collectors.add(jumps);
+
+            sim.run(40s);
+
+            return Outcome{
+                accepts.accepted,
+                static_cast<std::size_t>(std::count_if(
+                    jumps.closeJumps.begin(),
+                    jumps.closeJumps.end(),
+                    [&](auto const& j) { return j.id == tracker->id; }))};
+        };
+
+        auto const without = run(0ms);
+        auto const with = run(2000ms);
+
+        BEAST_EXPECT(!without.accepted.empty());
+        // It follows the validators' chain, without having to switch to it.
+        BEAST_EXPECT(with.closeJumps == 0 && without.closeJumps == 0);
+        // Not a moment later, and the same ledgers.
+        BEAST_EXPECT(with.accepted == without.accepted);
+    }
+
+    void
     run() override
     {
         testShouldCloseLedger();
@@ -1130,6 +1335,8 @@ public:
         testPreferredByBranch();
         testPauseForLaggards();
         testForcedInclusion();
+        testAwaitTxSets();
+        testAwaitTxSetsStraggler();
     }
 };
 
