@@ -270,7 +270,12 @@ class EmittedBuild_test : public beast::unit_test::suite
         std::set<TxID> failed;
         auto const built = build(envB, parent, {forged}, failed);
         EB_REQUIRE(built);
+        BEAST_EXPECT(failed.count(forgedID) == 1);
         BEAST_EXPECT(!built->txExists(forgedID));
+        // the build flagged the directory entry, and only it
+        auto& router = envB.app().getHashRouter();
+        BEAST_EXPECT(router.getFlags(orig->getTransactionID()) & SF_EMITTED);
+        BEAST_EXPECT(!(router.getFlags(forgedID) & SF_EMITTED));
         // the real entry is untouched
         BEAST_EXPECT(
             built->exists(keylet::emittedTxn(orig->getTransactionID())));
