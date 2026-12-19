@@ -103,9 +103,10 @@ private:
         Json::Value const& jv,
         HookSetOperation op)
     {
+        auto const mockTx = STTx(ttINVOKE, [](auto&) {});
         SetHookCtx shCtx{
             .j = env.app().journal("SetHook"),
-            .tx = *(env.tx()),
+            .tx = mockTx,
             .app = env.app(),
             .rules = env.current()->rules()};
         STParsedJSONObject parsed(std::string(jss::tx_json), jv);
@@ -363,7 +364,7 @@ public:
             ter(temMALFORMED));
 
         {
-            Json::Value jv = sethook(alice, {{}});
+            Json::Value jv = sethook(alice, {});
             Json::Value iv;
             iv[jss::MemoData] = "DEADBEEF";
             iv[jss::MemoFormat] = "";
@@ -3258,9 +3259,10 @@ public:
                 else
                     feature = feature | featureHookOnV2;
                 Env env{*this, feature};
+                auto const mockTx = STTx(ttINVOKE, [](auto&) {});
                 SetHookCtx shCtx{
                     .j = env.app().journal("SetHook"),
-                    .tx = *env.tx(),
+                    .tx = mockTx,
                     .app = env.app(),
                     .rules = env.current()->rules()};
 

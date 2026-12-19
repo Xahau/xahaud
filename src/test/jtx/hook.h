@@ -208,6 +208,9 @@ public:
     hookparams(std::vector<hookparam> params = {}) : params_(std::move(params))
     {
     }
+    hookparams(std::initializer_list<hookparam> params) : params_(params)
+    {
+    }
     /** Set the HookParameters on a transaction. */
     void
     operator()(Env&, JTx& jt) const;
