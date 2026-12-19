@@ -188,12 +188,10 @@ class UnreadableEmit_test : public beast::unit_test::suite
         jv[jss::Flags] = hsfOVERRIDE | hsfCOLLECT;
     }
 
-    static void
-    addParam(Json::Value& h, unsigned i, std::string const& name, Blob const& v)
+    static jtx::hookparam
+    param(std::string const& name, Blob const& v)
     {
-        auto& p = h[jss::HookParameters][i][jss::HookParameter];
-        p[jss::HookParameterName] = strHex(name);
-        p[jss::HookParameterValue] = strHex(makeSlice(v));
+        return {strHex(name), strHex(makeSlice(v))};
     }
 
     static int
@@ -345,15 +343,14 @@ class UnreadableEmit_test : public beast::unit_test::suite
         env.fund(XRP(10000), alice, bob);
         env.close();
 
-        Json::Value h = hso(
-            smuggle ? kSmugHex : kPlainHex, weak ? overrideCollect : override);
-        addParam(
-            h,
-            0,
-            "tpl",
-            smuggle ? smuggleTpl(alice, bob, carol)
-                    : poisonTpl(alice, bob, carol));
-        env(ripple::test::jtx::hook(alice, {{h}}, 0), fee(100'000'000));
+        Json::Value h =
+            hso(smuggle ? kSmugHex : kPlainHex,
+                weak ? overrideCollect : override,
+                hookparams({param(
+                    "tpl",
+                    smuggle ? smuggleTpl(alice, bob, carol)
+                            : poisonTpl(alice, bob, carol))}));
+        env(sethook(alice, {{h}}), fee(100'000'000));
         env.close();
 
         Json::Value jv;
@@ -390,10 +387,13 @@ class UnreadableEmit_test : public beast::unit_test::suite
 
         // hook() emits "okk" (a plain Payment to bob); its callback emits
         // "tpl" (the poison one), which must be refused.
-        Json::Value h = hso(kCbHex, override);
-        addParam(h, 0, "tpl", poisonTpl(alice, bob, carol));
-        addParam(h, 1, "okk", cleanTpl(bob));
-        env(ripple::test::jtx::hook(alice, {{h}}, 0), fee(100'000'000));
+        Json::Value h =
+            hso(kCbHex,
+                override,
+                hookparams(
+                    {param("tpl", poisonTpl(alice, bob, carol)),
+                     param("okk", cleanTpl(bob))}));
+        env(sethook(alice, {{h}}), fee(100'000'000));
         env.close();
 
         auto const before = env.balance(bob);

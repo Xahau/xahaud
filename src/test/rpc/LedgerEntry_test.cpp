@@ -1443,7 +1443,7 @@ class LedgerEntry_test : public beast::unit_test::suite
             jhv[jss::HookOn] =
                 "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffffbfff"
                 "ff";
-            Json::Value jv = ripple::test::jtx::hook(account, {{jhv}}, 0);
+            Json::Value jv = sethook(account, {{jhv}});
             return jv;
         };
 
@@ -1596,8 +1596,7 @@ class LedgerEntry_test : public beast::unit_test::suite
                 "418088040B7F0041000B7F0041010B07080104686F6F6B00020AB5800001B1"
                 "800001017F230041106B220124002001200036020C41002200200042001000"
                 "1A41012200200010011A200141106A240042000B";
-            Json::Value jv =
-                ripple::test::jtx::hook(account, {{hso(createCodeHex)}}, 0);
+            Json::Value jv = sethook(account, {{hso(createCodeHex)}});
             return jv;
         };
 
@@ -1654,8 +1653,7 @@ class LedgerEntry_test : public beast::unit_test::suite
                 "418088040B7F0041000B7F0041010B07080104686F6F6B00020AB5800001B1"
                 "800001017F230041106B220124002001200036020C41002200200042001000"
                 "1A41012200200010011A200141106A240042000B";
-            Json::Value jv =
-                ripple::test::jtx::hook(account, {{hso(createCodeHex)}}, 0);
+            Json::Value jv = sethook(account, {{hso(createCodeHex)}});
             return jv;
         };
 
@@ -1752,13 +1750,10 @@ class LedgerEntry_test : public beast::unit_test::suite
                 "0000360208200141046A410022002F0088083B010020012000280084083602"
                 "004100200020014106200141086A4104100110022102200141106A24002002"
                 "0B0B1001004180080B096B65790076616C7565";
-            std::string ns_str =
+            uint256 const hook_ns{
                 "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECA"
-                "FE";
-            Json::Value jv =
-                ripple::test::jtx::hook(account, {{hso(createCodeHex)}}, 0);
-            jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
-            return jv;
+                "FE"};
+            return sethook(account, {{hso(createCodeHex, hookns(hook_ns))}});
         };
 
         using namespace std::chrono_literals;

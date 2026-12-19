@@ -211,7 +211,7 @@ private:
         env.fund(XRP(1000), alice);
         env.close();
 
-        env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0), fee(XRP(1)));
+        env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}), fee(XRP(1)));
         env.close();
 
         // claim reward
@@ -444,7 +444,8 @@ private:
         env.close();
 
         // set mint hook on master
-        env(hook(issuer, {{hso(genesis::MintTestHook, overrideFlag)}}, 0),
+        env(sethook(
+                issuer, {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();
@@ -829,12 +830,6 @@ private:
         validateTouch(env, alice, {"PaymentChannelFund", "tesSUCCESS"});
     }
 
-    // helper
-    void static overrideFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = hsfOVERRIDE;
-    }
-
     void
     testSetHook(FeatureBitset features)
     {
@@ -850,11 +845,14 @@ private:
         env.close();
 
         // set tsh hook
-        auto hook1 = hso(jtx::genesis::AcceptHook, overrideFlag);
-        hook1[jss::HookOn] =
-            "00000000000000000000000000000000000000000000000000000000004000"
-            "00";
-        env(hook(alice, {{hook1}}, 0), fee(XRP(1)), ter(tesSUCCESS));
+        env(sethook(
+                alice,
+                {{hso(
+                    jtx::genesis::AcceptHook,
+                    hookflags(hsfOVERRIDE),
+                    hookon(UINT256_BIT[ttHOOK_SET]))}}),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
         env.close();
 
         // verify touch

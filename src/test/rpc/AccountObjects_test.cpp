@@ -1029,8 +1029,7 @@ public:
                     "00020AB5800001B1800001017F230041106B220124002001200036020C"
                     "410022002000420010001A41012200200010011A200141106A24004200"
                     "0B";
-                Json::Value jv =
-                    ripple::test::jtx::hook(account, {{hso(createCodeHex)}}, 0);
+                Json::Value jv = sethook(account, {{hso(createCodeHex)}});
                 return jv;
             };
             env(setHook(gw), HSFEE);
