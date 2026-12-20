@@ -1546,7 +1546,10 @@ hook::finalizeHookResult(
             auto& id = tpTrans->getID();
             JLOG(j.trace()) << "HookEmit[" << HR_ACC() << "]: " << id;
 
-            applyCtx.app.getHashRouter().setFlags(id, SF_EMITTED);
+            if (auto* sink = applyCtx.emittedTxSink())
+                sink->push_back(id);
+            else
+                applyCtx.app.getHashRouter().setFlags(id, SF_EMITTED);
 
             std::shared_ptr<const ripple::STTx> ptr =
                 tpTrans->getSTransaction();

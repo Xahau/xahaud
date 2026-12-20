@@ -40,22 +40,18 @@ public:
     public:
         Counter(std::string name) noexcept;
 
-        int
+        void
         increment() noexcept
         {
-            return static_cast<int>(
-                stripes_[threadStripe()].count.fetch_add(
-                    1, std::memory_order_relaxed) +
-                1);
+            stripes_[threadStripe()].count.fetch_add(
+                1, std::memory_order_relaxed);
         }
 
-        int
+        void
         decrement() noexcept
         {
-            return static_cast<int>(
-                stripes_[threadStripe()].count.fetch_sub(
-                    1, std::memory_order_relaxed) -
-                1);
+            stripes_[threadStripe()].count.fetch_sub(
+                1, std::memory_order_relaxed);
         }
 
         int
@@ -74,6 +70,10 @@ public:
             return static_cast<int>(cur);
         }
 
+        /** Poll-sampled high-water mark (updated when count() or max() is
+            queried; intentionally not updated on increment() to avoid global
+            atomic contention across threads).
+        */
         int
         max() const noexcept
         {

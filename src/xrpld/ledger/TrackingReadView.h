@@ -72,6 +72,12 @@ public:
         return succRanges_;
     }
 
+    std::vector<key_type> const&
+    txReadKeys() const noexcept
+    {
+        return txReadKeys_;
+    }
+
     bool
     unboundedScan() const noexcept
     {
@@ -162,6 +168,7 @@ public:
     std::unique_ptr<txs_type::iter_base>
     txsBegin() const override
     {
+        unboundedScan_ = true;
         return base_->txsBegin();
     }
 
@@ -174,19 +181,26 @@ public:
     bool
     txExists(key_type const& key) const override
     {
-        return base_->txExists(key);
+        bool const res = base_->txExists(key);
+        if (!res)
+            txReadKeys_.push_back(key);
+        return res;
     }
 
     tx_type
     txRead(key_type const& key) const override
     {
-        return base_->txRead(key);
+        auto res = base_->txRead(key);
+        if (!res.first)
+            txReadKeys_.push_back(key);
+        return res;
     }
 
 private:
     ReadView const* base_;
     mutable std::vector<key_type> readKeys_;
     mutable std::vector<SuccRange> succRanges_;
+    mutable std::vector<key_type> txReadKeys_;
     mutable bool unboundedScan_ = false;
 };
 

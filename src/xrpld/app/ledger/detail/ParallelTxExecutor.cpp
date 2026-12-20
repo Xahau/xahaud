@@ -22,6 +22,7 @@
 #include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/CanonicalTXSet.h>
+#include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/tx/apply.h>
 #include <xrpld/ledger/OpenView.h>
 #include <xrpld/ledger/TrackingReadView.h>
@@ -323,6 +324,7 @@ struct SpecSlot
 {
     std::optional<TrackingReadView> tracker;
     std::optional<OpenView> specView;
+    std::vector<uint256> emittedTxIds;
     ApplyResult result{telFAILED_PROCESSING, false};
     bool threw = false;
     bool executed = false;
@@ -342,10 +344,15 @@ hasConflict(
     if (liveView.txExists(txid))
         return true;
 
+    auto const& tracker = *slot.tracker;
+    for (auto const& tk : tracker.txReadKeys())
+    {
+        if (liveView.txExists(tk))
+            return true;
+    }
+
     if (committedWrites.empty())
         return false;
-
-    auto const& tracker = *slot.tracker;
     if (tracker.unboundedScan())
         return true;
 
@@ -654,15 +661,24 @@ applyTransactionsParallel(
     ParallelExecStats localStats;
     auto& st = stats ? *stats : localStats;
 
-    // Optional shadow-verify: clone initial state before executing in parallel.
+    // Optional shadow-verify: run the sequential baseline BEFORE parallel
+    // execution against a clean HashRouter, capturing emitted tx IDs into a
+    // local sink so the baseline does not pollute HashRouter for the parallel
+    // run (and parallel cannot mask leaks into the baseline).
     std::optional<OpenView> shadowView;
     std::optional<CanonicalTXSet> shadowTxns;
     std::set<TxID> shadowFailed;
+    std::vector<uint256> shadowEmittedIds;
+    std::vector<uint256> parallelEmittedIds;
     if (config.shadowVerify)
     {
         shadowView.emplace(view);
         shadowTxns.emplace(txns);
         shadowFailed = failed;
+        shadowView->setEmittedTxSink(&shadowEmittedIds);
+        applyTransactionsSequential(
+            app, built, *shadowTxns, shadowFailed, *shadowView, j);
+        shadowView->setEmittedTxSink(nullptr);
     }
 
     bool certainRetry = true;
@@ -717,6 +733,7 @@ applyTransactionsParallel(
     std::vector<uint256> preKeys;
     preKeys.reserve(8);
 
+    std::vector<uint256> serialEmittedBuf;
     auto runOneSerial = [&](PassEntry const& entry,
                             int& changes,
                             std::vector<uint256>* writeSink) {
@@ -725,12 +742,26 @@ applyTransactionsParallel(
             writeSink->clear();
             view.setWriteObserver(writeSink);
         }
+        if (config.shadowVerify)
+        {
+            serialEmittedBuf.clear();
+            view.setEmittedTxSink(&serialEmittedBuf);
+        }
         try
         {
             auto const res = applyTransaction(
                 app, view, *entry.tx, certainRetry, tapNONE, j);
             if (writeSink)
                 view.setWriteObserver(nullptr);
+            if (config.shadowVerify)
+            {
+                view.setEmittedTxSink(nullptr);
+                for (auto const& emittedId : serialEmittedBuf)
+                {
+                    app.getHashRouter().setFlags(emittedId, SF_EMITTED);
+                    parallelEmittedIds.push_back(emittedId);
+                }
+            }
 
             switch (res)
             {
@@ -752,6 +783,8 @@ applyTransactionsParallel(
         {
             if (writeSink)
                 view.setWriteObserver(nullptr);
+            if (config.shadowVerify)
+                view.setEmittedTxSink(nullptr);
             JLOG(j.warn()) << "Transaction " << entry.txid
                            << " throws: " << ex.what();
             failed.insert(entry.txid);
@@ -886,6 +919,7 @@ applyTransactionsParallel(
                 slot.tracker.emplace(&view);
                 slot.specView.emplace(
                     &(*slot.tracker), kSpecOverlayBufferBytes);
+                slot.specView->setEmittedTxSink(&slot.emittedTxIds);
                 slot.executed = true;
                 try
                 {
@@ -896,6 +930,7 @@ applyTransactionsParallel(
                 {
                     slot.threw = true;
                 }
+                slot.specView->setEmittedTxSink(nullptr);
             });
 
             auto const p1End = std::chrono::steady_clock::now();
@@ -954,6 +989,12 @@ applyTransactionsParallel(
                 if (!conflict)
                 {
                     ++st.speculativeCommits;
+                    for (auto const& emittedId : slot.emittedTxIds)
+                    {
+                        app.getHashRouter().setFlags(emittedId, SF_EMITTED);
+                        if (config.shadowVerify)
+                            parallelEmittedIds.push_back(emittedId);
+                    }
                     if (slot.result.applied)
                     {
                         slot.specView->visitWrittenKeys(recordWrite);
@@ -1032,14 +1073,12 @@ applyTransactionsParallel(
         txns.empty() || !certainRetry,
         "ripple::applyTransactions : retry transactions");
 
-    // Shadow-verify: run sequential baseline side-by-side and assert exact
-    // SHAMap state root and TxMeta byte equality.
+    // Shadow-verify: compare parallel result against the pre-run sequential
+    // baseline (SHAMap state root, TxMeta bytes, and committed SF_EMITTED IDs).
     if (config.shadowVerify)
     {
         ++st.shadowChecks;
-        applyTransactionsSequential(
-            app, built, *shadowTxns, shadowFailed, *shadowView, j);
-        bool const ok = verifyShadowMatch(
+        bool ok = verifyShadowMatch(
             built,
             view,
             txns,
@@ -1048,6 +1087,12 @@ applyTransactionsParallel(
             *shadowTxns,
             shadowFailed,
             j);
+        if (ok && parallelEmittedIds != shadowEmittedIds)
+        {
+            JLOG(j.fatal())
+                << "ParallelTx shadowVerify: SF_EMITTED txid list mismatch";
+            ok = false;
+        }
         if (!ok)
         {
             ++st.shadowMismatches;

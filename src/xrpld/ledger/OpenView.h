@@ -99,6 +99,7 @@ private:
     std::shared_ptr<void const> hold_;
     bool open_ = true;
     std::vector<key_type>* writeSink_ = nullptr;
+    std::vector<key_type>* emittedTxSink_ = nullptr;
 
 public:
     OpenView() = delete;
@@ -231,6 +232,22 @@ public:
     setWriteObserver(std::vector<key_type>* sink) noexcept
     {
         writeSink_ = sink;
+    }
+
+    /** Optional sink that defers HashRouter SF_EMITTED flag mutations during
+        speculative parallel execution until canonical commit. Set to nullptr
+        to disable.
+    */
+    void
+    setEmittedTxSink(std::vector<key_type>* sink) noexcept
+    {
+        emittedTxSink_ = sink;
+    }
+
+    std::vector<key_type>*
+    emittedTxSink() const noexcept
+    {
+        return emittedTxSink_;
     }
 
     // ReadView

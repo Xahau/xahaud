@@ -27,7 +27,10 @@
 #include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/CanonicalTXSet.h>
+#include <xrpld/app/misc/HashRouter.h>
+#include <xrpld/app/tx/apply.h>
 #include <xrpld/ledger/OpenView.h>
+#include <xrpld/ledger/TrackingReadView.h>
 #include <xrpl/beast/unit_test.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/STParsedJSON.h>
@@ -606,7 +609,179 @@ public:
         testSharedTrustlinesAndDEX();
         testTecAndRetryPasses();
         testHooksIndependentAndConflicting();
+        testAbortedSpeculativeHookEmitNoHashRouterLeak();
+        testTrackingReadViewTxTracking();
         testAllowlistAndAdaptiveThreshold();
+    }
+
+    void
+    testAbortedSpeculativeHookEmitNoHashRouterLeak()
+    {
+        testcase(
+            "Aborted speculative Hook emit does not leak SF_EMITTED to "
+            "HashRouter");
+        using namespace jtx;
+        Env env{*this};
+
+        Account const gw{"gw_emit_abort"};
+        Account const trader{"trader_emit_abort"};
+        Account const emitA{"emit_abort_a"};
+        Account const emitDest{"emit_abort_dest"};
+        auto const USD = gw["USD"];
+
+        env.fund(XRP(10000), gw, trader, emitDest);
+        env(fset(gw, asfDefaultRipple));
+        env.fund(XRP(1000), emitA);
+        env(trust(emitA, USD(100)));
+        env(trust(trader, USD(100)));
+        env(pay(gw, trader, USD(100)));
+        // emitA offers 900 XAH for 10 USD; crossing drains emitA's spendable
+        // balance down to reserve (~350 XAH, well below invokeTx's 400 XAH
+        // fee).
+        env(offer(emitA, USD(10), XRP(800)));
+        env(hook(emitA, {{hso(emit_tx_wasm)}}, 0),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+        env.close();
+
+        auto makeEmitBlob = [&](Account const& src, Account const& dst) {
+            auto jv = pay(src, dst, XRP(1));
+            jv.removeMember(jss::Account);
+            jv.removeMember(jss::Fee);
+            jv[jss::Sequence] = 0;
+            jv[jss::SigningPubKey] = "";
+            STParsedJSONObject parsed("tx", jv);
+            Serializer ser;
+            parsed.object->add(ser);
+            return strHex(ser.slice());
+        };
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+
+        // Invoke(emitA) with 400 XAH fee: succeeds speculatively against base
+        // snapshot (~997 XAH balance) and emits a tx, but fails with
+        // terINSUF_FEE_B on serial re-execution after trader crosses emitA's
+        // offer (leaving emitA with ~350 XAH < 400 XAH).
+        auto const invokeTx =
+            env.jt(invoke::invoke(emitA),
+                   invoke::blob(makeEmitBlob(emitA, emitDest)),
+                   fee(XRP(400)))
+                .stx;
+
+        // Pick a crossing OfferCreate by trader whose CanonicalTXSet key sorts
+        // before invokeTx. Pre-grouping sees disjoint keys ({trader, book} vs
+        // {emitA}), so both run speculatively in Phase 1.
+        std::shared_ptr<STTx const> crossTx;
+        for (int nonce = 0; nonce < 1000; ++nonce)
+        {
+            auto cand =
+                env.jt(offer(trader, XRP(800), USD(11)), fee(drops(10 + nonce)))
+                    .stx;
+            CanonicalTXSet checkSet(parent->info().hash);
+            checkSet.insert(cand);
+            checkSet.insert(invokeTx);
+            if (checkSet.begin()->first.getTXID() == cand->getTransactionID())
+            {
+                crossTx = std::move(cand);
+                break;
+            }
+        }
+        BEAST_EXPECT(crossTx != nullptr);
+
+        // Probe the exact txid that speculative Phase 1 will emit on the next
+        // ledger (seq = parent->seq + 1), using an emittedTxSink so HashRouter
+        // stays completely clean.
+        auto const nextCloseTime =
+            parent->info().closeTime + parent->info().closeTimeResolution;
+        auto probeLedger = std::make_shared<Ledger>(*parent, nextCloseTime);
+        OpenView probeView(&*probeLedger);
+        std::vector<uint256> probeEmitted;
+        probeView.setEmittedTxSink(&probeEmitted);
+        auto const probeRes = apply(
+            env.app(),
+            probeView,
+            *invokeTx,
+            tapNONE,
+            beast::Journal{beast::Journal::getNullSink()});
+        probeView.setEmittedTxSink(nullptr);
+        BEAST_EXPECT(probeRes.applied);
+        BEAST_EXPECT(probeEmitted.size() == 1);
+        auto const abortedEmittedId = probeEmitted[0];
+        BEAST_EXPECT(
+            (env.app().getHashRouter().getFlags(abortedEmittedId) &
+             SF_EMITTED) == 0);
+
+        // Execute both txs in parallel with shadowVerify enabled.
+        std::vector<std::shared_ptr<STTx const>> txs = {crossTx, invokeTx};
+        auto const out = runBuild(
+            env,
+            parent,
+            txs,
+            /*numThreads=*/4,
+            /*forceParallel=*/true,
+            /*shadowVerify=*/true);
+
+        BEAST_EXPECT(out.stats.waves >= 1);
+        BEAST_EXPECT(out.stats.conflicts >= 1);
+        BEAST_EXPECT(out.stats.shadowChecks == 1);
+        BEAST_EXPECT(out.stats.shadowMismatches == 0);
+        BEAST_EXPECT(!out.ledger->exists(keylet::emittedTxn(abortedEmittedId)));
+        BEAST_EXPECT(
+            (env.app().getHashRouter().getFlags(abortedEmittedId) &
+             SF_EMITTED) == 0);
+    }
+
+    void
+    testTrackingReadViewTxTracking()
+    {
+        testcase("TrackingReadView records txExists, txRead, and txsBegin");
+        using namespace jtx;
+        Env env{*this};
+
+        Account const a{"trk_a"}, b{"trk_b"};
+        env.fund(XRP(1000), a, b);
+        env(pay(a, b, XRP(10)));
+        env.close();
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        OpenView base(&*parent);
+        TrackingReadView tracker(&base);
+
+        // Insert an existing tx into base OpenView (positive reads cannot be
+        // invalidated because OpenView txs are append-only).
+        uint256 existingId{};
+        for (auto const& [stx, meta] : parent->txs)
+        {
+            existingId = stx->getTransactionID();
+            auto txSer = std::make_shared<Serializer>();
+            stx->add(*txSer);
+            auto metaSer = std::make_shared<Serializer>();
+            if (meta)
+                meta->add(*metaSer);
+            base.rawTxInsert(existingId, txSer, metaSer);
+            break;
+        }
+        BEAST_EXPECT(existingId.isNonZero());
+        BEAST_EXPECT(tracker.txExists(existingId));
+        BEAST_EXPECT(tracker.txRead(existingId).first != nullptr);
+        BEAST_EXPECT(tracker.txReadKeys().empty());
+
+        // Negative txExists and txRead queries must be recorded.
+        uint256 absent1{};
+        absent1.data()[0] = 0xAA;
+        uint256 absent2{};
+        absent2.data()[0] = 0xBB;
+        BEAST_EXPECT(!tracker.txExists(absent1));
+        BEAST_EXPECT(tracker.txRead(absent2).first == nullptr);
+        BEAST_EXPECT(tracker.txReadKeys().size() == 2);
+        BEAST_EXPECT(tracker.txReadKeys()[0] == absent1);
+        BEAST_EXPECT(tracker.txReadKeys()[1] == absent2);
+
+        // txsBegin must mark unboundedScan_.
+        BEAST_EXPECT(!tracker.unboundedScan());
+        auto it = tracker.txsBegin();
+        (void)it;
+        BEAST_EXPECT(tracker.unboundedScan());
     }
 
     void
