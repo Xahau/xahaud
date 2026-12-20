@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -120,6 +120,22 @@ OpenView::OpenView(ReadView const* base, std::shared_ptr<void const> hold)
 {
 }
 
+OpenView::OpenView(
+    ReadView const* base,
+    std::size_t bufferSize,
+    std::shared_ptr<void const> hold)
+    : monotonic_resource_{std::make_unique<
+          boost::container::pmr::monotonic_buffer_resource>(bufferSize)}
+    , txs_{monotonic_resource_.get()}
+    , rules_(base->rules())
+    , info_(base->info())
+    , base_(base)
+    , items_{bufferSize}
+    , hold_(std::move(hold))
+    , open_(base->open())
+{
+}
+
 std::size_t
 OpenView::txCount() const
 {
@@ -132,6 +148,21 @@ OpenView::apply(TxsRawView& to) const
     items_.apply(to);
     for (auto const& item : txs_)
         to.rawTxInsert(item.first, item.second.txn, item.second.meta);
+}
+
+void
+OpenView::applyStateOnly(RawView& to) const
+{
+    items_.apply(to);
+}
+
+std::pair<std::shared_ptr<Serializer const>, std::shared_ptr<Serializer const>>
+OpenView::txRaw(key_type const& key) const
+{
+    auto const iter = txs_.find(key);
+    if (iter == txs_.end())
+        return {nullptr, nullptr};
+    return {iter->second.txn, iter->second.meta};
 }
 
 //---
@@ -232,18 +263,24 @@ OpenView::txRead(key_type const& key) const -> tx_type
 void
 OpenView::rawErase(std::shared_ptr<SLE> const& sle)
 {
+    if (writeSink_)
+        writeSink_->push_back(sle->key());
     items_.erase(sle);
 }
 
 void
 OpenView::rawInsert(std::shared_ptr<SLE> const& sle)
 {
+    if (writeSink_)
+        writeSink_->push_back(sle->key());
     items_.insert(sle);
 }
 
 void
 OpenView::rawReplace(std::shared_ptr<SLE> const& sle)
 {
+    if (writeSink_)
+        writeSink_->push_back(sle->key());
     items_.replace(sle);
 }
 

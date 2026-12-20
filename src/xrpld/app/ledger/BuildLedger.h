@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2018 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -25,6 +25,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <chrono>
 #include <memory>
+#include <set>
 
 namespace ripple {
 
@@ -77,6 +78,55 @@ buildLedger(
     ApplyFlags applyFlags,
     Application& app,
     beast::Journal j);
+
+class OpenView;
+struct ParallelExecConfig;
+struct ParallelExecStats;
+
+/** Apply a set of consensus transactions to a ledger.
+    Uses the process-wide default parallel thread count
+    (getDefaultParallelTxThreads()).
+*/
+std::size_t
+applyTransactions(
+    Application& app,
+    std::shared_ptr<Ledger const> const& built,
+    CanonicalTXSet& txns,
+    std::set<TxID>& failed,
+    OpenView& view,
+    beast::Journal j);
+
+/** Build a new ledger by applying consensus transactions with an explicit
+    parallel thread count (0 = sequential baseline, >= 1 = parallel N threads).
+*/
+std::shared_ptr<Ledger>
+buildLedger(
+    std::shared_ptr<Ledger const> const& parent,
+    NetClock::time_point closeTime,
+    const bool closeTimeCorrect,
+    NetClock::duration closeResolution,
+    Application& app,
+    CanonicalTXSet& txns,
+    std::set<TxID>& failedTxs,
+    beast::Journal j,
+    std::size_t numThreads,
+    ParallelExecStats* stats = nullptr);
+
+/** Build a new ledger by applying consensus transactions with an explicit
+    ParallelExecConfig (thresholds, forceParallel, shadowVerify).
+*/
+std::shared_ptr<Ledger>
+buildLedger(
+    std::shared_ptr<Ledger const> const& parent,
+    NetClock::time_point closeTime,
+    const bool closeTimeCorrect,
+    NetClock::duration closeResolution,
+    Application& app,
+    CanonicalTXSet& txns,
+    std::set<TxID>& failedTxs,
+    beast::Journal j,
+    ParallelExecConfig const& config,
+    ParallelExecStats* stats = nullptr);
 
 }  // namespace ripple
 #endif

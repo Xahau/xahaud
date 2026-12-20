@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -30,6 +30,7 @@
 
 #include <functional>
 #include <utility>
+#include <vector>
 
 namespace ripple {
 
@@ -97,6 +98,7 @@ private:
     detail::RawStateTable items_;
     std::shared_ptr<void const> hold_;
     bool open_ = true;
+    std::vector<key_type>* writeSink_ = nullptr;
 
 public:
     OpenView() = delete;
@@ -170,6 +172,14 @@ public:
     */
     OpenView(ReadView const* base, std::shared_ptr<void const> hold = nullptr);
 
+    /** Construct a lightweight overlay with a custom PMR buffer size
+        (used by speculative parallel transaction execution).
+    */
+    OpenView(
+        ReadView const* base,
+        std::size_t bufferSize,
+        std::shared_ptr<void const> hold = nullptr);
+
     /** Returns true if this reflects an open ledger. */
     bool
     open() const override
@@ -188,6 +198,40 @@ public:
     /** Apply changes. */
     void
     apply(TxsRawView& to) const;
+
+    /** Apply only state changes (SLEs and dropsDestroyed) without inserting
+        transactions. Used when committing a validated speculative execution
+        with its canonical TransactionIndex metadata.
+    */
+    void
+    applyStateOnly(RawView& to) const;
+
+    /** Return raw serialized (txn, meta) pair for a transaction in this view,
+        or {nullptr, nullptr} if not present.
+    */
+    std::pair<
+        std::shared_ptr<Serializer const>,
+        std::shared_ptr<Serializer const>>
+    txRaw(key_type const& key) const;
+
+    /** Visit every SLE key written (inserted, replaced, or erased) in this
+        view's RawStateTable.
+    */
+    template <class F>
+    void
+    visitWrittenKeys(F&& fn) const
+    {
+        items_.visitKeys(std::forward<F>(fn));
+    }
+
+    /** Optional sink that records every key passed to rawErase, rawInsert, or
+        rawReplace. Set to nullptr to disable.
+    */
+    void
+    setWriteObserver(std::vector<key_type>* sink) noexcept
+    {
+        writeSink_ = sink;
+    }
 
     // ReadView
 

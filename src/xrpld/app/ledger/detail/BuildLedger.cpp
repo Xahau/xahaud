@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2018 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -21,6 +21,7 @@
 #include <xrpld/app/ledger/Ledger.h>
 #include <xrpld/app/ledger/LedgerReplay.h>
 #include <xrpld/app/ledger/OpenLedger.h>
+#include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/CanonicalTXSet.h>
 #include <xrpld/app/misc/TxQ.h>
@@ -116,112 +117,8 @@ applyTransactions(
     OpenView& view,
     beast::Journal j)
 {
-    bool certainRetry = true;
-    std::size_t count = 0;
-
-    // featureRNG: validator entropy contributions are applied before anything
-    // else, so this ledger's seed is final before any Hook can draw from it.
-    // Pseudo-transactions otherwise sort to an arbitrary position. Each is
-    // attempted exactly once; one that fails is never retried later, where it
-    // could change the seed after Hooks had drawn from it.
-    if (view.rules().enabled(featureRNG))
-    {
-        for (auto it = txns.begin(); it != txns.end();)
-        {
-            if (it->second->getTxnType() != ttENTROPY)
-            {
-                ++it;
-                continue;
-            }
-
-            auto const txid = it->first.getTXID();
-            try
-            {
-                if (applyTransaction(
-                        app, view, *it->second, false, tapNONE, j) ==
-                    ApplyTransactionResult::Success)
-                    ++count;
-                else
-                    failed.insert(txid);
-            }
-            catch (std::exception const& ex)
-            {
-                JLOG(j.warn())
-                    << "Transaction " << txid << " throws: " << ex.what();
-                failed.insert(txid);
-            }
-            it = txns.erase(it);
-        }
-    }
-
-    // Attempt to apply all of the retriable transactions
-    for (int pass = 0; pass < LEDGER_TOTAL_PASSES; ++pass)
-    {
-        JLOG(j.debug()) << (certainRetry ? "Pass: " : "Final pass: ") << pass
-                        << " begins (" << txns.size() << " transactions)";
-        int changes = 0;
-
-        auto it = txns.begin();
-
-        while (it != txns.end())
-        {
-            auto const txid = it->first.getTXID();
-
-            try
-            {
-                if (pass == 0 && built->txExists(txid))
-                {
-                    it = txns.erase(it);
-                    continue;
-                }
-
-                switch (applyTransaction(
-                    app, view, *it->second, certainRetry, tapNONE, j))
-                {
-                    case ApplyTransactionResult::Success:
-                        it = txns.erase(it);
-                        ++changes;
-                        break;
-
-                    case ApplyTransactionResult::Fail:
-                        failed.insert(txid);
-                        it = txns.erase(it);
-                        break;
-
-                    case ApplyTransactionResult::Retry:
-                        ++it;
-                }
-            }
-            catch (std::exception const& ex)
-            {
-                JLOG(j.warn())
-                    << "Transaction " << txid << " throws: " << ex.what();
-                failed.insert(txid);
-                it = txns.erase(it);
-            }
-        }
-
-        JLOG(j.debug()) << (certainRetry ? "Pass: " : "Final pass: ") << pass
-                        << " completed (" << changes << " changes)";
-
-        // Accumulate changes.
-        count += changes;
-
-        // A non-retry pass made no changes
-        if (!changes && !certainRetry)
-            break;
-
-        // Stop retriable passes
-        if (!changes || (pass >= LEDGER_RETRY_PASSES))
-            certainRetry = false;
-    }
-
-    // If there are any transactions left, we must have
-    // tried them in at least one final pass
-    XRPL_ASSERT(
-        txns.empty() || !certainRetry,
-        "ripple::applyTransactions : retry transactions");
-    return count;
+    return applyTransactionsParallel(
+        app, built, txns, failed, view, j, getDefaultParallelTxThreads());
 }
 
 // Build a ledger from consensus transactions
@@ -235,6 +132,61 @@ buildLedger(
     CanonicalTXSet& txns,
     std::set<TxID>& failedTxns,
     beast::Journal j)
+{
+    return buildLedger(
+        parent,
+        closeTime,
+        closeTimeCorrect,
+        closeResolution,
+        app,
+        txns,
+        failedTxns,
+        j,
+        getDefaultParallelTxThreads(),
+        nullptr);
+}
+
+std::shared_ptr<Ledger>
+buildLedger(
+    std::shared_ptr<Ledger const> const& parent,
+    NetClock::time_point closeTime,
+    const bool closeTimeCorrect,
+    NetClock::duration closeResolution,
+    Application& app,
+    CanonicalTXSet& txns,
+    std::set<TxID>& failedTxns,
+    beast::Journal j,
+    std::size_t numThreads,
+    ParallelExecStats* stats)
+{
+    ParallelExecConfig cfg;
+    cfg.numThreads = numThreads;
+    cfg.shadowVerify = getDefaultParallelShadowVerify();
+    return buildLedger(
+        parent,
+        closeTime,
+        closeTimeCorrect,
+        closeResolution,
+        app,
+        txns,
+        failedTxns,
+        j,
+        cfg,
+        stats);
+}
+
+std::shared_ptr<Ledger>
+buildLedger(
+    std::shared_ptr<Ledger const> const& parent,
+    NetClock::time_point closeTime,
+    const bool closeTimeCorrect,
+    NetClock::duration closeResolution,
+    Application& app,
+    CanonicalTXSet& txns,
+    std::set<TxID>& failedTxns,
+    beast::Journal j,
+    ParallelExecConfig const& config,
+    ParallelExecStats* stats)
 {
     JLOG(j.debug()) << "Report: Transaction Set = " << txns.key() << ", close "
                     << closeTime.time_since_epoch().count()
@@ -251,8 +203,8 @@ buildLedger(
             JLOG(j.debug())
                 << "Attempting to apply " << txns.size() << " transactions";
 
-            auto const applied =
-                applyTransactions(app, built, txns, failedTxns, accum, j);
+            auto const applied = applyTransactionsParallel(
+                app, built, txns, failedTxns, accum, j, config, stats);
 
             if (!txns.empty() || !failedTxns.empty())
                 JLOG(j.debug()) << "Applied " << applied << " transactions; "

@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -42,10 +42,9 @@ public:
     // It is unclear how the size initially chosen in qalloc.
     static constexpr size_t initialBufferSize = kilobytes(256);
 
-    RawStateTable()
+    explicit RawStateTable(std::size_t bufferSize = initialBufferSize)
         : monotonic_resource_{std::make_unique<
-              boost::container::pmr::monotonic_buffer_resource>(
-              initialBufferSize)}
+              boost::container::pmr::monotonic_buffer_resource>(bufferSize)}
         , items_{monotonic_resource_.get()} {};
 
     RawStateTable(RawStateTable const& rhs)
@@ -97,6 +96,20 @@ public:
 
     std::unique_ptr<ReadView::sles_type::iter_base>
     slesUpperBound(ReadView const& base, uint256 const& key) const;
+
+    template <class F>
+    void
+    visitKeys(F&& fn) const
+    {
+        for (auto const& item : items_)
+            fn(item.first);
+    }
+
+    bool
+    empty() const noexcept
+    {
+        return items_.empty();
+    }
 
 private:
     enum class Action {

@@ -1,0 +1,851 @@
+//------------------------------------------------------------------------------
+/*
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose  with  or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE  SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH  REGARD  TO  THIS  SOFTWARE  INCLUDING  ALL  IMPLIED  WARRANTIES  OF
+    MERCHANTABILITY  AND  FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY  SPECIAL ,  DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER  RESULTING  FROM  LOSS  OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION  OF  CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+//==============================================================================
+
+#include <test/app/SetHook_wasm.h>
+#include <test/app/StateHook.h>
+#include <test/jtx.h>
+#include <test/jtx/hook.h>
+#include <xrpld/app/ledger/BuildLedger.h>
+#include <xrpld/app/ledger/Ledger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/app/ledger/ParallelTxExecutor.h>
+#include <xrpld/app/main/Application.h>
+#include <xrpld/app/misc/CanonicalTXSet.h>
+#include <xrpld/ledger/OpenView.h>
+#include <xrpl/beast/unit_test.h>
+#include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/STParsedJSON.h>
+#include <xrpl/protocol/Serializer.h>
+#include <xrpl/protocol/jss.h>
+
+#include <algorithm>
+#include <chrono>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace ripple {
+namespace test {
+
+namespace {
+
+std::vector<std::uint8_t>
+serializeObject(STObject const& obj)
+{
+    Serializer s;
+    obj.add(s);
+    auto const slice = s.slice();
+    return {slice.data(), slice.data() + slice.size()};
+}
+
+std::vector<std::uint8_t>
+serializeTx(STTx const& tx)
+{
+    Serializer s;
+    tx.add(s);
+    auto const slice = s.slice();
+    return {slice.data(), slice.data() + slice.size()};
+}
+
+struct BuildOutcome
+{
+    std::shared_ptr<Ledger> ledger;
+    std::set<TxID> failed;
+    std::set<TxID> retried;
+    ParallelExecStats stats;
+    double elapsedMs = 0.0;
+};
+
+BuildOutcome
+runBuild(
+    jtx::Env& env,
+    std::shared_ptr<Ledger const> const& parent,
+    std::vector<std::shared_ptr<STTx const>> const& txs,
+    std::size_t numThreads,
+    bool forceParallel = true,
+    bool shadowVerify = false)
+{
+    CanonicalTXSet set(parent->info().hash);
+    for (auto const& tx : txs)
+        set.insert(tx);
+
+    ParallelExecConfig cfg;
+    cfg.numThreads = numThreads;
+    cfg.forceParallel = forceParallel;
+    cfg.shadowVerify = shadowVerify;
+
+    BuildOutcome out;
+    auto const t0 = std::chrono::steady_clock::now();
+    out.ledger = buildLedger(
+        parent,
+        parent->info().closeTime + parent->info().closeTimeResolution,
+        true,
+        parent->info().closeTimeResolution,
+        env.app(),
+        set,
+        out.failed,
+        beast::Journal{beast::Journal::getNullSink()},
+        cfg,
+        &out.stats);
+    auto const t1 = std::chrono::steady_clock::now();
+    out.elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    for (auto const& item : set)
+        out.retried.insert(item.first.getTXID());
+
+    return out;
+}
+
+// Measure pure applyTransactionsParallel() time on an OpenView (excludes
+// SHAMap flushDirty/unshare overhead so benchmark reflects transaction
+// execution throughput directly, while still producing a verifiable Ledger).
+BuildOutcome
+runApplyOnly(
+    jtx::Env& env,
+    std::shared_ptr<Ledger const> const& parent,
+    std::vector<std::shared_ptr<STTx const>> const& txs,
+    std::size_t numThreads)
+{
+    CanonicalTXSet set(parent->info().hash);
+    for (auto const& tx : txs)
+        set.insert(tx);
+
+    auto const closeTime =
+        parent->info().closeTime + parent->info().closeTimeResolution;
+    auto built = std::make_shared<Ledger>(*parent, closeTime);
+    OpenView accum(&*built);
+
+    BuildOutcome out;
+    auto const t0 = std::chrono::steady_clock::now();
+    applyTransactionsParallel(
+        env.app(),
+        built,
+        set,
+        out.failed,
+        accum,
+        beast::Journal{beast::Journal::getNullSink()},
+        numThreads,
+        &out.stats);
+    auto const t1 = std::chrono::steady_clock::now();
+    out.elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    accum.apply(*built);
+    built->updateSkipList();
+    built->setAccepted(closeTime, parent->info().closeTimeResolution, true);
+    out.ledger = std::move(built);
+
+    for (auto const& item : set)
+        out.retried.insert(item.first.getTXID());
+
+    return out;
+}
+
+}  // namespace
+
+class ParallelTxExecution_test : public beast::unit_test::suite
+{
+    using TestHook = std::vector<uint8_t> const&;
+    // This hook is used in HookEmitTxn_test.cpp
+    TestHook emit_tx_wasm = wasm[
+        R"[test.hook](
+          #include <stdint.h>
+          extern int32_t _g(uint32_t id, uint32_t maxiter);
+          extern int64_t accept(uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+          extern int64_t rollback(uint32_t read_ptr, uint32_t read_len,
+                                  int64_t error_code);
+          extern int64_t emit(uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr,
+                              uint32_t read_len);
+          extern int64_t hook_account(uint32_t write_ptr, uint32_t write_len);
+          extern int64_t etxn_reserve(uint32_t);
+          extern int64_t etxn_fee_base(uint32_t read_ptr, uint32_t read_len);
+          extern int64_t etxn_details(uint32_t write_ptr, uint32_t write_len);
+          extern int64_t ledger_seq(void);
+          extern int64_t otxn_field(uint32_t write_ptr, uint32_t write_len,
+                                    uint32_t field_id);
+          extern int64_t trace(uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr,
+                               uint32_t read_len, int32_t as_hex);
+          #define sfBlob ((7U << 16U) + 26U)
+          
+          #define SBUF(x) (uint32_t) x, sizeof(x)
+          
+          uint8_t blob[1000];
+          
+          #define FLIP_ENDIAN_32(value)                                                  \
+            (uint32_t)(((value & 0xFFU) << 24) | ((value & 0xFF00U) << 8) |              \
+                       ((value & 0xFF0000U) >> 8) | ((value & 0xFF000000U) >> 24))
+          
+          #define SET_UINT32(ptr, value) *((uint32_t *)(ptr)) = FLIP_ENDIAN_32(value);
+          
+          #define SET_NATIVE_AMOUNT(ptr, amount)                                         \
+            do {                                                                         \
+              uint8_t *b = (ptr);                                                        \
+              *b++ = 0b01000000 + ((amount >> 56) & 0b00111111);                         \
+              *b++ = (amount >> 48) & 0xFFU;                                             \
+              *b++ = (amount >> 40) & 0xFFU;                                             \
+              *b++ = (amount >> 32) & 0xFFU;                                             \
+              *b++ = (amount >> 24) & 0xFFU;                                             \
+              *b++ = (amount >> 16) & 0xFFU;                                             \
+              *b++ = (amount >> 8) & 0xFFU;                                              \
+              *b++ = (amount >> 0) & 0xFFU;                                              \
+            } while (0)
+          
+          #define PREPARE_TXN(ptr, len)                                                  \
+            do {                                                                         \
+              uint8_t *nextPtr = (uint8_t *)(ptr);                                       \
+              nextPtr += len;                                                            \
+              etxn_reserve(1);                                                           \
+              uint32_t fls = (uint32_t)ledger_seq() + 1;                                 \
+              /** firstledgersequence = ledger_seq + 1 */                                \
+              *nextPtr++ = 0x20U;                                                        \
+              *nextPtr++ = 0x1AU;                                                        \
+              txn_len += 2;                                                              \
+              SET_UINT32((uint32_t)nextPtr, fls);                                        \
+              nextPtr += 4;                                                              \
+              txn_len += 4;                                                              \
+              /** lastledgersequence = ledger_seq + 5 */                                 \
+              *nextPtr++ = 0x20U;                                                        \
+              *nextPtr++ = 0x1BU;                                                        \
+              txn_len += 2;                                                              \
+              SET_UINT32((uint32_t)nextPtr, fls + 4);                                    \
+              nextPtr += 4;                                                              \
+              txn_len += 4;                                                              \
+              /** account = hook_account */                                              \
+              *nextPtr++ = 0x81U;                                                        \
+              *nextPtr++ = 0x14U;                                                        \
+              txn_len += 2;                                                              \
+              hook_account((uint32_t)nextPtr, 20);                                       \
+              nextPtr += 20;                                                             \
+              txn_len += 20;                                                             \
+              /** emit details */                                                        \
+              etxn_details((uint32_t)nextPtr, 116U);                                     \
+              nextPtr += 116;                                                            \
+              txn_len += 116;                                                            \
+              /** fee */                                                                 \
+              *nextPtr++ = 0x68U;                                                        \
+              *nextPtr++ = 0x40U;                                                        \
+              txn_len += 1;                                                              \
+              SET_NATIVE_AMOUNT((uint32_t)--nextPtr, 0);                                 \
+              txn_len += 8;                                                              \
+              int64_t fee = etxn_fee_base((uint32_t)ptr, txn_len);                       \
+              SET_NATIVE_AMOUNT((uint32_t)nextPtr, fee);                                 \
+            } while (0)
+          
+          int64_t hook(uint32_t reserved) {
+            _g(1, 1);
+          
+            int64_t blob_len = otxn_field(SBUF(blob), sfBlob);
+            uint64_t prefix_len = (blob[0] < 193) ? 1 : (blob[0] < 241) ? 2 : 3;
+          
+          #define txn_ptr (blob + prefix_len)
+            uint32_t txn_len = blob_len - prefix_len;
+          
+            PREPARE_TXN(txn_ptr, txn_len);
+            uint8_t emithash[32];
+            int64_t emit_result = emit(SBUF(emithash), txn_ptr, txn_len);
+            if (emit_result < 0)
+              return rollback(SBUF("Emit failed."), __LINE__);
+            return accept(SBUF("Emit succeeded."), __LINE__);
+          }
+        )[test.hook]"];
+
+public:
+    void
+    verifyBitForBit(
+        jtx::Env& env,
+        std::shared_ptr<Ledger const> const& parent,
+        std::vector<std::shared_ptr<STTx const>> const& txs,
+        std::vector<std::size_t> const& threadCounts = {1, 4, 8, 16})
+    {
+        auto const seq = runBuild(env, parent, txs, 0);
+        BEAST_EXPECT(seq.ledger != nullptr);
+
+        // Collect canonical (txid -> serialized tx, serialized meta) map.
+        std::map<
+            uint256,
+            std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>>
+            seqTxs;
+        for (auto const& [stx, meta] : seq.ledger->txs)
+        {
+            BEAST_EXPECT(stx && meta);
+            seqTxs.emplace(
+                stx->getTransactionID(),
+                std::make_pair(serializeTx(*stx), serializeObject(*meta)));
+        }
+
+        for (std::size_t const threads : threadCounts)
+        {
+            bool const doShadow = (threads == 4);
+            auto const par =
+                runBuild(env, parent, txs, threads, true, doShadow);
+            if (doShadow)
+            {
+                BEAST_EXPECT(par.stats.shadowChecks == 1);
+                BEAST_EXPECT(par.stats.shadowMismatches == 0);
+            }
+            BEAST_EXPECT(par.ledger != nullptr);
+
+            // Bit-for-bit ledger header & state hash equivalence.
+            BEAST_EXPECT(par.ledger->info().hash == seq.ledger->info().hash);
+            BEAST_EXPECT(
+                par.ledger->info().accountHash ==
+                seq.ledger->info().accountHash);
+            BEAST_EXPECT(
+                par.ledger->info().txHash == seq.ledger->info().txHash);
+            BEAST_EXPECT(par.ledger->info().drops == seq.ledger->info().drops);
+
+            // Identical failed & retry sets.
+            BEAST_EXPECT(par.failed == seq.failed);
+            BEAST_EXPECT(par.retried == seq.retried);
+
+            // Bit-for-bit identical serialized STTx & TxMeta for every tx.
+            std::size_t count = 0;
+            for (auto const& [stx, meta] : par.ledger->txs)
+            {
+                ++count;
+                auto const id = stx->getTransactionID();
+                auto const it = seqTxs.find(id);
+                BEAST_EXPECT(it != seqTxs.end());
+                if (it != seqTxs.end())
+                {
+                    BEAST_EXPECT(serializeTx(*stx) == it->second.first);
+                    BEAST_EXPECT(serializeObject(*meta) == it->second.second);
+                }
+            }
+            BEAST_EXPECT(count == seqTxs.size());
+        }
+    }
+
+    void
+    testIndependentPayments()
+    {
+        testcase("Independent disjoint XAH payments");
+        using namespace jtx;
+        Env env{*this};
+
+        constexpr int N = 64;
+        std::vector<Account> senders;
+        std::vector<Account> receivers;
+        senders.reserve(N);
+        receivers.reserve(N);
+
+        for (int i = 0; i < N; ++i)
+        {
+            senders.emplace_back("s_" + std::to_string(i));
+            receivers.emplace_back("r_" + std::to_string(i));
+            env.fund(XRP(1000), senders.back(), receivers.back());
+        }
+        env.close();
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+        txs.reserve(N);
+        for (int i = 0; i < N; ++i)
+        {
+            auto jt = env.jt(pay(senders[i], receivers[i], XRP(10)));
+            txs.push_back(jt.stx);
+        }
+
+        verifyBitForBit(env, parent, txs);
+    }
+
+    void
+    testHotAccountAndSequenceChains()
+    {
+        testcase("Conflicting hot-account payments and sender sequence chains");
+        using namespace jtx;
+        Env env{*this};
+
+        Account const hot{"hot_dest"};
+        Account const chainSender{"chain_sender"};
+        env.fund(XRP(100000), hot, chainSender);
+
+        constexpr int kSenders = 24;
+        std::vector<Account> senders;
+        senders.reserve(kSenders);
+        for (int i = 0; i < kSenders; ++i)
+        {
+            senders.emplace_back("h_" + std::to_string(i));
+            env.fund(XRP(1000), senders.back());
+        }
+        env.close();
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+
+        // 24 different senders paying the same hot destination account.
+        for (int i = 0; i < kSenders; ++i)
+            txs.push_back(env.jt(pay(senders[i], hot, XRP(5))).stx);
+
+        // 8 sequential transactions from the same sender.
+        auto const baseSeq = env.seq(chainSender);
+        for (std::uint32_t s = 0; s < 8; ++s)
+        {
+            txs.push_back(
+                env.jt(pay(chainSender, hot, XRP(1)), seq(baseSeq + s)).stx);
+        }
+
+        verifyBitForBit(env, parent, txs);
+    }
+
+    void
+    testSharedTrustlinesAndDEX()
+    {
+        testcase("Shared trustlines and DEX order book (succ range conflicts)");
+        using namespace jtx;
+        Env env{*this};
+
+        Account const gw{"gw"};
+        auto const USD = gw["USD"];
+        env.fund(XRP(100000), gw);
+
+        constexpr int kTraders = 20;
+        std::vector<Account> traders;
+        traders.reserve(kTraders);
+        for (int i = 0; i < kTraders; ++i)
+        {
+            traders.emplace_back("tr_" + std::to_string(i));
+            env.fund(XRP(10000), traders.back());
+            env.trust(USD(100000), traders.back());
+            env(pay(gw, traders.back(), USD(1000)));
+        }
+        // Seed initial book offers so crossing exercises succ() directory
+        // scans.
+        for (int i = 0; i < 6; ++i)
+        {
+            env(offer(traders[i], XRP(100 + i * 5), USD(50)));
+        }
+        env.close();
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+
+        // Mix of crossing offers, new offers on the same book, and IOU payments
+        // sharing the gateway trustlines.
+        for (int i = 6; i < kTraders; ++i)
+        {
+            if (i % 3 == 0)
+                txs.push_back(env.jt(offer(traders[i], USD(40), XRP(120))).stx);
+            else if (i % 3 == 1)
+                txs.push_back(
+                    env.jt(offer(traders[i], XRP(90 + i), USD(30))).stx);
+            else
+                txs.push_back(
+                    env.jt(pay(traders[i], traders[i - 1], USD(10))).stx);
+        }
+
+        verifyBitForBit(env, parent, txs);
+    }
+
+    void
+    testTecAndRetryPasses()
+    {
+        testcase("tec fee-only commits and terRETRY retry passes");
+        using namespace jtx;
+        Env env{*this};
+
+        Account const gw{"gw_tec"};
+        auto const USD = gw["USD"];
+        Account const poor{"poor"};
+        Account const rich{"rich"};
+        Account const dest{"dest"};
+        Account const seqAcc{"seq_acc"};
+        Account const noTrust{"no_trust"};
+
+        env.fund(XRP(10000), gw, rich, dest, seqAcc, noTrust);
+        env.fund(XRP(250), poor);  // barely above reserve
+        env.trust(USD(1000), rich);
+        env(pay(gw, rich, USD(100)));
+        env.close();
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+
+        // 1. tecUNFUNDED_PAYMENT (claims fee on final pass)
+        txs.push_back(env.jt(pay(poor, dest, XRP(5000))).stx);
+
+        // 2. tecPATH_DRY (recipient has no USD trustline, claims fee)
+        txs.push_back(env.jt(pay(rich, noTrust, USD(10))).stx);
+
+        // 3. Out-of-order sequence chain (seq+2, seq+1, seq) forcing retry pass
+        auto const baseSeq = env.seq(seqAcc);
+        txs.push_back(env.jt(pay(seqAcc, dest, XRP(1)), seq(baseSeq + 2)).stx);
+        txs.push_back(env.jt(pay(seqAcc, dest, XRP(2)), seq(baseSeq + 1)).stx);
+        txs.push_back(env.jt(pay(seqAcc, dest, XRP(3)), seq(baseSeq)).stx);
+
+        // 4. Independent valid payment in the same batch
+        txs.push_back(
+            env.jt(pay(rich, dest, XRP(5)), seq(env.seq(rich) + 1)).stx);
+
+        verifyBitForBit(env, parent, txs);
+    }
+
+    void
+    testHooksIndependentAndConflicting()
+    {
+        testcase("Hooks: independent state, conflicting state, and emit");
+        using namespace jtx;
+        Env env{*this};
+
+        // 1. 12 disjoint Hook accounts running stateWasm concurrently.
+        constexpr int kIndepHooks = 12;
+        std::vector<Account> hookAccs;
+        std::vector<Account> callers;
+        hookAccs.reserve(kIndepHooks);
+        callers.reserve(kIndepHooks);
+
+        auto const stWasm = stateWasm(false, 0, 2);
+        for (int i = 0; i < kIndepHooks; ++i)
+        {
+            hookAccs.emplace_back("hk_" + std::to_string(i));
+            callers.emplace_back("cl_" + std::to_string(i));
+            env.fund(XRP(10000), hookAccs.back(), callers.back());
+            env(hook(hookAccs.back(), {{hso(stWasm)}}, 0),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
+        }
+
+        // 2. Shared Hook account invoked concurrently by 6 callers (conflicting
+        // hook state writes).
+        Account const sharedHook{"shared_hk"};
+        env.fund(XRP(10000), sharedHook);
+        env(hook(sharedHook, {{hso(stWasm)}}, 0), fee(XRP(1)), ter(tesSUCCESS));
+
+        std::vector<Account> sharedCallers;
+        for (int i = 0; i < 6; ++i)
+        {
+            sharedCallers.emplace_back("sc_" + std::to_string(i));
+            env.fund(XRP(1000), sharedCallers.back());
+        }
+
+        // 3. Two emit_tx_wasm Hook accounts emitting txns in the same ledger
+        // (contending on global keylet::emittedDir()).
+        Account const emitA{"emit_a"}, emitB{"emit_b"}, emitDest{"emit_dest"};
+        env.fund(XRP(10000), emitA, emitB, emitDest);
+        env(hook(emitA, {{hso(emit_tx_wasm)}}, 0),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+        env(hook(emitB, {{hso(emit_tx_wasm)}}, 0),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+        env.close();
+
+        auto makeEmitBlob = [&](Account const& src, Account const& dst) {
+            auto jv = pay(src, dst, XRP(1));
+            jv.removeMember(jss::Account);
+            jv.removeMember(jss::Fee);
+            jv[jss::Sequence] = 0;
+            jv[jss::SigningPubKey] = "";
+            STParsedJSONObject parsed("tx", jv);
+            Serializer s;
+            parsed.object->add(s);
+            return strHex(s.slice());
+        };
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+
+        // Independent hook invocations
+        for (int i = 0; i < kIndepHooks; ++i)
+        {
+            txs.push_back(
+                env.jt(invoke::invoke(callers[i], hookAccs[i], std::nullopt),
+                       fee(XRP(1)))
+                    .stx);
+        }
+
+        // Conflicting shared hook invocations
+        for (int i = 0; i < 6; ++i)
+        {
+            txs.push_back(
+                env.jt(invoke::invoke(
+                           sharedCallers[i], sharedHook, std::nullopt),
+                       fee(XRP(1)))
+                    .stx);
+        }
+
+        // Concurrent hook emissions contending on emittedDir
+        txs.push_back(env.jt(invoke::invoke(emitA),
+                             invoke::blob(makeEmitBlob(emitA, emitDest)),
+                             fee(XRP(1)))
+                          .stx);
+        txs.push_back(env.jt(invoke::invoke(emitB),
+                             invoke::blob(makeEmitBlob(emitB, emitDest)),
+                             fee(XRP(1)))
+                          .stx);
+
+        verifyBitForBit(env, parent, txs);
+    }
+
+public:
+    void
+    run() override
+    {
+        testIndependentPayments();
+        testHotAccountAndSequenceChains();
+        testSharedTrustlinesAndDEX();
+        testTecAndRetryPasses();
+        testHooksIndependentAndConflicting();
+        testAllowlistAndAdaptiveThreshold();
+    }
+
+    void
+    testAllowlistAndAdaptiveThreshold()
+    {
+        testcase("Allowlist, pre-grouping, and small-batch bypass");
+        BEAST_EXPECT(isParallelSafeTxType(ttPAYMENT));
+        BEAST_EXPECT(isParallelSafeTxType(ttOFFER_CREATE));
+        BEAST_EXPECT(isParallelSafeTxType(ttINVOKE));
+        BEAST_EXPECT(isParallelSafeTxType(ttURITOKEN_MINT));
+        BEAST_EXPECT(!isParallelSafeTxType(ttAMENDMENT));
+        BEAST_EXPECT(!isParallelSafeTxType(ttFEE));
+        BEAST_EXPECT(!isParallelSafeTxType(ttUNL_MODIFY));
+        BEAST_EXPECT(!isParallelSafeTxType(ttENTROPY));
+        BEAST_EXPECT(!isParallelSafeTxType(ttEMIT_FAILURE));
+
+        using namespace jtx;
+        Env env{*this};
+        Account const a{"small_a"}, b{"small_b"};
+        env.fund(XRP(1000), a, b);
+        env.close();
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs = {
+            env.jt(pay(a, b, XRP(1))).stx,
+            env.jt(pay(b, a, XRP(1))).stx,
+        };
+        // With forceParallel = false, 2 txs < minBatchSize (32) bypasses pool.
+        auto const out = runBuild(env, parent, txs, 8, false, true);
+        BEAST_EXPECT(out.stats.waves == 0);
+        BEAST_EXPECT(out.stats.serialFallbackTxs == 2);
+        BEAST_EXPECT(out.stats.shadowChecks == 1);
+        BEAST_EXPECT(out.stats.shadowMismatches == 0);
+    }
+};
+
+BEAST_DEFINE_TESTSUITE(ParallelTxExecution, app, ripple);
+
+//------------------------------------------------------------------------------
+// Manual Release (-O3 -DNDEBUG) Benchmark Suite
+// Run with: ./rippled --unittest=ripple.app.ParallelTxBenchmark
+//------------------------------------------------------------------------------
+class ParallelTxBenchmark_test : public beast::unit_test::suite
+{
+    void
+    benchWorkload(
+        std::string const& name,
+        jtx::Env& env,
+        std::shared_ptr<Ledger const> const& parent,
+        std::vector<std::shared_ptr<STTx const>> const& txs,
+        int iterations)
+    {
+        std::vector<std::size_t> const configs = {0, 1, 4, 8, 16};
+
+        // Warmup & capture reference hash from sequential baseline.
+        auto const ref = runApplyOnly(env, parent, txs, 0);
+        auto const refHash = ref.ledger->info().hash;
+        auto const refTxHash = ref.ledger->info().txHash;
+        auto const refAcctHash = ref.ledger->info().accountHash;
+
+        // Warm up thread pools before timing.
+        for (std::size_t const t : configs)
+        {
+            if (t > 0)
+            {
+                auto const w = runApplyOnly(env, parent, txs, t);
+                BEAST_EXPECT(w.ledger->info().hash == refHash);
+            }
+        }
+
+        std::cout << "\n=== Benchmark: " << name << " (" << txs.size()
+                  << " txs, avg of " << iterations << " runs) ===\n";
+        std::cout << std::left << std::setw(10) << "Mode" << std::right
+                  << std::setw(12) << "Latency(ms)" << std::setw(14)
+                  << "Throughput" << std::setw(10) << "Speedup" << std::setw(14)
+                  << "ConflictRate" << std::setw(10) << "HashMatch" << "\n";
+
+        double seqMs = 0.0;
+        for (std::size_t const t : configs)
+        {
+            double totalMs = 0.0;
+            double totalP1Ms = 0.0;
+            double totalP2Ms = 0.0;
+            std::size_t totalAttempts = 0;
+            std::size_t totalConflicts = 0;
+            bool allMatch = true;
+
+            for (int it = 0; it < iterations; ++it)
+            {
+                auto const res = runApplyOnly(env, parent, txs, t);
+                totalMs += res.elapsedMs;
+                totalP1Ms += res.stats.phase1Ms;
+                totalP2Ms += res.stats.phase2Ms;
+                totalAttempts += res.stats.totalAttempts;
+                totalConflicts += res.stats.conflicts;
+                if (res.ledger->info().hash != refHash ||
+                    res.ledger->info().txHash != refTxHash ||
+                    res.ledger->info().accountHash != refAcctHash)
+                    allMatch = false;
+            }
+
+            double const avgMs = totalMs / iterations;
+            if (t == 0)
+                seqMs = avgMs;
+
+            double const tps = (txs.size() * 1000.0) / avgMs;
+            double const speedup = seqMs / avgMs;
+            double const conflictPct = totalAttempts > 0
+                ? (100.0 * static_cast<double>(totalConflicts) /
+                   static_cast<double>(totalAttempts))
+                : 0.0;
+
+            std::string const label =
+                (t == 0) ? "seq(0T)" : (std::to_string(t) + "T");
+
+            std::cout << std::left << std::setw(10) << label << std::right
+                      << std::fixed << std::setprecision(2) << std::setw(12)
+                      << avgMs << std::setw(11) << std::setprecision(0) << tps
+                      << "/s" << std::setw(9) << std::setprecision(2) << speedup
+                      << "x" << std::setw(13) << std::setprecision(1)
+                      << conflictPct << "%" << std::setw(10)
+                      << (allMatch ? "EXACT" : "MISMATCH")
+                      << "  (p1=" << std::setprecision(1)
+                      << (totalP1Ms / iterations)
+                      << "ms p2=" << (totalP2Ms / iterations) << "ms)\n";
+
+            BEAST_EXPECT(allMatch);
+        }
+    }
+
+    void
+    run() override
+    {
+        using namespace jtx;
+
+        // 1. Independent workload: 800 disjoint XAH payments (1600 accounts)
+        {
+            testcase("Benchmark: Independent (800 disjoint payments)");
+            Env env{*this};
+            constexpr int N = 800;
+            std::vector<Account> senders, receivers;
+            senders.reserve(N);
+            receivers.reserve(N);
+            for (int i = 0; i < N; ++i)
+            {
+                senders.emplace_back("bi_s_" + std::to_string(i));
+                receivers.emplace_back("bi_r_" + std::to_string(i));
+                env.fund(XRP(1000), senders.back(), receivers.back());
+                if ((i + 1) % 50 == 0)
+                    env.close();
+            }
+            env.close();
+            auto const parent = env.app().getLedgerMaster().getClosedLedger();
+            std::vector<std::shared_ptr<STTx const>> txs;
+            txs.reserve(N);
+            for (int i = 0; i < N; ++i)
+                txs.push_back(
+                    env.jt(pay(senders[i], receivers[i], XRP(5))).stx);
+
+            benchWorkload(
+                "Independent (disjoint XAH payments)", env, parent, txs, 5);
+        }
+
+        // 2. Mixed workload: ~70% independent (560) / ~30% conflicting (240)
+        {
+            testcase("Benchmark: Mixed (70% independent / 30% conflicting)");
+            Env env{*this};
+            constexpr int kIndep = 560;
+            constexpr int kConf = 240;
+            Account const hotA{"bm_hot_a"}, hotB{"bm_hot_b"};
+            env.fund(XRP(100000), hotA, hotB);
+
+            std::vector<Account> indS, indR, confS;
+            indS.reserve(kIndep);
+            indR.reserve(kIndep);
+            confS.reserve(kConf);
+            for (int i = 0; i < kIndep; ++i)
+            {
+                indS.emplace_back("bm_is_" + std::to_string(i));
+                indR.emplace_back("bm_ir_" + std::to_string(i));
+                env.fund(XRP(1000), indS.back(), indR.back());
+                if ((i + 1) % 50 == 0)
+                    env.close();
+            }
+            for (int i = 0; i < kConf; ++i)
+            {
+                confS.emplace_back("bm_cs_" + std::to_string(i));
+                env.fund(XRP(1000), confS.back());
+                if ((i + 1) % 100 == 0)
+                    env.close();
+            }
+            env.close();
+            auto const parent = env.app().getLedgerMaster().getClosedLedger();
+            std::vector<std::shared_ptr<STTx const>> txs;
+            txs.reserve(kIndep + kConf);
+            for (int i = 0; i < kIndep; ++i)
+                txs.push_back(env.jt(pay(indS[i], indR[i], XRP(5))).stx);
+            for (int i = 0; i < kConf; ++i)
+                txs.push_back(
+                    env.jt(pay(confS[i], (i % 2 == 0) ? hotA : hotB, XRP(5)))
+                        .stx);
+
+            benchWorkload(
+                "Mixed (70% independent / 30% conflicting)",
+                env,
+                parent,
+                txs,
+                5);
+        }
+
+        // 3. High-contention workload: 400 txs targeting one hot account
+        {
+            testcase("Benchmark: High-contention (400 txs -> 1 hot account)");
+            Env env{*this};
+            constexpr int N = 400;
+            Account const hot{"bh_hot"};
+            env.fund(XRP(100000), hot);
+            std::vector<Account> senders;
+            senders.reserve(N);
+            for (int i = 0; i < N; ++i)
+            {
+                senders.emplace_back("bh_s_" + std::to_string(i));
+                env.fund(XRP(1000), senders.back());
+                if ((i + 1) % 100 == 0)
+                    env.close();
+            }
+            env.close();
+            auto const parent = env.app().getLedgerMaster().getClosedLedger();
+            std::vector<std::shared_ptr<STTx const>> txs;
+            txs.reserve(N);
+            for (int i = 0; i < N; ++i)
+                txs.push_back(env.jt(pay(senders[i], hot, XRP(5))).stx);
+
+            benchWorkload(
+                "High-contention (single hot account)", env, parent, txs, 5);
+        }
+    }
+};
+
+BEAST_DEFINE_TESTSUITE_MANUAL(ParallelTxBenchmark, app, ripple);
+
+}  // namespace test
+}  // namespace ripple
