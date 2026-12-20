@@ -20,14 +20,18 @@
 #ifndef XAHAUD_APP_LEDGER_PARALLELTXEXECUTOR_H_INCLUDED
 #define XAHAUD_APP_LEDGER_PARALLELTXEXECUTOR_H_INCLUDED
 
+#include <xrpld/app/tx/applySteps.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/TxFormats.h>
 
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <set>
+#include <vector>
 
 namespace ripple {
 
@@ -131,6 +135,67 @@ applyTransactionsParallel(
     beast::Journal j,
     std::size_t numThreads,
     ParallelExecStats* stats = nullptr);
+
+/** Run count indexed tasks [0, count) on the persistent shared thread pool.
+    If numThreads <= 1 or count <= 1, executes inline on the calling thread.
+*/
+void
+runOnParallelTxPool(
+    std::size_t numThreads,
+    std::size_t count,
+    std::function<void(std::size_t)> const& fn);
+
+/** Extract static pre-grouping conflict keys for a transaction (always
+    includes the sender's account keylet).
+*/
+void
+extractTxPreGroupKeys(STTx const& tx, std::vector<uint256>& out);
+
+enum class OpenLedgerApplyResult { success, failure, retry };
+
+/** Apply a batch of transactions to an open ledger view using Block-STM
+    optimistic parallel execution, matching OpenLedger::apply_one semantics
+    bit-for-bit in exact input order.
+*/
+std::vector<OpenLedgerApplyResult>
+applyOpenLedgerTxsParallel(
+    Application& app,
+    OpenView& view,
+    std::vector<std::shared_ptr<STTx const>> const& txs,
+    bool retry,
+    ApplyFlags flags,
+    beast::Journal j,
+    ParallelExecConfig const& config,
+    ParallelExecStats* stats = nullptr);
+
+struct TxQWaveItem
+{
+    STTx const* tx = nullptr;
+    PreflightResult const* pfresult = nullptr;
+    ApplyFlags flags = tapNONE;
+};
+
+struct TxQWaveOutcome
+{
+    ApplyResult result{telFAILED_PROCESSING, false};
+    std::optional<PreflightResult> updatedPreflight;
+};
+
+/** Execute a pre-grouped wave of TxQ::MaybeTx candidates speculatively in
+    parallel (Phase 1) and commit them in exact order (Phase 2), stopping
+    immediately if shouldApply(index) returns false (e.g. when open-ledger
+    fee escalation exceeds the candidate's fee level).
+    Returns the number of items processed before stopping.
+*/
+std::size_t
+applyTxQWaveParallel(
+    Application& app,
+    OpenView& view,
+    std::vector<TxQWaveItem> const& wave,
+    std::vector<TxQWaveOutcome>& outcomes,
+    std::function<bool(std::size_t)> const& shouldApply,
+    beast::Journal j,
+    std::size_t numThreads);
 
 }  // namespace ripple
 

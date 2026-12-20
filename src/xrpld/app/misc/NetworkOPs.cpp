@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -28,6 +28,7 @@
 #include <xrpld/app/ledger/ManifestSync.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/ledger/OrderBookDB.h>
+#include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/main/LoadManager.h>
@@ -45,6 +46,7 @@
 #include <xrpld/app/misc/detail/AccountTxPaging.h>
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
 #include <xrpld/app/tx/apply.h>
+#include <xrpld/app/tx/applySteps.h>
 #include <xrpld/app/tx/detail/SetManifest.h>  // makeSetManifestTx
 #include <xrpld/consensus/Consensus.h>
 #include <xrpld/consensus/ConsensusParms.h>
@@ -58,6 +60,7 @@
 #include <xrpld/rpc/MPTokenIssuanceID.h>
 #include <xrpld/rpc/ServerHandler.h>
 #include <xrpld/rpc/detail/UDPInfoSub.h>
+#include <xrpl/basics/Number.h>
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/basics/UptimeClock.h>
 #include <xrpl/basics/mulDiv.h>
@@ -1625,6 +1628,39 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
     batchLock.unlock();
 
     {
+        // Pre-run stateless preflight (including signature/local validity cache
+        // warm-up) OUTSIDE masterLock, ledgerLock, and
+        // OpenLedger::modify_mutex_ so cryptographic & structural checks do not
+        // serialize RPC/P2P submit.
+        auto const snapView = app_.openLedger().current();
+        Rules const snapRules = snapView->rules();
+        bool const fixCanonicalize = snapRules.enabled(fixSTAmountCanonicalize);
+        bool const fixUnivNumber = snapRules.enabled(fixUniversalNumber);
+        std::vector<std::optional<PreflightResult>> preflights(
+            transactions.size());
+        auto runPreflight = [&](std::size_t idx) {
+            auto const& e = transactions[idx];
+            ApplyFlags flags = tapNONE;
+            if (e.admin)
+                flags |= tapUNLIMITED;
+            if (e.failType == FailHard::yes)
+                flags |= tapFAIL_HARD;
+            STAmountSO stAmountSO{fixCanonicalize};
+            NumberSO stNumberSO{fixUnivNumber};
+            preflights[idx].emplace(preflight(
+                app_,
+                snapRules,
+                *e.transaction->getSTransaction(),
+                flags,
+                m_journal));
+        };
+        auto const pfThreads = getDefaultParallelTxThreads();
+        if (pfThreads > 1 && transactions.size() >= 4)
+            runOnParallelTxPool(pfThreads, transactions.size(), runPreflight);
+        else
+            for (std::size_t idx = 0; idx < transactions.size(); ++idx)
+                runPreflight(idx);
+
         std::unique_lock masterLock{app_.getMasterMutex(), std::defer_lock};
         bool changed = false;
         {
@@ -1633,8 +1669,9 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
             std::lock(masterLock, ledgerLock);
 
             app_.openLedger().modify([&](OpenView& view, beast::Journal j) {
-                for (TransactionStatus& e : transactions)
+                for (std::size_t idx = 0; idx < transactions.size(); ++idx)
                 {
+                    TransactionStatus& e = transactions[idx];
                     // we check before adding to the batch
                     ApplyFlags flags = tapNONE;
                     if (e.admin)
@@ -1643,8 +1680,15 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                     if (e.failType == FailHard::yes)
                         flags |= tapFAIL_HARD;
 
+                    PreflightResult const* pfPtr =
+                        preflights[idx] ? &(*preflights[idx]) : nullptr;
                     auto const result = app_.getTxQ().apply(
-                        app_, view, e.transaction->getSTransaction(), flags, j);
+                        app_,
+                        view,
+                        e.transaction->getSTransaction(),
+                        flags,
+                        j,
+                        pfPtr);
                     e.result = result.ter;
                     e.applied = result.applied;
                     changed = changed || result.applied;

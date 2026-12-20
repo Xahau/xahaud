@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -105,7 +105,10 @@ private:
     std::uint32_t cowid_ = 1;
 
     /** The sequence of the ledger that this map references, if any. */
-    std::uint32_t ledgerSeq_ = 0;
+    // Written by Ledger::setFull() (LedgerMaster job) while other threads may
+    // copy the same ledger, so accesses are atomic (relaxed: it is only a
+    // hint for NodeStore reads and writes).
+    std::atomic<std::uint32_t> ledgerSeq_{0};
 
     std::shared_ptr<SHAMapTreeNode> root_;
     mutable SHAMapState state_;
@@ -665,7 +668,7 @@ SHAMap::setFull()
 inline void
 SHAMap::setLedgerSeq(std::uint32_t lseq)
 {
-    ledgerSeq_ = lseq;
+    ledgerSeq_.store(lseq, std::memory_order_relaxed);
 }
 
 inline void

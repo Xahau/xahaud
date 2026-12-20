@@ -26,6 +26,7 @@
 #include <xrpld/app/tx/apply.h>
 #include <xrpld/ledger/OpenView.h>
 #include <xrpld/ledger/TrackingReadView.h>
+#include <xrpl/basics/Number.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
@@ -1101,6 +1102,363 @@ applyTransactionsParallel(
     }
 
     return count;
+}
+
+void
+runOnParallelTxPool(
+    std::size_t numThreads,
+    std::size_t count,
+    std::function<void(std::size_t)> const& fn)
+{
+    if (count == 0)
+        return;
+    if (numThreads <= 1 || count == 1)
+    {
+        for (std::size_t i = 0; i < count; ++i)
+            fn(i);
+        return;
+    }
+    getSharedPool(numThreads).dispatch(count, fn);
+}
+
+void
+extractTxPreGroupKeys(STTx const& tx, std::vector<uint256>& out)
+{
+    extractPreGroupKeys(tx, out);
+}
+
+std::vector<OpenLedgerApplyResult>
+applyOpenLedgerTxsParallel(
+    Application& app,
+    OpenView& view,
+    std::vector<std::shared_ptr<STTx const>> const& txs,
+    bool retry,
+    ApplyFlags flags,
+    beast::Journal j,
+    ParallelExecConfig const& config,
+    ParallelExecStats* stats)
+{
+    std::vector<OpenLedgerApplyResult> outcomes;
+    outcomes.reserve(txs.size());
+    if (txs.empty())
+        return outcomes;
+
+    ApplyFlags const txFlags = retry ? (flags | tapRETRY) : flags;
+
+    auto classify = [](ApplyResult const& r) -> OpenLedgerApplyResult {
+        if (r.applied || r.ter == terQUEUED)
+            return OpenLedgerApplyResult::success;
+        if (isTefFailure(r.ter) || isTemMalformed(r.ter) || isTelLocal(r.ter))
+            return OpenLedgerApplyResult::failure;
+        return OpenLedgerApplyResult::retry;
+    };
+
+    auto applyOneSerial =
+        [&](std::shared_ptr<STTx const> const& tx,
+            std::vector<uint256>* writeSink) -> OpenLedgerApplyResult {
+        if (checkValidity(app.getHashRouter(), *tx, view.rules(), app.config())
+                .first == Validity::SigGoodOnly)
+            return OpenLedgerApplyResult::failure;
+        if (writeSink)
+        {
+            writeSink->clear();
+            view.setWriteObserver(writeSink);
+        }
+        auto const r = ripple::apply(app, view, *tx, txFlags, j);
+        if (writeSink)
+            view.setWriteObserver(nullptr);
+        return classify(r);
+    };
+
+    if ((!config.forceParallel &&
+         (config.numThreads <= 1 || txs.size() < config.minBatchSize)) ||
+        config.numThreads == 0)
+    {
+        for (auto const& tx : txs)
+            outcomes.push_back(applyOneSerial(tx, nullptr));
+        return outcomes;
+    }
+
+    ParallelExecStats localStats;
+    ParallelExecStats& st = stats ? *stats : localStats;
+
+    std::size_t const maxWave =
+        std::max<std::size_t>(config.numThreads * 8, 64);
+    std::unordered_set<uint256, Uint256FastHash> waveKeys;
+    waveKeys.reserve(maxWave * 4);
+    std::vector<uint256> keyBuf;
+    keyBuf.reserve(8);
+    std::vector<bool> sigGoodOnlyFlags;
+    std::unordered_set<uint256, Uint256FastHash> committedWrites;
+    std::set<uint256> committedWritesSorted;
+    std::vector<uint256> reexecWrites;
+    reexecWrites.reserve(16);
+
+    bool serialRest = false;
+    std::size_t cursor = 0;
+
+    while (cursor < txs.size())
+    {
+        if (serialRest || !isParallelSafeTxType(txs[cursor]->getTxnType()))
+        {
+            if (!serialRest)
+                ++st.serialBarriers;
+            else
+                ++st.serialFallbackTxs;
+            outcomes.push_back(applyOneSerial(txs[cursor], nullptr));
+            ++cursor;
+            continue;
+        }
+
+        // Build contiguous non-colliding wave starting at cursor.
+        waveKeys.clear();
+        std::size_t waveEnd = cursor;
+        while (waveEnd < txs.size() && (waveEnd - cursor) < maxWave)
+        {
+            auto const& tx = *txs[waveEnd];
+            if (!isParallelSafeTxType(tx.getTxnType()))
+                break;
+            extractPreGroupKeys(tx, keyBuf);
+            bool collides = false;
+            for (auto const& k : keyBuf)
+            {
+                if (waveKeys.find(k) != waveKeys.end())
+                {
+                    collides = true;
+                    break;
+                }
+            }
+            if (collides)
+                break;
+            for (auto const& k : keyBuf)
+                waveKeys.insert(k);
+            ++waveEnd;
+        }
+
+        std::size_t const waveLen = waveEnd - cursor;
+        if (!config.forceParallel && waveLen < config.minWaveParallelism)
+        {
+            ++st.serialFallbackTxs;
+            outcomes.push_back(applyOneSerial(txs[cursor], nullptr));
+            ++cursor;
+            continue;
+        }
+
+        ++st.waves;
+        std::vector<SpecSlot> slots(waveLen);
+        sigGoodOnlyFlags.assign(waveLen, false);
+
+        // Phase 1: Speculative parallel execution.
+        auto const p1Start = std::chrono::steady_clock::now();
+        runOnParallelTxPool(config.numThreads, waveLen, [&](std::size_t idx) {
+            auto const& tx = *txs[cursor + idx];
+            auto& slot = slots[idx];
+            if (checkValidity(
+                    app.getHashRouter(), tx, view.rules(), app.config())
+                    .first == Validity::SigGoodOnly)
+            {
+                sigGoodOnlyFlags[idx] = true;
+                slot.executed = true;
+                return;
+            }
+            slot.tracker.emplace(&view);
+            slot.specView.emplace(&*slot.tracker, kSpecOverlayBufferBytes);
+            slot.specView->setEmittedTxSink(&slot.emittedTxIds);
+            try
+            {
+                slot.result =
+                    ripple::apply(app, *slot.specView, tx, txFlags, j);
+                slot.executed = true;
+            }
+            catch (std::exception const&)
+            {
+                slot.threw = true;
+                slot.executed = true;
+            }
+        });
+        auto const p1End = std::chrono::steady_clock::now();
+        st.phase1Ms +=
+            std::chrono::duration<double, std::milli>(p1End - p1Start).count();
+
+        // Phase 2: Canonical sequential validation & commit.
+        committedWrites.clear();
+        committedWritesSorted.clear();
+        auto recordWrite = [&](uint256 const& k) {
+            if (committedWrites.insert(k).second)
+                committedWritesSorted.insert(k);
+        };
+
+        std::size_t waveConflicts = 0;
+        for (std::size_t idx = 0; idx < waveLen; ++idx)
+        {
+            auto const& tx = txs[cursor + idx];
+            auto const txid = tx->getTransactionID();
+            auto& slot = slots[idx];
+            ++st.totalAttempts;
+
+            if (sigGoodOnlyFlags[idx])
+            {
+                outcomes.push_back(OpenLedgerApplyResult::failure);
+                continue;
+            }
+
+            if (!hasConflict(
+                    slot, txid, view, committedWrites, committedWritesSorted))
+            {
+                ++st.speculativeCommits;
+                if (slot.result.applied)
+                {
+                    for (auto const& emittedId : slot.emittedTxIds)
+                        app.getHashRouter().setFlags(emittedId, SF_EMITTED);
+                    slot.specView->visitWrittenKeys(recordWrite);
+                    auto [sTx, sMeta] = slot.specView->txRaw(txid);
+                    slot.specView->applyStateOnly(view);
+                    view.rawTxInsert(txid, sTx, sMeta);
+                }
+                outcomes.push_back(classify(slot.result));
+            }
+            else
+            {
+                ++waveConflicts;
+                ++st.conflicts;
+                ++st.reexecutions;
+                auto const res = applyOneSerial(tx, &reexecWrites);
+                for (auto const& k : reexecWrites)
+                    recordWrite(k);
+                outcomes.push_back(res);
+            }
+        }
+        auto const p2End = std::chrono::steady_clock::now();
+        st.phase2Ms +=
+            std::chrono::duration<double, std::milli>(p2End - p1End).count();
+
+        cursor = waveEnd;
+
+        if (waveLen >= 16 && waveConflicts * 100 >= waveLen * 75)
+        {
+            ++st.circuitBreakerTrips;
+            serialRest = true;
+        }
+    }
+
+    return outcomes;
+}
+
+std::size_t
+applyTxQWaveParallel(
+    Application& app,
+    OpenView& view,
+    std::vector<TxQWaveItem> const& wave,
+    std::vector<TxQWaveOutcome>& outcomes,
+    std::function<bool(std::size_t)> const& shouldApply,
+    beast::Journal j,
+    std::size_t numThreads)
+{
+    outcomes.clear();
+    if (wave.empty())
+        return 0;
+
+    outcomes.resize(wave.size());
+    std::vector<SpecSlot> slots(wave.size());
+    auto const& rules = view.rules();
+    bool const fixCanonicalize = rules.enabled(fixSTAmountCanonicalize);
+    bool const fixUnivNumber = rules.enabled(fixUniversalNumber);
+
+    // Phase 1: Speculative parallel execution against immutable view snapshot.
+    runOnParallelTxPool(numThreads, wave.size(), [&](std::size_t idx) {
+        auto const& item = wave[idx];
+        auto& slot = slots[idx];
+        auto& out = outcomes[idx];
+
+        STAmountSO stAmountSO{fixCanonicalize};
+        NumberSO stNumberSO{fixUnivNumber};
+
+        slot.tracker.emplace(&view);
+        slot.specView.emplace(&*slot.tracker, kSpecOverlayBufferBytes);
+        slot.specView->setEmittedTxSink(&slot.emittedTxIds);
+
+        try
+        {
+            PreflightResult const* pf = item.pfresult;
+            if (pf->rules != rules || pf->flags != item.flags)
+            {
+                out.updatedPreflight.emplace(
+                    preflight(app, rules, pf->tx, item.flags, pf->j));
+                pf = &*out.updatedPreflight;
+            }
+            auto pcresult = preclaim(*pf, app, *slot.specView);
+            slot.result = doApply(pcresult, app, *slot.specView);
+            slot.executed = true;
+        }
+        catch (std::exception const&)
+        {
+            slot.threw = true;
+            slot.executed = true;
+        }
+    });
+
+    // Phase 2: Exact byFee_ sequential validation, fee-cutoff check, and
+    // commit.
+    std::unordered_set<uint256, Uint256FastHash> committedWrites;
+    std::set<uint256> committedWritesSorted;
+    auto recordWrite = [&](uint256 const& k) {
+        if (committedWrites.insert(k).second)
+            committedWritesSorted.insert(k);
+    };
+    std::vector<uint256> reexecWrites;
+    reexecWrites.reserve(16);
+
+    STAmountSO stAmountSO{fixCanonicalize};
+    NumberSO stNumberSO{fixUnivNumber};
+
+    std::size_t processed = 0;
+    for (std::size_t idx = 0; idx < wave.size(); ++idx)
+    {
+        if (!shouldApply(idx))
+            break;
+
+        auto const& item = wave[idx];
+        auto const txid = item.tx->getTransactionID();
+        auto& slot = slots[idx];
+        auto& out = outcomes[idx];
+
+        if (!hasConflict(
+                slot, txid, view, committedWrites, committedWritesSorted))
+        {
+            if (slot.result.applied)
+            {
+                for (auto const& emittedId : slot.emittedTxIds)
+                    app.getHashRouter().setFlags(emittedId, SF_EMITTED);
+                slot.specView->visitWrittenKeys(recordWrite);
+                auto [sTx, sMeta] = slot.specView->txRaw(txid);
+                slot.specView->applyStateOnly(view);
+                view.rawTxInsert(txid, sTx, sMeta);
+            }
+            out.result = slot.result;
+        }
+        else
+        {
+            PreflightResult const* pf =
+                out.updatedPreflight ? &*out.updatedPreflight : item.pfresult;
+            if (pf->rules != rules || pf->flags != item.flags)
+            {
+                out.updatedPreflight.emplace(
+                    preflight(app, rules, pf->tx, item.flags, pf->j));
+                pf = &*out.updatedPreflight;
+            }
+            reexecWrites.clear();
+            view.setWriteObserver(&reexecWrites);
+            auto pcresult = preclaim(*pf, app, view);
+            out.result = doApply(pcresult, app, view);
+            view.setWriteObserver(nullptr);
+            for (auto const& k : reexecWrites)
+                recordWrite(k);
+        }
+
+        ++processed;
+    }
+
+    return processed;
 }
 
 }  // namespace ripple

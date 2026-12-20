@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013, 2019 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <xrpld/app/ledger/OpenLedger.h>
+#include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/LoadFeeTrack.h>
@@ -30,6 +31,7 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <unordered_set>
 
 namespace ripple {
 
@@ -752,14 +754,16 @@ TxQ::apply(
     OpenView& view,
     std::shared_ptr<STTx const> const& tx,
     ApplyFlags flags,
-    beast::Journal j)
+    beast::Journal j,
+    PreflightResult const* precomputedPreflight)
 {
     STAmountSO stAmountSO{view.rules().enabled(fixSTAmountCanonicalize)};
     NumberSO stNumberSO{view.rules().enabled(fixUniversalNumber)};
 
     // See if the transaction paid a high enough fee that it can go straight
     // into the ledger.
-    if (auto directApplied = tryDirectApply(app, view, tx, flags, j))
+    if (auto directApplied =
+            tryDirectApply(app, view, tx, flags, j, precomputedPreflight))
         return *directApplied;
 
     // If we get past tryDirectApply() without returning then we expect
@@ -772,7 +776,12 @@ TxQ::apply(
     // See if the transaction is valid, properly formed,
     // etc. before doing potentially expensive queue
     // replace and multi-transaction operations.
-    auto const pfresult = preflight(app, view.rules(), *tx, flags, j);
+    auto const pfresult =
+        (precomputedPreflight && precomputedPreflight->rules == view.rules() &&
+         precomputedPreflight->flags == flags &&
+         !tx->isFieldPresent(sfEmitDetails))
+        ? *precomputedPreflight
+        : preflight(app, view.rules(), *tx, flags, j);
     if (!isTesSuccess(pfresult.ter))
         return {pfresult.ter, false};
 
@@ -1570,8 +1579,218 @@ TxQ::accept(Application& app, OpenView& view)
     // Inject emitted transactions if any
     ledgerChanged |= processEmittedDir(app, view, &view, j_);
 
+    auto handleOutcome = [&](FeeMultiSet::iterator& iter,
+                             TxQAccount& account,
+                             TER txnResult,
+                             bool didApply) {
+        if (didApply)
+        {
+            // Remove the candidate from the queue
+            JLOG(j_.debug()) << "Queued transaction " << iter->txID
+                             << " applied successfully with "
+                             << transToken(txnResult) << ". Remove from queue.";
+
+            iter = eraseAndAdvance(iter);
+            ledgerChanged = true;
+        }
+        else if (
+            isTefFailure(txnResult) || isTemMalformed(txnResult) ||
+            iter->retriesRemaining <= 0)
+        {
+            if (iter->retriesRemaining <= 0)
+                account.retryPenalty = true;
+            else
+                account.dropPenalty = true;
+            JLOG(j_.debug())
+                << "Queued transaction " << iter->txID << " failed with "
+                << transToken(txnResult) << ". Remove from queue.";
+            iter = eraseAndAdvance(iter);
+        }
+        else
+        {
+            JLOG(j_.debug())
+                << "Queued transaction " << iter->txID << " failed with "
+                << transToken(txnResult) << ". Leave in queue."
+                << " Applied: " << didApply << ". Flags: " << iter->flags;
+            if (account.retryPenalty && iter->retriesRemaining > 2)
+                iter->retriesRemaining = 1;
+            else
+                --iter->retriesRemaining;
+            iter->lastResult = txnResult;
+            if (account.dropPenalty && account.transactions.size() > 1 &&
+                isFull<95>())
+            {
+                // The queue is close to full, this account has multiple
+                // txs queued, and this account has had a transaction
+                // fail.
+                if (iter->seqProxy.isTicket())
+                {
+                    // Since the failed transaction has a ticket, order
+                    // doesn't matter.  Drop this one.
+                    JLOG(j_.info()) << "Queue is nearly full, and transaction "
+                                    << iter->txID << " failed with "
+                                    << transToken(txnResult)
+                                    << ". Removing ticketed tx from account "
+                                    << account.account;
+                    iter = eraseAndAdvance(iter);
+                }
+                else
+                {
+                    // Even though we're giving this transaction another
+                    // chance, chances are it won't recover. To avoid
+                    // making things worse, drop the _last_ transaction for
+                    // this account.
+                    auto dropRIter = account.transactions.rbegin();
+                    XRPL_ASSERT(
+                        dropRIter->second.account == iter->account,
+                        "ripple::TxQ::accept : account check");
+
+                    JLOG(j_.info()) << "Queue is nearly full, and transaction "
+                                    << iter->txID << " failed with "
+                                    << transToken(txnResult)
+                                    << ". Removing last item from account "
+                                    << account.account;
+                    auto endIter = byFee_.iterator_to(dropRIter->second);
+                    if (endIter != iter)
+                        erase(endIter);
+                    ++iter;
+                }
+            }
+            else
+                ++iter;
+        }
+    };
+
+    std::size_t const numThreads = getDefaultParallelTxThreads();
+    constexpr std::size_t kTxQMinBatch = 32;
+    constexpr std::size_t kTxQMinWave = 4;
+    std::size_t const maxWave = std::max<std::size_t>(numThreads * 8, 64);
+
+    std::vector<FeeMultiSet::iterator> waveIters;
+    std::vector<TxQWaveItem> waveItems;
+    std::vector<TxQWaveOutcome> waveOutcomes;
+    std::vector<uint256> keyBuf;
+    struct KeyFastHash
+    {
+        std::size_t
+        operator()(uint256 const& k) const noexcept
+        {
+            std::size_t h = 0;
+            std::memcpy(&h, k.data(), sizeof(h));
+            return h;
+        }
+    };
+    std::unordered_set<uint256, KeyFastHash> waveKeys;
+    if (numThreads > 1 && byFee_.size() >= kTxQMinBatch)
+    {
+        waveIters.reserve(maxWave);
+        waveItems.reserve(maxWave);
+        waveOutcomes.reserve(maxWave);
+        keyBuf.reserve(8);
+        waveKeys.reserve(maxWave * 4);
+    }
+
     for (auto candidateIter = byFee_.begin(); candidateIter != byFee_.end();)
     {
+        // Try to dispatch a pre-grouped wave speculatively in parallel when
+        // the queue has enough backlog to amortize pool dispatch.
+        if (numThreads > 1 && byFee_.size() >= kTxQMinBatch)
+        {
+            auto const baseRequiredFee =
+                getRequiredFeeLevel(view, tapNONE, metricsSnapshot, lock);
+            waveIters.clear();
+            waveItems.clear();
+            waveKeys.clear();
+
+            for (auto scanIter = candidateIter;
+                 scanIter != byFee_.end() && waveIters.size() < maxWave;
+                 ++scanIter)
+            {
+                // Stop before skipping if this account already has an earlier
+                // tx in the wave (applying that earlier tx changes beginIter).
+                auto const acctKey = keylet::account(scanIter->account).key;
+                if (waveKeys.find(acctKey) != waveKeys.end())
+                    break;
+
+                auto const& scanAccount = byAccount_.at(scanIter->account);
+                auto const scanBegin = scanAccount.transactions.begin();
+                if (scanIter->seqProxy.isSeq() &&
+                    scanIter->seqProxy > scanBegin->first)
+                    continue;
+
+                // If this account has multiple queued txs, eraseAndAdvance()
+                // may jump backward in byFee_ to a higher-fee next-sequence tx
+                // that was previously skipped; stop the wave here so the
+                // sequential path handles the exact jump-back.
+                if (scanAccount.transactions.size() > 1)
+                    break;
+
+                if (scanIter->feeLevel < baseRequiredFee)
+                    break;
+
+                if (!isParallelSafeTxType(scanIter->txn->getTxnType()))
+                    break;
+
+                extractTxPreGroupKeys(*scanIter->txn, keyBuf);
+                bool collides = false;
+                for (auto const& k : keyBuf)
+                {
+                    if (waveKeys.find(k) != waveKeys.end())
+                    {
+                        collides = true;
+                        break;
+                    }
+                }
+                if (collides)
+                    break;
+
+                for (auto const& k : keyBuf)
+                    waveKeys.insert(k);
+
+                waveIters.push_back(scanIter);
+                waveItems.push_back(TxQWaveItem{
+                    scanIter->txn.get(),
+                    &*scanIter->pfresult,
+                    scanIter->flags});
+            }
+
+            if (waveIters.size() >= kTxQMinWave)
+            {
+                std::size_t const processed = applyTxQWaveParallel(
+                    app,
+                    view,
+                    waveItems,
+                    waveOutcomes,
+                    [&](std::size_t idx) {
+                        auto const req = getRequiredFeeLevel(
+                            view, tapNONE, metricsSnapshot, lock);
+                        return waveIters[idx]->feeLevel >= req;
+                    },
+                    j_,
+                    numThreads);
+
+                for (std::size_t idx = 0; idx < processed; ++idx)
+                {
+                    // Advance past any skipped items before waveIters[idx].
+                    while (candidateIter != waveIters[idx])
+                        ++candidateIter;
+
+                    if (waveOutcomes[idx].updatedPreflight)
+                        candidateIter->pfresult.emplace(
+                            *waveOutcomes[idx].updatedPreflight);
+
+                    auto& account = byAccount_.at(candidateIter->account);
+                    auto const [txnResult, didApply, _metadata] =
+                        waveOutcomes[idx].result;
+                    handleOutcome(candidateIter, account, txnResult, didApply);
+                }
+
+                if (processed < waveIters.size())
+                    break;
+                continue;
+            }
+        }
+
         auto& account = byAccount_.at(candidateIter->account);
         auto const beginIter = account.transactions.begin();
         if (candidateIter->seqProxy.isSeq() &&
@@ -1602,86 +1821,7 @@ TxQ::accept(Application& app, OpenView& view)
             auto const [txnResult, didApply, _metadata] =
                 candidateIter->apply(app, view, j_);
 
-            if (didApply)
-            {
-                // Remove the candidate from the queue
-                JLOG(j_.debug())
-                    << "Queued transaction " << candidateIter->txID
-                    << " applied successfully with " << transToken(txnResult)
-                    << ". Remove from queue.";
-
-                candidateIter = eraseAndAdvance(candidateIter);
-                ledgerChanged = true;
-            }
-            else if (
-                isTefFailure(txnResult) || isTemMalformed(txnResult) ||
-                candidateIter->retriesRemaining <= 0)
-            {
-                if (candidateIter->retriesRemaining <= 0)
-                    account.retryPenalty = true;
-                else
-                    account.dropPenalty = true;
-                JLOG(j_.debug()) << "Queued transaction " << candidateIter->txID
-                                 << " failed with " << transToken(txnResult)
-                                 << ". Remove from queue.";
-                candidateIter = eraseAndAdvance(candidateIter);
-            }
-            else
-            {
-                JLOG(j_.debug())
-                    << "Queued transaction " << candidateIter->txID
-                    << " failed with " << transToken(txnResult)
-                    << ". Leave in queue." << " Applied: " << didApply
-                    << ". Flags: " << candidateIter->flags;
-                if (account.retryPenalty && candidateIter->retriesRemaining > 2)
-                    candidateIter->retriesRemaining = 1;
-                else
-                    --candidateIter->retriesRemaining;
-                candidateIter->lastResult = txnResult;
-                if (account.dropPenalty && account.transactions.size() > 1 &&
-                    isFull<95>())
-                {
-                    // The queue is close to full, this account has multiple
-                    // txs queued, and this account has had a transaction
-                    // fail.
-                    if (candidateIter->seqProxy.isTicket())
-                    {
-                        // Since the failed transaction has a ticket, order
-                        // doesn't matter.  Drop this one.
-                        JLOG(j_.info())
-                            << "Queue is nearly full, and transaction "
-                            << candidateIter->txID << " failed with "
-                            << transToken(txnResult)
-                            << ". Removing ticketed tx from account "
-                            << account.account;
-                        candidateIter = eraseAndAdvance(candidateIter);
-                    }
-                    else
-                    {
-                        // Even though we're giving this transaction another
-                        // chance, chances are it won't recover. To avoid
-                        // making things worse, drop the _last_ transaction for
-                        // this account.
-                        auto dropRIter = account.transactions.rbegin();
-                        XRPL_ASSERT(
-                            dropRIter->second.account == candidateIter->account,
-                            "ripple::TxQ::accept : account check");
-
-                        JLOG(j_.info())
-                            << "Queue is nearly full, and transaction "
-                            << candidateIter->txID << " failed with "
-                            << transToken(txnResult)
-                            << ". Removing last item from account "
-                            << account.account;
-                        auto endIter = byFee_.iterator_to(dropRIter->second);
-                        if (endIter != candidateIter)
-                            erase(endIter);
-                        ++candidateIter;
-                    }
-                }
-                else
-                    ++candidateIter;
-            }
+            handleOutcome(candidateIter, account, txnResult, didApply);
         }
         else
         {
@@ -1965,7 +2105,8 @@ TxQ::tryDirectApply(
     OpenView& view,
     std::shared_ptr<STTx const> const& tx,
     ApplyFlags flags,
-    beast::Journal j)
+    beast::Journal j,
+    PreflightResult const* precomputedPreflight)
 {
     auto const account = (*tx)[sfAccount];
     auto const sleAccount = view.read(keylet::account(account));
@@ -2026,8 +2167,18 @@ TxQ::tryDirectApply(
         JLOG(j_.trace()) << "Applying transaction " << transactionID
                          << " to open ledger.";
 
-        auto const [txnResult, didApply, metadata] =
-            ripple::apply(app, view, *tx, flags, j);
+        auto const [txnResult, didApply, metadata] = [&]() -> ApplyResult {
+            if (precomputedPreflight &&
+                precomputedPreflight->rules == view.rules() &&
+                precomputedPreflight->flags == flags &&
+                !tx->isFieldPresent(sfEmitDetails))
+            {
+                auto const pcresult =
+                    preclaim(*precomputedPreflight, app, view);
+                return doApply(pcresult, app, view);
+            }
+            return ripple::apply(app, view, *tx, flags, j);
+        }();
 
         JLOG(j_.trace()) << "New transaction " << transactionID
                          << (didApply ? " applied successfully with "

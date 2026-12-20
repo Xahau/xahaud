@@ -24,11 +24,14 @@
 #include <xrpld/app/ledger/BuildLedger.h>
 #include <xrpld/app/ledger/Ledger.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/CanonicalTXSet.h>
 #include <xrpld/app/misc/HashRouter.h>
+#include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/tx/apply.h>
+#include <xrpld/app/tx/applySteps.h>
 #include <xrpld/ledger/OpenView.h>
 #include <xrpld/ledger/TrackingReadView.h>
 #include <xrpl/beast/unit_test.h>
@@ -46,6 +49,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ripple {
@@ -612,6 +616,9 @@ public:
         testAbortedSpeculativeHookEmitNoHashRouterLeak();
         testTrackingReadViewTxTracking();
         testAllowlistAndAdaptiveThreshold();
+        testOpenLedgerAndTxQParallelParity();
+        testOpenLedgerOverlayAndPrecomputedPreflight();
+        testSHAMapParallelFlushParity();
     }
 
     void
@@ -815,6 +822,424 @@ public:
         BEAST_EXPECT(out.stats.shadowChecks == 1);
         BEAST_EXPECT(out.stats.shadowMismatches == 0);
     }
+
+    void
+    testOpenLedgerAndTxQParallelParity()
+    {
+        testcase("Opt 1: OpenLedger::apply & TxQ::accept parallel parity");
+        using namespace jtx;
+
+        // 1A: applyOpenLedgerTxsParallel 0T vs 8T exact outcomes & hash parity
+        {
+            Env env{*this};
+            constexpr int N = 48;
+            std::vector<Account> senders, receivers;
+            senders.reserve(N);
+            receivers.reserve(N);
+            Account const hot{"ol_hot"};
+            env.fund(XRP(10000), hot);
+            for (int i = 0; i < N; ++i)
+            {
+                senders.emplace_back("ol_s_" + std::to_string(i));
+                receivers.emplace_back("ol_r_" + std::to_string(i));
+                env.fund(XRP(1000), senders.back(), receivers.back());
+                if ((i + 1) % 24 == 0)
+                    env.close();
+            }
+            env.close();
+
+            auto const parent = env.app().getLedgerMaster().getClosedLedger();
+            std::vector<std::shared_ptr<STTx const>> txs;
+            // Disjoint payments + conflicting payments + unfunded tec
+            for (int i = 0; i < N; ++i)
+            {
+                if (i % 6 == 0)
+                    txs.push_back(env.jt(pay(senders[i], hot, XRP(5))).stx);
+                else if (i % 12 == 1)
+                    txs.push_back(
+                        env.jt(pay(senders[i], receivers[i], XRP(50000))).stx);
+                else
+                    txs.push_back(
+                        env.jt(pay(senders[i], receivers[i], XRP(5))).stx);
+            }
+
+            auto runOpen = [&](std::size_t threads) {
+                OpenView ov(open_ledger, parent.get(), parent->rules(), parent);
+                ParallelExecConfig cfg;
+                cfg.numThreads = threads;
+                cfg.forceParallel = (threads > 0);
+                auto outcomes = applyOpenLedgerTxsParallel(
+                    env.app(), ov, txs, true, tapNONE, env.journal, cfg);
+                auto mat = std::make_shared<Ledger>(
+                    *parent,
+                    parent->info().closeTime + std::chrono::seconds{4});
+                ov.applyStateOnly(*mat);
+                mat->setAccepted(
+                    mat->info().closeTime,
+                    parent->info().closeTimeResolution,
+                    true);
+                return std::make_tuple(
+                    std::move(outcomes), ov.txCount(), mat->info().accountHash);
+            };
+
+            auto const [seqOut, seqCnt, seqHash] = runOpen(0);
+            auto const [parOut, parCnt, parHash] = runOpen(8);
+            BEAST_EXPECT(seqOut == parOut);
+            BEAST_EXPECT(seqCnt == parCnt);
+            BEAST_EXPECT(seqHash == parHash);
+        }
+
+        // 1B: TxQ::accept 0T vs 8T parity with 80 queued txs (disjoint +
+        // conflicting + multi-tx-per-account + fee escalation cutoff)
+        {
+            auto runTxQAccept = [&](std::size_t threads) {
+                auto const prevThreads = getDefaultParallelTxThreads();
+                setDefaultParallelTxThreads(threads);
+
+                Env env{*this, envconfig([](std::unique_ptr<Config> cfg) {
+                            cfg->section("transaction_queue")
+                                .set("minimum_txn_in_ledger_standalone", "50");
+                            cfg->section("transaction_queue")
+                                .set("target_txn_in_ledger", "50");
+                            cfg->section("transaction_queue")
+                                .set("ledgers_in_queue", "10");
+                            return cfg;
+                        })};
+
+                constexpr int N = 80;
+                Account const hot{"txq_hot"};
+                env.fund(XRP(10000), hot);
+                std::vector<Account> senders, receivers;
+                senders.reserve(N);
+                receivers.reserve(N);
+                for (int i = 0; i < N; ++i)
+                {
+                    senders.emplace_back("txq_s_" + std::to_string(i));
+                    receivers.emplace_back("txq_r_" + std::to_string(i));
+                    env.fund(
+                        XRP(1000), noripple(senders.back(), receivers.back()));
+                    if ((i + 1) % 20 == 0)
+                        env.close();
+                }
+                env.close();
+
+                // Fill open ledger to 51 (> 50) to escalate open_ledger_cost,
+                // then queue the next 80 txs.
+                for (int i = 0; i < 51; ++i)
+                    env(pay(senders[i], receivers[i], XRP(1)), fee(10));
+
+                // Queue 80 transactions (mix of disjoint, conflicting -> hot,
+                // and second-sequence txs for accounts 0..9).
+                for (int i = 0; i < N; ++i)
+                {
+                    if (i % 10 == 0)
+                        env(pay(senders[i], hot, XRP(2)),
+                            fee(20 + (i % 5)),
+                            ter(terQUEUED));
+                    else
+                        env(pay(senders[i], receivers[i], XRP(2)),
+                            fee(15 + (i % 7)),
+                            ter(terQUEUED));
+                }
+                for (int i = 0; i < 10; ++i)
+                {
+                    env(pay(senders[i], receivers[i], XRP(1)),
+                        seq(env.seq(senders[i]) + 1),
+                        fee(18),
+                        ter(terQUEUED));
+                }
+
+                // Close ledger -> invokes OpenLedger::accept -> TxQ::accept
+                env.close();
+
+                auto const openView = env.app().openLedger().current();
+                auto const appliedInOpen = openView->txCount();
+                auto const remainingQueued = env.app().getTxQ().getTxs().size();
+                env.close();
+                auto const closed =
+                    env.app().getLedgerMaster().getClosedLedger();
+
+                setDefaultParallelTxThreads(prevThreads);
+                return std::make_tuple(
+                    appliedInOpen,
+                    remainingQueued,
+                    closed->info().accountHash,
+                    closed->info().txHash);
+            };
+
+            auto const [seqApp, seqRem, seqAcct, seqTx] = runTxQAccept(0);
+            auto const [parApp, parRem, parAcct, parTx] = runTxQAccept(8);
+            BEAST_EXPECT(seqApp > 32);
+            BEAST_EXPECT(seqApp == parApp);
+            BEAST_EXPECT(seqRem == parRem);
+            BEAST_EXPECT(seqAcct == parAcct);
+            BEAST_EXPECT(seqTx == parTx);
+        }
+    }
+
+    void
+    testOpenLedgerOverlayAndPrecomputedPreflight()
+    {
+        testcase("Opt 2: OpenLedger overlay & precomputed preflight parity");
+        using namespace jtx;
+
+        Env env{*this};
+        constexpr int N = 40;
+        std::vector<Account> senders, receivers;
+        senders.reserve(N);
+        receivers.reserve(N);
+        for (int i = 0; i < N; ++i)
+        {
+            senders.emplace_back("ov_s_" + std::to_string(i));
+            receivers.emplace_back("ov_r_" + std::to_string(i));
+            env.fund(XRP(1000), senders.back(), receivers.back());
+            if ((i + 1) % 20 == 0)
+                env.close();
+        }
+        env.close();
+
+        // Apply 20 txs into the open ledger
+        std::vector<TxID> appliedIds;
+        for (int i = 0; i < 20; ++i)
+        {
+            auto const jt = env.jt(pay(senders[i], receivers[i], XRP(1)));
+            appliedIds.push_back(jt.stx->getTransactionID());
+            env(pay(senders[i], receivers[i], XRP(1)));
+        }
+
+        // 2A: Unchanged modify() sees txCount()/txExists() and does NOT replace
+        // current() shared_ptr.
+        auto const beforePtr = env.app().openLedger().current();
+        BEAST_EXPECT(beforePtr->txCount() == 20);
+        bool const unchanged =
+            env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+                BEAST_EXPECT(view.txCount() == 20);
+                BEAST_EXPECT(view.txExists(appliedIds[0]));
+                return false;
+            });
+        BEAST_EXPECT(!unchanged);
+        BEAST_EXPECT(env.app().openLedger().current() == beforePtr);
+
+        // 2B: Precomputed PreflightResult passed to TxQ::apply matches nullptr
+        auto const jt1 = env.jt(pay(senders[20], receivers[20], XRP(2)));
+        auto const pf1 = preflight(
+            env.app(),
+            env.app().openLedger().current()->rules(),
+            *jt1.stx,
+            tapNONE,
+            env.journal);
+        BEAST_EXPECT(isTesSuccess(pf1.ter));
+
+        ApplyResult resPre{telFAILED_PROCESSING, false};
+        bool const changed = env.app().openLedger().modify(
+            [&](OpenView& view, beast::Journal j) {
+                resPre = env.app().getTxQ().apply(
+                    env.app(), view, jt1.stx, tapNONE, j, &pf1);
+                return resPre.applied;
+            });
+        BEAST_EXPECT(changed);
+        BEAST_EXPECT(resPre.applied);
+        BEAST_EXPECT(resPre.ter == tesSUCCESS);
+        BEAST_EXPECT(env.app().openLedger().current()->txCount() == 21);
+
+        // 2C: Concurrent preflight + checkValidity + OpenLedger::modify across
+        // 6 threads (also exercised under ThreadSanitizer).
+        std::vector<std::shared_ptr<STTx const>> concurrentTxs;
+        for (int i = 21; i < N; ++i)
+            concurrentTxs.push_back(
+                env.jt(pay(senders[i], receivers[i], XRP(1))).stx);
+
+        std::vector<std::thread> workers;
+        std::atomic<std::size_t> appliedCount{0};
+        constexpr int kThreads = 6;
+        for (int t = 0; t < kThreads; ++t)
+        {
+            workers.emplace_back([&, t]() {
+                for (std::size_t i = t; i < concurrentTxs.size(); i += kThreads)
+                {
+                    auto const snap = env.app().openLedger().current();
+                    auto const pf = preflight(
+                        env.app(),
+                        snap->rules(),
+                        *concurrentTxs[i],
+                        tapNONE,
+                        env.journal);
+                    bool ok = env.app().openLedger().modify(
+                        [&](OpenView& view, beast::Journal j) {
+                            auto const r = env.app().getTxQ().apply(
+                                env.app(),
+                                view,
+                                concurrentTxs[i],
+                                tapNONE,
+                                j,
+                                &pf);
+                            return r.applied;
+                        });
+                    if (ok)
+                        appliedCount.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& w : workers)
+            w.join();
+        BEAST_EXPECT(appliedCount.load() == concurrentTxs.size());
+        BEAST_EXPECT(
+            env.app().openLedger().current()->txCount() ==
+            21 + concurrentTxs.size());
+    }
+
+    void
+    testSHAMapParallelFlushParity()
+    {
+        testPrecomputedPreflightEmittedNotReused();
+        testcase("Opt 3: SHAMap parallel flushDirty & updateHash determinism");
+        using namespace jtx;
+
+        Env env{*this};
+        constexpr int N = 200;
+        std::vector<Account> senders, receivers;
+        senders.reserve(N);
+        receivers.reserve(N);
+        for (int i = 0; i < N; ++i)
+        {
+            senders.emplace_back("sm_s_" + std::to_string(i));
+            receivers.emplace_back("sm_r_" + std::to_string(i));
+            env.fund(XRP(1000), senders.back(), receivers.back());
+            if ((i + 1) % 50 == 0)
+                env.close();
+        }
+        env.close();
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+        txs.reserve(N);
+        for (int i = 0; i < N; ++i)
+            txs.push_back(env.jt(pay(senders[i], receivers[i], XRP(5))).stx);
+
+        // Apply all N txs into an OpenView once.
+        auto const closeTime =
+            parent->info().closeTime + std::chrono::seconds{4};
+        auto builtRef = std::make_shared<Ledger>(*parent, closeTime);
+        OpenView accum(&*builtRef);
+        for (auto const& tx : txs)
+        {
+            auto const r = apply(env.app(), accum, *tx, tapNONE, env.journal);
+            BEAST_EXPECT(r.applied);
+        }
+
+        auto flushWithThreads = [&](std::size_t threads) {
+            auto const prev = getDefaultParallelTxThreads();
+            setDefaultParallelTxThreads(threads);
+            auto l = std::make_shared<Ledger>(*parent, closeTime);
+            accum.apply(*l);
+            l->updateSkipList();
+            int const asf = l->stateMap().flushDirty(hotACCOUNT_NODE);
+            int const tmf = l->txMap().flushDirty(hotTRANSACTION_NODE);
+            l->unshare();
+            l->setAccepted(closeTime, parent->info().closeTimeResolution, true);
+            setDefaultParallelTxThreads(prev);
+            return std::make_tuple(
+                asf,
+                tmf,
+                l->info().accountHash,
+                l->info().txHash,
+                l->info().hash);
+        };
+
+        auto const [asfSeq, tmfSeq, acctSeq, txSeq, hashSeq] =
+            flushWithThreads(0);
+        auto const [asfPar, tmfPar, acctPar, txPar, hashPar] =
+            flushWithThreads(8);
+
+        BEAST_EXPECT(asfSeq > 0);
+        BEAST_EXPECT(tmfSeq > 0);
+        BEAST_EXPECT(asfSeq == asfPar);
+        BEAST_EXPECT(tmfSeq == tmfPar);
+        BEAST_EXPECT(acctSeq == acctPar);
+        BEAST_EXPECT(txSeq == txPar);
+        BEAST_EXPECT(hashSeq == hashPar);
+    }
+    void
+    testPrecomputedPreflightEmittedNotReused()
+    {
+        testcase(
+            "Opt 2 regression: precomputed preflight is not reused for "
+            "sfEmitDetails txns (SF_EMITTED may change before the lock)");
+        using namespace jtx;
+
+        // A emits a Payment from alice's emit hook.
+        Env envA{*this};
+        Env envB{*this};
+        Account const alice{"pfe_alice"}, bob{"pfe_bob"};
+        envA.fund(XRP(10000), alice, bob);
+        envA.close();
+        envA(
+            hook(alice, {{hso(emit_tx_wasm)}}, 0),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+        envA.close();
+
+        auto jv = pay(alice, bob, XRP(1));
+        jv.removeMember(jss::Account);
+        jv.removeMember(jss::Fee);
+        jv[jss::Sequence] = 0;
+        jv[jss::SigningPubKey] = "";
+        STParsedJSONObject parsed("tx", jv);
+        BEAST_EXPECT(parsed.object);
+        if (!parsed.object)
+            return;
+        Serializer s;
+        parsed.object->add(s);
+        envA(
+            invoke::invoke(alice),
+            invoke::blob(strHex(s.slice())),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+        envA.close();
+
+        std::shared_ptr<SLE const> entry;
+        for (auto const& sle :
+             envA.app().getLedgerMaster().getClosedLedger()->sles)
+            if (sle->getType() == ltEMITTED_TXN)
+                entry = sle;
+        BEAST_EXPECT(entry);
+        if (!entry)
+            return;
+        auto const& et = const_cast<SLE&>(*entry)
+                             .getField(sfEmittedTxn)
+                             .downcast<STObject>();
+        Serializer es;
+        et.add(es);
+        SerialIter sit(es.slice());
+        auto const tx = std::make_shared<STTx const>(sit);
+        BEAST_EXPECT(tx->isFieldPresent(sfEmitDetails));
+        auto const id = tx->getTransactionID();
+
+        // B has not yet marked the txn emitted: preflight rejects it.
+        auto& routerB = envB.app().getHashRouter();
+        BEAST_EXPECT(!(routerB.getFlags(id) & SF_EMITTED));
+        auto const snap = envB.app().openLedger().current();
+        auto const pfBefore =
+            preflight(envB.app(), snap->rules(), *tx, tapNONE, envB.journal);
+        BEAST_EXPECT(!isTesSuccess(pfBefore.ter));
+
+        // Control: without a precomputed result, once SF_EMITTED is set the
+        // same txn preflights successfully.
+        routerB.setFlags(id, SF_EMITTED);
+        auto const pfAfter =
+            preflight(envB.app(), snap->rules(), *tx, tapNONE, envB.journal);
+        BEAST_EXPECT(isTesSuccess(pfAfter.ter));
+
+        // Reusing the stale precomputed result must not reject the txn:
+        // TxQ::apply has to re-run preflight for sfEmitDetails txns.
+        ApplyResult res{telFAILED_PROCESSING, false};
+        envB.app().openLedger().modify([&](OpenView& view, beast::Journal j) {
+            res = envB.app().getTxQ().apply(
+                envB.app(), view, tx, tapNONE, j, &pfBefore);
+            return res.applied;
+        });
+        BEAST_EXPECT(res.ter != pfBefore.ter);
+    }
 };
 
 BEAST_DEFINE_TESTSUITE(ParallelTxExecution, app, ripple);
@@ -1016,6 +1441,256 @@ class ParallelTxBenchmark_test : public beast::unit_test::suite
 
             benchWorkload(
                 "High-contention (single hot account)", env, parent, txs, 5);
+        }
+
+        // 4. Benchmark Opt 1: TxQ::accept batch re-application (600 queued txs)
+        {
+            testcase(
+                "Benchmark Opt 1: TxQ::accept batch re-application (600 queued "
+                "txs)");
+            std::vector<std::size_t> const threadCounts = {0, 4, 8, 16};
+            std::cout
+                << "\n=== Benchmark Opt 1: TxQ::accept (600 queued txs) ===\n";
+            std::cout << std::left << std::setw(10) << "Mode" << std::right
+                      << std::setw(14) << "AcceptMs" << std::setw(14)
+                      << "Throughput" << std::setw(10) << "Speedup"
+                      << std::setw(10) << "HashMatch" << "\n";
+
+            uint256 refAcctHash{};
+            double seqMs = 0.0;
+
+            for (std::size_t const threads : threadCounts)
+            {
+                auto const prev = getDefaultParallelTxThreads();
+                setDefaultParallelTxThreads(threads);
+
+                Env env{*this, envconfig([](std::unique_ptr<Config> cfg) {
+                            cfg->section("transaction_queue")
+                                .set("minimum_txn_in_ledger_standalone", "50");
+                            cfg->section("transaction_queue")
+                                .set("target_txn_in_ledger", "50");
+                            cfg->section("transaction_queue")
+                                .set("ledgers_in_queue", "20");
+                            return cfg;
+                        })};
+
+                constexpr int N = 600;
+                std::vector<Account> senders, receivers;
+                senders.reserve(N);
+                receivers.reserve(N);
+                for (int i = 0; i < N; ++i)
+                {
+                    senders.emplace_back("b1_s_" + std::to_string(i));
+                    receivers.emplace_back("b1_r_" + std::to_string(i));
+                    env.fund(
+                        XRP(1000), noripple(senders.back(), receivers.back()));
+                    if ((i + 1) % 20 == 0)
+                        env.close();
+                }
+                env.close();
+
+                // Fill open ledger to 51 (> 50) to escalate open_ledger_cost
+                for (int i = 0; i < 51; ++i)
+                    env(pay(senders[i], receivers[i], XRP(1)), fee(10));
+
+                // Queue 600 disjoint payments
+                for (int i = 0; i < N; ++i)
+                    env(pay(senders[i], receivers[i], XRP(2)),
+                        fee(20),
+                        ter(terQUEUED));
+
+                // Build a new closed ledger and time TxQ::accept directly
+                auto const parent =
+                    env.app().getLedgerMaster().getClosedLedger();
+                OpenView nextOpen(
+                    open_ledger, parent.get(), parent->rules(), parent);
+                auto const t0 = std::chrono::steady_clock::now();
+                env.app().getTxQ().accept(env.app(), nextOpen);
+                auto const t1 = std::chrono::steady_clock::now();
+                double const ms =
+                    std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+                auto mat = std::make_shared<Ledger>(
+                    *parent,
+                    parent->info().closeTime + std::chrono::seconds{4});
+                nextOpen.applyStateOnly(*mat);
+                mat->setAccepted(
+                    mat->info().closeTime,
+                    parent->info().closeTimeResolution,
+                    true);
+
+                if (threads == 0)
+                {
+                    refAcctHash = mat->info().accountHash;
+                    seqMs = ms;
+                }
+                bool const match = (mat->info().accountHash == refAcctHash);
+                BEAST_EXPECT(match);
+
+                std::string const label = (threads == 0)
+                    ? "seq(0T)"
+                    : (std::to_string(threads) + "T");
+                double const tps =
+                    (ms > 0.0) ? (nextOpen.txCount() * 1000.0 / ms) : 0.0;
+                double const speedup = (ms > 0.0) ? (seqMs / ms) : 0.0;
+                std::cout << std::left << std::setw(10) << label << std::right
+                          << std::fixed << std::setprecision(2) << std::setw(14)
+                          << ms << std::setprecision(0) << std::setw(12) << tps
+                          << "/s" << std::setprecision(2) << std::setw(9)
+                          << speedup << "x" << std::setw(10)
+                          << (match ? "EXACT" : "MISMATCH")
+                          << "  (applied=" << nextOpen.txCount() << ")\n";
+
+                setDefaultParallelTxThreads(prev);
+            }
+        }
+
+        // 5. Benchmark Opt 2: OpenLedger::modify unchanged overlay vs deep copy
+        //    and precomputed PreflightResult vs inside-lock preflight
+        {
+            testcase("Benchmark Opt 2: OpenLedger::modify overlay & preflight");
+            Env env{*this};
+            constexpr int N = 600;
+            std::vector<Account> senders, receivers;
+            senders.reserve(N);
+            receivers.reserve(N);
+            for (int i = 0; i < N; ++i)
+            {
+                senders.emplace_back("b2_s_" + std::to_string(i));
+                receivers.emplace_back("b2_r_" + std::to_string(i));
+                env.fund(XRP(1000), senders.back(), receivers.back());
+                if ((i + 1) % 50 == 0)
+                    env.close();
+            }
+            env.close();
+
+            for (int i = 0; i < N; ++i)
+                env(pay(senders[i], receivers[i], XRP(1)));
+
+            auto const cur = env.app().openLedger().current();
+            constexpr int kIters = 200;
+
+            auto const c0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i)
+            {
+                auto copy = std::make_shared<OpenView>(*cur);
+                (void)copy->txCount();
+            }
+            auto const c1 = std::chrono::steady_clock::now();
+            double const deepCopyMs =
+                std::chrono::duration<double, std::milli>(c1 - c0).count();
+
+            auto const o0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i)
+            {
+                env.app().openLedger().modify(
+                    [](OpenView& view, beast::Journal) {
+                        (void)view.txCount();
+                        return false;
+                    });
+            }
+            auto const o1 = std::chrono::steady_clock::now();
+            double const overlayMs =
+                std::chrono::duration<double, std::milli>(o1 - o0).count();
+
+            std::cout << "\n=== Benchmark Opt 2: OpenLedger::modify unchanged ("
+                      << N << " txs in open view, " << kIters << " calls) ===\n"
+                      << "Old OpenView(*current_) deep copy: " << std::fixed
+                      << std::setprecision(2) << deepCopyMs << " ms ("
+                      << (deepCopyMs / kIters) << " ms/call)\n"
+                      << "New same_ledger_overlay:           " << overlayMs
+                      << " ms (" << (overlayMs / kIters) << " ms/call, "
+                      << (deepCopyMs / std::max(overlayMs, 0.001))
+                      << "x speedup)\n";
+            BEAST_EXPECT(overlayMs < deepCopyMs);
+        }
+
+        // 6. Benchmark Opt 3: SHAMap::flushDirty + setImmutable (800 txs /
+        //    1,600 modified state leaves)
+        {
+            testcase(
+                "Benchmark Opt 3: SHAMap::flushDirty (800 txs / 1600 leaves)");
+            Env env{*this};
+            constexpr int N = 800;
+            std::vector<Account> senders, receivers;
+            senders.reserve(N);
+            receivers.reserve(N);
+            for (int i = 0; i < N; ++i)
+            {
+                senders.emplace_back("b3_s_" + std::to_string(i));
+                receivers.emplace_back("b3_r_" + std::to_string(i));
+                env.fund(XRP(1000), senders.back(), receivers.back());
+                if ((i + 1) % 50 == 0)
+                    env.close();
+            }
+            env.close();
+
+            auto const parent = env.app().getLedgerMaster().getClosedLedger();
+            auto const closeTime =
+                parent->info().closeTime + std::chrono::seconds{4};
+            auto builtRef = std::make_shared<Ledger>(*parent, closeTime);
+            OpenView accum(&*builtRef);
+            for (int i = 0; i < N; ++i)
+            {
+                auto const jt = env.jt(pay(senders[i], receivers[i], XRP(5)));
+                auto const r =
+                    apply(env.app(), accum, *jt.stx, tapNONE, env.journal);
+                BEAST_EXPECT(r.applied);
+            }
+
+            std::cout
+                << "\n=== Benchmark Opt 3: SHAMap::flushDirty + setImmutable ("
+                << N << " txs, avg of 5 runs) ===\n";
+            std::cout << std::left << std::setw(10) << "Mode" << std::right
+                      << std::setw(14) << "FlushMs" << std::setw(10)
+                      << "Speedup" << std::setw(10) << "HashMatch" << "\n";
+
+            std::vector<std::size_t> const threadCounts = {0, 4, 8, 16};
+            uint256 refHash{};
+            double seqMs = 0.0;
+
+            for (std::size_t const threads : threadCounts)
+            {
+                auto const prev = getDefaultParallelTxThreads();
+                setDefaultParallelTxThreads(threads);
+                double totalMs = 0.0;
+                bool match = true;
+
+                for (int it = 0; it < 5; ++it)
+                {
+                    auto l = std::make_shared<Ledger>(*parent, closeTime);
+                    accum.apply(*l);
+                    l->updateSkipList();
+                    auto const t0 = std::chrono::steady_clock::now();
+                    l->stateMap().flushDirty(hotACCOUNT_NODE);
+                    l->txMap().flushDirty(hotTRANSACTION_NODE);
+                    l->unshare();
+                    l->setAccepted(
+                        closeTime, parent->info().closeTimeResolution, true);
+                    auto const t1 = std::chrono::steady_clock::now();
+                    totalMs +=
+                        std::chrono::duration<double, std::milli>(t1 - t0)
+                            .count();
+                    if (threads == 0 && it == 0)
+                        refHash = l->info().hash;
+                    if (l->info().hash != refHash)
+                        match = false;
+                }
+                double const avgMs = totalMs / 5.0;
+                if (threads == 0)
+                    seqMs = avgMs;
+                BEAST_EXPECT(match);
+                std::string const label = (threads == 0)
+                    ? "seq(0T)"
+                    : (std::to_string(threads) + "T");
+                std::cout << std::left << std::setw(10) << label << std::right
+                          << std::fixed << std::setprecision(2) << std::setw(14)
+                          << avgMs << std::setw(9) << (seqMs / avgMs) << "x"
+                          << std::setw(10) << (match ? "EXACT" : "MISMATCH")
+                          << "\n";
+
+                setDefaultParallelTxThreads(prev);
+            }
         }
     }
 };

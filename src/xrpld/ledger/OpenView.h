@@ -47,6 +47,16 @@ struct open_ledger_t
 
 extern open_ledger_t const open_ledger;
 
+/** Tag for constructing a lightweight same-ledger overlay OpenView on top of
+    an existing OpenView of the same open ledger.
+*/
+struct same_ledger_overlay_t
+{
+    explicit same_ledger_overlay_t() = default;
+};
+
+extern same_ledger_overlay_t const same_ledger_overlay;
+
 //------------------------------------------------------------------------------
 
 /** Writable ledger view that accumulates state and tx changes.
@@ -100,6 +110,7 @@ private:
     bool open_ = true;
     std::vector<key_type>* writeSink_ = nullptr;
     std::vector<key_type>* emittedTxSink_ = nullptr;
+    OpenView const* sameLedgerBase_ = nullptr;
 
 public:
     OpenView() = delete;
@@ -180,6 +191,15 @@ public:
         ReadView const* base,
         std::size_t bufferSize,
         std::shared_ptr<void const> hold = nullptr);
+
+    /** Construct a lightweight delta overlay over an OpenView of the same
+        open ledger. Reads, txCount(), and txExists() delegate to base;
+        writes accumulate locally in a small buffer without copying base's maps.
+    */
+    OpenView(
+        same_ledger_overlay_t,
+        OpenView const& base,
+        std::size_t bufferSize = kilobytes(4));
 
     /** Returns true if this reflects an open ledger. */
     bool

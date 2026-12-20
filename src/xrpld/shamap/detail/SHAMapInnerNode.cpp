@@ -214,10 +214,28 @@ SHAMapInnerNode::updateHash()
     uint256 nh;
     if (isBranch_ != 0)
     {
+        // Assemble HashPrefix::innerNode (4 bytes big-endian) + 16 x 32-byte
+        // child hashes into a single contiguous stack buffer so OpenSSL runs
+        // one SHA512_Update instead of 17 per inner node.
+        alignas(8) unsigned char buf[4 + branchFactor * 32] = {};
+        auto const prefix = static_cast<std::uint32_t>(HashPrefix::innerNode);
+        buf[0] = static_cast<unsigned char>((prefix >> 24) & 0xFF);
+        buf[1] = static_cast<unsigned char>((prefix >> 16) & 0xFF);
+        buf[2] = static_cast<unsigned char>((prefix >> 8) & 0xFF);
+        buf[3] = static_cast<unsigned char>(prefix & 0xFF);
+
+        auto [_, hashes, children] = hashesAndChildren_.getHashesAndChildren();
+        (void)_;
+        (void)children;
+        iterNonEmptyChildIndexes([&](auto branchNum, auto indexNum) {
+            std::memcpy(
+                buf + 4 + static_cast<std::size_t>(branchNum) * 32,
+                hashes[indexNum].as_uint256().data(),
+                32);
+        });
+
         sha512_half_hasher h;
-        using beast::hash_append;
-        hash_append(h, HashPrefix::innerNode);
-        iterChildren([&](SHAMapHash const& hh) { hash_append(h, hh); });
+        h(buf, sizeof(buf));
         nh = static_cast<typename sha512_half_hasher::result_type>(h);
     }
     hash_ = SHAMapHash{nh};
