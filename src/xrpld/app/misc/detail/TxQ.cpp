@@ -1664,7 +1664,14 @@ TxQ::accept(Application& app, OpenView& view)
     std::size_t const numThreads = getDefaultParallelTxThreads();
     constexpr std::size_t kTxQMinBatch = 32;
     constexpr std::size_t kTxQMinWave = 4;
-    std::size_t const maxWave = std::max<std::size_t>(numThreads * 8, 64);
+    // Cap TxQ::accept wave workers: accepted waves are small (~50 txs before
+    // the open-ledger fee escalation cuts off), so more than 8 workers only
+    // adds thread-pool dispatch overhead. This keeps 16+ thread hosts at the
+    // 8-thread peak instead of regressing.
+    constexpr std::size_t kTxQMaxWaveThreads = 8;
+    std::size_t const waveThreads =
+        std::min<std::size_t>(numThreads, kTxQMaxWaveThreads);
+    std::size_t const maxWave = std::max<std::size_t>(waveThreads * 8, 64);
 
     std::vector<FeeMultiSet::iterator> waveIters;
     std::vector<TxQWaveItem> waveItems;
@@ -1767,7 +1774,7 @@ TxQ::accept(Application& app, OpenView& view)
                         return waveIters[idx]->feeLevel >= req;
                     },
                     j_,
-                    numThreads);
+                    waveThreads);
 
                 for (std::size_t idx = 0; idx < processed; ++idx)
                 {
