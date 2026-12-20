@@ -124,7 +124,7 @@ struct Decoded
 };
 
 std::shared_ptr<Decoded const>
-decode(Blob&& blob, uint256 const& imageID, beast::Journal j)
+decodeBlob(Blob&& blob, uint256 const& imageID, beast::Journal j)
 {
     auto d = std::make_shared<Decoded>();
     d->blob = std::move(blob);
@@ -333,7 +333,7 @@ public:
 
             auto job = std::make_shared<Job>();
             job->patchID = patchID;
-            job->decoded = decode(std::move(*blob), imageID_, j_);
+            job->decoded = decodeBlob(std::move(*blob), imageID_, j_);
             job->amendments = amendments;
             if (!job->decoded)
             {
@@ -564,7 +564,7 @@ private:
         if (!blob)
             return false;
 
-        auto const decoded = decode(std::move(*blob), imageID_, j_);
+        auto const decoded = decodeBlob(std::move(*blob), imageID_, j_);
         if (!decoded)
             return false;
 

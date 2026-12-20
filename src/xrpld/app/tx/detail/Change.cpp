@@ -136,9 +136,11 @@ Transactor::invokePreflight<Change>(PreflightContext const& ctx)
         }
 
         // exactly one of the four actions
-        auto const action = ctx.tx.getFlags() &
-            (tfGotMajority | tfLostMajority | tfHotPatchArm |
-             tfHotPatchActivate);
+        // (the flags come from two enums, and C++20 deprecates mixing them)
+        std::uint32_t const actions = std::uint32_t{tfGotMajority} |
+            std::uint32_t{tfLostMajority} | std::uint32_t{tfHotPatchArm} |
+            std::uint32_t{tfHotPatchActivate};
+        auto const action = ctx.tx.getFlags() & actions;
         if (action == 0 || (action & (action - 1)) != 0)
         {
             JLOG(ctx.j.warn()) << "Change: EnableHotPatch needs exactly one "

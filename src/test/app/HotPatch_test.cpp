@@ -626,7 +626,11 @@ struct HotPatch_test : public beast::unit_test::suite
         // exactly one action
         BEAST_EXPECT(applyPseudo(env, ledger, id1, 0) == temINVALID_FLAG);
         BEAST_EXPECT(
-            applyPseudo(env, ledger, id1, tfGotMajority | tfHotPatchArm) ==
+            applyPseudo(
+                env,
+                ledger,
+                id1,
+                std::uint32_t{tfGotMajority} | std::uint32_t{tfHotPatchArm}) ==
             temINVALID_FLAG);
         BEAST_EXPECT(
             applyPseudo(env, ledger, uint256{7u}, tfGotMajority) == tefFAILURE);
