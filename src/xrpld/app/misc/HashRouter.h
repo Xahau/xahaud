@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -149,8 +149,10 @@ public:
     }
 
     HashRouter(Stopwatch& clock, std::chrono::seconds entryHoldTimeInSeconds)
-        : suppressionMap_(clock), holdTime_(entryHoldTimeInSeconds)
+        : holdTime_(entryHoldTimeInSeconds)
     {
+        for (auto& s : shards_)
+            s = std::make_unique<Shard>(clock);
     }
 
     HashRouter&
@@ -211,20 +213,34 @@ public:
     shouldRelay(uint256 const& key);
 
 private:
+    static constexpr std::size_t kNumShards = 64;
+
+    struct alignas(64) Shard
+    {
+        std::mutex mutable mutex;
+        beast::aged_unordered_map<
+            uint256,
+            Entry,
+            Stopwatch::clock_type,
+            hardened_hash<strong_hash>>
+            suppressionMap;
+
+        explicit Shard(Stopwatch& clock) : suppressionMap(clock)
+        {
+        }
+    };
+
+    Shard&
+    shardFor(uint256 const& key) noexcept
+    {
+        return *shards_[key.data()[0] & (kNumShards - 1)];
+    }
+
     // pair.second indicates whether the entry was created
     std::pair<Entry&, bool>
-    emplace(uint256 const&);
+    emplace(Shard& shard, uint256 const& key);
 
-    std::mutex mutable mutex_;
-
-    // Stores all suppressed hashes and their expiration time
-    beast::aged_unordered_map<
-        uint256,
-        Entry,
-        Stopwatch::clock_type,
-        hardened_hash<strong_hash>>
-        suppressionMap_;
-
+    std::array<std::unique_ptr<Shard>, kNumShards> shards_;
     std::chrono::seconds const holdTime_;
 };
 

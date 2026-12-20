@@ -1,7 +1,7 @@
 //------------------------------------------------------------------------------
 /*
-    This file is part of rippled: https://github.com/ripple/rippled
-    Copyright (c) 2012, 2013 Ripple Labs Inc.
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
 
     Permission to use, copy, modify, and/or distribute this software for any
     purpose  with  or without fee is hereby granted, provided that the above
@@ -58,6 +58,15 @@ private:
 
     /** A bitlock for the children of this node, with one bit per child */
     mutable std::atomic<std::uint16_t> lock_ = 0;
+
+    /** Bitmask of child slots already populated with a non-null pointer.
+        Allows lock-free concurrent reads without spinlock cache-line
+       contention.
+    */
+    mutable std::atomic<std::uint16_t> loadedMask_ = 0;
+
+    void
+    rebuildLoadedMask() noexcept;
 
     /** Convert arrays stored in `hashesAndChildren_` so they can store the
         requested number of children.

@@ -1,9 +1,30 @@
+//------------------------------------------------------------------------------
+/*
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose  with  or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE  SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH  REGARD  TO  THIS  SOFTWARE  INCLUDING  ALL  IMPLIED  WARRANTIES  OF
+    MERCHANTABILITY  AND  FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY  SPECIAL ,  DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER  RESULTING  FROM  LOSS  OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION  OF  CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+//==============================================================================
+
 #ifndef RIPPLE_BASICS_COUNTEDOBJECT_H_INCLUDED
 #define RIPPLE_BASICS_COUNTEDOBJECT_H_INCLUDED
 
 #include <xrpl/beast/type_name.h>
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -22,30 +43,43 @@ public:
         int
         increment() noexcept
         {
-            auto const newCount = ++count_;
-
-            if (auto maxCount = maxCount_.load(); newCount > maxCount)
-                maxCount_.compare_exchange_strong(maxCount, newCount);
-
-            return newCount;
+            return static_cast<int>(
+                stripes_[threadStripe()].count.fetch_add(
+                    1, std::memory_order_relaxed) +
+                1);
         }
 
         int
         decrement() noexcept
         {
-            return --count_;
+            return static_cast<int>(
+                stripes_[threadStripe()].count.fetch_sub(
+                    1, std::memory_order_relaxed) -
+                1);
         }
 
         int
         count() const noexcept
         {
-            return count_.load();
+            std::int64_t total = 0;
+            for (auto const& stripe : stripes_)
+                total += stripe.count.load(std::memory_order_relaxed);
+            auto const cur = total > 0 ? static_cast<std::uint32_t>(total) : 0u;
+            auto prevMax = maxCount_.load(std::memory_order_relaxed);
+            while (cur > prevMax &&
+                   !maxCount_.compare_exchange_weak(
+                       prevMax, cur, std::memory_order_relaxed))
+            {
+            }
+            return static_cast<int>(cur);
         }
 
         int
         max() const noexcept
         {
-            return std::max(count_.load(), maxCount_.load());
+            auto const cur = static_cast<std::uint32_t>(count());
+            return static_cast<int>(
+                std::max(cur, maxCount_.load(std::memory_order_relaxed)));
         }
 
         std::string const&
@@ -57,9 +91,26 @@ public:
     private:
         friend class CountedObjects;
 
+        static constexpr std::size_t kNumStripes = 64;
+
+        struct alignas(64) Stripe
+        {
+            std::atomic<std::int64_t> count{0};
+        };
+
+        static std::size_t
+        threadStripe() noexcept
+        {
+            static std::atomic<std::size_t> nextStripe{0};
+            thread_local std::size_t const id =
+                nextStripe.fetch_add(1, std::memory_order_relaxed) &
+                (kNumStripes - 1);
+            return id;
+        }
+
         Counter* next_;
-        std::atomic<std::uint32_t> count_ = 0;
-        std::atomic<std::uint32_t> maxCount_ = 0;
+        std::array<Stripe, kNumStripes> stripes_{};
+        mutable std::atomic<std::uint32_t> maxCount_{0};
         std::string const name_;
     };
 
