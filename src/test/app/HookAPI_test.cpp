@@ -2277,6 +2277,30 @@ public:
                     api.float_mantissa(r.value()).value() ==
                     (hookOn ? 9999999999999999LL : 1000000000000000LL));
                 BEAST_EXPECT(float_exponent(r.value()) == (hookOn ? 0 : 1));
+                BEAST_EXPECT(
+                    api.float_set(0, -9999999999999999LL).value() ==
+                    api.float_negate(r.value()));
+            }
+
+            // float_set: the largest and smallest exponents, and the int64
+            // limits, with or without fixHookXFL
+            {
+                using hook_float::make_float;
+                uint64_t constexpr min = 1000000000000000ULL;
+                BEAST_EXPECT(
+                    api.float_set(95, 1).value() ==
+                    make_float(min, 80, false).value());
+                BEAST_EXPECT(
+                    api.float_set(-81, 1).value() ==
+                    make_float(min, -96, false).value());
+                BEAST_EXPECT(
+                    api.float_set(0, std::numeric_limits<int64_t>::max())
+                        .value() ==
+                    make_float(9223372036854775ULL, 3, false).value());
+                BEAST_EXPECT(
+                    api.float_set(0, std::numeric_limits<int64_t>::min())
+                        .value() ==
+                    make_float(9223372036854775ULL, 3, true).value());
             }
 
             // float_set: out-of-range exponents never yield a value. Without
@@ -2302,11 +2326,25 @@ public:
                 }
                 BEAST_EXPECT(api.float_set(200, 1).error() == over);
                 BEAST_EXPECT(api.float_set(-200, 1).error() == under);
+                BEAST_EXPECT(api.float_set(96, 1).error() == over);
+                BEAST_EXPECT(api.float_set(-82, 1).error() == under);
             }
 
             // float_multiply: 1.7 * 1.111111111111111 = 1.8888888888888887
-            // is truncated, not rounded to 1.888888888888889
+            // is truncated, not rounded to 1.888888888888889, with or without
+            // fixHookXFL. A product of 16 nines is what differs: the legacy
+            // log10 turns it into the next power of ten.
             {
+                using hook_float::make_float;
+                BEAST_EXPECT(
+                    api.float_multiply(
+                           make_float(9999999999999999ULL, -15, false).value(),
+                           api.float_one())
+                        .value() ==
+                    (hookOn ? make_float(9999999999999999ULL, -15, false)
+                            : make_float(1000000000000000ULL, -14, false))
+                        .value());
+
                 auto const op1 = api.float_set(-1, 17).value();
                 auto const op2 = api.float_set(-15, 1111111111111111LL).value();
                 auto const result = api.float_multiply(op1, op2).value();
@@ -2327,6 +2365,24 @@ public:
                 BEAST_EXPECT(
                     api.float_mantissa(inv).value() ==
                     (hookOn ? 3333333333333333LL : 3333333333333330LL));
+
+                // a negative quotient is truncated towards zero as well
+                using hook_float::make_float;
+                BEAST_EXPECT(
+                    api.float_divide(api.float_negate(api.float_one()), three)
+                        .value() ==
+                    make_float(
+                        hookOn ? 3333333333333333ULL : 3333333333333330ULL,
+                        -16,
+                        true)
+                        .value());
+                // a quotient above the range: the legacy code reports it as
+                // INVALID_FLOAT
+                BEAST_EXPECT(
+                    api.float_divide(
+                           make_float(9999999999999999ULL, 80, false).value(),
+                           make_float(1000000000000000ULL, -16, false).value())
+                        .error() == (hookOn ? XFL_OVERFLOW : INVALID_FLOAT));
             }
 
             // float_divide / float_invert: 1.3111192185319005... and
@@ -2360,6 +2416,44 @@ public:
                          ? api.float_set(-15, 1000000000000001LL).value()
                          : one));
             }
+            {
+                // m * 10^e, m with 16 digits
+                auto const xfl = [](int64_t m, int32_t e) {
+                    return hook_float::make_float(m < 0 ? -m : m, e, m < 0)
+                        .value();
+                };
+                auto const sum = [&](uint64_t a, uint64_t b) {
+                    return api.float_sum(a, b).value();
+                };
+                int64_t const min = 1000000000000000LL;
+                int64_t const max = 9999999999999999LL;
+                auto const one = api.float_one();
+
+                // An operand too small to reach the kept digits still costs
+                // one unit when the signs differ. The legacy code drops it.
+                BEAST_EXPECT(sum(one, xfl(min, -55)) == one);
+                BEAST_EXPECT(
+                    sum(one, xfl(-min, -55)) == (hookOn ? xfl(max, -16) : one));
+                BEAST_EXPECT(
+                    sum(xfl(-min, -15), xfl(min, -55)) ==
+                    (hookOn ? xfl(-max, -16) : xfl(-min, -15)));
+                BEAST_EXPECT(
+                    sum(xfl(2 * min, -15), xfl(-min, -55)) ==
+                    xfl(hookOn ? 2 * min - 1 : 2 * min, -15));
+                // below a power of ten the unit is one digit lower
+                BEAST_EXPECT(
+                    sum(one, xfl(-5 * min, -31)) ==
+                    (hookOn ? xfl(9999999999999995LL, -16) : one));
+                // cancellation: without the ST switch the legacy difference
+                // of two values that are one unit apart is zero
+                auto const unit = [&](int32_t e) {
+                    return hookOn || stOn ? xfl(min, e) : 0;
+                };
+                BEAST_EXPECT(sum(one, xfl(-max, -16)) == unit(-31));
+                BEAST_EXPECT(
+                    sum(xfl(min + 1, -15), xfl(-min, -15)) == unit(-30));
+                BEAST_EXPECT(sum(xfl(max, 3), xfl(-max, 3)) == 0);
+            }
             if (hookOn)
             {
                 auto const xfl = [&](int64_t m, int32_t e) {
@@ -2370,24 +2464,6 @@ public:
                 };
                 int64_t const min = 1000000000000000LL;
                 int64_t const max = 9999999999999999LL;
-                auto const one = api.float_one();
-
-                // an operand too small to reach the kept digits still costs
-                // one unit when the signs differ
-                BEAST_EXPECT(sum(one, xfl(1, -40)) == one);
-                BEAST_EXPECT(sum(one, xfl(-1, -40)) == xfl(max, -16));
-                BEAST_EXPECT(
-                    sum(xfl(-min, -15), xfl(1, -40)) == xfl(-max, -16));
-                BEAST_EXPECT(
-                    sum(xfl(2 * min, -15), xfl(-1, -40)) ==
-                    xfl(2 * min - 1, -15));
-                // below a power of ten the unit is one digit lower
-                BEAST_EXPECT(
-                    sum(one, xfl(-5 * min, -31)) ==
-                    xfl(9999999999999995LL, -16));
-                // cancellation
-                BEAST_EXPECT(sum(one, xfl(-max, -16)) == xfl(min, -31));
-                BEAST_EXPECT(sum(xfl(max, 3), xfl(-max, 3)) == 0);
                 // underflow is zero, overflow an error
                 BEAST_EXPECT(sum(xfl(min + 1, -96), xfl(-min, -96)) == 0);
                 BEAST_EXPECT(
@@ -2420,6 +2496,33 @@ public:
                 BEAST_EXPECT(
                     api.float_mantissa(t).value() ==
                     6666666666666666LL + (stOn && !hookOn ? 1 : 0));
+            }
+
+            // float_mulratio with the largest numerator and denominator, with
+            // or without fixHookXFL: 1 / (2^32 - 1) is 2.3283064370807974e-10
+            {
+                using hook_float::make_float;
+                uint32_t constexpr top = 0xFFFFFFFFU;
+                auto const one = api.float_one();
+                auto const max =
+                    make_float(9999999999999999ULL, 80, false).value();
+                BEAST_EXPECT(
+                    api.float_mulratio(one, 0, 1, top).value() ==
+                    make_float(2328306437080797ULL, -25, false).value());
+                BEAST_EXPECT(
+                    api.float_mulratio(one, 1, 1, top).value() ==
+                    make_float(2328306437080798ULL, -25, false).value());
+                BEAST_EXPECT(
+                    api.float_mulratio(api.float_negate(one), 1, 1, top)
+                        .value() ==
+                    make_float(2328306437080798ULL, -25, true).value());
+                BEAST_EXPECT(
+                    api.float_mulratio(one, 0, top, 1).value() ==
+                    make_float(4294967295000000ULL, -6, false).value());
+                BEAST_EXPECT(
+                    api.float_mulratio(max, 0, top, top).value() == max);
+                BEAST_EXPECT(
+                    api.float_mulratio(max, 0, 10, 1).error() == XFL_OVERFLOW);
             }
 
             // float_mulratio: the smallest XFL / 10 and / 3 are below the
