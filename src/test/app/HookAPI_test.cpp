@@ -1834,6 +1834,380 @@ public:
         }
     }
 
+    // float_mode (featureHookFloatMode): the expected values are written out
+    // by hand, from the exact results.
+    void
+    test_float_mode(FeatureBitset features)
+    {
+        testcase("Test float_mode");
+
+        using namespace jtx;
+        using namespace hook_api;
+        using hook::XFL;
+        namespace hf = hook::hook_float;
+
+        auto const alice = Account{"alice"};
+
+        // without fixHookXFL the XFL paths do not exist
+        {
+            Env env{*this, features - fixHookXFL};
+            STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
+            OpenView ov{*env.current()};
+            ApplyContext applyCtx = createApplyContext(env, ov, invokeTx);
+            auto hookCtx =
+                makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+            CurrentTransactionRulesGuard rg(env.current()->rules());
+            hook::XFLRoundModeGuard const keep{XFL::towards_zero};
+            BEAST_EXPECT(
+                hookCtx.api().float_mode(3).error() == PREREQUISITE_NOT_MET);
+            BEAST_EXPECT(XFL::getround() == XFL::towards_zero);
+        }
+
+        Env env{*this, features};
+        STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
+        OpenView ov{*env.current()};
+        ApplyContext applyCtx = createApplyContext(env, ov, invokeTx);
+        auto hookCtx =
+            makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+        auto& api = hookCtx.api();
+        CurrentTransactionRulesGuard rg(env.current()->rules());
+        // api.float_mode does not go through hook::apply, which restores the
+        // mode
+        hook::XFLRoundModeGuard const keep{XFL::towards_zero};
+
+        constexpr uint32_t NEAREST = 0, TOWARDS_ZERO = 1, DOWNWARD = 2,
+                           UPWARD = 3, AWAY_FROM_ZERO = 4;
+        constexpr uint32_t modes[] = {
+            NEAREST, TOWARDS_ZERO, DOWNWARD, UPWARD, AWAY_FROM_ZERO};
+
+        // the previous mode comes back, bad arguments change nothing
+        BEAST_EXPECT(api.float_mode(UPWARD).value() == TOWARDS_ZERO);
+        BEAST_EXPECT(api.float_mode(UPWARD).value() == UPWARD);
+        BEAST_EXPECT(api.float_mode(5).error() == INVALID_ARGUMENT);
+        BEAST_EXPECT(api.float_mode(0xFFFFFFFFU).error() == INVALID_ARGUMENT);
+        BEAST_EXPECT(XFL::getround() == XFL::upward);
+        BEAST_EXPECT(api.float_mode(AWAY_FROM_ZERO).value() == UPWARD);
+        BEAST_EXPECT(api.float_mode(NEAREST).value() == AWAY_FROM_ZERO);
+        BEAST_EXPECT(api.float_mode(DOWNWARD).value() == NEAREST);
+        BEAST_EXPECT(api.float_mode(TOWARDS_ZERO).value() == DOWNWARD);
+        BEAST_EXPECT(XFL::getround() == XFL::towards_zero);
+
+        // the numbers are the protocol, not the enum
+        for (uint32_t const m : modes)
+        {
+            api.float_mode(m);
+            BEAST_EXPECT(static_cast<uint32_t>(XFL::getround()) == m);
+        }
+        api.float_mode(TOWARDS_ZERO);
+
+        auto const mk = [](bool neg, uint64_t man, int32_t exp) {
+            return hf::make_float(man, exp, neg).value();
+        };
+        auto const one = api.float_one();
+        auto const two = api.float_set(0, 2).value();
+        auto const three = api.float_set(0, 3).value();
+        auto const tiny = api.float_set(-30, 1).value();
+
+        // expected results in the order NEAREST, TOWARDS_ZERO, DOWNWARD,
+        // UPWARD, AWAY_FROM_ZERO. Every call runs with the mode set.
+        auto const check = [&](char const* what,
+                               auto&& fn,
+                               std::array<uint64_t, 5> const& want) {
+            for (int i = 0; i < 5; ++i)
+            {
+                api.float_mode(modes[i]);
+                auto const got = fn();
+                api.float_mode(TOWARDS_ZERO);
+                BEAST_EXPECTS(
+                    got.has_value() && got.value() == want[i],
+                    std::string{what} + " mode " + std::to_string(i));
+            }
+        };
+        // a mantissa of 16 digits at exponent e, and 5 of them
+        auto const row =
+            [&](bool neg, std::array<uint64_t, 5> const& mans, int32_t e) {
+                std::array<uint64_t, 5> r{};
+                for (int i = 0; i < 5; ++i)
+                    r[i] = mk(neg, mans[i], e);
+                return r;
+            };
+
+        // 2/3 = 0.666..., so -2/3 tells the signed modes from the magnitude
+        check(
+            "2/3",
+            [&] { return api.float_divide(two, three); },
+            row(false,
+                {6666666666666667ULL,
+                 6666666666666666ULL,
+                 6666666666666666ULL,
+                 6666666666666667ULL,
+                 6666666666666667ULL},
+                -16));
+        check(
+            "-2/3",
+            [&] { return api.float_divide(api.float_negate(two), three); },
+            row(true,
+                {6666666666666667ULL,
+                 6666666666666666ULL,
+                 6666666666666667ULL,
+                 6666666666666666ULL,
+                 6666666666666667ULL},
+                -16));
+
+        // 1 + 1e-30, -1 + 1e-30
+        check(
+            "1+tiny",
+            [&] { return api.float_sum(one, tiny); },
+            row(false,
+                {1000000000000000ULL,
+                 1000000000000000ULL,
+                 1000000000000000ULL,
+                 1000000000000001ULL,
+                 1000000000000001ULL},
+                -15));
+        check(
+            "-1+tiny",
+            [&] { return api.float_sum(api.float_negate(one), tiny); },
+            std::array<uint64_t, 5>{
+                mk(true, 1000000000000000ULL, -15),
+                mk(true, 9999999999999999ULL, -16),
+                mk(true, 1000000000000000ULL, -15),
+                mk(true, 9999999999999999ULL, -16),
+                mk(true, 1000000000000000ULL, -15)});
+
+        // 1.000000000000001^2 = 1.000000000000002000000000000001
+        auto const x = mk(false, 1000000000000001ULL, -15);
+        check(
+            "x*x",
+            [&] { return api.float_multiply(x, x); },
+            row(false,
+                {1000000000000002ULL,
+                 1000000000000002ULL,
+                 1000000000000002ULL,
+                 1000000000000003ULL,
+                 1000000000000003ULL},
+                -15));
+
+        // float_set with 17 digits: 12345678901234561 is a plain remainder,
+        // ...565 a tie (to the even mantissa ...456), ...575 a tie (to ...458)
+        check(
+            "set 17 digits",
+            [&] { return api.float_set(0, 12345678901234561LL); },
+            row(false,
+                {1234567890123456ULL,
+                 1234567890123456ULL,
+                 1234567890123456ULL,
+                 1234567890123457ULL,
+                 1234567890123457ULL},
+                1));
+        check(
+            "set -17 digits",
+            [&] { return api.float_set(0, -12345678901234561LL); },
+            row(true,
+                {1234567890123456ULL,
+                 1234567890123456ULL,
+                 1234567890123457ULL,
+                 1234567890123456ULL,
+                 1234567890123457ULL},
+                1));
+        check(
+            "set tie",
+            [&] { return api.float_set(0, 12345678901234565LL); },
+            row(false,
+                {1234567890123456ULL,
+                 1234567890123456ULL,
+                 1234567890123456ULL,
+                 1234567890123457ULL,
+                 1234567890123457ULL},
+                1));
+        check(
+            "set tie up",
+            [&] { return api.float_set(0, 12345678901234575LL); },
+            row(false,
+                {1234567890123458ULL,
+                 1234567890123457ULL,
+                 1234567890123457ULL,
+                 1234567890123458ULL,
+                 1234567890123458ULL},
+                1));
+
+        // 1/3 and -1/3
+        check(
+            "1/3",
+            [&] { return api.float_invert(three); },
+            row(false,
+                {3333333333333333ULL,
+                 3333333333333333ULL,
+                 3333333333333333ULL,
+                 3333333333333334ULL,
+                 3333333333333334ULL},
+                -16));
+        check(
+            "-1/3",
+            [&] { return api.float_invert(api.float_negate(three)); },
+            row(true,
+                {3333333333333333ULL,
+                 3333333333333333ULL,
+                 3333333333333334ULL,
+                 3333333333333333ULL,
+                 3333333333333334ULL},
+                -16));
+
+        // mulratio: round_up 0 follows the mode, round_up 1 rounds the
+        // magnitude up in every mode
+        check(
+            "mulratio 2/3",
+            [&] { return api.float_mulratio(one, 0, 2, 3); },
+            row(false,
+                {6666666666666667ULL,
+                 6666666666666666ULL,
+                 6666666666666666ULL,
+                 6666666666666667ULL,
+                 6666666666666667ULL},
+                -16));
+        check(
+            "-mulratio 2/3",
+            [&] { return api.float_mulratio(api.float_negate(one), 0, 2, 3); },
+            row(true,
+                {6666666666666667ULL,
+                 6666666666666666ULL,
+                 6666666666666667ULL,
+                 6666666666666666ULL,
+                 6666666666666667ULL},
+                -16));
+        check(
+            "mulratio 2/3 up",
+            [&] { return api.float_mulratio(one, 1, 2, 3); },
+            row(false,
+                {6666666666666667ULL,
+                 6666666666666667ULL,
+                 6666666666666667ULL,
+                 6666666666666667ULL,
+                 6666666666666667ULL},
+                -16));
+        check(
+            "-mulratio 2/3 up",
+            [&] { return api.float_mulratio(api.float_negate(one), 1, 2, 3); },
+            row(true,
+                {6666666666666667ULL,
+                 6666666666666667ULL,
+                 6666666666666667ULL,
+                 6666666666666667ULL,
+                 6666666666666667ULL},
+                -16));
+
+        // sqrt(2) = 1.41421356237309504880..., log10(2) =
+        // 0.30102999566398119521...
+        check(
+            "sqrt 2",
+            [&] { return api.float_root(two, 2); },
+            row(false,
+                {1414213562373095ULL,
+                 1414213562373095ULL,
+                 1414213562373095ULL,
+                 1414213562373096ULL,
+                 1414213562373096ULL},
+                -15));
+        check(
+            "log10 2",
+            [&] { return api.float_log(two); },
+            row(false,
+                {3010299956639812ULL,
+                 3010299956639811ULL,
+                 3010299956639811ULL,
+                 3010299956639812ULL,
+                 3010299956639812ULL},
+                -16));
+
+        // float_int and the drops of float_sto truncate in every mode
+        {
+            auto const x19 = api.float_set(-1, 19).value();  // 1.9
+            for (uint32_t const m : modes)
+            {
+                api.float_mode(m);
+                auto const i = api.float_int(x19, 0, 0);
+                auto const sto =
+                    api.float_sto(std::nullopt, std::nullopt, x19, 0, 8);
+                api.float_mode(TOWARDS_ZERO);
+                BEAST_EXPECT(i.has_value() && i.value() == 1);
+                BEAST_EXPECT(
+                    sto.has_value() && sto->size() == 8 && (*sto)[0] == 0x40 &&
+                    (*sto)[7] == 1 && (*sto)[6] == 0);
+            }
+        }
+
+        // underflow is an error in every mode, the smallest value is not
+        {
+            bool const fixExpCodes =
+                env.current()->rules().enabled(fix20261005);
+            auto const undersized =
+                fixExpCodes ? EXPONENT_UNDERSIZED : INVALID_FLOAT;
+            for (uint32_t const m : modes)
+            {
+                api.float_mode(m);
+                auto const under = api.float_set(-82, 1);
+                auto const underNeg = api.float_set(-82, -1);
+                auto const smallest = api.float_set(-81, 1);
+                auto const smallestNeg = api.float_set(-81, -1);
+                api.float_mode(TOWARDS_ZERO);
+                BEAST_EXPECT(under.error() == undersized);
+                BEAST_EXPECT(underNeg.error() == undersized);
+                BEAST_EXPECT(
+                    smallest.has_value() &&
+                    smallest.value() == mk(false, 1000000000000000ULL, -96));
+                BEAST_EXPECT(
+                    smallestNeg.has_value() &&
+                    smallestNeg.value() == mk(true, 1000000000000000ULL, -96));
+            }
+        }
+
+        // The upper edge follows the mode: 9.9999999999999999e95 is the
+        // largest value when it is rounded towards zero, and carries out of
+        // the range otherwise.
+        {
+            auto const oversized = env.current()->rules().enabled(fix20261005)
+                ? EXPONENT_OVERSIZED
+                : INVALID_FLOAT;
+            int64_t const nines = 99999999999999999LL;
+            for (uint32_t const m : modes)
+            {
+                api.float_mode(m);
+                auto const pos = api.float_set(79, nines);
+                auto const neg = api.float_set(79, -nines);
+                api.float_mode(TOWARDS_ZERO);
+                if (m == TOWARDS_ZERO || m == DOWNWARD)
+                    BEAST_EXPECT(
+                        pos.has_value() &&
+                        pos.value() == mk(false, 9999999999999999ULL, 80));
+                else
+                    BEAST_EXPECT(!pos && pos.error() == oversized);
+                if (m == TOWARDS_ZERO || m == UPWARD)
+                    BEAST_EXPECT(
+                        neg.has_value() &&
+                        neg.value() == mk(true, 9999999999999999ULL, 80));
+                else
+                    BEAST_EXPECT(!neg && neg.error() == oversized);
+            }
+        }
+
+        // the other operations underflow to the smallest value in the modes
+        // that round away from zero
+        {
+            auto const small = mk(false, 1000000000000000ULL, -96);
+            auto const half = api.float_set(-1, 5).value();
+            auto const prod = [&](uint32_t m) {
+                api.float_mode(m);
+                auto const r = api.float_multiply(small, half);
+                api.float_mode(TOWARDS_ZERO);
+                return r;
+            };
+            BEAST_EXPECT(prod(TOWARDS_ZERO).value() == 0);
+            BEAST_EXPECT(prod(DOWNWARD).value() == 0);
+            BEAST_EXPECT(prod(UPWARD).value() == small);
+            BEAST_EXPECT(prod(AWAY_FROM_ZERO).value() == small);
+        }
+    }
+
     void
     test_float_negate(FeatureBitset features)
     {
@@ -6336,6 +6710,7 @@ public:
         test_float_mantissa(features);
         test_float_mulratio(features);
         test_float_multiply(features);
+        test_float_mode(features);
         test_float_negate(features);
         test_float_one(features);
         test_float_root(features);

@@ -1078,6 +1078,23 @@ HookAPI::float_set(int32_t exponent, int64_t mantissa) const
     if (mantissa == 0)
         return 0;
 
+    // fixHookXFL: underflow is decided by truncating, whatever the rounding
+    // mode: a mode that rounds away from zero would turn it into the smallest
+    // value. The value itself is then computed in the current mode.
+    if (useXFL())
+    {
+        auto m = mantissa;
+        auto e = exponent;
+        XFLRoundModeGuard const tz{XFL::towards_zero};
+        auto const truncated = hook_float::normalize_xfl(m, e);
+        if (truncated && truncated.value() == 0)
+        {
+            bool const fix =
+                hookCtx.applyCtx.view().rules().enabled(fix20261005);
+            return Unexpected(fix ? EXPONENT_UNDERSIZED : INVALID_FLOAT);
+        }
+    }
+
     auto normalized = hook_float::normalize_xfl(mantissa, exponent);
 
     // the above function will underflow into a canonical 0
@@ -1626,6 +1643,25 @@ HookAPI::float_log(uint64_t float1) const
     double result = log10(inp) + exp1;
 
     return double_to_xfl(result);
+}
+
+// The numbers of float_mode (FLOAT_MODE_* in hookapi.h) are protocol: they
+// must not follow a reordering of the enum.
+static_assert(XFL::to_nearest == 0);
+static_assert(XFL::towards_zero == 1);
+static_assert(XFL::downward == 2);
+static_assert(XFL::upward == 3);
+static_assert(XFL::away_from_zero == 4);
+
+Expected<uint64_t, HookReturnCode>
+HookAPI::float_mode(uint32_t mode) const
+{
+    if (!useXFL())
+        return Unexpected(PREREQUISITE_NOT_MET);
+    if (mode > 4)
+        return Unexpected(INVALID_ARGUMENT);
+    return static_cast<uint64_t>(
+        XFL::setround(static_cast<XFL::rounding_mode>(mode)));
 }
 
 Expected<uint64_t, HookReturnCode>
