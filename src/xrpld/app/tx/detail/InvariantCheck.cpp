@@ -1845,11 +1845,9 @@ ValidAMM::finalizeDelete(
         {
             if (!ammDeleted_)
             {
-                // LCOV_EXCL_START
                 JLOG(j.error()) << "AMMDelete invariant failed: AMM object "
                                    "remained on tesSUCCESS";
                 return false;
-                // LCOV_EXCL_STOP
             }
             if (!lptAMMBalanceBeforeDeletion_)
             {
@@ -1861,23 +1859,19 @@ ValidAMM::finalizeDelete(
             }
             if (*lptAMMBalanceBeforeDeletion_ != beast::zero)
             {
-                // LCOV_EXCL_START
                 JLOG(j.error()) << "AMMDelete invariant failed: AMM object "
                                    "deleted with non-zero LP balance: "
                                 << *lptAMMBalanceBeforeDeletion_;
                 return false;
-                // LCOV_EXCL_STOP
             }
         }
         else if (ammDeleted_)
         {
             // AMM should only be fully deleted when AMMDelete returns
             // tesSUCCESS.
-            // LCOV_EXCL_START
             JLOG(j.error()) << "AMMDelete invariant failed: AMM object "
                                "deleted when result is not tesSUCCESS";
             return false;
-            // LCOV_EXCL_STOP
         }
     }
 
@@ -1999,6 +1993,8 @@ ValidAMM::finalize(
         return true;
 
     bool const enforce = true;  // view.rules().enabled(fixAMMv1_3);
+    // Upstream gates the AMM deletion checks on fixCleanup3_3_0. Always on
+    // here: AMM is not enabled on any Xahau network yet.
     bool const enforceAMMDelete = true;
 
     // AMM can only be deleted by AMMWithdraw, AMMClawback, and AMMDelete
@@ -2011,12 +2007,10 @@ ValidAMM::finalize(
             case ttAMM_DELETE:
                 break;
             default:
-                // LCOV_EXCL_START
                 JLOG(j.error()) << "AMM invariant failed: unexpected AMM "
                                    "deletion by "
                                 << tx.getTxnType();
                 return false;
-                // LCOV_EXCL_STOP
         }
     }
 

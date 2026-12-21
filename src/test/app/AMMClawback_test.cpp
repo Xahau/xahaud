@@ -1753,9 +1753,9 @@ class AMMClawback_test : public beast::unit_test::suite
         }
 
         // gw (USD issuer) individually freezes the AMM-USD trust line.
-        // AMMClawback must still succeed because the freeze invariant
-        // short-circuits before reaching the AMM line check (no receivers in
-        // the USD issuer's change set).
+        // AMMClawback must still succeed: the clawed USD nets to zero on
+        // alice's line, so the freeze invariant sees no receivers in the USD
+        // issuer's change set.
         {
             Env env(*this, features);
             Account const gw{"gateway"};
