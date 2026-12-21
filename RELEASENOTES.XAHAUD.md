@@ -31,6 +31,11 @@ is gated behind the `PQSignatures` amendment.
   post-quantum key appended to `SigningPubKey`, and cost that transaction
   one extra drop per byte stored (46,592; load-scaled; charged on `tes` and
   on a `tec` whose fee is paid in full). No owner directory, no reserve.
+  Unlike other fees, the bytes are owed in the ledger the transaction is
+  applied to as well as in the open ledger: a transaction that would bind a
+  key there and whose `Fee` is less than the bytes to be stored is not
+  applied (`terINSUF_FEE_B`), so a binding removed and carried again within
+  one ledger cannot be had for the ordinary fee.
 - Once the binding exists, a signature by that classical key is refused
   unless it is LR: as master key, as regular key and as a multi-signer, for
   every account that names it.

@@ -430,6 +430,60 @@ public:
     }
 
     void
+    testFeeOwedWhenApplied()
+    {
+        testcase("The byte fee is owed in the ledger that binds");
+        using namespace jtx;
+
+        Env env{*this, supported_amendments()};
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+
+        env(noop(alice), lr(alice, true), fee(XRP(1)));
+        env.close();
+        BEAST_EXPECT(isBound(env, alice));
+
+        // Two tickets, so that the order in which two transactions enter
+        // the open ledger need not be the order they are applied in when it
+        // closes: there, the lower ticket goes first.
+        std::uint32_t const ticketSeq = env.seq(alice) + 1;
+        env(ticket::create(alice, 2), lr(alice, false));
+        env.close();
+
+        auto const base =
+            static_cast<std::uint64_t>(env.current()->fees().base.drops());
+
+        // While the key is bound, carrying it costs nothing more, and the
+        // open ledger takes this at the ordinary fee...
+        env(noop(alice),
+            lr(alice, true),
+            ticket::use(ticketSeq + 1),
+            fee(base));
+        // ...and then the removal, which the closed ledger applies first.
+        env(removal(alice), lr(alice, false), ticket::use(ticketSeq));
+        BEAST_EXPECT(!isBound(env, alice));
+        env.close();
+
+        // Applied after the removal, the first transaction would bind the
+        // key again, and it has not paid for that. It is not applied: the
+        // key stays removed and the ticket unused.
+        BEAST_EXPECT(!isBound(env, alice));
+        BEAST_EXPECT(!env.le(keylet::pqPublicKeyData(alice.id())));
+        BEAST_EXPECT(!env.le(keylet::ticket(alice.id(), ticketSeq)));
+        BEAST_EXPECT(
+            env.le(keylet::ticket(alice.id(), ticketSeq + 1)) != nullptr);
+
+        // Paid for, it binds, whatever the order.
+        env(noop(alice),
+            lr(alice, true),
+            ticket::use(ticketSeq + 1),
+            fee(bindingFee(env, pqOf(alice).key)));
+        env.close();
+        BEAST_EXPECT(isBound(env, alice));
+    }
+
+    void
     testRegularKey()
     {
         testcase("Regular key");
@@ -799,6 +853,7 @@ public:
         testBindAndUse(KeyType::ed25519);
         testBindOnTec();
         testRemove();
+        testFeeOwedWhenApplied();
         testRegularKey();
         testSharedKey();
         testMultiSign();

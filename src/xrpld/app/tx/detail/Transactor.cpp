@@ -666,6 +666,30 @@ Transactor::checkFee(PreclaimContext const& ctx, XRPAmount baseFee)
         }
     }
 
+    // featurePQSignatures: the drop per byte for a post-quantum key the
+    // transaction binds is owed in every ledger, not only in an open one.
+    // The charge depends on ledger state (whether the key is already bound),
+    // and the open ledger a transaction was admitted to need not be the
+    // state it is finally applied to: a transaction that carries an already
+    // bound key is admitted at the ordinary fee, and if a removal of that
+    // binding is ordered before it when the ledger closes (another account,
+    // or a lower ticket) it would bind 46 KB again for nothing, as often as
+    // its sender liked. So a transaction that would bind here must have
+    // paid, unscaled, at least for the bytes. It is a retry and not a
+    // failure: the same transaction is good again once another transaction
+    // in the set has made the binding. In an open ledger the check above is
+    // the stricter one (the fee due there is never less than the base fee,
+    // which includes these bytes), so this never decides anything there.
+    if (auto const keyBytes = pqkey::unboundKeyBytes(ctx.view, ctx.tx);
+        keyBytes != 0 &&
+        static_cast<std::uint64_t>(feePaid.drops()) < keyBytes)
+    {
+        JLOG(ctx.j.trace())
+            << "Fee does not cover the post-quantum keys to be bound: "
+            << to_string(feePaid) << "/" << keyBytes;
+        return terINSUF_FEE_B;
+    }
+
     if (feePaid == beast::zero)
         return tesSUCCESS;
 
