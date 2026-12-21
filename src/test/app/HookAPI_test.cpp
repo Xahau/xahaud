@@ -3375,7 +3375,7 @@ public:
             auto const one = api.float_one();
             uint64_t const zeroMantissa = (1ULL << 62) | (97ULL << 54);
             for (uint64_t const bad :
-                 {zeroMantissa, uint64_t{1}, one | (1ULL << 63)})
+                 {zeroMantissa, uint64_t{1}, one | (uint64_t{1} << 63)})
             {
                 BEAST_EXPECT(!XFL::fromXFL(bad));
                 for (auto const [a, b] :
