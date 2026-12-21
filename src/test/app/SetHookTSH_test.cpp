@@ -8521,8 +8521,7 @@ private:
         testcase("stakeholder order");
 
         Env env{*this, features};
-        Account const alice{"alice"}, bob{"bob"}, carol{"carol"},
-            dave{"dave"};
+        Account const alice{"alice"}, bob{"bob"}, carol{"carol"}, dave{"dave"};
         env.fund(XRP(1000), alice, bob, carol, dave);
         env.close();
 
