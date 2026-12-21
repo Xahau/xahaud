@@ -20,7 +20,12 @@
 #include <test/app/SetHook_wasm.h>
 #include <test/app/StateHook.h>
 #include <test/jtx.h>
+#include <test/jtx/check.h>
+#include <test/jtx/delivermin.h>
 #include <test/jtx/hook.h>
+#include <test/jtx/paychan.h>
+#include <test/jtx/token.h>
+#include <test/jtx/uritoken.h>
 #include <xrpld/app/ledger/BuildLedger.h>
 #include <xrpld/app/ledger/Ledger.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
@@ -41,6 +46,7 @@
 #include <xrpl/protocol/jss.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <iomanip>
 #include <iostream>
@@ -606,6 +612,319 @@ public:
 
 public:
     void
+    testPreGroupKeyExtraction()
+    {
+        testcase(
+            "Coverage: pre-group keys for issuer, owner, check, channel, "
+            "URIToken, DeliverMin");
+        using namespace jtx;
+        Env env{*this};
+
+        Account const gw{"pg_gw"};
+        Account const alice{"pg_alice"};
+        Account const bob{"pg_bob"};
+        auto const USD = gw["USD"];
+        env.fund(XRP(100000), gw, alice, bob);
+        env.close();
+
+        auto const aliceKey = keylet::account(alice.id()).key;
+        auto const bobKey = keylet::account(bob.id()).key;
+        auto const gwKey = keylet::account(gw.id()).key;
+
+        auto keysOf = [&](std::shared_ptr<STTx const> const& tx) {
+            std::vector<uint256> keys;
+            if (!tx)
+            {
+                fail("null stx");
+                return keys;
+            }
+            extractTxPreGroupKeys(*tx, keys);
+            return keys;
+        };
+        auto has = [](std::vector<uint256> const& keys, uint256 const& k) {
+            return std::find(keys.begin(), keys.end(), k) != keys.end();
+        };
+
+        // Plain XAH payment: sender + destination.
+        {
+            auto const keys = keysOf(env.jt(pay(alice, bob, XRP(1))).stx);
+            BEAST_EXPECT(has(keys, aliceKey));
+            BEAST_EXPECT(has(keys, bobKey));
+        }
+
+        // IOU payment: adds trust line keys for issuer.
+        {
+            auto const keys = keysOf(env.jt(pay(alice, bob, USD(1))).stx);
+            BEAST_EXPECT(has(keys, aliceKey));
+            BEAST_EXPECT(has(keys, bobKey));
+            BEAST_EXPECT(
+                has(keys, keylet::line(alice.id(), gw.id(), USD.currency).key));
+            BEAST_EXPECT(
+                has(keys, keylet::line(bob.id(), gw.id(), USD.currency).key));
+        }
+
+        // Payment with DeliverMin (sfDeliverMin branch).
+        {
+            auto const keys =
+                keysOf(env.jt(pay(alice, bob, USD(1)), delivermin(USD(1))).stx);
+            BEAST_EXPECT(has(keys, aliceKey));
+            BEAST_EXPECT(has(keys, bobKey));
+            BEAST_EXPECT(
+                has(keys, keylet::line(alice.id(), gw.id(), USD.currency).key));
+        }
+
+        uint256 const id1{0x1234};
+        uint256 const id2{0x5678};
+        uint256 const id3{0x9abc};
+
+        // sfOwner (NFTokenBurn may carry an optional Owner).
+        {
+            auto jv = token::burn(alice, uint256{0x1234});
+            jv[jss::Owner] = toBase58(gw.id());
+            auto const tx = env.jt(jv).stx;
+            BEAST_EXPECT(tx != nullptr);
+            if (tx)
+            {
+                BEAST_EXPECT(tx->isFieldPresent(sfOwner));
+                BEAST_EXPECT(has(keysOf(tx), gwKey));
+            }
+        }
+
+        // CheckCash / CheckCancel carry sfCheckID.
+        {
+            auto const tx = env.jt(check::cash(bob, id1, XRP(1))).stx;
+            BEAST_EXPECT(tx->isFieldPresent(sfCheckID));
+            BEAST_EXPECT(has(keysOf(tx), id1));
+            auto const tx2 =
+                env.jt(check::cash(bob, id2, check::DeliverMin(XRP(1)))).stx;
+            BEAST_EXPECT(has(keysOf(tx2), id2));
+        }
+
+        // PaymentChannelFund carries sfChannel.
+        {
+            auto const tx = env.jt(paychan::fund(alice, id3, XRP(1))).stx;
+            BEAST_EXPECT(tx->isFieldPresent(sfChannel));
+            BEAST_EXPECT(has(keysOf(tx), id3));
+        }
+
+        // URIToken burn carries sfURITokenID.
+        {
+            auto const tx = env.jt(uritoken::burn(alice, to_string(id1))).stx;
+            BEAST_EXPECT(tx->isFieldPresent(sfURITokenID));
+            BEAST_EXPECT(has(keysOf(tx), id1));
+        }
+
+        // Offer with IOU legs adds book base keys.
+        {
+            auto const keys =
+                keysOf(env.jt(offer(alice, USD(10), XRP(10))).stx);
+            BEAST_EXPECT(has(keys, aliceKey));
+            BEAST_EXPECT(keys.size() >= 2);
+        }
+    }
+
+    void
+    testPoolDispatchEdgeCases()
+    {
+        testcase(
+            "Coverage: parallel pool dispatch with 0, 1 and many items; thread "
+            "defaults");
+        std::atomic<int> calls{0};
+        auto fn = [&](std::size_t) { calls.fetch_add(1); };
+
+        runOnParallelTxPool(4, 0, fn);
+        BEAST_EXPECT(calls.load() == 0);
+        runOnParallelTxPool(1, 3, fn);
+        BEAST_EXPECT(calls.load() == 3);
+        runOnParallelTxPool(4, 1, fn);
+        BEAST_EXPECT(calls.load() == 4);
+        runOnParallelTxPool(4, 64, fn);
+        BEAST_EXPECT(calls.load() == 68);
+        runOnParallelTxPool(0, 2, fn);
+        BEAST_EXPECT(calls.load() == 70);
+
+        auto const savedThreads = getDefaultParallelTxThreads();
+        setDefaultParallelTxThreads(3);
+        BEAST_EXPECT(getDefaultParallelTxThreads() == 3);
+        setDefaultParallelTxThreads(savedThreads);
+        BEAST_EXPECT(getDefaultParallelTxThreads() == savedThreads);
+
+        bool const savedShadow = getDefaultParallelShadowVerify();
+        setDefaultParallelShadowVerify(!savedShadow);
+        BEAST_EXPECT(getDefaultParallelShadowVerify() == !savedShadow);
+        setDefaultParallelShadowVerify(savedShadow);
+        BEAST_EXPECT(getDefaultParallelShadowVerify() == savedShadow);
+    }
+
+    void
+    testSequentialAndParallelFailurePaths()
+    {
+        testcase(
+            "Coverage: duplicate tx in built ledger, tef failures, retry "
+            "exhaustion (sequential + parallel)");
+        using namespace jtx;
+        Env env{*this};
+
+        Account const alice{"fp_alice"};
+        Account const bob{"fp_bob"};
+        Account const carol{"fp_carol"};
+        env.fund(XRP(10000), alice, bob, carol);
+        auto const alreadyApplied = env.jt(pay(alice, bob, XRP(1))).stx;
+        env(pay(alice, bob, XRP(1)));
+        env.close();
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        BEAST_EXPECT(parent->txExists(alreadyApplied->getTransactionID()));
+
+        std::vector<std::shared_ptr<STTx const>> txs;
+        // Duplicate of a transaction already in the parent ledger.
+        txs.push_back(alreadyApplied);
+        // Past sequence -> tefPAST_SEQ (Fail).
+        txs.push_back(
+            env.jt(pay(bob, carol, XRP(1)), seq(env.seq(bob) - 1)).stx);
+        // Future sequence that never arrives -> stays terPRE_SEQ until the
+        // final pass drops it.
+        txs.push_back(
+            env.jt(pay(carol, bob, XRP(1)), seq(env.seq(carol) + 5)).stx);
+        // Valid payments.
+        txs.push_back(env.jt(pay(bob, carol, XRP(2))).stx);
+        txs.push_back(env.jt(pay(carol, alice, XRP(2))).stx);
+
+        auto const seq = runBuild(env, parent, txs, 0);
+        BEAST_EXPECT(seq.ledger != nullptr);
+        BEAST_EXPECT(seq.failed.size() >= 1);
+        BEAST_EXPECT(!seq.ledger->txExists(txs[1]->getTransactionID()));
+
+        for (auto const threads : {1u, 4u})
+        {
+            auto const par = runBuild(env, parent, txs, threads, true, true);
+            BEAST_EXPECT(par.ledger != nullptr);
+            BEAST_EXPECT(par.failed == seq.failed);
+            BEAST_EXPECT(par.retried == seq.retried);
+            BEAST_EXPECT(par.ledger->info().hash == seq.ledger->info().hash);
+            BEAST_EXPECT(par.stats.shadowMismatches == 0);
+        }
+
+        // Empty transaction set.
+        {
+            std::vector<std::shared_ptr<STTx const>> none;
+            auto const empty0 = runBuild(env, parent, none, 0);
+            auto const empty4 = runBuild(env, parent, none, 4);
+            BEAST_EXPECT(empty0.ledger && empty4.ledger);
+            BEAST_EXPECT(
+                empty0.ledger->info().hash == empty4.ledger->info().hash);
+        }
+
+        // Overload that takes a thread count and uses default shadow setting.
+        {
+            CanonicalTXSet set(parent->info().hash);
+            for (auto const& tx : txs)
+                set.insert(tx);
+            auto built = std::make_shared<Ledger>(
+                *parent,
+                parent->info().closeTime + parent->info().closeTimeResolution);
+            OpenView view(&*built);
+            std::set<TxID> failed;
+            auto const n = applyTransactionsParallel(
+                env.app(),
+                parent,
+                set,
+                failed,
+                view,
+                beast::Journal{beast::Journal::getNullSink()},
+                std::size_t{4});
+            BEAST_EXPECT(n >= 2);
+            BEAST_EXPECT(failed.size() <= txs.size());
+        }
+    }
+
+    void
+    testOpenLedgerParallelRetries()
+    {
+        testcase(
+            "Coverage: OpenLedger::apply parallel retry passes and local batch "
+            "preflight");
+        using namespace jtx;
+        Env env{*this};
+
+        constexpr int N = 40;
+        std::vector<Account> accts;
+        Account const dest{"olr_dest"};
+        env.fund(XRP(100000), dest);
+        for (int i = 0; i < N; ++i)
+        {
+            accts.emplace_back("olr_" + std::to_string(i));
+            env.fund(XRP(1000), accts.back());
+        }
+        env.close();
+
+        BEAST_EXPECT(getDefaultParallelTxThreads() > 1);
+
+        // Submit future-sequence transactions first (terPRE_SEQ -> retry),
+        // then the missing earlier ones, through the open ledger.
+        // Future-sequence transactions first (terPRE_SEQ), then the missing
+        // earlier ones, submitted through the open ledger.
+        for (int i = 0; i < N; ++i)
+        {
+            auto const s = env.seq(accts[i]);
+            env(pay(accts[i], dest, XRP(1)), seq(s + 1), ter(terPRE_SEQ));
+        }
+        for (int i = 0; i < N; ++i)
+            env(pay(accts[i], dest, XRP(1)));
+        for (int i = 0; i < N; ++i)
+            env(pay(accts[i], dest, XRP(1)), seq(env.seq(accts[i])));
+
+        // Local transaction batch (NetworkOPs::apply) with >= 4 transactions
+        // exercises the parallel stateless preflight.
+        for (int i = 0; i < 6; ++i)
+            env(pay(dest, accts[i], XRP(1)));
+        env.close();
+    }
+
+    void
+    testTrackingReadViewCoverage()
+    {
+        testcase(
+            "Coverage: TrackingReadView exists, succ variants, sles and txs "
+            "iterators");
+        using namespace jtx;
+        Env env{*this};
+        Account const a{"trv_a"}, b{"trv_b"};
+        env.fund(XRP(1000), a, b);
+        env.close();
+
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        OpenView base(&*parent);
+        TrackingReadView tracker(&base);
+
+        BEAST_EXPECT(tracker.exists(keylet::account(a.id())));
+        BEAST_EXPECT(
+            !tracker.exists(keylet::account(Account{"trv_none"}.id())));
+        BEAST_EXPECT(tracker.read(keylet::account(b.id())) != nullptr);
+        BEAST_EXPECT(tracker.readKeys().size() >= 3);
+
+        // succ with a result.
+        auto const s1 = tracker.succ(uint256{});
+        BEAST_EXPECT(s1.has_value());
+        // succ with an upper bound and no result.
+        uint256 const maxKey{~uint256{}};
+        auto const s2 = tracker.succ(maxKey, maxKey);
+        BEAST_EXPECT(!s2.has_value());
+        // succ without upper bound and no result.
+        auto const s3 = tracker.succ(maxKey);
+        BEAST_EXPECT(!s3.has_value());
+        BEAST_EXPECT(tracker.succRanges().size() == 3);
+
+        BEAST_EXPECT(!tracker.unboundedScan());
+        (void)tracker.slesBegin();
+        BEAST_EXPECT(tracker.unboundedScan());
+        (void)tracker.slesEnd();
+        (void)tracker.slesUpperBound(uint256{});
+        (void)tracker.txsEnd();
+        BEAST_EXPECT(tracker.rules() == base.rules());
+    }
+
+    void
     run() override
     {
         testIndependentPayments();
@@ -619,6 +938,11 @@ public:
         testOpenLedgerAndTxQParallelParity();
         testOpenLedgerOverlayAndPrecomputedPreflight();
         testSHAMapParallelFlushParity();
+        testPreGroupKeyExtraction();
+        testPoolDispatchEdgeCases();
+        testSequentialAndParallelFailurePaths();
+        testOpenLedgerParallelRetries();
+        testTrackingReadViewCoverage();
     }
 
     void
