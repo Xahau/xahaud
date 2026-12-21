@@ -249,6 +249,13 @@ public:
 
         std::lock_guard<std::mutex> dispatchLock(dispatchMtx_);
 
+        // Reset the exception slot BEFORE publishing the new generation_.
+        // A worker may observe the new generation_ (even before notify_all)
+        // and record an exception; resetting afterwards could erase it.
+        {
+            std::lock_guard<std::mutex> exLock(exceptionMutex_);
+            firstException_ = nullptr;
+        }
         {
             std::lock_guard<std::mutex> lock(mtx_);
             taskFn_ = &fn;
@@ -256,10 +263,6 @@ public:
             nextIdx_.store(0, std::memory_order_relaxed);
             pendingWorkers_.store(workers_.size(), std::memory_order_release);
             ++generation_;
-        }
-        {
-            std::lock_guard<std::mutex> exLock(exceptionMutex_);
-            firstException_ = nullptr;
         }
         cvStart_.notify_all();
 
@@ -768,6 +771,12 @@ applyTransactionsParallel(
         shadowTxns.emplace(txns);
         shadowFailed = failed;
         shadowView->setEmittedTxSink(&shadowEmittedIds);
+        // The sink keeps the baseline from writing SF_EMITTED into HashRouter,
+        // but the baseline must still observe its own emissions the way
+        // production sequential execution does (e.g. an emitted tx later in the
+        // same ledger). Expose the captured IDs through a thread-local
+        // HashRouter overlay for the duration of the baseline pass only.
+        HashRouter::ScopedEmittedOverlay const shadowOverlay(shadowEmittedIds);
         applyTransactionsSequential(
             app, built, *shadowTxns, shadowFailed, *shadowView, j);
         shadowView->setEmittedTxSink(nullptr);

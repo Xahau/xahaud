@@ -1828,7 +1828,9 @@ public:
 
         // Each run gets its own freshly built, identically configured
         // application so no run observes HashRouter flags left by another.
-        auto doRun = [&](std::size_t threads, bool openLedger) -> Run {
+        auto doRun = [&](std::size_t threads,
+                         bool openLedger,
+                         bool shadowVerify = false) -> Run {
             Run out;
             Env env{*this};
             Account const sink{"swe_sink"};
@@ -1946,6 +1948,7 @@ public:
                 ParallelExecConfig cfg;
                 cfg.numThreads = threads;
                 cfg.forceParallel = true;
+                cfg.shadowVerify = shadowVerify;
                 out.ledger = buildLedger(
                     out.parent,
                     out.parent->info().closeTime +
@@ -2014,17 +2017,49 @@ public:
                 BEAST_EXPECT(par.ledger->txExists(par.emitterId));
                 // The emitted tx must be applied exactly as in serial.
                 BEAST_EXPECT(par.ledger->txExists(par.emittedId));
+                // Compare computed SHAMap roots (header roots are only filled
+                // in by setImmutable()).
                 BEAST_EXPECT(
-                    par.ledger->info().accountHash ==
-                    serial.ledger->info().accountHash);
-                BEAST_EXPECT(
-                    par.ledger->info().txHash == serial.ledger->info().txHash);
+                    par.ledger->stateMap().getHash() ==
+                    serial.ledger->stateMap().getHash());
                 if (!openLedger)
                 {
+                    // Closed ledgers carry final TransactionIndex values in
+                    // metadata, so the tx tree must match too. Open-ledger
+                    // speculative commits keep provisional metadata
+                    // (TransactionIndex 0) while serial open-ledger apply
+                    // records indexes, so only the state root is compared
+                    // for the open-ledger runs.
+                    BEAST_EXPECT(
+                        par.ledger->txMap().getHash() ==
+                        serial.ledger->txMap().getHash());
                     BEAST_EXPECT(
                         par.ledger->info().hash == serial.ledger->info().hash);
                     BEAST_EXPECT(par.failed.count(TxID{par.emittedId}) == 0);
                 }
+            }
+        }
+
+        // shadowVerify: the sequential baseline must observe its own
+        // SF_EMITTED flags (via the HashRouter overlay) so an emitted tx whose
+        // emitter is in the same ledger succeeds in the baseline exactly as in
+        // the parallel run, without a false shadow mismatch. The baseline must
+        // also leave HashRouter clean.
+        {
+            auto const serial = doRun(0, false);
+            BEAST_EXPECT(serial.emitterFirst);
+            for (std::size_t const threads : {std::size_t{4}, std::size_t{8}})
+            {
+                auto const par = doRun(threads, false, /*shadowVerify=*/true);
+                BEAST_EXPECT(par.emitterFirst);
+                if (!par.ledger || !serial.ledger)
+                    continue;
+                BEAST_EXPECT(par.stats.shadowChecks == 1);
+                BEAST_EXPECT(par.stats.shadowMismatches == 0);
+                BEAST_EXPECT(par.ledger->txExists(par.emittedId));
+                BEAST_EXPECT(par.failed.count(TxID{par.emittedId}) == 0);
+                BEAST_EXPECT(
+                    par.ledger->info().hash == serial.ledger->info().hash);
             }
         }
     }
@@ -2082,7 +2117,9 @@ public:
             auto const outcomes = applyOpenLedgerTxsParallel(
                 env.app(), v, txs, false, tapNONE, env.journal, cfg, nullptr);
             v.apply(*l);
-            return std::make_pair(l->info().accountHash, outcomes);
+            // Compare the actual state SHAMap root; the header accountHash is
+            // not computed until the ledger is finalized.
+            return std::make_pair(l->stateMap().getHash(), outcomes);
         };
         auto const [ahSeq, outSeq] = runOpen(0);
         for (std::size_t const threads : {std::size_t{4}, std::size_t{8}})
@@ -2331,40 +2368,59 @@ public:
             "Review: backed-NodeStore SHAMap parallel flush stores nodes "
             "(serial vs parallel parity)");
         using namespace jtx;
-        auto cfg = envconfig([](std::unique_ptr<Config> c) {
-            c->section(ConfigSection::nodeDatabase()).set("type", "memory");
-            return c;
-        });
-        Env env{*this, std::move(cfg)};
-        BEAST_EXPECT(!env.app().config().nullBackend());
 
         constexpr int N = 300;
-        std::vector<Account> senders, receivers;
-        for (int i = 0; i < N; ++i)
-        {
-            senders.emplace_back("bk_s_" + std::to_string(i));
-            receivers.emplace_back("bk_r_" + std::to_string(i));
-            env.fund(XRP(1000), senders.back(), receivers.back());
-            if ((i + 1) % 50 == 0)
-                env.close();
-        }
-        env.close();
-        auto const parent = env.app().getLedgerMaster().getClosedLedger();
-        std::vector<std::shared_ptr<STTx const>> txs;
-        for (int i = 0; i < N; ++i)
-            txs.push_back(env.jt(pay(senders[i], receivers[i], XRP(5))).stx);
 
-        auto const closeTime =
-            parent->info().closeTime + std::chrono::seconds{4};
-        auto builtRef = std::make_shared<Ledger>(*parent, closeTime);
-        OpenView accum(&*builtRef);
-        for (auto const& tx : txs)
+        struct FlushResult
         {
-            auto const r = apply(env.app(), accum, *tx, tapNONE, env.journal);
-            BEAST_EXPECT(r.applied);
-        }
+            int asf = 0;
+            int tmf = 0;
+            uint256 accountHash;
+            uint256 txHash;
+            uint256 ledgerHash;
+            bool stateRootStored = false;
+            bool txRootStored = false;
+            uint256 parentHash;
+        };
 
-        auto flushWithThreads = [&](std::size_t threads) {
+        // Each run gets its own Env with its own memory NodeStore, populated
+        // identically, so the parallel flush's root fetches and persistence
+        // checks read from a database that the serial flush never wrote to.
+        auto runIsolated = [&](std::size_t threads) {
+            auto cfg = envconfig([](std::unique_ptr<Config> c) {
+                c->section(ConfigSection::nodeDatabase()).set("type", "memory");
+                return c;
+            });
+            Env env{*this, std::move(cfg)};
+            BEAST_EXPECT(!env.app().config().nullBackend());
+
+            std::vector<Account> senders, receivers;
+            for (int i = 0; i < N; ++i)
+            {
+                senders.emplace_back("bk_s_" + std::to_string(i));
+                receivers.emplace_back("bk_r_" + std::to_string(i));
+                env.fund(XRP(1000), senders.back(), receivers.back());
+                if ((i + 1) % 50 == 0)
+                    env.close();
+            }
+            env.close();
+            auto const parent = env.app().getLedgerMaster().getClosedLedger();
+            std::vector<std::shared_ptr<STTx const>> txs;
+            for (int i = 0; i < N; ++i)
+                txs.push_back(
+                    env.jt(pay(senders[i], receivers[i], XRP(5))).stx);
+
+            auto const closeTime =
+                parent->info().closeTime + std::chrono::seconds{4};
+            auto builtRef = std::make_shared<Ledger>(*parent, closeTime);
+            OpenView accum(&*builtRef);
+            for (auto const& tx : txs)
+            {
+                auto const r =
+                    apply(env.app(), accum, *tx, tapNONE, env.journal);
+                BEAST_EXPECT(r.applied);
+            }
+
             auto const prev = getDefaultParallelTxThreads();
             setDefaultParallelTxThreads(threads);
             auto l = std::make_shared<Ledger>(*parent, closeTime);
@@ -2376,35 +2432,44 @@ public:
             l->setAccepted(closeTime, parent->info().closeTimeResolution, true);
             setDefaultParallelTxThreads(prev);
 
-            // Root and ledger object must be present in the NodeStore.
+            // Root and ledger object must be present in this run's own
+            // NodeStore.
             auto& db = env.app().getNodeStore();
             auto const stateRoot = db.fetchNodeObject(
                 l->stateMap().getHash().as_uint256(), l->seq());
             auto const txRoot =
                 db.fetchNodeObject(l->txMap().getHash().as_uint256(), l->seq());
-            return std::make_tuple(
-                asf,
-                tmf,
-                l->info().accountHash,
-                l->info().txHash,
-                l->info().hash,
-                stateRoot != nullptr,
-                txRoot != nullptr);
+
+            FlushResult out;
+            out.asf = asf;
+            out.tmf = tmf;
+            out.accountHash = l->info().accountHash;
+            out.txHash = l->info().txHash;
+            out.ledgerHash = l->info().hash;
+            out.stateRootStored = stateRoot != nullptr;
+            out.txRootStored = txRoot != nullptr;
+            out.parentHash = parent->info().hash;
+            return out;
         };
 
-        auto const s = flushWithThreads(0);
-        auto const p = flushWithThreads(8);
-        BEAST_EXPECT(std::get<0>(s) > 0);
-        BEAST_EXPECT(std::get<1>(s) > 0);
-        BEAST_EXPECT(std::get<0>(s) == std::get<0>(p));
-        BEAST_EXPECT(std::get<1>(s) == std::get<1>(p));
-        BEAST_EXPECT(std::get<2>(s) == std::get<2>(p));
-        BEAST_EXPECT(std::get<3>(s) == std::get<3>(p));
-        BEAST_EXPECT(std::get<4>(s) == std::get<4>(p));
-        BEAST_EXPECT(std::get<5>(p));
-        BEAST_EXPECT(std::get<6>(p));
-        log << "backed flush stored stateRoot seq=" << std::get<5>(s)
-            << " par=" << std::get<5>(p) << std::endl;
+        auto const s = runIsolated(0);
+        auto const p = runIsolated(8);
+        BEAST_EXPECT(s.parentHash == p.parentHash);
+        BEAST_EXPECT(s.asf > 0);
+        BEAST_EXPECT(s.tmf > 0);
+        BEAST_EXPECT(p.asf > 0);
+        BEAST_EXPECT(p.tmf > 0);
+        BEAST_EXPECT(s.asf == p.asf);
+        BEAST_EXPECT(s.tmf == p.tmf);
+        BEAST_EXPECT(s.accountHash == p.accountHash);
+        BEAST_EXPECT(s.txHash == p.txHash);
+        BEAST_EXPECT(s.ledgerHash == p.ledgerHash);
+        BEAST_EXPECT(s.stateRootStored);
+        BEAST_EXPECT(s.txRootStored);
+        BEAST_EXPECT(p.stateRootStored);
+        BEAST_EXPECT(p.txRootStored);
+        log << "backed flush stored stateRoot seq=" << s.stateRootStored
+            << " par=" << p.stateRootStored << std::endl;
     }
 };
 

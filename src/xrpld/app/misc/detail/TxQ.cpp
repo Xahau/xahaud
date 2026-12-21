@@ -1961,6 +1961,10 @@ TxQ::accept(Application& app, OpenView& view)
         if (acctIt == byAccount_.end())
             continue;
         auto txIt = acctIt->second.transactions.find(workSeqProxy);
+        // The transaction may already have been applied to the view even if a
+        // concurrent dry run replaced or removed the queue entry meanwhile.
+        if (didApply)
+            ledgerChanged = true;
         if (txIt == acctIt->second.transactions.end() ||
             txIt->second.txID != workTxID)
             continue;
