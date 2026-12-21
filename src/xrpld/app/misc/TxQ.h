@@ -770,14 +770,6 @@ private:
         /// Add a transaction candidate to this account for queuing
         MaybeTx&
         add(MaybeTx&&);
-
-        /** Remove the candidate with given SeqProxy value from this
-            account.
-
-            @return Whether a candidate was removed
-        */
-        bool
-        remove(SeqProxy seqProx);
     };
 
     // Helper function returns requiredFeeLevel.

@@ -390,12 +390,6 @@ TxQ::TxQAccount::add(MaybeTx&& txn)
     return result.first->second;
 }
 
-bool
-TxQ::TxQAccount::remove(SeqProxy seqProx)
-{
-    return transactions.erase(seqProx) != 0;
-}
-
 //////////////////////////////////////////////////////////////////////////
 
 TxQ::TxQ(Setup const& setup, beast::Journal j)
