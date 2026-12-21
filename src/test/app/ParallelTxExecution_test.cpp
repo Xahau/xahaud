@@ -54,6 +54,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -757,6 +758,89 @@ public:
     }
 
     void
+    testPoolDispatchExceptionPropagation()
+    {
+        testcase(
+            "Coverage: parallel pool propagates callback exceptions from "
+            "worker and caller threads and stays usable");
+
+        auto const expectPoolUsable = [this]() {
+            std::atomic<int> calls{0};
+            runOnParallelTxPool(
+                4, 64, [&](std::size_t) { calls.fetch_add(1); });
+            BEAST_EXPECT(calls.load() == 64);
+        };
+
+        auto const runAndCatch = [](auto const& fn) -> std::string {
+            try
+            {
+                fn();
+            }
+            catch (std::runtime_error const& e)
+            {
+                return e.what();
+            }
+            return {};
+        };
+
+        // Exception thrown by a callback running on a background worker.
+        {
+            auto const caller = std::this_thread::get_id();
+            std::atomic<bool> workerThrew{false};
+            auto const what = runAndCatch([&]() {
+                runOnParallelTxPool(4, 16, [&](std::size_t) {
+                    if (std::this_thread::get_id() != caller)
+                    {
+                        workerThrew.store(true, std::memory_order_release);
+                        throw std::runtime_error("worker thread failure");
+                    }
+                    // The caller holds only one task while waiting, so a
+                    // background worker can always claim another task.
+                    while (!workerThrew.load(std::memory_order_acquire))
+                        std::this_thread::yield();
+                });
+            });
+            BEAST_EXPECT(workerThrew.load());
+            BEAST_EXPECT(what == "worker thread failure");
+            expectPoolUsable();
+        }
+
+        // Exception thrown by a callback running on the calling thread.
+        {
+            auto const caller = std::this_thread::get_id();
+            std::atomic<bool> callerThrew{false};
+            auto const what = runAndCatch([&]() {
+                // One background worker; it blocks inside its first task
+                // before claiming the next, leaving a task for the caller.
+                runOnParallelTxPool(2, 2, [&](std::size_t) {
+                    if (std::this_thread::get_id() == caller)
+                    {
+                        callerThrew.store(true, std::memory_order_release);
+                        throw std::runtime_error("caller thread failure");
+                    }
+                    while (!callerThrew.load(std::memory_order_acquire))
+                        std::this_thread::yield();
+                });
+            });
+            BEAST_EXPECT(callerThrew.load());
+            BEAST_EXPECT(what == "caller thread failure");
+            expectPoolUsable();
+        }
+
+        // Inline paths (single thread or single task) also propagate.
+        {
+            auto const what = runAndCatch([&]() {
+                runOnParallelTxPool(1, 3, [&](std::size_t idx) {
+                    if (idx == 1)
+                        throw std::runtime_error("inline failure");
+                });
+            });
+            BEAST_EXPECT(what == "inline failure");
+            expectPoolUsable();
+        }
+    }
+
+    void
     testSequentialAndParallelFailurePaths()
     {
         testcase(
@@ -858,6 +942,18 @@ public:
         }
         env.close();
 
+        // Do not depend on hardware_concurrency(): force a thread count > 1
+        // for this test and restore the previous default afterwards.
+        auto const savedThreads = getDefaultParallelTxThreads();
+        struct RestoreThreads
+        {
+            std::size_t saved;
+            ~RestoreThreads()
+            {
+                setDefaultParallelTxThreads(saved);
+            }
+        } const restoreThreads{savedThreads};
+        setDefaultParallelTxThreads(4);
         BEAST_EXPECT(getDefaultParallelTxThreads() > 1);
 
         // Submit future-sequence transactions first (terPRE_SEQ -> retry),
@@ -940,6 +1036,7 @@ public:
         testSHAMapParallelFlushParity();
         testPreGroupKeyExtraction();
         testPoolDispatchEdgeCases();
+        testPoolDispatchExceptionPropagation();
         testSequentialAndParallelFailurePaths();
         testOpenLedgerParallelRetries();
         testTrackingReadViewCoverage();

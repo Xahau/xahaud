@@ -37,7 +37,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -45,6 +47,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ripple {
@@ -187,25 +190,26 @@ public:
     {
         std::size_t const bgCount = numThreads > 1 ? numThreads - 1 : 0;
         workers_.reserve(bgCount);
-        for (std::size_t i = 0; i < bgCount; ++i)
+        try
         {
-            workers_.emplace_back([this]() { workerLoop(); });
+            for (std::size_t i = 0; i < bgCount; ++i)
+            {
+                workers_.emplace_back([this]() { workerLoop(); });
+            }
+        }
+        catch (...)
+        {
+            // If launching a worker fails partway, the destructor never runs;
+            // stop and join the workers already started so their std::thread
+            // objects are not destroyed while still joinable (std::terminate).
+            shutdown();
+            throw;
         }
     }
 
     ~ParallelTxPool()
     {
-        {
-            std::lock_guard<std::mutex> lock(mtx_);
-            stop_ = true;
-            ++generation_;
-        }
-        cvStart_.notify_all();
-        for (auto& t : workers_)
-        {
-            if (t.joinable())
-                t.join();
-        }
+        shutdown();
     }
 
     ParallelTxPool(ParallelTxPool const&) = delete;
@@ -235,20 +239,68 @@ public:
             pendingWorkers_.store(workers_.size(), std::memory_order_release);
             ++generation_;
         }
+        {
+            std::lock_guard<std::mutex> exLock(exceptionMutex_);
+            firstException_ = nullptr;
+        }
         cvStart_.notify_all();
 
         // Calling thread participates as a worker.
-        runWork();
+        try
+        {
+            runWork();
+        }
+        catch (...)
+        {
+            recordFirstException(std::current_exception());
+        }
 
+        // Always wait for every background worker before touching taskFn_,
+        // even if the calling thread's callbacks threw, so no worker keeps
+        // using caller-owned state after dispatch() returns or unwinds.
         std::unique_lock<std::mutex> lock(mtx_);
         cvDone_.wait(lock, [this]() {
             return pendingWorkers_.load(std::memory_order_acquire) == 0;
         });
         taskFn_ = nullptr;
         taskCount_ = 0;
+        lock.unlock();
+        std::exception_ptr ex;
+        {
+            std::lock_guard<std::mutex> exLock(exceptionMutex_);
+            ex = std::exchange(firstException_, nullptr);
+        }
+
+        // Only rethrow once all workers are idle and taskFn_ is cleared.
+        if (ex)
+            std::rethrow_exception(ex);
     }
 
 private:
+    void
+    shutdown()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            stop_ = true;
+            ++generation_;
+        }
+        cvStart_.notify_all();
+        for (auto& t : workers_)
+        {
+            if (t.joinable())
+                t.join();
+        }
+    }
+
+    void
+    recordFirstException(std::exception_ptr ex)
+    {
+        std::lock_guard<std::mutex> lock(exceptionMutex_);
+        if (!firstException_)
+            firstException_ = std::move(ex);
+    }
+
     void
     runWork()
     {
@@ -260,7 +312,17 @@ private:
                 nextIdx_.fetch_add(1, std::memory_order_relaxed);
             if (idx >= count)
                 break;
-            (*fn)(idx);
+            try
+            {
+                (*fn)(idx);
+            }
+            catch (...)
+            {
+                // Record the first failure and keep draining tasks so every
+                // worker finishes and dispatch() can join them before
+                // rethrowing on the calling thread.
+                recordFirstException(std::current_exception());
+            }
         }
     }
 
@@ -280,8 +342,17 @@ private:
                 seenGen = generation_;
             }
 
-            runWork();
+            try
+            {
+                runWork();
+            }
+            catch (...)
+            {
+                recordFirstException(std::current_exception());
+            }
 
+            // Completion accounting always runs so dispatch() never waits
+            // forever on a worker that failed.
             if (pendingWorkers_.fetch_sub(1, std::memory_order_acq_rel) == 1)
             {
                 std::lock_guard<std::mutex> lock(mtx_);
@@ -300,6 +371,8 @@ private:
     std::size_t taskCount_ = 0;
     std::atomic<std::size_t> nextIdx_{0};
     std::atomic<std::size_t> pendingWorkers_{0};
+    std::mutex exceptionMutex_;
+    std::exception_ptr firstException_;
     std::uint64_t generation_ = 0;
     bool stop_ = false;
 };
@@ -1188,7 +1261,7 @@ applyOpenLedgerTxsParallel(
     waveKeys.reserve(maxWave * 4);
     std::vector<uint256> keyBuf;
     keyBuf.reserve(8);
-    std::vector<bool> sigGoodOnlyFlags;
+    std::vector<std::uint8_t> sigGoodOnlyFlags;
     std::unordered_set<uint256, Uint256FastHash> committedWrites;
     std::set<uint256> committedWritesSorted;
     std::vector<uint256> reexecWrites;
@@ -1246,7 +1319,7 @@ applyOpenLedgerTxsParallel(
 
         ++st.waves;
         std::vector<SpecSlot> slots(waveLen);
-        sigGoodOnlyFlags.assign(waveLen, false);
+        sigGoodOnlyFlags.assign(waveLen, 0);
 
         // Phase 1: Speculative parallel execution.
         auto const p1Start = std::chrono::steady_clock::now();
@@ -1257,7 +1330,7 @@ applyOpenLedgerTxsParallel(
                     app.getHashRouter(), tx, view.rules(), app.config())
                     .first == Validity::SigGoodOnly)
             {
-                sigGoodOnlyFlags[idx] = true;
+                sigGoodOnlyFlags[idx] = 1;
                 slot.executed = true;
                 return;
             }
