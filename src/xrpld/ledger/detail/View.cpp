@@ -2211,8 +2211,9 @@ deleteAMMTrustLine(
     if (!sleState || sleState->getType() != ltRIPPLE_STATE)
         return tecINTERNAL;
 
-    auto const& [low, high] =
-        std::minmax(trustLowAccount(*sleState), trustHighAccount(*sleState));
+    auto const lowAccount = trustLowAccount(*sleState);
+    auto const highAccount = trustHighAccount(*sleState);
+    auto const& [low, high] = std::minmax(lowAccount, highAccount);
     auto sleLow = view.peek(keylet::account(low));
     auto sleHigh = view.peek(keylet::account(high));
     if (!sleLow || !sleHigh)
