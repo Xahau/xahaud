@@ -8,12 +8,34 @@
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STParsedJSON.h>
 #include <algorithm>
+#include <functional>
 #include <limits>
 
 namespace hook {
 
 using namespace ripple;
 using namespace hook_float;
+
+namespace {
+// fixHookXFL: op on two encoded XFLs, with the return codes of the float APIs
+template <class Op>
+Expected<uint64_t, HookReturnCode>
+xfl_op(uint64_t float1, uint64_t float2, Op op)
+{
+    auto const x = XFL::fromXFL(float1);
+    auto const y = XFL::fromXFL(float2);
+    if (!x || !y)
+        return Unexpected(INVALID_FLOAT);
+    try
+    {
+        return op(*x, *y).toXFL();
+    }
+    catch (std::overflow_error const&)
+    {
+        return Unexpected(XFL_OVERFLOW);
+    }
+}
+}  // namespace
 
 /// control APIs
 // _g
@@ -1084,6 +1106,9 @@ HookAPI::float_multiply(uint64_t float1, uint64_t float2) const
     if (float1 == 0 || float2 == 0)
         return 0;
 
+    if (useXFL())
+        return xfl_op(float1, float2, std::multiplies<XFL>{});
+
     uint64_t man1 = get_mantissa(float1).value();
     int32_t exp1 = get_exponent(float1).value();
     bool neg1 = is_negative(float1);
@@ -1106,6 +1131,27 @@ HookAPI::float_mulratio(
     if (denominator == 0)
         return Unexpected(DIVISION_BY_ZERO);
 
+    if (useXFL())
+    {
+        auto const x = XFL::fromXFL(float1);
+        if (!x)
+            return Unexpected(INVALID_FLOAT);
+        // round_up rounds the magnitude away from zero, as the legacy code
+        // does. Otherwise the result is rounded in the current mode, like
+        // every other operation.
+        std::optional<XFLRoundModeGuard> rm;
+        if (round_up != 0)
+            rm.emplace(XFL::away_from_zero);
+        try
+        {
+            return mulRatio(*x, numerator, denominator).toXFL();
+        }
+        catch (std::overflow_error const&)
+        {
+            return Unexpected(XFL_OVERFLOW);
+        }
+    }
+
     int64_t man1 = get_mantissa(float1).value();
     int32_t exp1 = get_exponent(float1).value();
 
@@ -1127,6 +1173,12 @@ HookAPI::float_negate(uint64_t float1) const
 {
     if (float1 == 0)
         return 0;
+    if (useXFL())
+    {
+        // anything that is not a canonical XFL only has its sign flipped
+        if (auto const x = XFL::fromXFL(float1))
+            return (-*x).toXFL();
+    }
     return invert_sign(float1);
 }
 
@@ -1143,6 +1195,23 @@ HookAPI::float_compare(uint64_t float1, uint64_t float2, uint32_t mode) const
 
     if (mode & (~0b111UL))
         return Unexpected(INVALID_ARGUMENT);
+
+    if (useXFL())
+    {
+        auto const x = XFL::fromXFL(float1);
+        auto const y = XFL::fromXFL(float2);
+        if (!x || !y)
+            return Unexpected(INVALID_FLOAT);
+        if (not_equal && *x != *y)
+            return 1;
+        if (equal_flag && *x == *y)
+            return 1;
+        if (greater_flag && *y < *x)
+            return 1;
+        if (less_flag && *x < *y)
+            return 1;
+        return 0;
+    }
 
     try
     {
@@ -1182,6 +1251,9 @@ HookAPI::float_sum(uint64_t float1, uint64_t float2) const
         return float2;
     if (float2 == 0)
         return float1;
+
+    if (useXFL())
+        return xfl_op(float1, float2, std::plus<XFL>{});
 
     int64_t man1 =
         get_mantissa(float1).value() * (is_negative(float1) ? -1LL : 1LL);
@@ -1296,9 +1368,27 @@ HookAPI::float_sto(
     int32_t exp = get_exponent(float1).value();
     bool neg = is_negative(float1);
     uint8_t out[8];
+    if (is_xrp && useXFL())
+    {
+        auto const x = XFL::fromXFL(float1);
+        if (!x)
+            return Unexpected(INVALID_FLOAT);
+        // https://github.com/Xahau/xahaud/issues/586
+        if (x->mantissa() != 0 && x->exponent() < -15)
+            return Unexpected(XFL_OVERFLOW);
+        try
+        {
+            man = x->toInteger();
+        }
+        catch (std::overflow_error const&)
+        {
+            return Unexpected(XFL_OVERFLOW);
+        }
+    }
     if (is_xrp)
     {
-        int32_t shift = -(exp);
+        // with fixHookXFL the drops are already in man
+        int32_t shift = useXFL() ? 0 : -(exp);
 
         if (shift > 15)
             // https://github.com/Xahau/xahaud/issues/586
@@ -1484,6 +1574,21 @@ HookAPI::float_int(uint64_t float1, uint32_t decimal_places, uint32_t absolute)
             return Unexpected(CANT_RETURN_NEGATIVE);
     }
 
+    if (useXFL())
+    {
+        auto const x = XFL::fromXFL(float1);
+        if (!x)
+            return Unexpected(INVALID_FLOAT);
+        try
+        {
+            return x->toInteger(decimal_places);
+        }
+        catch (std::overflow_error const&)
+        {
+            return Unexpected(TOO_BIG);
+        }
+    }
+
     int32_t shift = -(exp1 + decimal_places);
 
     if (shift > 15)
@@ -1509,6 +1614,14 @@ HookAPI::float_log(uint64_t float1) const
     if (is_negative(float1))
         return Unexpected(COMPLEX_NOT_SUPPORTED);
 
+    if (useXFL())
+    {
+        auto const x = XFL::fromXFL(float1);
+        if (!x)
+            return Unexpected(INVALID_FLOAT);
+        return logBase10(*x).toXFL();
+    }
+
     double inp = (double)(man1);
     double result = log10(inp) + exp1;
 
@@ -1528,6 +1641,14 @@ HookAPI::float_root(uint64_t float1, uint32_t n) const
     int32_t exp1 = get_exponent(float1).value();
     if (is_negative(float1))
         return Unexpected(COMPLEX_NOT_SUPPORTED);
+
+    if (useXFL())
+    {
+        auto const x = XFL::fromXFL(float1);
+        if (!x)
+            return Unexpected(INVALID_FLOAT);
+        return root(*x, n).toXFL();
+    }
 
     double inp = (double)(man1)*pow(10, exp1);
     double result = pow(inp, ((double)1.0f) / ((double)(n)));
@@ -2591,6 +2712,9 @@ HookAPI::slot_float(uint32_t slot_no) const
         else
         {
             ripple::IOUAmount amt = st_amt.iou();
+            if (useXFL())
+                // an IOUAmount is in the range of an XFL
+                return XFL{amt.mantissa(), amt.exponent()}.toXFL();
             auto const ret = make_float(amt);
             if (!ret)
             {
@@ -2812,6 +2936,9 @@ HookAPI::float_divide_internal(uint64_t float1, uint64_t float2) const
         return Unexpected(DIVISION_BY_ZERO);
     if (float1 == 0)
         return 0;
+
+    if (useXFL())
+        return xfl_op(float1, float2, std::divides<XFL>{});
 
     // special case: division by 1
     // RH TODO: add more special cases (division by power of 10)

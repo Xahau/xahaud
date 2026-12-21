@@ -25,7 +25,13 @@
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAccount.h>
+#include <boost/multiprecision/cpp_bin_float.hpp>
+#include <boost/multiprecision/cpp_int.hpp>
+#include <array>
+#include <functional>
 #include <limits>
+#include <optional>
+#include <random>
 #include <tuple>
 #include <vector>
 
@@ -2208,6 +2214,1195 @@ public:
                 api.float_sum(std::get<0>(test), std::get<1>(test)).value(),
                 std::get<2>(test));
         }
+    }
+
+    void
+    test_float_xfl(FeatureBitset features)
+    {
+        testcase("Test float xfl");
+
+        using namespace jtx;
+        using namespace hook_api;
+        using namespace hook;
+
+        auto const alice = Account{"alice"};
+        Env env{*this, features};
+        STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
+        OpenView ov{*env.current()};
+        ApplyContext applyCtx = createApplyContext(env, ov, invokeTx);
+        auto hookCtx =
+            makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+        auto& api = hookCtx.api();
+
+        auto float_exponent = [](uint64_t f) -> int32_t {
+            return ((int32_t)(((f) >> 54U) & 0xFFU)) - 97;
+        };
+
+        // Mirror Transactor::operator(), which scopes the current
+        // transaction rules for the duration of tx application.
+        CurrentTransactionRulesGuard rg(env.current()->rules());
+        bool const hookFix = features[fixHookXFL];
+        BEAST_EXPECT(env.current()->rules().enabled(fixHookXFL) == hookFix);
+
+        // float_sum and float_mulratio follow the ST Number switch (stOn,
+        // from fixUniversalNumber) through IOUAmount. With fixHookXFL
+        // (hookOn), float_set, float_sto_set, slot_float, float_multiply,
+        // float_sum and float_divide/float_invert are exact and truncate,
+        // whatever the ST Number switch says.
+        for (bool const stOn : {false, true})
+        {
+            NumberSO stNumberSO{stOn};
+            bool const hookOn = hookFix;
+
+            // float_set: 17 digits are truncated to a 16 digit mantissa
+            {
+                int64_t const m = 1234567890123456LL;
+                auto const pos = api.float_set(0, 12345678901234567LL);
+                BEAST_EXPECT(pos.has_value());
+                BEAST_EXPECT(api.float_mantissa(pos.value()).value() == m);
+                BEAST_EXPECT(float_exponent(pos.value()) == 1);
+                auto const neg = api.float_set(0, -12345678901234567LL);
+                BEAST_EXPECT(neg.has_value());
+                BEAST_EXPECT(api.float_mantissa(neg.value()).value() == m);
+                BEAST_EXPECT(float_exponent(neg.value()) == 1);
+                BEAST_EXPECT(api.float_sign(neg.value()) == 1);
+            }
+
+            // float_set: 16 nines. Legacy log10(double) rounds the mantissa
+            // order up and returns 1e16 (1000000000000000e1).
+            {
+                auto const r = api.float_set(0, 9999999999999999LL);
+                BEAST_EXPECT(r.has_value());
+                BEAST_EXPECT(
+                    api.float_mantissa(r.value()).value() ==
+                    (hookOn ? 9999999999999999LL : 1000000000000000LL));
+                BEAST_EXPECT(float_exponent(r.value()) == (hookOn ? 0 : 1));
+            }
+
+            // float_set: out-of-range exponents never yield a value. Without
+            // fix20261005 everything is INVALID_FLOAT.
+            {
+                bool const fixCodes =
+                    env.current()->rules().enabled(fix20261005);
+                auto const over = fixCodes ? EXPONENT_OVERSIZED : INVALID_FLOAT;
+                auto const under =
+                    fixCodes ? EXPONENT_UNDERSIZED : INVALID_FLOAT;
+                int32_t constexpr emax = std::numeric_limits<int32_t>::max();
+                int32_t constexpr emin = std::numeric_limits<int32_t>::min();
+                int64_t constexpr big = 1234567890123456789LL;
+
+                BEAST_EXPECT(api.float_set(emax, 1).error() == over);
+                BEAST_EXPECT(api.float_set(emin, big).error() == under);
+                // legacy normalization overflows its int32 exponent on
+                // these two (exp -= adjust), so they are not run there
+                if (hookOn)
+                {
+                    BEAST_EXPECT(api.float_set(emax, big).error() == over);
+                    BEAST_EXPECT(api.float_set(emin, 1).error() == under);
+                }
+                BEAST_EXPECT(api.float_set(200, 1).error() == over);
+                BEAST_EXPECT(api.float_set(-200, 1).error() == under);
+            }
+
+            // float_multiply: 1.7 * 1.111111111111111 = 1.8888888888888887
+            // is truncated, not rounded to 1.888888888888889
+            {
+                auto const op1 = api.float_set(-1, 17).value();
+                auto const op2 = api.float_set(-15, 1111111111111111LL).value();
+                auto const result = api.float_multiply(op1, op2).value();
+                auto const expected = api.float_set(-15, 1888888888888888LL);
+                BEAST_EXPECT(result == expected.value());
+            }
+
+            // float_divide 2/3 and float_invert 3
+            {
+                auto const two = api.float_set(0, 2).value();
+                auto const three = api.float_set(0, 3).value();
+                auto const q = api.float_divide(two, three).value();
+                BEAST_EXPECT(
+                    api.float_mantissa(q).value() ==
+                    (hookOn ? 6666666666666666LL : 6666666666666660LL));
+                BEAST_EXPECT(float_exponent(q) == -16);
+                auto const inv = api.float_invert(three).value();
+                BEAST_EXPECT(
+                    api.float_mantissa(inv).value() ==
+                    (hookOn ? 3333333333333333LL : 3333333333333330LL));
+            }
+
+            // float_divide / float_invert: 1.3111192185319005... and
+            // 3.8518705432981485...e-16 are truncated. The legacy long
+            // division is off by more than a unit.
+            {
+                auto const a = api.float_set(0, 6758635996899128LL).value();
+                auto const b = api.float_set(0, 5154859986315337LL).value();
+                auto const q = api.float_divide(a, b).value();
+                BEAST_EXPECT(
+                    api.float_mantissa(q).value() ==
+                    (hookOn ? 1311119218531900LL : 1311119218531906LL));
+                BEAST_EXPECT(float_exponent(q) == -15);
+                auto const c = api.float_set(0, 2596141248152525LL).value();
+                auto const inv = api.float_invert(c).value();
+                BEAST_EXPECT(
+                    api.float_mantissa(inv).value() ==
+                    (hookOn ? 3851870543298148LL : 3851870543298250LL));
+                BEAST_EXPECT(float_exponent(inv) == -31);
+            }
+
+            // float_sum: IOUAmount rounds to nearest with the ST switch; with
+            // fixHookXFL the exact sum is truncated.
+            {
+                auto const one = api.float_one();
+                auto const tiny = api.float_set(-17, 66).value();
+                auto const result = api.float_sum(one, tiny).value();
+                BEAST_EXPECT(
+                    result ==
+                    (stOn && !hookOn
+                         ? api.float_set(-15, 1000000000000001LL).value()
+                         : one));
+            }
+            if (hookOn)
+            {
+                auto const xfl = [&](int64_t m, int32_t e) {
+                    return api.float_set(e, m).value();
+                };
+                auto const sum = [&](uint64_t a, uint64_t b) {
+                    return api.float_sum(a, b).value();
+                };
+                int64_t const min = 1000000000000000LL;
+                int64_t const max = 9999999999999999LL;
+                auto const one = api.float_one();
+
+                // an operand too small to reach the kept digits still costs
+                // one unit when the signs differ
+                BEAST_EXPECT(sum(one, xfl(1, -40)) == one);
+                BEAST_EXPECT(sum(one, xfl(-1, -40)) == xfl(max, -16));
+                BEAST_EXPECT(
+                    sum(xfl(-min, -15), xfl(1, -40)) == xfl(-max, -16));
+                BEAST_EXPECT(
+                    sum(xfl(2 * min, -15), xfl(-1, -40)) ==
+                    xfl(2 * min - 1, -15));
+                // below a power of ten the unit is one digit lower
+                BEAST_EXPECT(
+                    sum(one, xfl(-5 * min, -31)) ==
+                    xfl(9999999999999995LL, -16));
+                // cancellation
+                BEAST_EXPECT(sum(one, xfl(-max, -16)) == xfl(min, -31));
+                BEAST_EXPECT(sum(xfl(max, 3), xfl(-max, 3)) == 0);
+                // underflow is zero, overflow an error
+                BEAST_EXPECT(sum(xfl(min + 1, -96), xfl(-min, -96)) == 0);
+                BEAST_EXPECT(
+                    api.float_sum(xfl(max, 80), xfl(max, 80)).error() ==
+                    XFL_OVERFLOW);
+            }
+
+            // float_mulratio(1.0, 2/3)
+            for (uint32_t const up : {0u, 1u})
+            {
+                auto const r = api.float_mulratio(api.float_one(), up, 2, 3);
+                BEAST_EXPECT(r.has_value());
+                BEAST_EXPECT(
+                    api.float_mantissa(r.value()).value() ==
+                    6666666666666666LL + up + (stOn && !hookOn ? 1 : 0));
+                BEAST_EXPECT(float_exponent(r.value()) == -16);
+            }
+
+            // float_mulratio of a negative value: round_up rounds the
+            // magnitude away from zero, with or without fixHookXFL.
+            {
+                auto const one =
+                    hook_float::make_float(1000000000000000ULL, -15, true);
+                auto const r = api.float_mulratio(*one, 1, 2, 3).value();
+                BEAST_EXPECT(api.float_sign(r) == 1);
+                BEAST_EXPECT(
+                    api.float_mantissa(r).value() ==
+                    6666666666666667LL + (stOn && !hookOn ? 1 : 0));
+                auto const t = api.float_mulratio(*one, 0, 2, 3).value();
+                BEAST_EXPECT(
+                    api.float_mantissa(t).value() ==
+                    6666666666666666LL + (stOn && !hookOn ? 1 : 0));
+            }
+
+            // float_mulratio: the smallest XFL / 10 and / 3 are below the
+            // range. Rounded away from zero they are the smallest XFL of
+            // their sign. The legacy code only does that when the division
+            // leaves a remainder.
+            {
+                auto const min =
+                    hook_float::make_float(1000000000000000ULL, -96, false);
+                auto const neg =
+                    hook_float::make_float(1000000000000000ULL, -96, true);
+                auto const ratio = [&](uint64_t f, uint32_t up, uint32_t den) {
+                    return api.float_mulratio(f, up, 1, den).value();
+                };
+                BEAST_EXPECT(ratio(*min, 0, 10) == 0);
+                BEAST_EXPECT(ratio(*min, 1, 10) == (hookOn ? *min : 0));
+                BEAST_EXPECT(ratio(*neg, 1, 10) == (hookOn ? *neg : 0));
+                BEAST_EXPECT(ratio(*min, 0, 3) == 0);
+                BEAST_EXPECT(ratio(*min, 1, 3) == *min);
+                BEAST_EXPECT(ratio(*neg, 1, 3) == *neg);
+            }
+
+            // float_sto_set: IOU amounts with exponent -16. A 17 digit
+            // mantissa is truncated in both modes; 16 nines only survive
+            // without the legacy log10.
+            struct StoCase
+            {
+                uint64_t man;
+                int64_t mantissa;
+                int32_t exponent;
+            };
+            for (auto const& c : {
+                     StoCase{12345678901234567ULL, 1234567890123456LL, -15},
+                     StoCase{
+                         9999999999999999ULL,
+                         hookOn ? 9999999999999999LL : 1000000000000000LL,
+                         hookOn ? -16 : -15},
+                 })
+            {
+                int64_t const exp = -16;
+                uint64_t const man = c.man;
+                uint8_t const expField = (uint8_t)(exp + 97);
+
+                Bytes data(8);
+                data[0] = 0b11000000U | (expField >> 2U);
+                data[1] = (uint8_t)(((expField & 0x3U) << 6U) |
+                                    ((man >> 48U) & 0x3FU));
+                data[2] = (uint8_t)((man >> 40U) & 0xFFU);
+                data[3] = (uint8_t)((man >> 32U) & 0xFFU);
+                data[4] = (uint8_t)((man >> 24U) & 0xFFU);
+                data[5] = (uint8_t)((man >> 16U) & 0xFFU);
+                data[6] = (uint8_t)((man >> 8U) & 0xFFU);
+                data[7] = (uint8_t)(man & 0xFFU);
+
+                auto const result = api.float_sto_set(data);
+                BEAST_EXPECT(result.has_value());
+                if (result.has_value())
+                {
+                    BEAST_EXPECT(
+                        api.float_mantissa(result.value()).value() ==
+                        c.mantissa);
+                    BEAST_EXPECT(float_exponent(result.value()) == c.exponent);
+                }
+            }
+
+            // slot_float: an XRP amount is normalized from drops * 10^-6.
+            // 17 digit drops lose their last digit by truncation in both
+            // modes. 16 digits or fewer are exact, except that the legacy
+            // log10 turns 16 nines into 1e16.
+            {
+                struct Case
+                {
+                    int64_t drops;
+                    int64_t mantissa;
+                    int32_t exponent;
+                };
+                for (auto const& c : {
+                         Case{12345678901234567LL, 1234567890123456LL, -5},
+                         Case{12345678901234565LL, 1234567890123456LL, -5},
+                         Case{12345678901234575LL, 1234567890123457LL, -5},
+                         Case{-12345678901234567LL, 1234567890123456LL, -5},
+                         Case{1234567890123456LL, 1234567890123456LL, -6},
+                         Case{10LL, 1000000000000000LL, -20},
+                         Case{
+                             9999999999999999LL,
+                             hookOn ? 9999999999999999LL : 1000000000000000LL,
+                             hookOn ? -6 : -5},
+                     })
+                {
+                    STObject obj(sfGeneric);
+                    obj.setFieldAmount(sfAmount, STAmount{XRPAmount{c.drops}});
+                    auto storage = std::make_shared<STObject const>(obj);
+                    StubHookContext stubCtx{};
+                    stubCtx.slot[1] = {
+                        .storage = storage,
+                        .entry = &storage->getFieldAmount(sfAmount)};
+                    auto slotCtx = makeStubHookContext(
+                        applyCtx, alice.id(), alice.id(), stubCtx);
+                    auto const r = slotCtx.api().slot_float(1);
+                    BEAST_EXPECT(r.has_value());
+                    if (!r.has_value())
+                        continue;
+                    BEAST_EXPECT(
+                        api.float_mantissa(r.value()).value() == c.mantissa);
+                    BEAST_EXPECT(float_exponent(r.value()) == c.exponent);
+                    BEAST_EXPECT(
+                        api.float_sign(r.value()) == (c.drops < 0 ? 1 : 0));
+                }
+            }
+
+            // overflow / underflow
+            {
+                // 1e+95 * 1e+95 -> overflow
+                BEAST_EXPECT(
+                    api.float_multiply(
+                           7801234554605699072LL, 7801234554605699072LL)
+                        .error() == XFL_OVERFLOW);
+
+                // 1e-65 * 1e-65 -> underflow to canonical 0
+                auto const tinyOp =
+                    api.float_set(-80, 1000000000000000LL).value();
+                BEAST_EXPECT(api.float_multiply(tinyOp, tinyOp).value() == 0);
+            }
+        }
+    }
+
+    void
+    test_float_log_root_xfl(FeatureBitset features)
+    {
+        testcase("Test float_log / float_root (fixHookXFL)");
+
+        using namespace jtx;
+        using namespace hook_api;
+        using hook::hook_float::make_float;
+
+        auto const alice = Account{"alice"};
+        Env env{*this, features};
+        STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
+        OpenView ov{*env.current()};
+        ApplyContext applyCtx = createApplyContext(env, ov, invokeTx);
+        auto hookCtx =
+            makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+        auto& api = hookCtx.api();
+        CurrentTransactionRulesGuard rg(env.current()->rules());
+
+        // With fixHookXFL the results are the exact value truncated
+        // towards zero to 16 digits.
+
+        // float_root(mantissa * 10^exponent, n)
+        //     == outMantissa * 10^outExponent
+        struct Root
+        {
+            std::uint64_t mantissa;
+            std::int32_t exponent;
+            std::uint32_t n;
+            std::uint64_t outMantissa;
+            std::int32_t outExponent;
+        };
+        for (auto const& t : std::initializer_list<Root>{
+                 // exact results
+                 {4000000000000000ULL, -15, 2, 2000000000000000ULL, -15},
+                 {8000000000000000ULL, -15, 3, 2000000000000000ULL, -15},
+                 {9007199254740992ULL, 0, 53, 2000000000000000ULL, -15},
+                 {9999999800000001ULL, 0, 2, 9999999900000000ULL, -8},
+                 {1000000000000000ULL, -96, 3, 1000000000000000ULL, -42},
+                 // 10^16: the mantissa carries into the exponent
+                 {1000000000000000ULL, 17, 2, 1000000000000000ULL, 1},
+                 {1000000000000000ULL,
+                  -15,
+                  4294967295u,
+                  1000000000000000ULL,
+                  -15},
+                 // truncated, not rounded: 2.2360679774997896...
+                 {5000000000000000ULL, -15, 2, 2236067977499789ULL, -15},
+                 // 0.99999999999999995
+                 {9999999999999999ULL, -16, 2, 9999999999999999ULL, -16},
+                 {2000000000000000ULL,
+                  -15,
+                  4294967295u,
+                  1000000000161385ULL,
+                  -15},
+                 // the smallest and the largest XFL
+                 {1000000000000000ULL, -96, 2, 3162277660168379ULL, -56},
+                 {9999999999999999ULL, 80, 2, 9999999999999999ULL, 32},
+                 {9999999999999999ULL,
+                  80,
+                  4294967295u,
+                  1000000051466788ULL,
+                  -15},
+                 {8543085000000000ULL, 58, 10, 2472643314610188ULL, -8},
+                 {9808662362700000ULL, 31, 4, 5596318797238475ULL, -4}})
+        {
+            auto const f = make_float(t.mantissa, t.exponent, false).value();
+            BEAST_EXPECT(
+                api.float_root(f, t.n).value() ==
+                make_float(t.outMantissa, t.outExponent, false).value());
+        }
+
+        // float_log(mantissa * 10^exponent)
+        //     == (outNegative ? -1 : 1) * outMantissa * 10^outExponent
+        struct Log
+        {
+            std::uint64_t mantissa;
+            std::int32_t exponent;
+            bool outNegative;
+            std::uint64_t outMantissa;
+            std::int32_t outExponent;
+        };
+        for (auto const& t : std::initializer_list<Log>{
+                 // exact results
+                 {1000000000000000ULL, -12, false, 3000000000000000ULL, -15},
+                 {1000000000000000ULL, -96, true, 8100000000000000ULL, -14},
+                 {1000000000000000ULL, 80, false, 9500000000000000ULL, -14},
+                 // truncated towards zero: +-0.30102999566398119...
+                 {2000000000000000ULL, -15, false, 3010299956639811ULL, -16},
+                 {5000000000000000ULL, -16, true, 3010299956639811ULL, -16},
+                 // next to 1, where the result is next to zero
+                 {1000000000000001ULL, -15, false, 4342944819032516ULL, -31},
+                 {9999999999999999ULL, -16, true, 4342944819032518ULL, -32},
+                 // the largest XFL
+                 {9999999999999999ULL, 80, false, 9599999999999999ULL, -14},
+                 // either side of the square root of 10
+                 {3162277660168379ULL, -15, false, 4999999999999999ULL, -16},
+                 {3162277660168380ULL, -15, false, 5000000000000000ULL, -16}})
+        {
+            auto const f = make_float(t.mantissa, t.exponent, false).value();
+            BEAST_EXPECT(
+                api.float_log(f).value() ==
+                make_float(t.outMantissa, t.outExponent, t.outNegative)
+                    .value());
+        }
+        BEAST_EXPECT(api.float_log(api.float_one()).value() == 0);
+        BEAST_EXPECT(
+            api.float_root(api.float_one(), 1).error() == INVALID_ARGUMENT);
+
+        // FNV-1a over the results for 300 pseudo-random inputs
+        std::uint64_t seed = 1;
+        std::uint64_t hash = 14695981039346656037ULL;
+        auto const next = [&seed] {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            return seed;
+        };
+        for (int i = 0; i < 300; ++i)
+        {
+            std::uint64_t const mantissa =
+                1000000000000000ULL + (next() >> 11) % 9000000000000000ULL;
+            std::int32_t const exponent =
+                static_cast<std::int32_t>((next() >> 33) % 177) - 96;
+            auto const f = make_float(mantissa, exponent, false).value();
+            hash = (hash ^ api.float_log(f).value()) * 1099511628211ULL;
+            for (std::uint32_t n : {2u, 3u, 10u, 4294967295u})
+                hash = (hash ^ api.float_root(f, n).value()) * 1099511628211ULL;
+        }
+        BEAST_EXPECT(hash == 0xca8804a5d1460f20ULL);
+
+        // The 16 digit results above do not show a change in the last bits of
+        // what boost computes (they are the same with any wider float), yet
+        // such a change could alter a result that lies next to a 16 digit
+        // boundary. So pin the 160-bit values themselves, for the same inputs
+        // and the same expressions as float_log and float_root use: FNV-1a
+        // over mantissa, binary exponent and sign. (log10 only with the
+        // divisor 10^16; logBase10 divides a mantissa up to 3162277660168379
+        // by 10^15.) A boost version may only be added to the static_assert
+        // in XFL.cpp if this still passes.
+        namespace mp = boost::multiprecision;
+        using float160 =
+            mp::number<mp::cpp_bin_float<160, mp::digit_base_2>, mp::et_off>;
+        seed = 1;
+        hash = 14695981039346656037ULL;
+        auto const feed = [&hash](float160 const& v) {
+            int e;
+            float160 m = mp::ldexp(mp::frexp(mp::abs(v), &e), 160);
+            for (int i = 0; i < 3; ++i)
+            {
+                float160 const hi = mp::floor(mp::ldexp(m, -64));
+                hash = (hash ^
+                        (m - mp::ldexp(hi, 64)).convert_to<std::uint64_t>()) *
+                    1099511628211ULL;
+                m = hi;
+            }
+            hash = (hash ^ static_cast<std::uint64_t>(e)) * 1099511628211ULL;
+            hash =
+                (hash ^ static_cast<std::uint64_t>(v < 0)) * 1099511628211ULL;
+        };
+        for (int i = 0; i < 300; ++i)
+        {
+            std::uint64_t const mantissa =
+                1000000000000000ULL + (next() >> 11) % 9000000000000000ULL;
+            std::int32_t const exponent =
+                static_cast<std::int32_t>((next() >> 33) % 177) - 96;
+            float160 const l =
+                mp::log(float160(mantissa) * mp::pow(float160(10), exponent));
+            feed(l);
+            for (std::uint32_t n : {2u, 3u, 10u, 4294967295u})
+                feed(mp::exp(l / n));
+            feed(mp::log10(float160(mantissa) / mp::pow(float160(10), 16)));
+        }
+        BEAST_EXPECT(hash == 0x61226010a7b6a9c0ULL);
+    }
+
+    // logBase10 and root round in the mode in effect. The expected values are
+    // fixed, and a random set is checked against 400-bit arithmetic.
+    void
+    test_xfl_log_root_modes()
+    {
+        testcase("Test XFL log and root in each mode");
+
+        using hook::XFL;
+        namespace mp = boost::multiprecision;
+        using float400 =
+            mp::number<mp::cpp_bin_float<400, mp::digit_base_2>, mp::et_off>;
+        auto const modes = {
+            XFL::to_nearest,
+            XFL::towards_zero,
+            XFL::downward,
+            XFL::upward,
+            XFL::away_from_zero};
+
+        // fixed values: the result for to_nearest, towards_zero, downward,
+        // upward and away_from_zero, in this order
+        struct Case
+        {
+            XFL x;
+            unsigned n;  // 0: log10
+            std::array<XFL, 5> want;
+        };
+        auto const x = [](int64_t m, int32_t e) { return XFL{m, e}; };
+        auto const two = x(2, 0);
+        auto const half = x(5, -1);
+        for (auto const& c : {
+                 // 1.4142135623730950488...
+                 Case{
+                     two,
+                     2,
+                     {x(1414213562373095LL, -15),
+                      x(1414213562373095LL, -15),
+                      x(1414213562373095LL, -15),
+                      x(1414213562373096LL, -15),
+                      x(1414213562373096LL, -15)}},
+                 // 0.30102999566398119521...
+                 Case{
+                     two,
+                     0,
+                     {x(3010299956639812LL, -16),
+                      x(3010299956639811LL, -16),
+                      x(3010299956639811LL, -16),
+                      x(3010299956639812LL, -16),
+                      x(3010299956639812LL, -16)}},
+                 // -0.30102999566398119521...
+                 Case{
+                     half,
+                     0,
+                     {x(-3010299956639812LL, -16),
+                      x(-3010299956639811LL, -16),
+                      x(-3010299956639812LL, -16),
+                      x(-3010299956639811LL, -16),
+                      x(-3010299956639812LL, -16)}},
+             })
+        {
+            int i = 0;
+            for (auto const m : modes)
+            {
+                hook::XFLRoundModeGuard const g{m};
+                auto const got = c.n == 0 ? logBase10(c.x) : root(c.x, c.n);
+                BEAST_EXPECT(got == c.want[i++]);
+            }
+        }
+
+        // exact results are the same in every mode
+        for (auto const m : modes)
+        {
+            hook::XFLRoundModeGuard const g{m};
+            BEAST_EXPECT(root(x(4, 0), 2) == x(2, 0));
+            BEAST_EXPECT(root(x(8, 0), 3) == x(2, 0));
+            BEAST_EXPECT(logBase10(x(1000, 0)) == x(3, 0));
+            BEAST_EXPECT(logBase10(x(1, 0)) == XFL{});
+            BEAST_EXPECT(
+                root(x(9999999800000001LL, 0), 2) == x(9999999900000000LL, -8));
+        }
+
+        std::mt19937_64 rng{31};
+        auto const ten = float400(10);
+        int checked = 0;
+        int wrong = 0;
+        auto const check = [&](XFL const& in, unsigned n) {
+            float400 const man = in.mantissa();
+            float400 v = n == 0
+                ? mp::log10(man * mp::pow(ten, in.exponent()))
+                : mp::exp(mp::log(man * mp::pow(ten, in.exponent())) / n);
+            bool const neg = v < 0;
+            v = mp::abs(v);
+            // log10 of 1
+            if (v < mp::ldexp(float400(1), -200))
+                return;
+            // the value as a 16 digit mantissa and a fraction
+            int32_t e = static_cast<int32_t>(mp::ilogb(v) * 0.30103) - 3;
+            float400 scaled = v * mp::pow(ten, 15 - e);
+            while (scaled >= 1e16)
+            {
+                scaled /= 10;
+                ++e;
+            }
+            while (scaled < 1e15)
+            {
+                scaled *= 10;
+                --e;
+            }
+            float400 whole = mp::floor(scaled);
+            float400 frac = scaled - whole;
+            float400 const eps = mp::ldexp(float400(1), -300);
+            bool exact = false;
+            if (frac < eps)
+                exact = true;
+            else if (1 - frac < eps)
+            {
+                whole += 1;
+                exact = true;
+            }
+            ++checked;
+            for (auto const m : modes)
+            {
+                bool up = false;
+                if (!exact)
+                {
+                    switch (m)
+                    {
+                        case XFL::to_nearest:
+                            up = frac > 0.5;
+                            break;
+                        case XFL::towards_zero:
+                            break;
+                        case XFL::downward:
+                            up = neg;
+                            break;
+                        case XFL::upward:
+                            up = !neg;
+                            break;
+                        case XFL::away_from_zero:
+                            up = true;
+                            break;
+                    }
+                }
+                auto mag = (whole + (up ? 1 : 0)).convert_to<int64_t>();
+                int32_t exp = e - 15;
+                if (mag > 9999999999999999LL)
+                {
+                    mag /= 10;
+                    ++exp;
+                }
+                hook::XFLRoundModeGuard const g{m};
+                auto const got = n == 0 ? logBase10(in) : root(in, n);
+                wrong += got != XFL{neg ? -mag : mag, exp};
+            }
+        };
+        for (int i = 0; i < 600; ++i)
+        {
+            XFL const in{
+                1000000000000000LL +
+                    static_cast<int64_t>(rng() % 9000000000000000ULL),
+                static_cast<int32_t>(rng() % 177) - 96};
+            check(in, 0);
+            if (i % 3 == 0)
+                for (unsigned const n : {2u, 3u, 7u, 10u, 4294967295u})
+                    check(in, n);
+        }
+        for (int64_t r = 2; r < 400; r += 7)
+            for (unsigned const n : {2u, 3u, 4u})
+            {
+                int64_t p = 1;
+                for (unsigned j = 0; j < n; ++j)
+                    p *= r;
+                check(XFL{p, 0}, n);
+            }
+        for (int j = -80; j <= 80; j += 3)
+            check(XFL{1, j}, 0);
+        BEAST_EXPECT(checked > 1000);
+        BEAST_EXPECTS(wrong == 0, std::to_string(wrong));
+    }
+
+    // sign * num / den * 10^exp rounded to the 16 digits of an XFL in the given
+    // mode, in exact integers: what a float API has to return, or the error it
+    // has to report, which float_set names differently.
+    static uint64_t
+    exact_xfl(
+        boost::multiprecision::cpp_int num,
+        boost::multiprecision::cpp_int den,
+        int32_t exp,
+        bool neg,
+        hook::XFL::rounding_mode mode,
+        bool set = false)
+    {
+        using namespace hook::hook_float;
+        using enum hook_api::hook_return_code;
+        using hook::XFL;
+
+        if (num == 0)
+            return 0;
+        if (mode == XFL::away_from_zero)
+            mode = neg ? XFL::downward : XFL::upward;
+        // scale the quotient to 16 digits
+        for (; num / den < minMantissa; --exp)
+            num *= 10;
+        for (; num / den > maxMantissa; ++exp)
+            den *= 10;
+        auto man = static_cast<int64_t>(num / den);
+        auto const rem2 = num % den * 2;
+        bool const up = mode == XFL::to_nearest
+            ? rem2 > den || (rem2 == den && man % 2)
+            : mode != XFL::towards_zero && rem2 != 0 &&
+                neg == (mode == XFL::downward);
+        if (up && ++man > maxMantissa)
+        {
+            man /= 10;
+            ++exp;
+        }
+        if (exp > maxExponent)
+            return static_cast<uint64_t>(
+                set ? EXPONENT_OVERSIZED : XFL_OVERFLOW);
+        if (exp < minExponent)
+        {
+            if (set)
+                return static_cast<uint64_t>(EXPONENT_UNDERSIZED);
+            // the smallest value when the mode rounds away from zero
+            return neg == (mode == XFL::downward) &&
+                    (mode == XFL::downward || mode == XFL::upward)
+                ? make_float(minMantissa, minExponent, neg).value()
+                : 0;
+        }
+        return make_float(static_cast<uint64_t>(man), exp, neg).value();
+    }
+
+    // Calls float_set, float_sum, float_multiply, float_divide and
+    // float_invert on a fixed set of inputs: random 16 digit mantissas of
+    // either sign, and the cases that are hard to round (carries,
+    // cancellations, ties, the edges of the XFL range). With direct they are
+    // the hook::xfl functions in the given mode, otherwise the HookAPI ones,
+    // which truncate. Returns a digest of the results, and how many of them
+    // differ from exact_xfl in the given mode.
+    static std::pair<uint64_t, int>
+    float_results(
+        hook::HookAPI const& api,
+        hook::XFL::rounding_mode mode,
+        bool direct)
+    {
+        using boost::multiprecision::cpp_int;
+        using namespace hook::hook_float;
+        using enum hook_api::hook_return_code;
+        using hook::XFL;
+
+        // the direct calls round in the given mode
+        std::optional<hook::XFLRoundModeGuard> guard;
+        if (direct)
+            guard.emplace(mode);
+        auto const dop = [&](uint64_t a, uint64_t b, auto f)
+            -> ripple::Expected<uint64_t, hook_api::hook_return_code> {
+            try
+            {
+                return f(*XFL::fromXFL(a), *XFL::fromXFL(b)).toXFL();
+            }
+            catch (std::overflow_error const&)
+            {
+                return ripple::Unexpected(XFL_OVERFLOW);
+            }
+        };
+
+        // mt19937_64 yields the same sequence everywhere
+        std::mt19937_64 rng{998};
+        auto const below = [&](uint64_t n) {
+            return static_cast<int64_t>(rng() % n);
+        };
+        auto const sign = [](int64_t v) { return v < 0 ? -1LL : 1LL; };
+        auto const man = [&] {
+            int64_t const m = 1000000000000000LL + below(9000000000000000ULL);
+            return rng() & 1 ? m : -m;
+        };
+
+        uint64_t h = 0;
+        int wrong = 0;
+        // the result of an API, which has to be sign * num / den * 10^exp
+        auto const add = [&](auto const& r,
+                             cpp_int const& num,
+                             cpp_int const& den,
+                             int32_t exp,
+                             bool set = false) {
+            uint64_t const got =
+                r ? r.value() : static_cast<uint64_t>(r.error());
+            h = (h ^ got) * 0x100000001B3ULL;
+            wrong +=
+                got !=
+                exact_xfl(
+                    abs(num), abs(den), exp, (num < 0) != (den < 0), mode, set);
+        };
+        // float_set as the API reports it
+        auto const set = [&](int32_t e, int64_t m)
+            -> ripple::Expected<uint64_t, hook_api::hook_return_code> {
+            if (!direct)
+                return api.float_set(e, m);
+            try
+            {
+                XFL const x{m, e};
+                if (x.mantissa() == 0)
+                    return ripple::Unexpected(EXPONENT_UNDERSIZED);
+                return x.toXFL();
+            }
+            catch (std::overflow_error const&)
+            {
+                return ripple::Unexpected(EXPONENT_OVERSIZED);
+            }
+        };
+
+        for (int i = 0; i < 20000; ++i)
+        {
+            int64_t m1 = man();
+            int64_t m2 = man();
+            int32_t gap = static_cast<int32_t>(below(26));
+            switch (i % 4)
+            {
+                case 1:
+                    // next to a power of ten: carries
+                    m1 = sign(m1) * (9999999999999999LL - below(1000));
+                    gap %= 4;
+                    break;
+                case 2:
+                    // 1.000... minus something smaller: cancellations
+                    m1 = sign(m1) * (1000000000000000LL + below(4));
+                    m2 = -sign(m1) * std::abs(m2);
+                    gap = 1 + gap % 25;
+                    break;
+                case 3: {
+                    // the digits to drop are exactly one half: ties
+                    gap = 1 + gap % 3;
+                    int64_t p = 1;
+                    for (int j = 0; j < gap; ++j)
+                        p *= 10;
+                    m2 = m2 - m2 % p + sign(m2) * (p / 2);
+                    break;
+                }
+            }
+            // one in eight anywhere in the XFL range: overflow and underflow
+            int32_t const e1 = i % 8 == 7
+                ? static_cast<int32_t>(below(151)) - 70
+                : static_cast<int32_t>(below(41)) - 20;
+            int32_t const e2 = e1 - gap;
+
+            // 16 digits: float_set does not round these
+            uint64_t const f1 = api.float_set(e1, m1).value();
+            uint64_t const f2 = api.float_set(e2, m2).value();
+
+            cpp_int shifted = m1;
+            for (int j = 0; j < gap; ++j)
+                shifted *= 10;
+
+            auto const op = [&](auto direct_op, auto api_op) {
+                return direct ? direct_op() : api_op();
+            };
+            add(op([&] { return dop(f1, f2, std::plus<XFL>{}); },
+                   [&] { return api.float_sum(f1, f2); }),
+                shifted + m2,
+                1,
+                e2);
+            add(op([&] { return dop(f1, f2, std::multiplies<XFL>{}); },
+                   [&] { return api.float_multiply(f1, f2); }),
+                cpp_int{m1} * m2,
+                1,
+                e1 + e2);
+            add(op([&] { return dop(f1, f2, std::divides<XFL>{}); },
+                   [&] { return api.float_divide(f1, f2); }),
+                m1,
+                m2,
+                gap);
+            add(op([&] { return dop(f2, f1, std::divides<XFL>{}); },
+                   [&] { return api.float_divide(f2, f1); }),
+                m2,
+                m1,
+                -gap);
+            add(op(
+                    [&] {
+                        return dop(float_one_internal, f2, std::divides<XFL>{});
+                    },
+                    [&] { return api.float_invert(f2); }),
+                1,
+                m2,
+                -e2);
+            // 17 digits ending in 5, and 18 digits
+            int64_t const s17 = m1 * 10 + sign(m1) * 5;
+            int64_t const s18 = m1 * 100 + m2 % 100;
+            add(set(e1, s17), s17, 1, e1, true);
+            add(set(e1, s18), s18, 1, e1, true);
+        }
+        return {h, wrong};
+    }
+
+    // float_mulratio on a fixed set of inputs, against exact_xfl. The class
+    // rounds in each mode; the API rounds the magnitude away from zero with
+    // round_up and truncates it without. Returns a digest of the results and
+    // how many differ.
+    static std::pair<uint64_t, int>
+    mulratio_results(
+        hook::HookAPI const& api,
+        hook::XFL::rounding_mode mode,
+        bool direct)
+    {
+        using boost::multiprecision::cpp_int;
+        using namespace hook::hook_float;
+        using hook::XFL;
+
+        std::mt19937_64 rng{2024};
+        uint64_t h = 0;
+        int wrong = 0;
+        for (int i = 0; i < 20000; ++i)
+        {
+            int64_t m = 1000000000000000LL +
+                static_cast<int64_t>(rng() % 9000000000000000ULL);
+            bool const neg = rng() & 1;
+            // the range, and around its edges
+            int32_t const e = i % 4 == 3
+                ? static_cast<int32_t>(rng() % 12) + (i % 8 == 3 ? -96 : 69)
+                : static_cast<int32_t>(rng() % 41) - 20;
+            auto const pick = [&] {
+                switch (rng() % 6)
+                {
+                    case 0:
+                        return 1u;
+                    case 1:
+                        return 0xFFFFFFFFu;
+                    case 2:
+                        return static_cast<uint32_t>(rng() % 10 + 1);
+                    default:
+                        return static_cast<uint32_t>(rng() | 1);
+                }
+            };
+            uint32_t const num = i % 97 == 0 ? 0 : pick();
+            uint32_t const den = pick();
+            bool const up = rng() & 1;
+
+            uint64_t const f = make_float(m, e, neg).value();
+            uint64_t got;
+            XFL::rounding_mode m2 = mode;
+            if (direct)
+            {
+                hook::XFLRoundModeGuard const g{mode};
+                try
+                {
+                    got = mulRatio(*XFL::fromXFL(f), num, den).toXFL();
+                }
+                catch (std::overflow_error const&)
+                {
+                    got = static_cast<uint64_t>(
+                        hook_api::hook_return_code::XFL_OVERFLOW);
+                }
+            }
+            else
+            {
+                auto const r = api.float_mulratio(f, up, num, den);
+                got = r ? r.value() : static_cast<uint64_t>(r.error());
+                m2 = up ? XFL::away_from_zero : XFL::towards_zero;
+            }
+            h = (h ^ got) * 0x100000001B3ULL;
+            wrong += got != exact_xfl(cpp_int{m} * num, den, e, neg, m2);
+        }
+        return {h, wrong};
+    }
+
+    // The results of the APIs whose result fixHookXFL does not change, on
+    // inputs that include the edges of the XFL range. Env, rules and api stay
+    // alive while the results are collected.
+    std::vector<uint64_t>
+    float_unchanged_results(FeatureBitset features)
+    {
+        using namespace jtx;
+        using namespace hook::hook_float;
+
+        auto const alice = Account{"alice"};
+        Env env{*this, features};
+        STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
+        OpenView ov{*env.current()};
+        ApplyContext applyCtx = createApplyContext(env, ov, invokeTx);
+        auto hookCtx =
+            makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+        auto& api = hookCtx.api();
+        CurrentTransactionRulesGuard rg(env.current()->rules());
+        BEAST_EXPECT(
+            env.current()->rules().enabled(fixHookXFL) == features[fixHookXFL]);
+
+        std::vector<uint64_t> out;
+        auto const put = [&](auto const& r) {
+            out.push_back(
+                r ? static_cast<uint64_t>(r.value())
+                  : static_cast<uint64_t>(r.error()));
+        };
+
+        std::mt19937_64 rng{7};
+        std::vector<uint64_t> values{0};
+        for (int i = 0; i < 400; ++i)
+        {
+            int64_t const m = 1000000000000000LL +
+                static_cast<int64_t>(rng() % 9000000000000000ULL);
+            int32_t e = static_cast<int32_t>(rng() % 41) - 20;
+            if (i % 5 == 0)
+                e = minExponent + static_cast<int32_t>(rng() % 3);
+            if (i % 5 == 1)
+                e = maxExponent - static_cast<int32_t>(rng() % 3);
+            if (i % 5 == 2)
+                e = -static_cast<int32_t>(rng() % 20);
+            if (i % 11 == 0)
+                values.push_back(
+                    make_float(1000000000000000ULL, e, rng() & 1).value());
+            if (i % 13 == 0)
+                values.push_back(
+                    make_float(9999999999999999ULL, e, rng() & 1).value());
+            values.push_back(make_float(m, e, rng() & 1).value());
+        }
+
+        for (auto const a : values)
+        {
+            out.push_back(api.float_negate(a));
+            for (uint32_t d = 0; d <= 16; ++d)
+                for (uint32_t abs : {0u, 1u})
+                    put(api.float_int(a, d, abs));
+            {
+                auto const r = api.float_sto({}, {}, a, 0, 8);
+                uint64_t v = r ? 0 : static_cast<uint64_t>(r.error());
+                if (r)
+                    for (auto const b : r.value())
+                        v = v << 8 | b;
+                out.push_back(v);
+            }
+            for (uint32_t const mode : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u})
+            {
+                put(api.float_compare(a, a, mode));
+                put(api.float_compare(a, values[rng() % values.size()], mode));
+            }
+        }
+
+        // an IOU amount in a slot, zero first
+        for (int i = 0; i < 200; ++i)
+        {
+            auto const f = values[i % values.size()];
+            Issue const usd{to_currency("USD"), alice.id()};
+            STAmount const amt = f == 0 ? STAmount{usd}
+                                        : STAmount{
+                                              usd,
+                                              get_mantissa(f).value(),
+                                              get_exponent(f).value(),
+                                              is_negative(f)};
+            STObject obj(sfGeneric);
+            obj.setFieldAmount(sfAmount, amt);
+            auto storage = std::make_shared<STObject const>(obj);
+            StubHookContext stubCtx{};
+            stubCtx.slot[1] = {
+                .storage = storage,
+                .entry = &storage->getFieldAmount(sfAmount)};
+            auto slotCtx =
+                makeStubHookContext(applyCtx, alice.id(), alice.id(), stubCtx);
+            put(slotCtx.api().slot_float(1));
+        }
+        return out;
+    }
+
+    void
+    test_float_xfl_mulratio_unchanged(FeatureBitset features)
+    {
+        testcase("Test float xfl mulratio and unchanged APIs");
+
+        using namespace jtx;
+        using hook::XFL;
+
+        auto const alice = Account{"alice"};
+        Env env{*this, features};
+        STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
+        OpenView ov{*env.current()};
+        ApplyContext applyCtx = createApplyContext(env, ov, invokeTx);
+        auto hookCtx =
+            makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+        auto& api = hookCtx.api();
+        CurrentTransactionRulesGuard rg(env.current()->rules());
+
+        // float_mulratio: each mode gives the exactly rounded result, and
+        // the API gives the one for round_up
+        for (auto const m :
+             {XFL::to_nearest,
+              XFL::towards_zero,
+              XFL::downward,
+              XFL::upward,
+              XFL::away_from_zero})
+        {
+            auto const [d, wrong] = mulratio_results(api, m, true);
+            BEAST_EXPECTS(wrong == 0, std::to_string(wrong));
+        }
+        {
+            auto const [d, wrong] =
+                mulratio_results(api, XFL::towards_zero, false);
+            BEAST_EXPECTS(wrong == 0, std::to_string(wrong));
+            BEAST_EXPECTS(d == 14685625198202971427ULL, std::to_string(d));
+        }
+        BEAST_EXPECT(
+            api.float_mulratio(api.float_one(), 1, 1, 0).error() ==
+            hook_api::hook_return_code::DIVISION_BY_ZERO);
+
+        // the result of these does not depend on the amendment
+        auto const on = float_unchanged_results(features | fixHookXFL);
+        auto const off = float_unchanged_results(features - fixHookXFL);
+        BEAST_EXPECT(on.size() == off.size());
+        size_t diff = 0;
+        for (size_t i = 0; i < std::min(on.size(), off.size()); ++i)
+            diff += on[i] != off[i];
+        BEAST_EXPECTS(diff == 0, std::to_string(diff));
+        BEAST_EXPECT(on.size() > 10000);
+    }
+
+    void
+    test_float_xfl_exact(FeatureBitset features)
+    {
+        testcase("Test float xfl exact");
+
+        using namespace jtx;
+        using hook::XFL;
+
+        auto const alice = Account{"alice"};
+        Env env{*this, features};
+        STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
+        OpenView ov{*env.current()};
+        ApplyContext applyCtx = createApplyContext(env, ov, invokeTx);
+        auto hookCtx =
+            makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+        auto& api = hookCtx.api();
+        CurrentTransactionRulesGuard rg(env.current()->rules());
+
+        // the HookAPI truncates
+        uint64_t constexpr digest = 16332488947623231070ULL;
+        BEAST_EXPECT(
+            float_results(api, XFL::towards_zero, false) ==
+            std::pair(digest, 0));
+
+        // each mode gives the exactly rounded result
+        for (auto const m :
+             {XFL::to_nearest,
+              XFL::towards_zero,
+              XFL::downward,
+              XFL::upward,
+              XFL::away_from_zero})
+        {
+            auto const [d, wrong] = float_results(api, m, true);
+            BEAST_EXPECTS(wrong == 0, std::to_string(wrong));
+            BEAST_EXPECT(m != XFL::towards_zero || d == digest);
+        }
+        // the check tells the modes apart
+        BEAST_EXPECT(float_results(api, XFL::upward, false).second > 0);
+
+        // operands that are not canonical XFLs
+        {
+            using hook_api::hook_return_code::INVALID_FLOAT;
+            auto const one = api.float_one();
+            uint64_t const zeroMantissa = (1ULL << 62) | (97ULL << 54);
+            for (uint64_t const bad :
+                 {zeroMantissa, uint64_t{1}, one | (1ULL << 63)})
+            {
+                BEAST_EXPECT(!XFL::fromXFL(bad));
+                for (auto const [a, b] :
+                     {std::pair{one, bad}, std::pair{bad, one}})
+                {
+                    BEAST_EXPECT(api.float_sum(a, b).error() == INVALID_FLOAT);
+                    BEAST_EXPECT(
+                        api.float_multiply(a, b).error() == INVALID_FLOAT);
+                    BEAST_EXPECT(
+                        api.float_divide(a, b).error() == INVALID_FLOAT);
+                }
+            }
+        }
+
+        // a guard sets the mode and restores the previous one; the default
+        // truncates
+        BEAST_EXPECT(XFL::getround() == XFL::towards_zero);
+        {
+            hook::XFLRoundModeGuard const g{XFL::upward};
+            BEAST_EXPECT(XFL::getround() == XFL::upward);
+            {
+                hook::XFLRoundModeGuard const g2{XFL::downward};
+                BEAST_EXPECT(XFL::getround() == XFL::downward);
+            }
+            BEAST_EXPECT(XFL::getround() == XFL::upward);
+        }
+        BEAST_EXPECT(XFL::getround() == XFL::towards_zero);
     }
 
     void
@@ -5240,6 +6435,14 @@ public:
         test_float_sto(features);
         test_float_sto_set(features);
         test_float_sum(features);
+        test_float_xfl(features);
+        test_float_xfl(features - fixHookXFL);
+        test_float_xfl(features - fix20261005);
+        test_float_xfl(features - fix20261005 - fixHookXFL);
+        test_float_xfl_exact(features);
+        test_float_xfl_mulratio_unchanged(features);
+        test_float_log_root_xfl(features);
+        test_xfl_log_root_modes();
 
         test_hook_account(features);
         test_hook_again(features);
