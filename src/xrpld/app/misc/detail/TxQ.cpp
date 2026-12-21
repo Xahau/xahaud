@@ -1579,6 +1579,44 @@ TxQ::accept(Application& app, OpenView& view)
     // Inject emitted transactions if any
     ledgerChanged |= processEmittedDir(app, view, &view, j_);
 
+    // When eraseAndAdvance() jumps backward to an account's newly-unblocked
+    // next-sequence tx that was skipped earlier in byFee_, resumeIter records
+    // the farthest forward position already reached in byFee_. That lets us
+    // follow any newly-unblocked chain for that account before resumeIter and
+    // then jump straight back to resumeIter in O(1), avoiding O(N^2) re-scans
+    // of already-skipped non-first-sequence entries.
+    std::optional<FeeMultiSet::iterator> resumeIter;
+
+    auto advanceAfterOutcome = [&](FeeMultiSet::iterator& iter,
+                                   TxQAccount& account,
+                                   FeeMultiSet::iterator nextForward,
+                                   bool removed) {
+        if (!resumeIter)
+        {
+            if (removed && iter != nextForward)
+                resumeIter = nextForward;
+            return;
+        }
+
+        // Inside a backward-jump chain for account: if this tx was removed
+        // and the account's new front sequence tx also lies strictly before
+        // *resumeIter, process it next.
+        if (removed && !account.transactions.empty())
+        {
+            auto const nextAcct = account.transactions.begin();
+            if (nextAcct->first.isSeq() &&
+                (*resumeIter == byFee_.end() ||
+                 byFee_.value_comp()(nextAcct->second, **resumeIter)))
+            {
+                iter = byFee_.iterator_to(nextAcct->second);
+                return;
+            }
+        }
+
+        iter = *resumeIter;
+        resumeIter.reset();
+    };
+
     auto handleOutcome = [&](FeeMultiSet::iterator& iter,
                              TxQAccount& account,
                              TER txnResult,
@@ -1590,8 +1628,12 @@ TxQ::accept(Application& app, OpenView& view)
                              << " applied successfully with "
                              << transToken(txnResult) << ". Remove from queue.";
 
+            auto const nextForward = std::next(iter);
+            if (resumeIter && iter == *resumeIter)
+                *resumeIter = nextForward;
             iter = eraseAndAdvance(iter);
             ledgerChanged = true;
+            advanceAfterOutcome(iter, account, nextForward, true);
         }
         else if (
             isTefFailure(txnResult) || isTemMalformed(txnResult) ||
@@ -1604,7 +1646,11 @@ TxQ::accept(Application& app, OpenView& view)
             JLOG(j_.debug())
                 << "Queued transaction " << iter->txID << " failed with "
                 << transToken(txnResult) << ". Remove from queue.";
+            auto const nextForward = std::next(iter);
+            if (resumeIter && iter == *resumeIter)
+                *resumeIter = nextForward;
             iter = eraseAndAdvance(iter);
+            advanceAfterOutcome(iter, account, nextForward, true);
         }
         else
         {
@@ -1632,7 +1678,11 @@ TxQ::accept(Application& app, OpenView& view)
                                     << transToken(txnResult)
                                     << ". Removing ticketed tx from account "
                                     << account.account;
+                    auto const nextForward = std::next(iter);
+                    if (resumeIter && iter == *resumeIter)
+                        *resumeIter = nextForward;
                     iter = eraseAndAdvance(iter);
+                    advanceAfterOutcome(iter, account, nextForward, true);
                 }
                 else
                 {
@@ -1652,12 +1702,20 @@ TxQ::accept(Application& app, OpenView& view)
                                     << account.account;
                     auto endIter = byFee_.iterator_to(dropRIter->second);
                     if (endIter != iter)
+                    {
+                        if (resumeIter && endIter == *resumeIter)
+                            *resumeIter = std::next(*resumeIter);
                         erase(endIter);
+                    }
                     ++iter;
+                    advanceAfterOutcome(iter, account, iter, false);
                 }
             }
             else
+            {
                 ++iter;
+                advanceAfterOutcome(iter, account, iter, false);
+            }
         }
     };
 
@@ -1672,6 +1730,7 @@ TxQ::accept(Application& app, OpenView& view)
     std::size_t const waveThreads =
         std::min<std::size_t>(numThreads, kTxQMaxWaveThreads);
     std::size_t const maxWave = std::max<std::size_t>(waveThreads * 8, 64);
+    std::size_t const maxWaveScan = maxWave * 2;
 
     std::vector<FeeMultiSet::iterator> waveIters;
     std::vector<TxQWaveItem> waveItems;
@@ -1699,24 +1758,50 @@ TxQ::accept(Application& app, OpenView& view)
 
     for (auto candidateIter = byFee_.begin(); candidateIter != byFee_.end();)
     {
-        // Try to dispatch a pre-grouped wave speculatively in parallel when
-        // the queue has enough backlog to amortize pool dispatch.
-        if (numThreads > 1 && byFee_.size() >= kTxQMinBatch)
+        auto& account = byAccount_.at(candidateIter->account);
+        auto const beginIter = account.transactions.begin();
+        if (candidateIter->seqProxy.isSeq() &&
+            candidateIter->seqProxy > beginIter->first)
         {
-            auto const baseRequiredFee =
-                getRequiredFeeLevel(view, tapNONE, metricsSnapshot, lock);
+            // There is a sequence transaction at the front of the queue and
+            // candidate has a later sequence, so skip this candidate.  We
+            // need to process sequence-based transactions in sequence order.
+            JLOG(j_.trace())
+                << "Skipping queued transaction " << candidateIter->txID
+                << " from account " << candidateIter->account
+                << " as it is not the first.";
+            candidateIter++;
+            continue;
+        }
+
+        auto const requiredFeeLevel =
+            getRequiredFeeLevel(view, tapNONE, metricsSnapshot, lock);
+        auto const feeLevelPaid = candidateIter->feeLevel;
+        JLOG(j_.trace()) << "Queued transaction " << candidateIter->txID
+                         << " from account " << candidateIter->account
+                         << " has fee level of " << feeLevelPaid
+                         << " needs at least " << requiredFeeLevel;
+        if (feeLevelPaid < requiredFeeLevel)
+            break;
+
+        // Try to dispatch a pre-grouped wave speculatively in parallel when
+        // the queue has enough backlog to amortize pool dispatch and the
+        // current candidate can start a single-tx-per-account wave.
+        if (!resumeIter && numThreads > 1 && byFee_.size() >= kTxQMinBatch &&
+            account.transactions.size() == 1 &&
+            isParallelSafeTxType(candidateIter->txn->getTxnType()))
+        {
+            auto const baseRequiredFee = requiredFeeLevel;
             waveIters.clear();
             waveItems.clear();
             waveKeys.clear();
 
-            for (auto scanIter = candidateIter;
-                 scanIter != byFee_.end() && waveIters.size() < maxWave;
-                 ++scanIter)
+            std::size_t scanned = 0;
+            for (auto scanIter = candidateIter; scanIter != byFee_.end() &&
+                 waveIters.size() < maxWave && scanned < maxWaveScan;
+                 ++scanIter, ++scanned)
             {
-                // Stop before skipping if this account already has an earlier
-                // tx in the wave (applying that earlier tx changes beginIter).
-                auto const acctKey = keylet::account(scanIter->account).key;
-                if (waveKeys.find(acctKey) != waveKeys.end())
+                if (scanIter->feeLevel < baseRequiredFee)
                     break;
 
                 auto const& scanAccount = byAccount_.at(scanIter->account);
@@ -1730,9 +1815,6 @@ TxQ::accept(Application& app, OpenView& view)
                 // that was previously skipped; stop the wave here so the
                 // sequential path handles the exact jump-back.
                 if (scanAccount.transactions.size() > 1)
-                    break;
-
-                if (scanIter->feeLevel < baseRequiredFee)
                     break;
 
                 if (!isParallelSafeTxType(scanIter->txn->getTxnType()))
@@ -1786,10 +1868,11 @@ TxQ::accept(Application& app, OpenView& view)
                         candidateIter->pfresult.emplace(
                             *waveOutcomes[idx].updatedPreflight);
 
-                    auto& account = byAccount_.at(candidateIter->account);
+                    auto& waveAccount = byAccount_.at(candidateIter->account);
                     auto const [txnResult, didApply, _metadata] =
                         waveOutcomes[idx].result;
-                    handleOutcome(candidateIter, account, txnResult, didApply);
+                    handleOutcome(
+                        candidateIter, waveAccount, txnResult, didApply);
                 }
 
                 if (processed < waveIters.size())
@@ -1798,42 +1881,13 @@ TxQ::accept(Application& app, OpenView& view)
             }
         }
 
-        auto& account = byAccount_.at(candidateIter->account);
-        auto const beginIter = account.transactions.begin();
-        if (candidateIter->seqProxy.isSeq() &&
-            candidateIter->seqProxy > beginIter->first)
-        {
-            // There is a sequence transaction at the front of the queue and
-            // candidate has a later sequence, so skip this candidate.  We
-            // need to process sequence-based transactions in sequence order.
-            JLOG(j_.trace())
-                << "Skipping queued transaction " << candidateIter->txID
-                << " from account " << candidateIter->account
-                << " as it is not the first.";
-            candidateIter++;
-            continue;
-        }
-        auto const requiredFeeLevel =
-            getRequiredFeeLevel(view, tapNONE, metricsSnapshot, lock);
-        auto const feeLevelPaid = candidateIter->feeLevel;
-        JLOG(j_.trace()) << "Queued transaction " << candidateIter->txID
-                         << " from account " << candidateIter->account
-                         << " has fee level of " << feeLevelPaid
-                         << " needs at least " << requiredFeeLevel;
-        if (feeLevelPaid >= requiredFeeLevel)
-        {
-            JLOG(j_.trace()) << "Applying queued transaction "
-                             << candidateIter->txID << " to open ledger.";
+        JLOG(j_.trace()) << "Applying queued transaction "
+                         << candidateIter->txID << " to open ledger.";
 
-            auto const [txnResult, didApply, _metadata] =
-                candidateIter->apply(app, view, j_);
+        auto const [txnResult, didApply, _metadata] =
+            candidateIter->apply(app, view, j_);
 
-            handleOutcome(candidateIter, account, txnResult, didApply);
-        }
-        else
-        {
-            break;
-        }
+        handleOutcome(candidateIter, account, txnResult, didApply);
     }
 
     // All transactions that can be moved out of the queue into the open
