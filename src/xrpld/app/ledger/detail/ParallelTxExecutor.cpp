@@ -97,6 +97,17 @@ isParallelSafeTxType(TxType type) noexcept
     }
 }
 
+// Emitted transactions (sfEmitDetails) must never run speculatively: an
+// emitted tx checks SF_EMITTED in preflight1 before reading any ledger state,
+// and speculative overlays hide HashRouter flags set by an emitting tx earlier
+// in the same wave. Treat them as serial barriers.
+bool
+isParallelWaveCandidate(STTx const& tx) noexcept
+{
+    return isParallelSafeTxType(tx.getTxnType()) &&
+        !tx.isFieldPresent(sfEmitDetails);
+}
+
 namespace {
 
 // Fast O(1) hash for uint256 ledger keys (already SHA-512Half digests).
@@ -173,11 +184,18 @@ extractPreGroupKeys(STTx const& tx, std::vector<uint256>& out)
         addIssueLines(gets);
         if (pays.holds<Issue>() && gets.holds<Issue>())
         {
-            auto const b1 =
-                getBookBase(Book{pays.get<Issue>(), gets.get<Issue>()});
-            auto const b2 =
-                getBookBase(Book{gets.get<Issue>(), pays.get<Issue>()});
-            out.push_back(b1 < b2 ? b1 : b2);
+            // Runs before preflight on untrusted tx fields: a malformed
+            // same-issue offer (e.g. XAH for XAH) would trip the
+            // isConsistent() assertion inside getBookBase(). Such an offer
+            // is rejected by preflight anyway, so skip the book keys.
+            Book const book{pays.get<Issue>(), gets.get<Issue>()};
+            if (isConsistent(book))
+            {
+                auto const b1 = getBookBase(book);
+                auto const b2 =
+                    getBookBase(Book{gets.get<Issue>(), pays.get<Issue>()});
+                out.push_back(b1 < b2 ? b1 : b2);
+            }
         }
     }
 }
@@ -908,7 +926,7 @@ applyTransactionsParallel(
             }
 
             // Serial barrier for unaudited / ledger-global / pseudo tx types.
-            if (!isParallelSafeTxType(passEntries[pos].tx->getTxnType()))
+            if (!isParallelWaveCandidate(*passEntries[pos].tx))
             {
                 auto const& entry = passEntries[pos++];
                 ++st.totalAttempts;
@@ -930,7 +948,7 @@ applyTransactionsParallel(
             specLocalIndices.reserve(limit - pos);
 
             while (waveEnd < limit &&
-                   isParallelSafeTxType(passEntries[waveEnd].tx->getTxnType()))
+                   isParallelWaveCandidate(*passEntries[waveEnd].tx))
             {
                 extractPreGroupKeys(*passEntries[waveEnd].tx, preKeys);
                 bool collides = false;
@@ -1272,7 +1290,7 @@ applyOpenLedgerTxsParallel(
 
     while (cursor < txs.size())
     {
-        if (serialRest || !isParallelSafeTxType(txs[cursor]->getTxnType()))
+        if (serialRest || !isParallelWaveCandidate(*txs[cursor]))
         {
             if (!serialRest)
                 ++st.serialBarriers;
@@ -1289,7 +1307,7 @@ applyOpenLedgerTxsParallel(
         while (waveEnd < txs.size() && (waveEnd - cursor) < maxWave)
         {
             auto const& tx = *txs[waveEnd];
-            if (!isParallelSafeTxType(tx.getTxnType()))
+            if (!isParallelWaveCandidate(tx))
                 break;
             extractPreGroupKeys(tx, keyBuf);
             bool collides = false;

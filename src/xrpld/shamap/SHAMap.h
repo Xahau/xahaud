@@ -35,6 +35,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <boost/iostreams/filtering_stream.hpp>
+#include <atomic>
 #include <cassert>
 #include <functional>
 #include <stack>
@@ -113,8 +114,12 @@ private:
     std::shared_ptr<SHAMapTreeNode> root_;
     mutable SHAMapState state_;
     SHAMapType const type_;
-    bool backed_ = true;         // Map is backed by the database
-    mutable bool full_ = false;  // Map is believed complete in database
+    bool backed_ = true;  // Map is backed by the database
+    // Written by Ledger::setFull() and cleared by finishFetch() on a
+    // NodeStore miss, possibly from different threads, so accesses are
+    // atomic (relaxed: it is only a hint about database completeness).
+    mutable std::atomic<bool> full_ =
+        false;  // Map is believed complete in database
 
 public:
     /** Number of children each non-leaf node has (the 'radix tree' part of the
@@ -662,7 +667,7 @@ private:
 inline void
 SHAMap::setFull()
 {
-    full_ = true;
+    full_.store(true, std::memory_order_relaxed);
 }
 
 inline void

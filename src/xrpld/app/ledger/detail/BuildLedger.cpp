@@ -98,29 +98,6 @@ buildLedgerImpl(
     return built;
 }
 
-/** Apply a set of consensus transactions to a ledger.
-
-  @param app Handle to application
-  @param txns the set of transactions to apply,
-  @param failed set of transactions that failed to apply
-  @param view ledger to apply to
-  @param j Journal for logging
-  @return number of transactions applied; transactions to retry left in txns
-*/
-
-std::size_t
-applyTransactions(
-    Application& app,
-    std::shared_ptr<Ledger const> const& built,
-    CanonicalTXSet& txns,
-    std::set<TxID>& failed,
-    OpenView& view,
-    beast::Journal j)
-{
-    return applyTransactionsParallel(
-        app, built, txns, failed, view, j, getDefaultParallelTxThreads());
-}
-
 // Build a ledger from consensus transactions
 std::shared_ptr<Ledger>
 buildLedger(

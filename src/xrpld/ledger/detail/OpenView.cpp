@@ -87,7 +87,8 @@ OpenView::OpenView(OpenView const& rhs)
     , base_{rhs.base_}
     , items_{rhs.items_}
     , hold_{rhs.hold_}
-    , open_{rhs.open_} {};
+    , open_{rhs.open_}
+    , sameLedgerBase_{rhs.sameLedgerBase_} {};
 
 OpenView::OpenView(
     open_ledger_t,

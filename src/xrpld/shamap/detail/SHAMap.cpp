@@ -223,9 +223,8 @@ SHAMap::finishFetch(
     {
         if (!object)
         {
-            if (full_)
+            if (full_.exchange(false, std::memory_order_relaxed))
             {
-                full_ = false;
                 f_.missingNodeAcquireBySeq(ledgerSeq_, hash.as_uint256());
             }
             return {};

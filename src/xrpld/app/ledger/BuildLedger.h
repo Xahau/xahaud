@@ -79,22 +79,8 @@ buildLedger(
     Application& app,
     beast::Journal j);
 
-class OpenView;
 struct ParallelExecConfig;
 struct ParallelExecStats;
-
-/** Apply a set of consensus transactions to a ledger.
-    Uses the process-wide default parallel thread count
-    (getDefaultParallelTxThreads()).
-*/
-std::size_t
-applyTransactions(
-    Application& app,
-    std::shared_ptr<Ledger const> const& built,
-    CanonicalTXSet& txns,
-    std::set<TxID>& failed,
-    OpenView& view,
-    beast::Journal j);
 
 /** Build a new ledger by applying consensus transactions with an explicit
     parallel thread count (0 = sequential baseline, >= 1 = parallel N threads).

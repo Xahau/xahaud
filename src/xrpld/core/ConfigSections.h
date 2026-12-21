@@ -108,6 +108,7 @@ struct ConfigSection
 // as unsupported (i.e. should not become amendment blocked over).
 #define SECTION_IGNORE_AMENDMENTS "ignore_amendments"
 #define SECTION_WORKERS "workers"
+#define SECTION_PARALLEL_TX_THREADS "parallel_tx_threads"
 
 }  // namespace ripple
 

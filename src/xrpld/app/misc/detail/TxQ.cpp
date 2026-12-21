@@ -1834,7 +1834,8 @@ TxQ::accept(Application& app, OpenView& view)
         // current candidate can start a single-tx-per-account wave.
         if (numThreads > 1 && byFee_.size() >= kTxQMinBatch &&
             account.transactions.size() == 1 &&
-            isParallelSafeTxType(candidateIter->txn->getTxnType()))
+            isParallelSafeTxType(candidateIter->txn->getTxnType()) &&
+            !candidateIter->txn->isFieldPresent(sfEmitDetails))
         {
             auto const baseRequiredFee = requiredFeeLevel;
             waveEntries.clear();
@@ -1856,7 +1857,8 @@ TxQ::accept(Application& app, OpenView& view)
                 if (scanAccount.transactions.size() > 1)
                     break;
 
-                if (!isParallelSafeTxType(scanIter->txn->getTxnType()))
+                if (!isParallelSafeTxType(scanIter->txn->getTxnType()) ||
+                    scanIter->txn->isFieldPresent(sfEmitDetails))
                     break;
 
                 extractTxPreGroupKeys(*scanIter->txn, keyBuf);

@@ -22,8 +22,11 @@
 #include <test/jtx.h>
 #include <test/jtx/check.h>
 #include <test/jtx/delivermin.h>
+#include <test/jtx/envconfig.h>
 #include <test/jtx/hook.h>
+#include <test/jtx/paths.h>
 #include <test/jtx/paychan.h>
+#include <test/jtx/sendmax.h>
 #include <test/jtx/token.h>
 #include <test/jtx/uritoken.h>
 #include <xrpld/app/ledger/BuildLedger.h>
@@ -37,8 +40,10 @@
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/tx/apply.h>
 #include <xrpld/app/tx/applySteps.h>
+#include <xrpld/core/Config.h>
 #include <xrpld/ledger/OpenView.h>
 #include <xrpld/ledger/TrackingReadView.h>
+#include <xrpld/nodestore/Database.h>
 #include <xrpl/beast/unit_test.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/STParsedJSON.h>
@@ -289,7 +294,8 @@ public:
         jtx::Env& env,
         std::shared_ptr<Ledger const> const& parent,
         std::vector<std::shared_ptr<STTx const>> const& txs,
-        std::vector<std::size_t> const& threadCounts = {1, 4, 8, 16})
+        std::vector<std::size_t> const& threadCounts = {1, 4, 8, 16},
+        bool expectSpeculativeCommits = false)
     {
         auto const seq = runBuild(env, parent, txs, 0);
         BEAST_EXPECT(seq.ledger != nullptr);
@@ -318,6 +324,8 @@ public:
                 BEAST_EXPECT(par.stats.shadowMismatches == 0);
             }
             BEAST_EXPECT(par.ledger != nullptr);
+            if (expectSpeculativeCommits)
+                BEAST_EXPECT(par.stats.speculativeCommits > 0);
 
             // Bit-for-bit ledger header & state hash equivalence.
             BEAST_EXPECT(par.ledger->info().hash == seq.ledger->info().hash);
@@ -380,7 +388,7 @@ public:
             txs.push_back(jt.stx);
         }
 
-        verifyBitForBit(env, parent, txs);
+        verifyBitForBit(env, parent, txs, {1, 4, 8, 16}, true);
     }
 
     void
@@ -1034,6 +1042,14 @@ public:
         testOpenLedgerAndTxQParallelParity();
         testOpenLedgerOverlayAndPrecomputedPreflight();
         testSHAMapParallelFlushParity();
+        testPrecomputedPreflightEmittedNotReused();
+        testSameWaveEmittedTxBarrier();
+        testMalformedSameIssueOffer();
+        testParallelTxThreadsConfig();
+        testOpenViewCopyPreservesSameLedgerBase();
+        testSuccRangeConflicts();
+        testCircuitBreakerTrips();
+        testSHAMapBackedParallelFlushStoreParity();
         testPreGroupKeyExtraction();
         testPoolDispatchEdgeCases();
         testPoolDispatchExceptionPropagation();
@@ -1512,7 +1528,6 @@ public:
     void
     testSHAMapParallelFlushParity()
     {
-        testPrecomputedPreflightEmittedNotReused();
         testcase("Opt 3: SHAMap parallel flushDirty & updateHash determinism");
         using namespace jtx;
 
@@ -1580,6 +1595,7 @@ public:
         BEAST_EXPECT(txSeq == txPar);
         BEAST_EXPECT(hashSeq == hashPar);
     }
+
     void
     testPrecomputedPreflightEmittedNotReused()
     {
@@ -1599,6 +1615,11 @@ public:
             fee(XRP(1)),
             ter(tesSUCCESS));
         envA.close();
+        // Fund alice (and bob) in B as well, so TxQ::apply does not return
+        // early on a missing source account before reaching the
+        // precomputed-preflight reuse check.
+        envB.fund(XRP(10000), alice, bob);
+        envB.close();
 
         auto jv = pay(alice, bob, XRP(1));
         jv.removeMember(jss::Account);
@@ -1643,6 +1664,7 @@ public:
         auto const pfBefore =
             preflight(envB.app(), snap->rules(), *tx, tapNONE, envB.journal);
         BEAST_EXPECT(!isTesSuccess(pfBefore.ter));
+        BEAST_EXPECT(envB.le(alice));
 
         // Control: without a precomputed result, once SF_EMITTED is set the
         // same txn preflights successfully.
@@ -1660,6 +1682,729 @@ public:
             return res.applied;
         });
         BEAST_EXPECT(res.ter != pfBefore.ter);
+    }
+
+    // Hook (from the PR #1002 review repro) that emits the Payment stored in
+    // its hook parameter "b", rewritten to come from the hook account. It is
+    // installed to fire on URITokenBuy only, so the triggering buy is sent by
+    // the buyer and does not name the hook (token owner) account: pre-grouping
+    // therefore cannot see that the buy and the tx it emits are dependent.
+    static constexpr char const* kReviewEmitHookHex =
+        "0061736D0100000001250660027F7F017F60047F7F7F7F017E60037F7F7E017E60017F"
+        "017E6000017E60027F7F017E02A0010A03656E76025F67000003656E760A686F6F6B5F"
+        "706172616D000103656E7608726F6C6C6261636B000203656E760C6574786E5F726573"
+        "65727665000303656E760A6C65646765725F736571000403656E760C686F6F6B5F6163"
+        "636F756E74000503656E760C6574786E5F64657461696C73000503656E760D6574786E"
+        "5F6665655F62617365000503656E7604656D6974000103656E76066163636570740002"
+        "0302010305030100020627067F01419090040B7F004181100B7F004180080B7F004190"
+        "90040B7F004180080B7F004180080B07080104686F6F6B000A0AC9840001C584000301"
+        "7F027E047F23808080800041306B2201248080808000410141011080808080001A2001"
+        "41E2003A002F0240024041808880800041E8072001412F6A4101108180808000220242"
+        "00550D0041E88F808000410942D80010828080800021020C010B41011083808080001A"
+        "10848080800021032002A72204418C888080006A4181293B000020044186888080006A"
+        "41A0363B000020044180888080006A41A0343B000020044188888080006A2003A72205"
+        "41056A22064118742006410874418080FC07717220064108764180FE03712006411876"
+        "727236020020044182888080006A200541016A22064118742006410874418080FC0771"
+        "7220064108764180FE0371200641187672723602002004418E888080006A4114108580"
+        "8080001A200441A2888080006A41F4001086808080001A20044198898080006A220641"
+        "0036000020044196898080006A41E880013B00002004419B898080006A220541003600"
+        "002004419E898080006A4180888080002004419F016A220710878080800022023C0000"
+        "2004419D898080006A20024208883C00002004419C898080006A20024210883C000020"
+        "0520024218883C00002004419A898080006A20024220883C000020044199898080006A"
+        "20024228883C0000200620024230883C000020044197898080006A2002423888A7413F"
+        "7141C000723A00000240200141204180888080002007108880808000427F550D0041F1"
+        "8F808000410D42DD0010828080800021020C010B41FE8F808000410342DE0010898080"
+        "800021020B200141306A24808080800020020B0B8F0802004180080BE8070000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000041E80F0B196E6F20706172616D00456D697420"
+        "6661696C65642E006F6B00";
+
+    // Build an emitted Payment (owner -> sink) plus the URITokenBuy by buyer
+    // whose hook (on the token owner) emits it, without leaving SF_EMITTED
+    // set in env's HashRouter.
+    struct EmitPair
+    {
+        std::shared_ptr<STTx const> emitter;
+        std::shared_ptr<STTx const> emitted;
+    };
+
+    std::optional<EmitPair>
+    makeEmitPair(
+        jtx::Env& env,
+        jtx::Account const& buyer,
+        std::string const& tokenId,
+        std::shared_ptr<Ledger const> const& parent)
+    {
+        using namespace jtx;
+        auto const emitter = env.jt(uritoken::buy(buyer, tokenId),
+                                    uritoken::amt(XRP(10)),
+                                    fee(XRP(1)))
+                                 .stx;
+
+        auto built = std::make_shared<Ledger>(
+            *parent,
+            parent->info().closeTime + parent->info().closeTimeResolution);
+        OpenView v(&*built);
+        std::vector<uint256> ids;
+        v.setEmittedTxSink(&ids);  // keeps the router clean
+        auto const r = applyTransaction(
+            env.app(),
+            v,
+            *emitter,
+            false,
+            tapNONE,
+            beast::Journal{beast::Journal::getNullSink()});
+        v.setEmittedTxSink(nullptr);
+        if (r != ApplyTransactionResult::Success || ids.size() != 1)
+            return std::nullopt;
+        auto const sle = v.read(keylet::emittedTxn(ids[0]));
+        if (!sle)
+            return std::nullopt;
+        Serializer whole;
+        sle->add(whole);
+        SerialIter wi(whole.slice());
+        SLE again(wi, sle->key());
+        Serializer es;
+        again.getField(sfEmittedTxn).downcast<STObject>().add(es);
+        SerialIter sit(es.slice());
+        auto const emitted = std::make_shared<STTx const>(sit);
+        if (!emitted->isFieldPresent(sfEmitDetails))
+            return std::nullopt;
+        if (env.app().getHashRouter().getFlags(emitted->getTransactionID()) &
+            SF_EMITTED)
+            return std::nullopt;
+        return EmitPair{emitter, emitted};
+    }
+
+    void
+    testSameWaveEmittedTxBarrier()
+    {
+        testcase(
+            "Review: emitted tx (sfEmitDetails) is a serial barrier and is "
+            "never dropped when its emitter is in the same wave");
+        using namespace jtx;
+
+        struct Run
+        {
+            std::shared_ptr<Ledger const> parent;
+            std::shared_ptr<Ledger> ledger;
+            std::set<TxID> failed;
+            ParallelExecStats stats;
+            uint256 emitterId;
+            uint256 emittedId;
+            bool emitterFirst = false;
+            bool routerClean = false;
+        };
+
+        constexpr int kPairs = 12;
+        constexpr int kFill = 40;
+
+        // Each run gets its own freshly built, identically configured
+        // application so no run observes HashRouter flags left by another.
+        auto doRun = [&](std::size_t threads, bool openLedger) -> Run {
+            Run out;
+            Env env{*this};
+            Account const sink{"swe_sink"};
+            env.fund(XRP(10000), sink);
+            std::vector<Account> owners, buyers, fa, fb;
+            for (int i = 0; i < kPairs; ++i)
+            {
+                owners.emplace_back("swe_o_" + std::to_string(i));
+                buyers.emplace_back("swe_b_" + std::to_string(i));
+                env.fund(XRP(10000), owners.back(), buyers.back());
+            }
+            for (int i = 0; i < kFill; ++i)
+            {
+                fa.emplace_back("swe_fa_" + std::to_string(i));
+                fb.emplace_back("swe_fb_" + std::to_string(i));
+                env.fund(XRP(10000), fa.back(), fb.back());
+                if (i % 20 == 0)
+                    env.close();
+            }
+            env.close();
+            for (int i = 0; i < kPairs; ++i)
+            {
+                auto jv = pay(owners[i], sink, XRP(1));
+                jv.removeMember(jss::Account);
+                jv.removeMember(jss::Fee);
+                jv[jss::Sequence] = 0;
+                jv[jss::SigningPubKey] = "";
+                STParsedJSONObject parsed("tx", jv);
+                if (!parsed.object)
+                    continue;
+                Serializer ser;
+                parsed.object->add(ser);
+
+                auto h = hso(std::string(kReviewEmitHookHex));
+                // Fire on URITokenBuy (47) only; bit 22 is SetHook, which is
+                // active high.
+                uint256 on = ~uint256{};
+                on.data()[31 - 47 / 8] &= ~(1 << (47 % 8));
+                on.data()[31 - 22 / 8] &= ~(1 << (22 % 8));
+                h[jss::HookOn] = to_string(on);
+                Json::Value prm;
+                prm["HookParameter"]["HookParameterName"] = "62";
+                prm["HookParameter"]["HookParameterValue"] =
+                    strHex(ser.slice());
+                h["HookParameters"] = Json::arrayValue;
+                h["HookParameters"].append(prm);
+                env(hook(owners[i], {{h}}, 0), fee(XRP(100)), ter(tesSUCCESS));
+                env(uritoken::mint(owners[i], "u"), ter(tesSUCCESS));
+                env(uritoken::sell(
+                        owners[i], strHex(uritoken::tokenid(owners[i], "u"))),
+                    uritoken::amt(XRP(10)),
+                    ter(tesSUCCESS));
+                env.close();
+            }
+            out.parent = env.app().getLedgerMaster().getClosedLedger();
+
+            std::vector<std::shared_ptr<STTx const>> filler;
+            for (int i = 0; i < kFill; ++i)
+                filler.push_back(env.jt(pay(fa[i], fb[i], XRP(1))).stx);
+
+            auto order =
+                [&](std::vector<std::shared_ptr<STTx const>> const& txs) {
+                    CanonicalTXSet set(out.parent->info().hash);
+                    for (auto const& t : txs)
+                        set.insert(t);
+                    std::vector<uint256> ids;
+                    for (auto const& it : set)
+                        ids.push_back(it.first.getTXID());
+                    return ids;
+                };
+
+            std::vector<std::shared_ptr<STTx const>> chosen;
+            for (int i = 0; i < kPairs && chosen.empty(); ++i)
+            {
+                auto const p = makeEmitPair(
+                    env,
+                    buyers[i],
+                    strHex(uritoken::tokenid(owners[i], "u")),
+                    out.parent);
+                if (!p)
+                    continue;
+                auto txs = filler;
+                txs.push_back(p->emitter);
+                txs.push_back(p->emitted);
+                auto const ord = order(txs);
+                auto const ia = std::find(
+                                    ord.begin(),
+                                    ord.end(),
+                                    p->emitter->getTransactionID()) -
+                    ord.begin();
+                auto const ie = std::find(
+                                    ord.begin(),
+                                    ord.end(),
+                                    p->emitted->getTransactionID()) -
+                    ord.begin();
+                if (ia < ie)
+                {
+                    chosen = std::move(txs);
+                    out.emitterId = p->emitter->getTransactionID();
+                    out.emittedId = p->emitted->getTransactionID();
+                    out.emitterFirst = true;
+                }
+            }
+            if (chosen.empty())
+                return out;
+
+            out.routerClean = !(
+                env.app().getHashRouter().getFlags(out.emittedId) & SF_EMITTED);
+
+            if (!openLedger)
+            {
+                CanonicalTXSet set(out.parent->info().hash);
+                for (auto const& t : chosen)
+                    set.insert(t);
+                ParallelExecConfig cfg;
+                cfg.numThreads = threads;
+                cfg.forceParallel = true;
+                out.ledger = buildLedger(
+                    out.parent,
+                    out.parent->info().closeTime +
+                        out.parent->info().closeTimeResolution,
+                    true,
+                    out.parent->info().closeTimeResolution,
+                    env.app(),
+                    set,
+                    out.failed,
+                    beast::Journal{beast::Journal::getNullSink()},
+                    cfg,
+                    &out.stats);
+            }
+            else
+            {
+                out.ledger = std::make_shared<Ledger>(
+                    *out.parent,
+                    out.parent->info().closeTime +
+                        out.parent->info().closeTimeResolution);
+                OpenView v(&*out.ledger);
+                CanonicalTXSet set(out.parent->info().hash);
+                for (auto const& t : chosen)
+                    set.insert(t);
+                std::vector<std::shared_ptr<STTx const>> ordered;
+                for (auto const& it : set)
+                    ordered.push_back(it.second);
+                ParallelExecConfig cfg;
+                cfg.numThreads = threads;
+                cfg.forceParallel = true;
+                applyOpenLedgerTxsParallel(
+                    env.app(),
+                    v,
+                    ordered,
+                    false,
+                    tapNONE,
+                    beast::Journal{beast::Journal::getNullSink()},
+                    cfg,
+                    &out.stats);
+                v.apply(*out.ledger);
+            }
+            return out;
+        };
+
+        for (bool const openLedger : {false, true})
+        {
+            auto const serial = doRun(0, openLedger);
+            BEAST_EXPECT(serial.emitterFirst);
+            if (!serial.emitterFirst || !serial.ledger)
+                continue;
+            BEAST_EXPECT(serial.routerClean);
+            BEAST_EXPECT(serial.ledger->txExists(serial.emitterId));
+            BEAST_EXPECT(serial.ledger->txExists(serial.emittedId));
+
+            for (std::size_t const threads : {std::size_t{4}, std::size_t{8}})
+            {
+                auto const par = doRun(threads, openLedger);
+                BEAST_EXPECT(par.emitterFirst);
+                if (!par.ledger)
+                    continue;
+                BEAST_EXPECT(par.routerClean);
+                BEAST_EXPECT(
+                    par.parent->info().hash == serial.parent->info().hash);
+                BEAST_EXPECT(par.stats.waves > 0);
+                BEAST_EXPECT(par.stats.speculativeCommits > 0);
+                BEAST_EXPECT(par.stats.serialBarriers > 0);
+                BEAST_EXPECT(par.ledger->txExists(par.emitterId));
+                // The emitted tx must be applied exactly as in serial.
+                BEAST_EXPECT(par.ledger->txExists(par.emittedId));
+                BEAST_EXPECT(
+                    par.ledger->info().accountHash ==
+                    serial.ledger->info().accountHash);
+                BEAST_EXPECT(
+                    par.ledger->info().txHash == serial.ledger->info().txHash);
+                if (!openLedger)
+                {
+                    BEAST_EXPECT(
+                        par.ledger->info().hash == serial.ledger->info().hash);
+                    BEAST_EXPECT(par.failed.count(TxID{par.emittedId}) == 0);
+                }
+            }
+        }
+    }
+
+    void
+    testMalformedSameIssueOffer()
+    {
+        testcase(
+            "Review: malformed same-issue (XAH for XAH) offer does not abort "
+            "pre-group key extraction and matches serial");
+        using namespace jtx;
+        Env env{*this};
+        constexpr int N = 40;
+        std::vector<Account> fa, fb;
+        for (int i = 0; i < N; ++i)
+        {
+            fa.emplace_back("mso_a_" + std::to_string(i));
+            fb.emplace_back("mso_b_" + std::to_string(i));
+            env.fund(XRP(10000), fa.back(), fb.back());
+        }
+        env.close();
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+
+        auto const bad = env.jt(offer(fa[0], XRP(1), XRP(2))).stx;
+        BEAST_EXPECT(bad != nullptr);
+        if (!bad)
+            return;
+
+        // Direct pre-group extraction must not trip getBookBase()'s
+        // isConsistent() assertion.
+        std::vector<uint256> keys;
+        extractTxPreGroupKeys(*bad, keys);
+        BEAST_EXPECT(!keys.empty());
+        BEAST_EXPECT(
+            std::find(
+                keys.begin(), keys.end(), keylet::account(fa[0].id()).key) !=
+            keys.end());
+
+        std::vector<std::shared_ptr<STTx const>> txs;
+        for (int i = 1; i < N; ++i)
+            txs.push_back(env.jt(pay(fa[i], fb[i], XRP(1))).stx);
+        txs.push_back(bad);
+
+        verifyBitForBit(env, parent, txs, {1, 4, 8, 16}, true);
+
+        // Open-ledger batch path also pre-groups before preflight.
+        auto runOpen = [&](std::size_t threads) {
+            auto l = std::make_shared<Ledger>(
+                *parent,
+                parent->info().closeTime + parent->info().closeTimeResolution);
+            OpenView v(&*l);
+            ParallelExecConfig cfg;
+            cfg.numThreads = threads;
+            cfg.forceParallel = true;
+            auto const outcomes = applyOpenLedgerTxsParallel(
+                env.app(), v, txs, false, tapNONE, env.journal, cfg, nullptr);
+            v.apply(*l);
+            return std::make_pair(l->info().accountHash, outcomes);
+        };
+        auto const [ahSeq, outSeq] = runOpen(0);
+        for (std::size_t const threads : {std::size_t{4}, std::size_t{8}})
+        {
+            auto const [ahPar, outPar] = runOpen(threads);
+            BEAST_EXPECT(ahPar == ahSeq);
+            BEAST_EXPECT(outPar == outSeq);
+        }
+        BEAST_EXPECT(outSeq.back() == OpenLedgerApplyResult::failure);
+    }
+
+    void
+    testParallelTxThreadsConfig()
+    {
+        testcase("Review: [parallel_tx_threads] operator config knob");
+        using namespace jtx;
+
+        auto parse = [](std::optional<std::string> const& value) {
+            Config c;
+            std::string s = "[server]\nport_rpc\nport_peer\n";
+            if (value)
+                s += "\n[parallel_tx_threads]\n" + *value + "\n";
+            c.loadFromString(s);
+            return c.PARALLEL_TX_THREADS;
+        };
+
+        BEAST_EXPECT(!parse(std::nullopt).has_value());
+        BEAST_EXPECT(parse(std::string("0")) == std::optional<int>{0});
+        BEAST_EXPECT(parse(std::string("1")) == std::optional<int>{1});
+        BEAST_EXPECT(parse(std::string("6")) == std::optional<int>{6});
+        for (auto const* bad : {"-1", "1025", "abc"})
+        {
+            bool threw = false;
+            try
+            {
+                parse(std::string(bad));
+            }
+            catch (std::exception const&)
+            {
+                threw = true;
+            }
+            BEAST_EXPECT(threw);
+        }
+
+        auto const saved = getDefaultParallelTxThreads();
+        struct Restore
+        {
+            std::size_t saved;
+            ~Restore()
+            {
+                setDefaultParallelTxThreads(saved);
+            }
+        } const restore{saved};
+
+        auto const hw = std::thread::hardware_concurrency();
+        std::size_t const autoThreads =
+            hw > 1 ? std::min<std::size_t>(hw, 8) : std::size_t{0};
+
+        auto appThreads = [&](std::optional<std::string> const& value,
+                              std::size_t preset) {
+            setDefaultParallelTxThreads(preset);
+            auto cfg = envconfig([&](std::unique_ptr<Config> c) {
+                if (value)
+                    c->PARALLEL_TX_THREADS = std::stoi(*value);
+                return c;
+            });
+            Env env{*this, std::move(cfg)};
+            return getDefaultParallelTxThreads();
+        };
+
+        // Omitted: auto-detected default is kept (startup does not override).
+        BEAST_EXPECT(appThreads(std::nullopt, autoThreads) == autoThreads);
+        // 0 or 1 disables parallel execution (serial).
+        BEAST_EXPECT(appThreads(std::string("0"), autoThreads) == 0);
+        BEAST_EXPECT(appThreads(std::string("1"), autoThreads) == 0);
+        // Explicit N > 1 is respected.
+        BEAST_EXPECT(appThreads(std::string("3"), 0) == 3);
+        BEAST_EXPECT(appThreads(std::string("12"), 0) == 12);
+    }
+
+    void
+    testOpenViewCopyPreservesSameLedgerBase()
+    {
+        testcase("Review: OpenView copy constructor preserves sameLedgerBase_");
+        using namespace jtx;
+        Env env{*this};
+        Account const a{"ovc_a"}, b{"ovc_b"}, c{"ovc_c"};
+        env.fund(XRP(10000), a, b, c);
+        env.close();
+
+        env(pay(a, b, XRP(1)));
+        env(pay(b, c, XRP(1)));
+        auto const open = env.app().openLedger().current();
+        BEAST_EXPECT(open->txCount() == 2);
+
+        OpenView overlay(same_ledger_overlay, *open);
+        BEAST_EXPECT(overlay.txCount() == 2);
+        OpenView copied(overlay);
+        BEAST_EXPECT(copied.txCount() == overlay.txCount());
+        BEAST_EXPECT(copied.txCount() == 2);
+
+        OpenView plain(&*open);
+        OpenView plainCopy(plain);
+        BEAST_EXPECT(plainCopy.txCount() == 0);
+    }
+
+    void
+    testSuccRangeConflicts()
+    {
+        testcase(
+            "Review: succ() range conflicts are detected without pre-group "
+            "help (cross-currency payments vs new offers)");
+        using namespace jtx;
+        Env env{*this};
+        Account const gw{"src_gw"};
+        auto const USD = gw["USD"];
+        env.fund(XRP(100000), gw);
+
+        // Distinct senders/receivers per payment so the payments do not
+        // collide with each other or with the offers on account keys.
+        constexpr int kOffers = 6;
+        std::vector<Account> makers, buyers, sellers;
+        for (int i = 0; i < kOffers; ++i)
+        {
+            makers.emplace_back("src_m_" + std::to_string(i));
+            buyers.emplace_back("src_p_" + std::to_string(i));
+            sellers.emplace_back("src_q_" + std::to_string(i));
+            env.fund(XRP(100000), makers.back(), buyers.back(), sellers.back());
+            env.trust(
+                USD(100000), makers.back(), buyers.back(), sellers.back());
+            env(pay(gw, makers.back(), USD(1000)));
+            env(pay(gw, sellers.back(), USD(10000)));
+        }
+        env.close();
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+
+        // Payments that buy USD from bob by spending XAH walk the XAH/USD
+        // book with succ(); the makers add offers to that same book. The
+        // payments' pre-group keys (accounts, trust lines) do not include the
+        // book base, so only succRanges() can catch the dependency.
+        std::vector<std::shared_ptr<STTx const>> txs;
+        for (int i = 0; i < kOffers; ++i)
+        {
+            txs.push_back(
+                env.jt(offer(makers[i], XRP(20 + i), USD(10)), fee(XRP(1)))
+                    .stx);
+            txs.push_back(env.jt(pay(buyers[i], sellers[i], USD(5)),
+                                 sendmax(XRP(100)),
+                                 paths(xrpIssue()),
+                                 fee(XRP(1)))
+                              .stx);
+        }
+
+        auto const seq = runBuild(env, parent, txs, 0);
+        std::size_t maxConflicts = 0;
+        for (std::size_t const threads : {std::size_t{4}, std::size_t{8}})
+        {
+            auto const par = runBuild(env, parent, txs, threads, true);
+            BEAST_EXPECT(par.ledger->info().hash == seq.ledger->info().hash);
+            BEAST_EXPECT(
+                par.ledger->info().accountHash ==
+                seq.ledger->info().accountHash);
+            BEAST_EXPECT(par.failed == seq.failed);
+            maxConflicts = std::max(maxConflicts, par.stats.conflicts);
+            log << "succ-range threads=" << threads
+                << " waves=" << par.stats.waves
+                << " specCommits=" << par.stats.speculativeCommits
+                << " conflicts=" << par.stats.conflicts
+                << " preGroupDeferrals=" << par.stats.preGroupDeferrals
+                << std::endl;
+        }
+        BEAST_EXPECT(maxConflicts > 0);
+    }
+
+    void
+    testCircuitBreakerTrips()
+    {
+        testcase(
+            "Review: abort-rate circuit breaker trips on hidden emitted-dir "
+            "conflicts and remaining txs match serial");
+        using namespace jtx;
+        Env env{*this};
+
+        // Independent hook accounts, each emitting one tx. Their pre-group
+        // keys are disjoint, but every emit writes the global emitted
+        // directory, so all but the first speculated emit in a wave conflict
+        // at runtime and the abort-rate breaker trips.
+        constexpr int kEmitters = 40;
+        std::vector<Account> emitters;
+        Account const dest{"cbt_dest"};
+        env.fund(XRP(10000), dest);
+        for (int i = 0; i < kEmitters; ++i)
+        {
+            emitters.emplace_back("cbt_e_" + std::to_string(i));
+            env.fund(XRP(10000), emitters.back());
+            env(hook(emitters.back(), {{hso(emit_tx_wasm)}}, 0),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
+        }
+        env.close();
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+
+        auto makeEmitBlob = [&](Account const& src, Account const& dst) {
+            auto jv = pay(src, dst, XRP(1));
+            jv.removeMember(jss::Account);
+            jv.removeMember(jss::Fee);
+            jv[jss::Sequence] = 0;
+            jv[jss::SigningPubKey] = "";
+            STParsedJSONObject parsed("tx", jv);
+            Serializer ser;
+            parsed.object->add(ser);
+            return strHex(ser.slice());
+        };
+
+        std::vector<std::shared_ptr<STTx const>> txs;
+        for (int i = 0; i < kEmitters; ++i)
+            txs.push_back(env.jt(invoke::invoke(emitters[i]),
+                                 invoke::blob(makeEmitBlob(emitters[i], dest)),
+                                 fee(XRP(1)))
+                              .stx);
+
+        auto const seq = runBuild(env, parent, txs, 0);
+        std::size_t trips = 0;
+        for (std::size_t const threads : {std::size_t{4}, std::size_t{8}})
+        {
+            auto const par = runBuild(env, parent, txs, threads, true);
+            BEAST_EXPECT(par.ledger->info().hash == seq.ledger->info().hash);
+            BEAST_EXPECT(
+                par.ledger->info().accountHash ==
+                seq.ledger->info().accountHash);
+            trips += par.stats.circuitBreakerTrips;
+            log << "breaker threads=" << threads << " waves=" << par.stats.waves
+                << " specCommits=" << par.stats.speculativeCommits
+                << " conflicts=" << par.stats.conflicts
+                << " preGroupDeferrals=" << par.stats.preGroupDeferrals
+                << " breaker=" << par.stats.circuitBreakerTrips
+                << " fallback=" << par.stats.serialFallbackTxs << std::endl;
+        }
+        BEAST_EXPECT(trips > 0);
+    }
+
+    void
+    testSHAMapBackedParallelFlushStoreParity()
+    {
+        testcase(
+            "Review: backed-NodeStore SHAMap parallel flush stores nodes "
+            "(serial vs parallel parity)");
+        using namespace jtx;
+        auto cfg = envconfig([](std::unique_ptr<Config> c) {
+            c->section(ConfigSection::nodeDatabase()).set("type", "memory");
+            return c;
+        });
+        Env env{*this, std::move(cfg)};
+        BEAST_EXPECT(!env.app().config().nullBackend());
+
+        constexpr int N = 300;
+        std::vector<Account> senders, receivers;
+        for (int i = 0; i < N; ++i)
+        {
+            senders.emplace_back("bk_s_" + std::to_string(i));
+            receivers.emplace_back("bk_r_" + std::to_string(i));
+            env.fund(XRP(1000), senders.back(), receivers.back());
+            if ((i + 1) % 50 == 0)
+                env.close();
+        }
+        env.close();
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        std::vector<std::shared_ptr<STTx const>> txs;
+        for (int i = 0; i < N; ++i)
+            txs.push_back(env.jt(pay(senders[i], receivers[i], XRP(5))).stx);
+
+        auto const closeTime =
+            parent->info().closeTime + std::chrono::seconds{4};
+        auto builtRef = std::make_shared<Ledger>(*parent, closeTime);
+        OpenView accum(&*builtRef);
+        for (auto const& tx : txs)
+        {
+            auto const r = apply(env.app(), accum, *tx, tapNONE, env.journal);
+            BEAST_EXPECT(r.applied);
+        }
+
+        auto flushWithThreads = [&](std::size_t threads) {
+            auto const prev = getDefaultParallelTxThreads();
+            setDefaultParallelTxThreads(threads);
+            auto l = std::make_shared<Ledger>(*parent, closeTime);
+            accum.apply(*l);
+            l->updateSkipList();
+            int const asf = l->stateMap().flushDirty(hotACCOUNT_NODE);
+            int const tmf = l->txMap().flushDirty(hotTRANSACTION_NODE);
+            l->unshare();
+            l->setAccepted(closeTime, parent->info().closeTimeResolution, true);
+            setDefaultParallelTxThreads(prev);
+
+            // Root and ledger object must be present in the NodeStore.
+            auto& db = env.app().getNodeStore();
+            auto const stateRoot = db.fetchNodeObject(
+                l->stateMap().getHash().as_uint256(), l->seq());
+            auto const txRoot =
+                db.fetchNodeObject(l->txMap().getHash().as_uint256(), l->seq());
+            return std::make_tuple(
+                asf,
+                tmf,
+                l->info().accountHash,
+                l->info().txHash,
+                l->info().hash,
+                stateRoot != nullptr,
+                txRoot != nullptr);
+        };
+
+        auto const s = flushWithThreads(0);
+        auto const p = flushWithThreads(8);
+        BEAST_EXPECT(std::get<0>(s) > 0);
+        BEAST_EXPECT(std::get<1>(s) > 0);
+        BEAST_EXPECT(std::get<0>(s) == std::get<0>(p));
+        BEAST_EXPECT(std::get<1>(s) == std::get<1>(p));
+        BEAST_EXPECT(std::get<2>(s) == std::get<2>(p));
+        BEAST_EXPECT(std::get<3>(s) == std::get<3>(p));
+        BEAST_EXPECT(std::get<4>(s) == std::get<4>(p));
+        BEAST_EXPECT(std::get<5>(p));
+        BEAST_EXPECT(std::get<6>(p));
+        log << "backed flush stored stateRoot seq=" << std::get<5>(s)
+            << " par=" << std::get<5>(p) << std::endl;
     }
 };
 
