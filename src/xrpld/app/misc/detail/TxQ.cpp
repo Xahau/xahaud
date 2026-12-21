@@ -317,7 +317,14 @@ TxQ::MaybeTx::MaybeTx(
 }
 
 ApplyResult
-TxQ::MaybeTx::apply(Application& app, OpenView& view, beast::Journal j)
+TxQ::MaybeTx::applyWork(
+    Application& app,
+    OpenView& view,
+    TxID const& txID,
+    ApplyFlags flags,
+    std::optional<PreflightResult const>& pfresult,
+    bool& pfUpdated,
+    beast::Journal j)
 {
     // If the rules or flags change, preflight again
     XRPL_ASSERT(
@@ -333,11 +340,19 @@ TxQ::MaybeTx::apply(Application& app, OpenView& view, beast::Journal j)
 
         pfresult.emplace(
             preflight(app, view.rules(), pfresult->tx, flags, pfresult->j));
+        pfUpdated = true;
     }
 
     auto pcresult = preclaim(*pfresult, app, view);
 
     return doApply(pcresult, app, view);
+}
+
+ApplyResult
+TxQ::MaybeTx::apply(Application& app, OpenView& view, beast::Journal j)
+{
+    bool pfUpdated = false;
+    return applyWork(app, view, txID, flags, pfresult, pfUpdated, j);
 }
 
 TxQ::TxQAccount::TxQAccount(std::shared_ptr<STTx const> const& txn)
@@ -390,6 +405,7 @@ TxQ::TxQ(Setup const& setup, beast::Journal j)
 
 TxQ::~TxQ()
 {
+    byReady_.clear();
     byFee_.clear();
 }
 
@@ -468,24 +484,41 @@ TxQ::canBeHeld(
     return telCAN_NOT_QUEUE_FULL;
 }
 
-auto
-TxQ::erase(TxQ::FeeMultiSet::const_iterator_type candidateIter)
-    -> FeeMultiSet::iterator_type
+void
+TxQ::insertIntoReady(MaybeTx& candidate)
 {
-    auto& txQAccount = byAccount_.at(candidateIter->account);
-    auto const seqProx = candidateIter->seqProxy;
-    auto const newCandidateIter = byFee_.erase(candidateIter);
-    // Now that the candidate has been removed from the
-    // intrusive list remove it from the TxQAccount
-    // so the memory can be freed.
-    [[maybe_unused]] auto const found = txQAccount.remove(seqProx);
-    XRPL_ASSERT(found, "ripple::TxQ::erase : account removed");
+    if (!candidate.byReadyListHook.is_linked())
+        byReady_.insert(candidate);
+}
 
-    return newCandidateIter;
+void
+TxQ::removeFromReady(MaybeTx const& candidate)
+{
+    if (candidate.byReadyListHook.is_linked())
+        byReady_.erase(byReady_.iterator_to(candidate));
+}
+
+void
+TxQ::eraseCandidate(
+    TxQAccount& txQAccount,
+    TxQAccount::TxMap::iterator accountIter)
+{
+    bool const wasFront = (accountIter == txQAccount.transactions.begin());
+    auto& candidate = accountIter->second;
+    removeFromReady(candidate);
+    byFee_.erase(byFee_.iterator_to(candidate));
+    txQAccount.transactions.erase(accountIter);
+
+    if (wasFront && !txQAccount.transactions.empty())
+    {
+        auto& newFront = txQAccount.transactions.begin()->second;
+        if (newFront.seqProxy.isSeq())
+            insertIntoReady(newFront);
+    }
 }
 
 auto
-TxQ::eraseAndAdvance(TxQ::FeeMultiSet::const_iterator_type candidateIter)
+TxQ::erase(TxQ::FeeMultiSet::const_iterator_type candidateIter)
     -> FeeMultiSet::iterator_type
 {
     auto& txQAccount = byAccount_.at(candidateIter->account);
@@ -493,34 +526,23 @@ TxQ::eraseAndAdvance(TxQ::FeeMultiSet::const_iterator_type candidateIter)
         txQAccount.transactions.find(candidateIter->seqProxy);
     XRPL_ASSERT(
         accountIter != txQAccount.transactions.end(),
-        "ripple::TxQ::eraseAndAdvance : account found");
-
-    // Note that sequence-based transactions must be applied in sequence order
-    // from smallest to largest.  But ticket-based transactions can be
-    // applied in any order.
-    XRPL_ASSERT(
-        candidateIter->seqProxy.isTicket() ||
-            accountIter == txQAccount.transactions.begin(),
-        "ripple::TxQ::eraseAndAdvance : ticket or sequence");
-    XRPL_ASSERT(
-        byFee_.iterator_to(accountIter->second) == candidateIter,
-        "ripple::TxQ::eraseAndAdvance : found in byFee");
-    auto const accountNextIter = std::next(accountIter);
-
-    // Check if the next transaction for this account is earlier in the queue,
-    // which means we skipped it earlier, and need to try it again.
-    auto const feeNextIter = std::next(candidateIter);
-    bool const useAccountNext =
-        accountNextIter != txQAccount.transactions.end() &&
-        accountNextIter->first > candidateIter->seqProxy &&
-        (feeNextIter == byFee_.end() ||
-         byFee_.value_comp()(accountNextIter->second, *feeNextIter));
-
-    auto const candidateNextIter = byFee_.erase(candidateIter);
+        "ripple::TxQ::erase : account found");
+    bool const wasFront = (accountIter == txQAccount.transactions.begin());
+    removeFromReady(accountIter->second);
+    auto const newCandidateIter = byFee_.erase(candidateIter);
+    // Now that the candidate has been removed from the
+    // intrusive lists remove it from the TxQAccount
+    // so the memory can be freed.
     txQAccount.transactions.erase(accountIter);
 
-    return useAccountNext ? byFee_.iterator_to(accountNextIter->second)
-                          : candidateNextIter;
+    if (wasFront && !txQAccount.transactions.empty())
+    {
+        auto& newFront = txQAccount.transactions.begin()->second;
+        if (newFront.seqProxy.isSeq())
+            insertIntoReady(newFront);
+    }
+
+    return newCandidateIter;
 }
 
 auto
@@ -529,11 +551,20 @@ TxQ::erase(
     TxQ::TxQAccount::TxMap::const_iterator begin,
     TxQ::TxQAccount::TxMap::const_iterator end) -> TxQAccount::TxMap::iterator
 {
+    bool const wasFront = (begin == txQAccount.transactions.begin());
     for (auto it = begin; it != end; ++it)
     {
+        removeFromReady(it->second);
         byFee_.erase(byFee_.iterator_to(it->second));
     }
-    return txQAccount.transactions.erase(begin, end);
+    auto const ret = txQAccount.transactions.erase(begin, end);
+    if (wasFront && !txQAccount.transactions.empty())
+    {
+        auto& newFront = txQAccount.transactions.begin()->second;
+        if (newFront.seqProxy.isSeq())
+            insertIntoReady(newFront);
+    }
+    return ret;
 }
 
 ApplyResult
@@ -1378,11 +1409,24 @@ TxQ::apply(
     // Don't allow soft failures, which can lead to retries
     flags &= ~tapRETRY;
 
-    auto& candidate = accountIter->second.add(
-        {tx, transactionID, feeLevelPaid, flags, pfresult});
+    auto& txQAcct = accountIter->second;
+    if (tx->getSeqProxy().isSeq() && !txQAcct.transactions.empty())
+    {
+        auto& oldFront = txQAcct.transactions.begin()->second;
+        if (oldFront.seqProxy.isSeq() && tx->getSeqProxy() < oldFront.seqProxy)
+            removeFromReady(oldFront);
+    }
 
-    // Then index it into the byFee lookup.
+    auto& candidate =
+        txQAcct.add({tx, transactionID, feeLevelPaid, flags, pfresult});
+
+    // Then index it into the byFee and byReady lookups.
     byFee_.insert(candidate);
+    if (candidate.seqProxy.isTicket() ||
+        &candidate == &txQAcct.transactions.begin()->second)
+    {
+        insertIntoReady(candidate);
+    }
     JLOG(j_.debug()) << "Added transaction " << candidate.txID
                      << " with result " << transToken(pfresult.ter) << " from "
                      << (accountIsInQueue ? "existing" : "new") << " account "
@@ -1484,9 +1528,8 @@ TxQ::accept(Application& app, OpenView& view)
 
     auto ledgerChanged = false;
 
-    std::lock_guard lock(mutex_);
-
-    auto const metricsSnapshot = feeMetrics_.getSnapshot();
+    // Debug, cron, and emitted-dir injections only touch view and
+    // debugTxInjectMutex, so run them before acquiring TxQ::mutex_.
 
     // try to inject any debug txns waiting in the debug queue
     {
@@ -1579,142 +1622,150 @@ TxQ::accept(Application& app, OpenView& view)
     // Inject emitted transactions if any
     ledgerChanged |= processEmittedDir(app, view, &view, j_);
 
-    // When eraseAndAdvance() jumps backward to an account's newly-unblocked
-    // next-sequence tx that was skipped earlier in byFee_, resumeIter records
-    // the farthest forward position already reached in byFee_. That lets us
-    // follow any newly-unblocked chain for that account before resumeIter and
-    // then jump straight back to resumeIter in O(1), avoiding O(N^2) re-scans
-    // of already-skipped non-first-sequence entries.
-    std::optional<FeeMultiSet::iterator> resumeIter;
+    std::unique_lock<std::mutex> lock(mutex_);
 
-    auto advanceAfterOutcome = [&](FeeMultiSet::iterator& iter,
-                                   TxQAccount& account,
-                                   FeeMultiSet::iterator nextForward,
-                                   bool removed) {
-        if (!resumeIter)
+    auto const metricsSnapshot = feeMetrics_.getSnapshot();
+
+    // Incremental open-ledger fee threshold cache: avoids recomputing
+    // target * target and mulDiv when view.txCount() is unchanged or below
+    // target, while staying bit-for-bit identical to
+    // FeeMetrics::scaleFeeLevel(metricsSnapshot, view).
+    struct OpenLedgerFeeCache
+    {
+        std::size_t const target;
+        std::uint64_t const targetSq;
+        FeeLevel64 const multiplier;
+        std::size_t lastTxCount;
+        FeeLevel64 cachedLevel;
+
+        OpenLedgerFeeCache(
+            FeeMetrics::Snapshot const& snapshot,
+            std::size_t initialTxCount)
+            : target(snapshot.txnsExpected)
+            , targetSq(
+                  static_cast<std::uint64_t>(target) *
+                  static_cast<std::uint64_t>(target))
+            , multiplier(snapshot.escalationMultiplier)
+            , lastTxCount(initialTxCount)
+            , cachedLevel(compute(initialTxCount))
         {
-            if (removed && iter != nextForward)
-                resumeIter = nextForward;
-            return;
         }
 
-        // Inside a backward-jump chain for account: if this tx was removed
-        // and the account's new front sequence tx also lies strictly before
-        // *resumeIter, process it next.
-        if (removed && !account.transactions.empty())
+        FeeLevel64
+        compute(std::size_t current) const
         {
-            auto const nextAcct = account.transactions.begin();
-            if (nextAcct->first.isSeq() &&
-                (*resumeIter == byFee_.end() ||
-                 byFee_.value_comp()(nextAcct->second, **resumeIter)))
+            if (current > target)
             {
-                iter = byFee_.iterator_to(nextAcct->second);
-                return;
+                return mulDiv(
+                           multiplier,
+                           static_cast<std::uint64_t>(current) *
+                               static_cast<std::uint64_t>(current),
+                           targetSq)
+                    .value_or(static_cast<FeeLevel64>(ripple::muldiv_max));
             }
+            return baseLevel;
         }
 
-        iter = *resumeIter;
-        resumeIter.reset();
+        FeeLevel64
+        get(std::size_t current)
+        {
+            if (current != lastTxCount)
+            {
+                lastTxCount = current;
+                cachedLevel =
+                    (current <= target) ? baseLevel : compute(current);
+            }
+            return cachedLevel;
+        }
     };
 
-    auto handleOutcome = [&](FeeMultiSet::iterator& iter,
-                             TxQAccount& account,
+    OpenLedgerFeeCache feeCache(metricsSnapshot, view.txCount());
+
+    auto handleOutcome = [&](TxQAccount& account,
+                             TxQAccount::TxMap::iterator accountIter,
                              TER txnResult,
                              bool didApply) {
+        auto& candidate = accountIter->second;
         if (didApply)
         {
             // Remove the candidate from the queue
-            JLOG(j_.debug()) << "Queued transaction " << iter->txID
+            JLOG(j_.debug()) << "Queued transaction " << candidate.txID
                              << " applied successfully with "
                              << transToken(txnResult) << ". Remove from queue.";
 
-            auto const nextForward = std::next(iter);
-            if (resumeIter && iter == *resumeIter)
-                *resumeIter = nextForward;
-            iter = eraseAndAdvance(iter);
+            eraseCandidate(account, accountIter);
             ledgerChanged = true;
-            advanceAfterOutcome(iter, account, nextForward, true);
         }
         else if (
             isTefFailure(txnResult) || isTemMalformed(txnResult) ||
-            iter->retriesRemaining <= 0)
+            candidate.retriesRemaining <= 0)
         {
-            if (iter->retriesRemaining <= 0)
+            if (candidate.retriesRemaining <= 0)
                 account.retryPenalty = true;
             else
                 account.dropPenalty = true;
             JLOG(j_.debug())
-                << "Queued transaction " << iter->txID << " failed with "
+                << "Queued transaction " << candidate.txID << " failed with "
                 << transToken(txnResult) << ". Remove from queue.";
-            auto const nextForward = std::next(iter);
-            if (resumeIter && iter == *resumeIter)
-                *resumeIter = nextForward;
-            iter = eraseAndAdvance(iter);
-            advanceAfterOutcome(iter, account, nextForward, true);
+            eraseCandidate(account, accountIter);
         }
         else
         {
             JLOG(j_.debug())
-                << "Queued transaction " << iter->txID << " failed with "
+                << "Queued transaction " << candidate.txID << " failed with "
                 << transToken(txnResult) << ". Leave in queue."
-                << " Applied: " << didApply << ". Flags: " << iter->flags;
-            if (account.retryPenalty && iter->retriesRemaining > 2)
-                iter->retriesRemaining = 1;
+                << " Applied: " << didApply << ". Flags: " << candidate.flags;
+            if (account.retryPenalty && candidate.retriesRemaining > 2)
+                candidate.retriesRemaining = 1;
             else
-                --iter->retriesRemaining;
-            iter->lastResult = txnResult;
+                --candidate.retriesRemaining;
+            candidate.lastResult = txnResult;
             if (account.dropPenalty && account.transactions.size() > 1 &&
                 isFull<95>())
             {
                 // The queue is close to full, this account has multiple
                 // txs queued, and this account has had a transaction
                 // fail.
-                if (iter->seqProxy.isTicket())
+                if (candidate.seqProxy.isTicket())
                 {
                     // Since the failed transaction has a ticket, order
                     // doesn't matter.  Drop this one.
                     JLOG(j_.info()) << "Queue is nearly full, and transaction "
-                                    << iter->txID << " failed with "
+                                    << candidate.txID << " failed with "
                                     << transToken(txnResult)
                                     << ". Removing ticketed tx from account "
                                     << account.account;
-                    auto const nextForward = std::next(iter);
-                    if (resumeIter && iter == *resumeIter)
-                        *resumeIter = nextForward;
-                    iter = eraseAndAdvance(iter);
-                    advanceAfterOutcome(iter, account, nextForward, true);
+                    eraseCandidate(account, accountIter);
                 }
                 else
                 {
                     // Even though we're giving this transaction another
                     // chance, chances are it won't recover. To avoid
                     // making things worse, drop the _last_ transaction for
-                    // this account.
-                    auto dropRIter = account.transactions.rbegin();
+                    // this account. Leave candidate in the queue, but
+                    // unlink it from byReady_ so it is not retried in this
+                    // accept() pass.
+                    removeFromReady(candidate);
+                    auto lastIter = std::prev(account.transactions.end());
                     XRPL_ASSERT(
-                        dropRIter->second.account == iter->account,
+                        lastIter->second.account == candidate.account,
                         "ripple::TxQ::accept : account check");
 
                     JLOG(j_.info()) << "Queue is nearly full, and transaction "
-                                    << iter->txID << " failed with "
+                                    << candidate.txID << " failed with "
                                     << transToken(txnResult)
                                     << ". Removing last item from account "
                                     << account.account;
-                    auto endIter = byFee_.iterator_to(dropRIter->second);
-                    if (endIter != iter)
-                    {
-                        if (resumeIter && endIter == *resumeIter)
-                            *resumeIter = std::next(*resumeIter);
-                        erase(endIter);
-                    }
-                    ++iter;
-                    advanceAfterOutcome(iter, account, iter, false);
+                    if (lastIter != accountIter)
+                        eraseCandidate(account, lastIter);
                 }
             }
             else
             {
-                ++iter;
-                advanceAfterOutcome(iter, account, iter, false);
+                // Leave candidate in byFee_ / account.transactions, but
+                // unlink from byReady_ so it is not retried in this accept()
+                // pass. The rebuild at the end of accept() restores it.
+                removeFromReady(candidate);
             }
         }
     };
@@ -1730,9 +1781,19 @@ TxQ::accept(Application& app, OpenView& view)
     std::size_t const waveThreads =
         std::min<std::size_t>(numThreads, kTxQMaxWaveThreads);
     std::size_t const maxWave = std::max<std::size_t>(waveThreads * 8, 64);
-    std::size_t const maxWaveScan = maxWave * 2;
 
-    std::vector<FeeMultiSet::iterator> waveIters;
+    struct WaveEntry
+    {
+        std::shared_ptr<STTx const> txn;
+        AccountID account;
+        SeqProxy seqProxy;
+        TxID txID;
+        FeeLevel64 feeLevel;
+        ApplyFlags flags;
+        std::optional<PreflightResult const> pfresult;
+    };
+
+    std::vector<WaveEntry> waveEntries;
     std::vector<TxQWaveItem> waveItems;
     std::vector<TxQWaveOutcome> waveOutcomes;
     std::vector<uint256> keyBuf;
@@ -1749,33 +1810,21 @@ TxQ::accept(Application& app, OpenView& view)
     std::unordered_set<uint256, KeyFastHash> waveKeys;
     if (numThreads > 1 && byFee_.size() >= kTxQMinBatch)
     {
-        waveIters.reserve(maxWave);
+        waveEntries.reserve(maxWave);
         waveItems.reserve(maxWave);
         waveOutcomes.reserve(maxWave);
         keyBuf.reserve(8);
         waveKeys.reserve(maxWave * 4);
     }
 
-    for (auto candidateIter = byFee_.begin(); candidateIter != byFee_.end();)
+    while (!byReady_.empty())
     {
-        auto& account = byAccount_.at(candidateIter->account);
-        auto const beginIter = account.transactions.begin();
-        if (candidateIter->seqProxy.isSeq() &&
-            candidateIter->seqProxy > beginIter->first)
-        {
-            // There is a sequence transaction at the front of the queue and
-            // candidate has a later sequence, so skip this candidate.  We
-            // need to process sequence-based transactions in sequence order.
-            JLOG(j_.trace())
-                << "Skipping queued transaction " << candidateIter->txID
-                << " from account " << candidateIter->account
-                << " as it is not the first.";
-            candidateIter++;
-            continue;
-        }
-
-        auto const requiredFeeLevel =
-            getRequiredFeeLevel(view, tapNONE, metricsSnapshot, lock);
+        auto const candidateIter = byReady_.begin();
+        auto const requiredFeeLevel = feeCache.get(view.txCount());
+        XRPL_ASSERT(
+            requiredFeeLevel ==
+                FeeMetrics::scaleFeeLevel(metricsSnapshot, view),
+            "ripple::TxQ::accept : incremental fee level mismatch");
         auto const feeLevelPaid = candidateIter->feeLevel;
         JLOG(j_.trace()) << "Queued transaction " << candidateIter->txID
                          << " from account " << candidateIter->account
@@ -1784,36 +1833,32 @@ TxQ::accept(Application& app, OpenView& view)
         if (feeLevelPaid < requiredFeeLevel)
             break;
 
+        auto& account = byAccount_.at(candidateIter->account);
+
         // Try to dispatch a pre-grouped wave speculatively in parallel when
         // the queue has enough backlog to amortize pool dispatch and the
         // current candidate can start a single-tx-per-account wave.
-        if (!resumeIter && numThreads > 1 && byFee_.size() >= kTxQMinBatch &&
+        if (numThreads > 1 && byFee_.size() >= kTxQMinBatch &&
             account.transactions.size() == 1 &&
             isParallelSafeTxType(candidateIter->txn->getTxnType()))
         {
             auto const baseRequiredFee = requiredFeeLevel;
-            waveIters.clear();
+            waveEntries.clear();
             waveItems.clear();
             waveKeys.clear();
 
-            std::size_t scanned = 0;
-            for (auto scanIter = candidateIter; scanIter != byFee_.end() &&
-                 waveIters.size() < maxWave && scanned < maxWaveScan;
-                 ++scanIter, ++scanned)
+            for (auto scanIter = candidateIter;
+                 scanIter != byReady_.end() && waveEntries.size() < maxWave;
+                 ++scanIter)
             {
                 if (scanIter->feeLevel < baseRequiredFee)
                     break;
 
                 auto const& scanAccount = byAccount_.at(scanIter->account);
-                auto const scanBegin = scanAccount.transactions.begin();
-                if (scanIter->seqProxy.isSeq() &&
-                    scanIter->seqProxy > scanBegin->first)
-                    continue;
-
-                // If this account has multiple queued txs, eraseAndAdvance()
-                // may jump backward in byFee_ to a higher-fee next-sequence tx
-                // that was previously skipped; stop the wave here so the
-                // sequential path handles the exact jump-back.
+                // If this account has multiple queued txs, applying its front
+                // tx may promote a higher-fee next-sequence tx into byReady_
+                // ahead of later wave entries; stop the wave here so the
+                // sequential path handles the exact promotion order.
                 if (scanAccount.transactions.size() > 1)
                     break;
 
@@ -1836,46 +1881,63 @@ TxQ::accept(Application& app, OpenView& view)
                 for (auto const& k : keyBuf)
                     waveKeys.insert(k);
 
-                waveIters.push_back(scanIter);
-                waveItems.push_back(TxQWaveItem{
-                    scanIter->txn.get(),
-                    &*scanIter->pfresult,
-                    scanIter->flags});
+                waveEntries.push_back(WaveEntry{
+                    scanIter->txn,
+                    scanIter->account,
+                    scanIter->seqProxy,
+                    scanIter->txID,
+                    scanIter->feeLevel,
+                    scanIter->flags,
+                    scanIter->pfresult});
             }
 
-            if (waveIters.size() >= kTxQMinWave)
+            if (waveEntries.size() >= kTxQMinWave)
             {
+                for (auto const& entry : waveEntries)
+                {
+                    waveItems.push_back(TxQWaveItem{
+                        entry.txn.get(), &*entry.pfresult, entry.flags});
+                }
+
+                // Release TxQ::mutex_ while executing the wave on OpenView so
+                // concurrent readers (getMetrics, getAccountTxs, doRPC, etc.)
+                // are not blocked during transaction execution.
+                lock.unlock();
                 std::size_t const processed = applyTxQWaveParallel(
                     app,
                     view,
                     waveItems,
                     waveOutcomes,
                     [&](std::size_t idx) {
-                        auto const req = getRequiredFeeLevel(
-                            view, tapNONE, metricsSnapshot, lock);
-                        return waveIters[idx]->feeLevel >= req;
+                        auto const req = feeCache.get(view.txCount());
+                        return waveEntries[idx].feeLevel >= req;
                     },
                     j_,
                     waveThreads);
+                lock.lock();
 
                 for (std::size_t idx = 0; idx < processed; ++idx)
                 {
-                    // Advance past any skipped items before waveIters[idx].
-                    while (candidateIter != waveIters[idx])
-                        ++candidateIter;
+                    auto const& entry = waveEntries[idx];
+                    auto acctIt = byAccount_.find(entry.account);
+                    if (acctIt == byAccount_.end())
+                        continue;
+                    auto txIt =
+                        acctIt->second.transactions.find(entry.seqProxy);
+                    if (txIt == acctIt->second.transactions.end() ||
+                        txIt->second.txID != entry.txID)
+                        continue;
 
                     if (waveOutcomes[idx].updatedPreflight)
-                        candidateIter->pfresult.emplace(
+                        txIt->second.pfresult.emplace(
                             *waveOutcomes[idx].updatedPreflight);
 
-                    auto& waveAccount = byAccount_.at(candidateIter->account);
                     auto const [txnResult, didApply, _metadata] =
                         waveOutcomes[idx].result;
-                    handleOutcome(
-                        candidateIter, waveAccount, txnResult, didApply);
+                    handleOutcome(acctIt->second, txIt, txnResult, didApply);
                 }
 
-                if (processed < waveIters.size())
+                if (processed < waveEntries.size())
                     break;
                 continue;
             }
@@ -1884,10 +1946,33 @@ TxQ::accept(Application& app, OpenView& view)
         JLOG(j_.trace()) << "Applying queued transaction "
                          << candidateIter->txID << " to open ledger.";
 
-        auto const [txnResult, didApply, _metadata] =
-            candidateIter->apply(app, view, j_);
+        // Snapshot value-owned work so TxQ::mutex_ can be released during
+        // preclaim/doApply without holding pointers into TxQ containers.
+        auto workTxn = candidateIter->txn;
+        auto const workAccount = candidateIter->account;
+        auto const workSeqProxy = candidateIter->seqProxy;
+        auto const workTxID = candidateIter->txID;
+        auto const workFlags = candidateIter->flags;
+        std::optional<PreflightResult const> workPf(candidateIter->pfresult);
+        bool pfUpdated = false;
 
-        handleOutcome(candidateIter, account, txnResult, didApply);
+        lock.unlock();
+        auto const [txnResult, didApply, _metadata] = MaybeTx::applyWork(
+            app, view, workTxID, workFlags, workPf, pfUpdated, j_);
+        lock.lock();
+
+        auto acctIt = byAccount_.find(workAccount);
+        if (acctIt == byAccount_.end())
+            continue;
+        auto txIt = acctIt->second.transactions.find(workSeqProxy);
+        if (txIt == acctIt->second.transactions.end() ||
+            txIt->second.txID != workTxID)
+            continue;
+
+        if (pfUpdated && workPf)
+            txIt->second.pfresult.emplace(*workPf);
+
+        handleOutcome(acctIt->second, txIt, txnResult, didApply);
     }
 
     // All transactions that can be moved out of the queue into the open
@@ -1901,23 +1986,23 @@ TxQ::accept(Application& app, OpenView& view)
         parentHash_ = parentHash;
 
     [[maybe_unused]] auto const startingSize = byFee_.size();
-    // byFee_ doesn't "own" the candidate objects inside it, so it's
-    // perfectly safe to wipe it and start over, repopulating from
+    // byFee_ and byReady_ don't "own" the candidate objects inside them, so
+    // it's perfectly safe to wipe them and start over, repopulating from
     // byAccount_.
-    //
-    // In the absence of a "re-sort the list in place" function, this
-    // was the fastest method tried to repopulate the list.
-    // Other methods included: create a new list and moving items over one at a
-    // time, create a new list and merge the old list into it.
+    byReady_.clear();
     byFee_.clear();
 
     MaybeTx::parentHashComp = parentHash;
 
     for (auto& [_, account] : byAccount_)
     {
-        for (auto& [_, candidate] : account.transactions)
+        bool first = true;
+        for (auto& [seqProx, candidate] : account.transactions)
         {
             byFee_.insert(candidate);
+            if (first || seqProx.isTicket())
+                byReady_.insert(candidate);
+            first = false;
         }
     }
     XRPL_ASSERT(
