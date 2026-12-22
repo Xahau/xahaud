@@ -106,7 +106,11 @@ void
 hookon::operator()(Json::Value& jv) const
 {
     if (on_)
+    {
+        jv.removeMember(jss::HookOnIncoming);
+        jv.removeMember(jss::HookOnOutgoing);
         jv[jss::HookOn] = to_string(*on_);
+    }
     else
     {
         jv.removeMember(jss::HookOn);
