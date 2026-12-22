@@ -321,8 +321,11 @@ doExportInfo(RPC::JsonContext& context)
              k = *next)
         {
             auto const sle = view.read(Keylet{ltEXPORTED_TXN, *next});
-            if (!sle || ++n > 400)
+            if (!sle)
                 continue;
+            // (no further than is reported: the rest would only be walked)
+            if (++n > 400)
+                break;
             auto& o = pending.append(Json::objectValue);
             o[jss::index] = to_string(*next);
             o["owner"] = toBase58(sle->getAccountID(sfOwner));
