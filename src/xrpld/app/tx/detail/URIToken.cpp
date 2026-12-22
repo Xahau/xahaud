@@ -33,17 +33,21 @@
 
 namespace ripple {
 
+std::uint32_t
+URIToken::getFlagsMask(PreflightContext const& ctx)
+{
+    auto const tt = ctx.tx.getTxnType();
+    if (tt == ttURITOKEN_MINT)
+        return ctx.rules.enabled(featureSequentialURIToken)
+            ? tfURITokenSequentialMintMask
+            : tfURITokenMintMask;
+
+    return tfURITokenNonMintMask;
+}
+
 NotTEC
 URIToken::preflight(PreflightContext const& ctx)
 {
-    if (!ctx.rules.enabled(featureURIToken))
-        return temDISABLED;
-
-    NotTEC const ret{preflight1(ctx)};
-    if (!isTesSuccess(ret))
-        return ret;
-
-    uint32_t flags = ctx.tx.getFlags();
     auto const tt = ctx.tx.getTxnType();
 
     // the validation for amount is the same regardless of which txn is appears
@@ -54,14 +58,14 @@ URIToken::preflight(PreflightContext const& ctx)
 
         if (!isLegalNet(amt) || amt.signum() < 0)
         {
-            JLOG(ctx.j.warn()) << "Malformed transaction. Negative or "
-                                  "invalid amount/currency specified.";
+            JLOG(ctx.j.trace()) << "Malformed transaction. Negative or "
+                                   "invalid amount/currency specified.";
             return temBAD_AMOUNT;
         }
 
         if (isBadCurrency(amt.getCurrency()))
         {
-            JLOG(ctx.j.warn()) << "Malformed transaction. Bad currency.";
+            JLOG(ctx.j.trace()) << "Malformed transaction. Bad currency.";
             return temBAD_CURRENCY;
         }
 
@@ -74,9 +78,9 @@ URIToken::preflight(PreflightContext const& ctx)
             }
             else
             {
-                JLOG(ctx.j.warn()) << "Malformed transaction. "
-                                   << "If no sell-to destination is specified "
-                                      "then a non-zero price must be set.";
+                JLOG(ctx.j.trace()) << "Malformed transaction. "
+                                    << "If no sell-to destination is specified "
+                                       "then a non-zero price must be set.";
                 return temMALFORMED;
             }
         }
@@ -94,9 +98,9 @@ URIToken::preflight(PreflightContext const& ctx)
     {
         auto const uri = ctx.tx.getFieldVL(sfURI);
 
-        if (uri.size() < 1 || uri.size() > 256)
+        if (uri.size() < 1 || uri.size() > maxURITokenURILength)
         {
-            JLOG(ctx.j.warn())
+            JLOG(ctx.j.trace())
                 << "Malformed transaction. URI must be at least 1 "
                    "character and no more than 256 characters.";
             return temMALFORMED;
@@ -104,8 +108,8 @@ URIToken::preflight(PreflightContext const& ctx)
 
         if (!isValidUTF8(makeSlice(uri)))
         {
-            JLOG(ctx.j.warn()) << "Malformed transaction. URI must be a "
-                                  "valid utf-8 string.";
+            JLOG(ctx.j.trace()) << "Malformed transaction. URI must be a "
+                                   "valid utf-8 string.";
             return temMALFORMED;
         }
 
@@ -119,47 +123,24 @@ URIToken::preflight(PreflightContext const& ctx)
         }
     }
 
-    switch (tt)
+    // flag masks are checked in getFlagsMask
+    if (tt == ttURITOKEN_MINT)
     {
-        case ttURITOKEN_MINT: {
-            bool const seqEnabled =
-                ctx.rules.enabled(featureSequentialURIToken);
+        bool const seqEnabled = ctx.rules.enabled(featureSequentialURIToken);
 
-            if (flags &
-                (seqEnabled ? tfURITokenSequentialMintMask
-                            : tfURITokenMintMask))
-                return temINVALID_FLAG;
+        bool const precommit = ctx.tx.isFieldPresent(sfURITokenMaxSequence) ||
+            ctx.tx.isFieldPresent(sfExpiration);
 
-            bool const precommit =
-                ctx.tx.isFieldPresent(sfURITokenMaxSequence) ||
-                ctx.tx.isFieldPresent(sfExpiration);
+        if (precommit && !seqEnabled)
+            return temDISABLED;
 
-            if (precommit && !seqEnabled)
-                return temDISABLED;
+        // precommitments only make sense on a sequential mint
+        if (precommit && !(ctx.tx.getFlags() & tfSequential))
+            return temMALFORMED;
 
-            // precommitments only make sense on a sequential mint
-            if (precommit && !(flags & tfSequential))
-                return temMALFORMED;
-
-            if (ctx.tx.isFieldPresent(sfExpiration) &&
-                ctx.tx.getFieldU32(sfExpiration) == 0)
-                return temBAD_EXPIRATION;
-
-            break;
-        }
-
-        case ttURITOKEN_CANCEL_SELL_OFFER:
-        case ttURITOKEN_BURN:
-        case ttURITOKEN_BUY:
-        case ttURITOKEN_CREATE_SELL_OFFER: {
-            if (flags & tfURITokenNonMintMask)
-                return temINVALID_FLAG;
-
-            break;
-        }
-
-        default:
-            return tefINTERNAL;
+        if (ctx.tx.isFieldPresent(sfExpiration) &&
+            ctx.tx.getFieldU32(sfExpiration) == 0)
+            return temBAD_EXPIRATION;
     }
 
     // specifying self as a destination is always an error
@@ -167,7 +148,7 @@ URIToken::preflight(PreflightContext const& ctx)
         ctx.tx.getAccountID(sfAccount) == ctx.tx.getAccountID(sfDestination))
         return temREDUNDANT;
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
@@ -218,8 +199,9 @@ URIToken::preclaim(PreclaimContext const& ctx)
         sleOwner = ctx.view.read(keylet::account(*owner));
         if (!sleOwner)
         {
-            JLOG(ctx.j.warn()) << "Malformed transaction: owner of URIToken is "
-                                  "not in the ledger.";
+            JLOG(ctx.j.trace())
+                << "Malformed transaction: owner of URIToken is "
+                   "not in the ledger.";
             return tecNO_ENTRY;
         }
     }
@@ -496,8 +478,9 @@ URIToken::doApply()
 
         if (!sleOwner)
         {
-            JLOG(j.warn()) << "Malformed transaction: owner of URIToken is not "
-                              "in the ledger.";
+            JLOG(j.trace())
+                << "Malformed transaction: owner of URIToken is not "
+                   "in the ledger.";
             return tecNO_ENTRY;
         }
     }
@@ -784,7 +767,7 @@ URIToken::doApply()
             // happens they should top up their account before selling!
             if (!hasSufficientReserve(sleOwner))
             {
-                JLOG(j.warn())
+                JLOG(j.trace())
                     << "URIToken: seller " << *owner
                     << " has insufficient reserve to allow purchase!";
                 return tecINSUF_RESERVE_SELLER;

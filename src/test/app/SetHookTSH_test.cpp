@@ -18,9 +18,9 @@
 */
 //==============================================================================
 
-#include <test/app/Import_json.h>
 #include <test/jtx.h>
 #include <test/jtx/AMM.h>
+#include <test/jtx/Import_json.h>
 #include <test/jtx/Oracle.h>
 #include <test/jtx/TestHelpers.h>
 #include <xrpld/app/misc/HashRouter.h>
@@ -8518,7 +8518,8 @@ private:
 #pragma push_macro("TRANSACTION")
 #undef TRANSACTION
 
-#define TRANSACTION(tag, value, name, fields) test##name##TSH(features);
+#define TRANSACTION(tag, value, name, amendment, fields) \
+    test##name##TSH(features);
 
 #include <xrpl/protocol/detail/transactions.macro>
 
