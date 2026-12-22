@@ -150,6 +150,7 @@ struct WasmBlkInf
     uint32_t sanity_check;
     uint32_t iteration_bound;
     uint32_t instruction_count;
+    uint32_t execution_cost;
     WasmBlkInf* parent;
     std::vector<WasmBlkInf*> children;
     uint32_t start_byte;
@@ -164,6 +165,7 @@ struct WasmBlkInf
         : sanity_check(0x1234ABCDU)
         , iteration_bound(iteration_bound_)
         , instruction_count(instruction_count_)
+        , execution_cost(0)
         , parent(parent_)
         , children({})
         , start_byte(start_byte_)
@@ -199,7 +201,7 @@ struct WasmBlkInf
                 level,                                                         \
                 "                                                            " \
                 "                      ",                                      \
-                worst_case_execution,                                          \
+                instruction_count,                                             \
                 blk->start_byte,                                               \
                 blk->instruction_count,                                        \
                 blk->iteration_bound,                                          \
@@ -208,7 +210,7 @@ struct WasmBlkInf
                 &(blk->parent));                                               \
     }
 // compute worst case execution time
-inline uint64_t
+inline std::pair<uint64_t, uint64_t>
 compute_wce(
     const WasmBlkInf* blk,
     int level,
@@ -218,14 +220,14 @@ compute_wce(
     if (level > max_level)
     {
         *recursion_limit_reached = true;
-        return 0;
+        return {0, 0};
     }
 
     if (blk->sanity_check != 0x1234ABCDU)
     {
         printf("!!! sanity check failed\n");
         *recursion_limit_reached = true;
-        return (uint64_t)-1;
+        return {(uint64_t)-1, (uint64_t)-1};
     }
 
     WasmBlkInf const* parent = blk->parent;
@@ -234,23 +236,28 @@ compute_wce(
     {
         printf("!!! parent sanity check failed\n");
         *recursion_limit_reached = true;
-        return (uint64_t)-1;
+        return {(uint64_t)-1, (uint64_t)-1};
     }
 
-    uint64_t worst_case_execution = blk->instruction_count;
+    uint64_t instruction_count = blk->instruction_count;
+    uint64_t execution_cost = blk->execution_cost;
     double multiplier = 1.0;
 
     if (blk->children.size() > 0)
         for (auto const& child : blk->children)
-            worst_case_execution += compute_wce(
+        {
+            auto [child_instruction_count, child_execution_cost] = compute_wce(
                 child, level + 1, max_level, recursion_limit_reached);
+            instruction_count += child_instruction_count;
+            execution_cost += child_execution_cost;
+        }
 
     if (parent == 0 ||
         parent->iteration_bound ==
             0)  // this condtion should never occur [defensively programmed]
     {
         PRINT_WCE(1);
-        return worst_case_execution;
+        return {instruction_count, execution_cost};
     }
 
     // if the block has a parent then the quotient of its guard and its parent's
@@ -259,12 +266,23 @@ compute_wce(
     multiplier =
         ((double)(blk->iteration_bound)) / ((double)(parent->iteration_bound));
 
-    worst_case_execution *= multiplier;
-    if (worst_case_execution < 1.0)
-        worst_case_execution = 1.0;
+    instruction_count *= multiplier;
+    if (instruction_count < 1.0)
+        instruction_count = 1.0;
+
+    // the loop multiplier must apply to the execution cost as well, otherwise
+    // an api call inside a loop is only ever charged for a single iteration.
+    // It is applied in integers and rounded up: the ancestors multiply the
+    // result by the parent's bound again, so rounding down here would leave up
+    // to that many units uncharged.
+    execution_cost =
+        (execution_cost * blk->iteration_bound + parent->iteration_bound - 1) /
+        parent->iteration_bound;
+    if (execution_cost < 1)
+        execution_cost = 1;
 
     PRINT_WCE(3);
-    return worst_case_execution;
+    return {instruction_count, execution_cost};
 };
 
 // checks the WASM binary for the appropriate required _g guard calls and
@@ -272,7 +290,7 @@ compute_wce(
 // expr under analysis begins and end_offset is where it ends returns {worst
 // case instruction count} if valid or {} if invalid may throw overflow_error,
 // length_error
-inline std::optional<uint64_t>
+inline std::optional<uint64_t>  // count or cost depending on returnCost
 check_guard(
     std::vector<uint8_t> const& wasm,
     int codesec,
@@ -282,6 +300,7 @@ check_guard(
     int last_import_idx,
     GuardLog guardLog,
     std::string guardLogAccStr,
+    bool returnCost,
     /* RH NOTE:
      * rules version is a bit field, so rule update 1 is 0x01, update 2 is 0x02
      * and update 3 is 0x04 ideally at rule version 3 all bits so far are set
@@ -324,6 +343,9 @@ check_guard(
 
     WasmBlkInf* current = &(*root);
 
+    // whether the function contains a loop, see the use below
+    bool has_loop = false;
+
     if (DEBUG_GUARD)
         printf("\n\n\nstart of guard analysis for codesec %d\n", codesec);
 
@@ -342,6 +364,7 @@ check_guard(
         ADVANCE(1);
 
         current->instruction_count++;
+        current->execution_cost++;
 
         // unreachable and nop instructions
         if (instr == 0x00U ||  // unreachable
@@ -438,6 +461,19 @@ check_guard(
 
             current = current->add_child(iteration_bound, i);
             block_depth++;
+
+            if (instr == 0x03U)
+            {
+                // the three loop-head guard instructions consumed above
+                // (i32.const, i32.const, call _g) run on every iteration, so
+                // charge them to the loop block itself, where the loop
+                // multiplier applies. instruction_count is deliberately left
+                // untouched: it feeds the 0xFFFF limit and the V1 fee.
+                current->execution_cost +=
+                    hook_api::loop_head_guard_instructions +
+                    hook_api::api_call_cost;
+                has_loop = true;
+            }
             continue;
         }
 
@@ -530,6 +566,9 @@ check_guard(
                 if (guard_count++ > MAX_GUARD_CALLS)
                     GUARD_ERROR("Too many guard calls! Limit is 1024");
             }
+
+            // every import (including _g) is a hook api call
+            current->execution_cost += hook_api::api_call_cost;
 
             continue;
         }
@@ -826,8 +865,16 @@ check_guard(
     int max_level = 16;
     if (rulesVersion & hook_api::GuardRuleDepth32)
         max_level = 32;
-    uint64_t wce =
+    auto [instruction_count, execution_cost] =
         compute_wce(&(*root), 0, max_level, &recursion_limit_reached);
+
+    // A loop block is charged its guard once for each iteration it is allowed.
+    // The guard call that goes over the bound runs as well, and ends the
+    // execution, so there is at most one of those however many loops there
+    // are.
+    if (has_loop)
+        execution_cost +=
+            hook_api::loop_head_guard_instructions + hook_api::api_call_cost;
     if (recursion_limit_reached)
     {
         GUARDLOG(hook::log::NESTING_LIMIT)
@@ -840,9 +887,10 @@ check_guard(
 
     GUARDLOG(hook::log::INSTRUCTION_COUNT)
         << "GuardCheck "
-        << "Total worse-case execution count: " << wce << "\n";
+        << "Total worse-case execution " << (returnCost ? "cost: " : "count: ")
+        << (returnCost ? execution_cost : instruction_count) << "\n";
 
-    if (wce >= 0xFFFFU)
+    if (instruction_count >= 0xFFFFU)
     {
         GUARDLOG(hook::log::INSTRUCTION_EXCESS)
             << "GuardCheck "
@@ -852,7 +900,7 @@ check_guard(
             << "\n";
         return {};
     }
-    return wce;
+    return returnCost ? execution_cost : instruction_count;
 }
 
 // RH TODO: reprogram this function to use REQUIRE/ADVANCE
@@ -866,6 +914,7 @@ validateGuards(
     std::vector<uint8_t> const& wasm,
     GuardLog guardLog,
     std::string guardLogAccStr,
+    bool returnCost,
     hook_api::APIWhitelist const import_whitelist,
     /* RH NOTE:
      * rules version is a bit field, so rule update 1 is 0x01, update 2 is 0x02
@@ -914,6 +963,7 @@ validateGuards(
     // this maps function ids to type ids, used for looking up the type of cbak
     // and hook as established inside the wasm binary.
     std::map<int, int> func_type_map;
+    // used to check that every import sharing a type has the same signature
     std::map<
         int /* type idx */,
         std::map<int /* import index */, std::string /* api name */>>
@@ -1067,9 +1117,8 @@ validateGuards(
                 bool found_in_whitelist = (it != it_end);
 
                 if (import_name == "_g")
-                {
                     guard_import_number = func_upto;
-                }
+
                 if (!found_in_whitelist)
                 {
                     GUARDLOG(hook::log::IMPORT_ILLEGAL)
@@ -1083,12 +1132,8 @@ validateGuards(
                 }
 
                 // add to import map
-                if (import_type_map.find(type_idx) == import_type_map.end())
-                    import_type_map[type_idx] = {
-                        {func_upto, std::move(import_name)}};
-                else
-                    import_type_map[type_idx].emplace(
-                        func_upto, std::move(import_name));
+                import_type_map[type_idx].emplace(
+                    func_upto, std::move(import_name));
 
                 func_upto++;
             }
@@ -1658,6 +1703,7 @@ validateGuards(
                     last_import_number,
                     guardLog,
                     guardLogAccStr,
+                    returnCost,
                     rulesVersion);
 
                 if (!valid)
