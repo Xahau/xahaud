@@ -1270,6 +1270,14 @@ Export::doApply()
             // try an automatic export again.
             auto const acc = view.peek(keylet::exporter(owner, dest));
             auto const ticket = inner[~sfTicketSequence];
+            // No shadow ticket left: what used the ticket there was imported
+            // while this was still pending (the ticket had been taken over
+            // from an export already sent), or this expired before its
+            // close was applied. Either called the hook back, and no export
+            // is closed for its hook twice. (A shadow ticket that names
+            // another export by now is that one's: this one still closes.)
+            bool const closedAlready = ticket &&
+                !view.exists(keylet::shadowTicket(owner, dest, *ticket));
             if (acc)
             {
                 // (a sequenced backstop has no ticket to return)
@@ -1302,7 +1310,7 @@ Export::doApply()
                 }
                 view.update(acc);
             }
-            if (sle->isFieldPresent(sfEmitHookHash))
+            if (!closedAlready && sle->isFieldPresent(sfEmitHookHash))
                 callback_ = HookCallback{
                     owner,
                     (*sle)[sfEmitHookHash],

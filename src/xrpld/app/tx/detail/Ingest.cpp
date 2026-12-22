@@ -209,8 +209,10 @@ Ingest::parse(Slice blob, beast::Journal j)
                 vm && vm->signingKey && vm->verify())
                 keys.insert(*vm->signingKey);
         }
-        auto const quorum =
-            std::max<std::size_t>(1, list[jss::validators].size() * 4 / 5);
+        // four fifths of the entries, rounded up, as Import counts an
+        // XPOP's: rounded down, 4 of 6 or 27 of 34 would pass for a quorum
+        auto const quorum = std::max<std::size_t>(
+            1, (list[jss::validators].size() * 4 + 4) / 5);
 
         // the validations: every one given must count (canonical form),
         // so none that fails to parse or verify, is for another ledger or

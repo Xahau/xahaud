@@ -470,9 +470,10 @@ private:
                 vm && vm->signingKey && vm->verify())
                 keys_.insert(*vm->signingKey);
 
-        // counted as Import counts it
-        quorum_ =
-            std::max<std::size_t>(1, list[jss::validators].size() * 4 / 5);
+        // counted as Import (and Ingest) count it: four fifths of the
+        // entries, rounded up. A proof built at fewer is malformed to them.
+        quorum_ = std::max<std::size_t>(
+            1, (list[jss::validators].size() * 4 + 4) / 5);
         vlSeq_ = list[jss::sequence].asUInt();
         vlKey_ = m->masterKey;
         unl_ = Json::objectValue;

@@ -107,6 +107,9 @@ class Ingest_test : public beast::unit_test::suite
         KeyPair valSigning = randomKeyPair(KeyType::secp256k1);
         beast::Journal j{beast::Journal::getNullSink()};
         std::uint32_t effective = 0;  // of the lists its ledgers are given
+        // validators its list names besides, that validate nothing
+        // (master, signing)
+        std::vector<std::pair<KeyPair, KeyPair>> absent;
 
         std::string
         vlKeyHex() const
@@ -218,6 +221,12 @@ class Ingest_test : public beast::unit_test::suite
             auto& entry = list[jss::validators].append(Json::objectValue);
             entry[jss::validation_public_key] = strHex(valMaster.first);
             entry[jss::manifest] = manifest(valMaster, valSigning);
+            for (auto const& [master, signing] : absent)
+            {
+                auto& more = list[jss::validators].append(Json::objectValue);
+                more[jss::validation_public_key] = strHex(master.first);
+                more[jss::manifest] = manifest(master, signing);
+            }
             auto const blob = Json::FastWriter().write(list);
             auto& unl = x[jss::validation][jss::unl];
             unl[jss::public_key] = vlKeyHex();
@@ -685,6 +694,30 @@ class Ingest_test : public beast::unit_test::suite
     }
 
     void
+    testQuorum()
+    {
+        testcase("quorum");
+
+        // Four fifths of the list, rounded up, as Import counts an XPOP's:
+        // the one validation is a quorum of a list of one, and of a list
+        // of two it is not (rounded down it would be, as 4 would of 6).
+        OtherNetwork other;
+        std::vector<std::pair<std::int64_t, int>> const fees(40, {12, 0});
+        LedgerInfo genesis;
+        genesis.seq = 99;
+        genesis.drops = XRPAmount{99'999'999'999'999'000LL};
+        auto const proves = [&] {
+            auto const l = other.ledger(genesis, 1'000, fees);
+            auto const xpof = OtherNetwork::proof(l, l.inner);
+            return Ingest::parse(makeSlice(xpof), other.j).has_value();
+        };
+        BEAST_EXPECT(proves());
+        other.absent.emplace_back(
+            randomKeyPair(KeyType::ed25519), randomKeyPair(KeyType::secp256k1));
+        BEAST_EXPECT(!proves());
+    }
+
+    void
     testFold()
     {
         testcase("fold");
@@ -700,6 +733,7 @@ public:
     run() override
     {
         testFold();
+        testQuorum();
         testIngest();
         testDisabled();
     }
