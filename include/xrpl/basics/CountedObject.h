@@ -2,8 +2,10 @@
 #define RIPPLE_BASICS_COUNTEDOBJECT_H_INCLUDED
 
 #include <xrpl/beast/type_name.h>
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -19,33 +21,46 @@ public:
     public:
         Counter(std::string name) noexcept;
 
-        int
+        void
         increment() noexcept
         {
-            auto const newCount = ++count_;
-
-            if (auto maxCount = maxCount_.load(); newCount > maxCount)
-                maxCount_.compare_exchange_strong(maxCount, newCount);
-
-            return newCount;
+            stripes_[threadStripe()].count.fetch_add(
+                1, std::memory_order_relaxed);
         }
 
-        int
+        void
         decrement() noexcept
         {
-            return --count_;
+            stripes_[threadStripe()].count.fetch_sub(
+                1, std::memory_order_relaxed);
         }
 
         int
         count() const noexcept
         {
-            return count_.load();
+            std::int64_t total = 0;
+            for (auto const& stripe : stripes_)
+                total += stripe.count.load(std::memory_order_relaxed);
+            auto const cur = total > 0 ? static_cast<std::uint32_t>(total) : 0u;
+            auto prevMax = maxCount_.load(std::memory_order_relaxed);
+            while (cur > prevMax &&
+                   !maxCount_.compare_exchange_weak(
+                       prevMax, cur, std::memory_order_relaxed))
+            {
+            }
+            return static_cast<int>(cur);
         }
 
+        /** Poll-sampled high-water mark (updated when count() or max() is
+            queried; intentionally not updated on increment() to avoid global
+            atomic contention across threads).
+        */
         int
         max() const noexcept
         {
-            return std::max(count_.load(), maxCount_.load());
+            auto const cur = static_cast<std::uint32_t>(count());
+            return static_cast<int>(
+                std::max(cur, maxCount_.load(std::memory_order_relaxed)));
         }
 
         std::string const&
@@ -57,9 +72,26 @@ public:
     private:
         friend class CountedObjects;
 
+        static constexpr std::size_t kNumStripes = 64;
+
+        struct alignas(64) Stripe
+        {
+            std::atomic<std::int64_t> count{0};
+        };
+
+        static std::size_t
+        threadStripe() noexcept
+        {
+            static std::atomic<std::size_t> nextStripe{0};
+            thread_local std::size_t const id =
+                nextStripe.fetch_add(1, std::memory_order_relaxed) &
+                (kNumStripes - 1);
+            return id;
+        }
+
         Counter* next_;
-        std::atomic<std::uint32_t> count_ = 0;
-        std::atomic<std::uint32_t> maxCount_ = 0;
+        std::array<Stripe, kNumStripes> stripes_{};
+        mutable std::atomic<std::uint32_t> maxCount_{0};
         std::string const name_;
     };
 

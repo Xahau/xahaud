@@ -59,10 +59,25 @@ SHAMapInnerNode::iterNonEmptyChildIndexes(F&& f) const
 }
 
 void
+SHAMapInnerNode::rebuildLoadedMask() noexcept
+{
+    std::uint16_t mask = 0;
+    auto [numAllocated, hashes, children] =
+        hashesAndChildren_.getHashesAndChildren();
+    for (int i = 0; i < numAllocated; ++i)
+    {
+        if (children[i] != nullptr)
+            mask |= static_cast<std::uint16_t>(1u << i);
+    }
+    loadedMask_.store(mask, std::memory_order_release);
+}
+
+void
 SHAMapInnerNode::resizeChildArrays(std::uint8_t toAllocate)
 {
     hashesAndChildren_ =
         TaggedPointer(std::move(hashesAndChildren_), isBranch_, toAllocate);
+    rebuildLoadedMask();
 }
 
 std::optional<int>
@@ -119,6 +134,7 @@ SHAMapInnerNode::clone(std::uint32_t cowid) const
         });
     }
 
+    p->rebuildLoadedMask();
     return p;
 }
 
@@ -198,10 +214,28 @@ SHAMapInnerNode::updateHash()
     uint256 nh;
     if (isBranch_ != 0)
     {
+        // Assemble HashPrefix::innerNode (4 bytes big-endian) + 16 x 32-byte
+        // child hashes into a single contiguous stack buffer so OpenSSL runs
+        // one SHA512_Update instead of 17 per inner node.
+        alignas(8) unsigned char buf[4 + branchFactor * 32] = {};
+        auto const prefix = static_cast<std::uint32_t>(HashPrefix::innerNode);
+        buf[0] = static_cast<unsigned char>((prefix >> 24) & 0xFF);
+        buf[1] = static_cast<unsigned char>((prefix >> 16) & 0xFF);
+        buf[2] = static_cast<unsigned char>((prefix >> 8) & 0xFF);
+        buf[3] = static_cast<unsigned char>(prefix & 0xFF);
+
+        auto [_, hashes, children] = hashesAndChildren_.getHashesAndChildren();
+        (void)_;
+        (void)children;
+        iterNonEmptyChildIndexes([&](auto branchNum, auto indexNum) {
+            std::memcpy(
+                buf + 4 + static_cast<std::size_t>(branchNum) * 32,
+                hashes[indexNum].as_uint256().data(),
+                32);
+        });
+
         sha512_half_hasher h;
-        using beast::hash_append;
-        hash_append(h, HashPrefix::innerNode);
-        iterChildren([&](SHAMapHash const& hh) { hash_append(h, hh); });
+        h(buf, sizeof(buf));
         nh = static_cast<typename sha512_half_hasher::result_type>(h);
     }
     hash_ = SHAMapHash{nh};
@@ -308,6 +342,8 @@ SHAMapInnerNode::setChild(int m, std::shared_ptr<SHAMapTreeNode> child)
         children[childIndex] = std::move(child);
     }
 
+    rebuildLoadedMask();
+
     hash_.zero();
 
     XRPL_ASSERT(
@@ -332,7 +368,11 @@ SHAMapInnerNode::shareChild(int m, std::shared_ptr<SHAMapTreeNode> const& child)
     XRPL_ASSERT(
         !isEmptyBranch(m),
         "ripple::SHAMapInnerNode::shareChild : non-empty branch input");
-    hashesAndChildren_.getChildren()[*getChildIndex(m)] = child;
+    auto const childIndex = *getChildIndex(m);
+    hashesAndChildren_.getChildren()[childIndex] = child;
+    loadedMask_.fetch_or(
+        static_cast<std::uint16_t>(1u << childIndex),
+        std::memory_order_release);
 }
 
 SHAMapTreeNode*
@@ -346,6 +386,10 @@ SHAMapInnerNode::getChildPointer(int branch)
         "ripple::SHAMapInnerNode::getChildPointer : non-empty branch input");
 
     auto const index = *getChildIndex(branch);
+
+    if (loadedMask_.load(std::memory_order_acquire) &
+        static_cast<std::uint16_t>(1u << index))
+        return hashesAndChildren_.getChildren()[index].get();
 
     packed_spinlock sl(lock_, index);
     std::lock_guard lock(sl);
@@ -363,6 +407,10 @@ SHAMapInnerNode::getChild(int branch)
         "ripple::SHAMapInnerNode::getChild : non-empty branch input");
 
     auto const index = *getChildIndex(branch);
+
+    if (loadedMask_.load(std::memory_order_acquire) &
+        static_cast<std::uint16_t>(1u << index))
+        return hashesAndChildren_.getChildren()[index];
 
     packed_spinlock sl(lock_, index);
     std::lock_guard lock(sl);
@@ -414,6 +462,9 @@ SHAMapInnerNode::canonicalizeChild(
     {
         // Hook this node up
         children[childIndex] = node;
+        loadedMask_.fetch_or(
+            static_cast<std::uint16_t>(1u << childIndex),
+            std::memory_order_release);
     }
     return node;
 }

@@ -59,6 +59,15 @@ private:
     /** A bitlock for the children of this node, with one bit per child */
     mutable std::atomic<std::uint16_t> lock_ = 0;
 
+    /** Bitmask of child slots already populated with a non-null pointer.
+        Allows lock-free concurrent reads without spinlock cache-line
+       contention.
+    */
+    mutable std::atomic<std::uint16_t> loadedMask_ = 0;
+
+    void
+    rebuildLoadedMask() noexcept;
+
     /** Convert arrays stored in `hashesAndChildren_` so they can store the
         requested number of children.
 
