@@ -140,6 +140,17 @@ Cron::doApply()
     if (afterTime < lastStartTime)
         return tefINTERNAL;
 
+    // Never reschedule into the past. Crons run oldest first and only so many
+    // fit in a ledger, so a cron whose next start time stays behind the
+    // clock, as it does when the delay is shorter than a ledger, would
+    // otherwise be at the front of that queue every ledger for as long as it
+    // repeats, ahead of every cron that falls due on time.
+    {
+        uint32_t const now = view.parentCloseTime().time_since_epoch().count();
+        if (afterTime < now)
+            afterTime = now;
+    }
+
     // in all circumstances the Cron object is deleted...
     // if there are further crons to do then a new one is created at the next
     // time point

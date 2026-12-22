@@ -485,6 +485,16 @@ PayChanFund::doApply()
     auto const expiration = (*slep)[~sfExpiration];
     bool const isIssuer = amount.getIssuer() == txAccount;
 
+    // Funds can only be added in the asset the channel holds.
+    // The check further down is skipped when the sender issues the amount
+    // being added, since an issuer locks nothing. That let the owner of a
+    // channel in another issuer's currency top it up, for free, with a
+    // currency of the same code that it issues itself. The channel amount
+    // grew in the channel's asset, and claims against it were then paid from
+    // the locked balance backing the owner's other channels and escrows.
+    if (slep->getFieldAmount(sfAmount).issue() != amount.issue())
+        return temBAD_CURRENCY;
+
     // if this is a Fund operation on an IOU then perform a dry run here
     if (!isXRP(amount) &&
         ctx_.view().rules().enabled(featurePaychanAndEscrowForTokens))
@@ -754,6 +764,18 @@ PayChanClaim::doApply()
             if (ctx_.tx[sfPublicKey] != pk)
                 return temBAD_SIGNER;
         }
+
+        // The claim must be in the asset the channel holds. The comparisons
+        // below look at currency only, so a balance naming another issuer of
+        // the same currency passed them, and the payout was then taken from
+        // the owner's locked balance with that issuer while the signature
+        // covered the channel's own asset.
+        if (reqBalance.issue() != chanFunds.issue())
+            return temBAD_CURRENCY;
+
+        if (auto const authAmt = ctx_.tx[~sfAmount];
+            authAmt && authAmt->issue() != chanFunds.issue())
+            return temBAD_CURRENCY;
 
         if (reqBalance > chanFunds)
             return tecUNFUNDED_PAYMENT;
