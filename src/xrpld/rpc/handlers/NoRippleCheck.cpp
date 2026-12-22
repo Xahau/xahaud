@@ -26,6 +26,7 @@
 #include <xrpld/rpc/detail/Tuning.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/RPCErr.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/jss.h>
 
@@ -151,8 +152,7 @@ doNoRippleCheck(RPC::JsonContext& context)
         [&](std::shared_ptr<SLE const> const& ownedItem) {
             if (ownedItem->getType() == ltRIPPLE_STATE)
             {
-                bool const bLow = accountID ==
-                    ownedItem->getFieldAmount(sfLowLimit).getIssuer();
+                bool const bLow = accountID == trustLowAccount(*ownedItem);
 
                 bool const bNoRipple = ownedItem->getFieldU32(sfFlags) &
                     (bLow ? lsfLowNoRipple : lsfHighNoRipple);
@@ -172,19 +172,14 @@ doNoRippleCheck(RPC::JsonContext& context)
                 }
                 if (needFix)
                 {
-                    AccountID peer =
-                        ownedItem
-                            ->getFieldAmount(bLow ? sfHighLimit : sfLowLimit)
-                            .getIssuer();
-                    STAmount peerLimit = ownedItem->getFieldAmount(
-                        bLow ? sfHighLimit : sfLowLimit);
+                    STAmount peerLimit = trustLimit(*ownedItem, bLow);
+                    AccountID peer = peerLimit.getIssuer();
                     problem += to_string(peerLimit.getCurrency());
                     problem += " line to ";
                     problem += to_string(peerLimit.getIssuer());
                     problems.append(problem);
 
-                    STAmount limitAmount(ownedItem->getFieldAmount(
-                        bLow ? sfLowLimit : sfHighLimit));
+                    STAmount limitAmount(trustLimit(*ownedItem, !bLow));
                     limitAmount.setIssuer(peer);
 
                     Json::Value& tx = jvTransactions.append(Json::objectValue);

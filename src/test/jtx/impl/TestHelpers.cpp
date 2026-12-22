@@ -21,6 +21,7 @@
 
 #include <test/jtx/offer.h>
 #include <test/jtx/owners.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFlags.h>
 
 namespace ripple {
@@ -127,7 +128,7 @@ expectLine(
                 sle->getFieldAmount(sfHighLimit) == high;
         }
 
-        auto amount = sle->getFieldAmount(sfBalance);
+        auto amount = trustBalance(*sle);
         amount.setIssuer(value.issue().account);
         if (!accountLow)
             amount.negate();

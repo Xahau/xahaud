@@ -37,6 +37,7 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TER.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <functional>
 #include <map>
 #include <memory>
@@ -633,7 +634,7 @@ trustAdjustLockedBalance(
     // auto const currency = deltaAmt.getCurrency();
     auto const issuer = deltaAmt.getIssuer();
 
-    STAmount const lowLimit = sleLine->getFieldAmount(sfLowLimit);
+    STAmount const lowLimit = trustLowLimit(*sleLine);
 
     // the account which is modifying the LockedBalance is always
     // the side that isn't the issuer, so if the low side is the
@@ -641,8 +642,7 @@ trustAdjustLockedBalance(
     bool const high = lowLimit.getIssuer() == issuer;
 
     std::vector<AccountID> parties{
-        high ? sleLine->getFieldAmount(sfHighLimit).getIssuer()
-             : lowLimit.getIssuer()};
+        high ? trustHighAccount(*sleLine) : lowLimit.getIssuer()};
 
     // check for freezes & auth
     {
@@ -662,7 +662,9 @@ trustAdjustLockedBalance(
     }
 
     // pull the TL balance from the account's perspective
-    STAmount balance = high ? -(*sleLine)[sfBalance] : (*sleLine)[sfBalance];
+    STAmount balance = trustBalance(*sleLine);
+    if (high)
+        balance.negate();
 
     // this would mean somehow the issuer is trying to lock balance
     if (balance < beast::zero)
@@ -679,9 +681,9 @@ trustAdjustLockedBalance(
     }
 
     STAmount priorLockedBalance{sfLockedBalance, deltaAmt.issue()};
-    if (sleLine->isFieldPresent(sfLockedBalance))
-        priorLockedBalance =
-            high ? -(*sleLine)[sfLockedBalance] : (*sleLine)[sfLockedBalance];
+    if (trustLockedBalance(*sleLine))
+        priorLockedBalance = high ? -*trustLockedBalance(*sleLine)
+                                  : *trustLockedBalance(*sleLine);
 
     uint32_t priorLockCount = 0;
     if (sleLine->isFieldPresent(sfLockCount))
@@ -723,14 +725,13 @@ trustAdjustLockedBalance(
     {
         if (finalLockedBalance == beast::zero || finalLockCount == 0)
         {
-            sleLine->makeFieldAbsent(sfLockedBalance);
+            clearTrustLockedBalance(*sleLine);
             sleLine->makeFieldAbsent(sfLockCount);
         }
         else
         {
-            sleLine->setFieldAmount(
-                sfLockedBalance,
-                high ? -finalLockedBalance : finalLockedBalance);
+            setTrustLockedBalance(
+                *sleLine, high ? -finalLockedBalance : finalLockedBalance);
             sleLine->setFieldU32(sfLockCount, finalLockCount);
         }
 
@@ -833,11 +834,10 @@ trustTransferAllowed(
         {
             // these "strange" old lines, if they even exist anymore are
             // always a bar to xfer
-            if (line->getFieldAmount(sfLowLimit).getIssuer() ==
-                line->getFieldAmount(sfHighLimit).getIssuer())
+            if (trustLowAccount(*line) == trustHighAccount(*line))
                 return tecINTERNAL;
 
-            if (line->isFieldPresent(sfLockedBalance))
+            if (trustLockedBalance(*line))
             {
                 if (!lockedBalanceAllowed)
                 {
@@ -847,8 +847,8 @@ trustTransferAllowed(
                     return tecINTERNAL;
                 }
 
-                STAmount lockedBalance = line->getFieldAmount(sfLockedBalance);
-                STAmount balance = line->getFieldAmount(sfBalance);
+                STAmount lockedBalance = *trustLockedBalance(*line);
+                STAmount balance = trustBalance(*line);
 
                 if (lockedBalance.getCurrency() != balance.getCurrency())
                 {
@@ -1006,7 +1006,7 @@ trustTransferLockedBalance(
             return tecNO_LINE;
 
         // can't transfer a locked balance that does not exist
-        if (!sleSrcLine->isFieldPresent(sfLockedBalance) ||
+        if (!trustLockedBalance(*sleSrcLine) ||
             !sleSrcLine->isFieldPresent(sfLockCount))
         {
             JLOG(j.trace()) << "trustTransferLockedBalance could not find "
@@ -1016,12 +1016,13 @@ trustTransferLockedBalance(
 
         // decrement source balance
         {
-            STAmount priorBalance = srcHigh ? -((*sleSrcLine)[sfBalance])
-                                            : (*sleSrcLine)[sfBalance];
+            STAmount priorBalance = trustBalance(*sleSrcLine);
+            if (srcHigh)
+                priorBalance.negate();
 
             STAmount priorLockedBalance = srcHigh
-                ? -((*sleSrcLine)[sfLockedBalance])
-                : (*sleSrcLine)[sfLockedBalance];
+                ? -(*trustLockedBalance(*sleSrcLine))
+                : *trustLockedBalance(*sleSrcLine);
 
             uint32_t priorLockCount = (*sleSrcLine)[sfLockCount];
 
@@ -1035,7 +1036,22 @@ trustTransferLockedBalance(
                 return tecINSUFFICIENT_FUNDS;
             }
 
-            STAmount finalBalance = priorBalance - amount;
+            // featureIntegerBalances: the balance arithmetic is exact and
+            // finalBalance is the 16 digit view of the result.
+            bool const integerBalances =
+                view.rules().enabled(featureIntegerBalances);
+            [[maybe_unused]] Int640 exactFinalBalance;
+            STAmount finalBalance = priorBalance;
+            if (integerBalances)
+            {
+                Int640 const exactPrior = trustBalanceExact(*sleSrcLine);
+                exactFinalBalance = debitTrustBalance(
+                    srcHigh ? Int640(-exactPrior) : exactPrior, amount);
+                finalBalance =
+                    int640::toAmount(exactFinalBalance, priorBalance.issue());
+            }
+            else
+                finalBalance = priorBalance - amount;
 
             STAmount finalLockedBalance = priorLockedBalance - amount;
 
@@ -1063,18 +1079,24 @@ trustTransferLockedBalance(
 
             if constexpr (!dryRun)
             {
-                sleSrcLine->setFieldAmount(
-                    sfBalance, srcHigh ? -finalBalance : finalBalance);
+                if (integerBalances)
+                    setTrustBalance(
+                        *sleSrcLine,
+                        srcHigh ? Int640(-exactFinalBalance)
+                                : exactFinalBalance);
+                else
+                    sleSrcLine->setFieldAmount(
+                        sfBalance, srcHigh ? -finalBalance : finalBalance);
 
                 if (finalLockedBalance == beast::zero || finalLockCount == 0)
                 {
-                    sleSrcLine->makeFieldAbsent(sfLockedBalance);
+                    clearTrustLockedBalance(*sleSrcLine);
                     sleSrcLine->makeFieldAbsent(sfLockCount);
                 }
                 else
                 {
-                    sleSrcLine->setFieldAmount(
-                        sfLockedBalance,
+                    setTrustLockedBalance(
+                        *sleSrcLine,
                         srcHigh ? -finalLockedBalance : finalLockedBalance);
                     sleSrcLine->setFieldU32(sfLockCount, finalLockCount);
                 }
@@ -1136,15 +1158,30 @@ trustTransferLockedBalance(
             // checked NoRipple and Freeze flags in trustTransferAllowed
 
             // check the limit
-            STAmount dstLimit = dstHigh ? (*sleDstLine)[sfHighLimit]
-                                        : (*sleDstLine)[sfLowLimit];
+            STAmount dstLimit = trustLimit(*sleDstLine, dstHigh);
 
             // get prior balance
-            STAmount priorBalance = dstHigh ? -((*sleDstLine)[sfBalance])
-                                            : (*sleDstLine)[sfBalance];
+            STAmount priorBalance = trustBalance(*sleDstLine);
+            if (dstHigh)
+                priorBalance.negate();
 
             // combine prior with dest amount for final
-            STAmount finalBalance = priorBalance + dstAmt;
+            // featureIntegerBalances: the balance arithmetic is exact and
+            // finalBalance is the 16 digit view of the result.
+            bool const integerBalances =
+                view.rules().enabled(featureIntegerBalances);
+            [[maybe_unused]] Int640 exactFinalBalance;
+            STAmount finalBalance = priorBalance;
+            if (integerBalances)
+            {
+                Int640 const exactPrior = trustBalanceExact(*sleDstLine);
+                exactFinalBalance = creditTrustBalance(
+                    dstHigh ? Int640(-exactPrior) : exactPrior, dstAmt);
+                finalBalance =
+                    int640::toAmount(exactFinalBalance, priorBalance.issue());
+            }
+            else
+                finalBalance = priorBalance + dstAmt;
 
             // if final is less than prior - fail
             if (finalBalance < priorBalance)
@@ -1173,7 +1210,15 @@ trustTransferLockedBalance(
 
             // if not dry run - set dst line field
             if constexpr (!dryRun)
-                sleDstLine->setFieldAmount(sfBalance, finalBalance);
+            {
+                if (integerBalances)
+                    setTrustBalance(
+                        *sleDstLine,
+                        dstHigh ? Int640(-exactFinalBalance)
+                                : exactFinalBalance);
+                else
+                    sleDstLine->setFieldAmount(sfBalance, finalBalance);
+            }
         }
     }
 

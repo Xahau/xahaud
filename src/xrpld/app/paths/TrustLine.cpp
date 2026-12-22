@@ -20,6 +20,7 @@
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/paths/TrustLine.h>
 #include <xrpl/protocol/STAmount.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <cstdint>
 #include <memory>
 
@@ -29,10 +30,10 @@ TrustLineBase::TrustLineBase(
     std::shared_ptr<SLE const> const& sle,
     AccountID const& viewAccount)
     : key_(sle->key())
-    , mLowLimit(sle->getFieldAmount(sfLowLimit))
-    , mHighLimit(sle->getFieldAmount(sfHighLimit))
-    , mBalance(sle->getFieldAmount(sfBalance))
-    , mLockedBalance((*sle)[~sfLockedBalance])
+    , mLowLimit(trustLowLimit(*sle))
+    , mHighLimit(trustHighLimit(*sle))
+    , mBalance(trustBalance(*sle))
+    , mLockedBalance(trustLockedBalance(*sle))
     , mLockCount((*sle)[~sfLockCount])
     , mFlags(sle->getFieldU32(sfFlags))
     , mViewLowest(mLowLimit.getIssuer() == viewAccount)

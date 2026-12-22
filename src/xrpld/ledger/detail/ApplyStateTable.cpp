@@ -22,6 +22,7 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/st.h>
 
 namespace ripple {
@@ -793,8 +794,8 @@ ApplyStateTable::threadOwners(
             break;
         }
         case ltRIPPLE_STATE: {
-            threadTx(base, meta, (*sle)[sfLowLimit].getIssuer(), mods, j);
-            threadTx(base, meta, (*sle)[sfHighLimit].getIssuer(), mods, j);
+            threadTx(base, meta, trustLowAccount(*sle), mods, j);
+            threadTx(base, meta, trustHighAccount(*sle), mods, j);
             break;
         }
         default: {

@@ -23,6 +23,7 @@
 #include <xrpld/ledger/ReadView.h>
 #include <xrpld/rpc/Context.h>
 #include <xrpld/rpc/detail/RPCHelpers.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/jss.h>
 
 namespace ripple {
@@ -104,7 +105,8 @@ doTransactionEntry(RPC::JsonContext& context)
             auto const json_meta =
                 (context.apiVersion > 1 ? jss::meta : jss::metadata);
             if (stobj)
-                jvResult[json_meta] = stobj->getJson(JsonOptions::none);
+                jvResult[json_meta] =
+                    withLegacyTrustLines(*stobj).getJson(JsonOptions::none);
             // 'accounts'
             // 'engine_...'
             // 'ledger_...'

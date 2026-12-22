@@ -24,6 +24,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Quality.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/st.h>
 
 namespace {
@@ -391,20 +392,21 @@ SetTrust::doApply()
         // Balances
         //
 
-        saLowBalance = sleRippleState->getFieldAmount(sfBalance);
+        saLowBalance = trustBalance(*sleRippleState);
         saHighBalance = -saLowBalance;
 
         //
         // Limits
         //
 
-        sleRippleState->setFieldAmount(
-            !bHigh ? sfLowLimit : sfHighLimit, saLimitAllow);
+        // featureIntegerBalances: writing a limit moves the line to the
+        // compact form.
+        if (view().rules().enabled(featureIntegerBalances))
+            compactTrustLine(*sleRippleState);
+        setTrustLimit(*sleRippleState, bHigh, saLimitAllow);
 
-        saLowLimit =
-            !bHigh ? saLimitAllow : sleRippleState->getFieldAmount(sfLowLimit);
-        saHighLimit =
-            bHigh ? saLimitAllow : sleRippleState->getFieldAmount(sfHighLimit);
+        saLowLimit = !bHigh ? saLimitAllow : trustLowLimit(*sleRippleState);
+        saHighLimit = bHigh ? saLimitAllow : trustHighLimit(*sleRippleState);
 
         //
         // Quality in

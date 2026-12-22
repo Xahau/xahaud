@@ -33,6 +33,7 @@
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/digest.h>
 #include <algorithm>
@@ -1020,8 +1021,8 @@ Change::activateTrustLinesToSelfFix()
             return true;
         }
 
-        auto const& lo = tl->getFieldAmount(sfLowLimit);
-        auto const& hi = tl->getFieldAmount(sfHighLimit);
+        auto const& lo = trustLowLimit(*tl);
+        auto const& hi = trustHighLimit(*tl);
 
         if (lo != hi)
         {

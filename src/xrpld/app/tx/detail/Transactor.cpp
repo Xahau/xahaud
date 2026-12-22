@@ -40,6 +40,7 @@
 #include <xrpl/protocol/JSONTxSignatures.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STAccount.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <limits>
@@ -2581,10 +2582,14 @@ Transactor::finishApply(
                 STObject& previousFields = (const_cast<STObject&>(node))
                                                .getField(sfPreviousFields)
                                                .downcast<STObject>();
-                if (!previousFields.isFieldPresent(sfBalance))
+                // The prior balance is in whichever of sfBalance and
+                // sfBalanceInt the line carried before this transaction.
+                auto const priorBalance =
+                    trustBalanceIfPresent(previousFields, trustCurrency(*sle));
+                if (!priorBalance)
                     continue;
 
-                auto balance = previousFields.getFieldAmount(sfBalance);
+                auto balance = *priorBalance;
 
                 if (balance.native())
                     continue;
@@ -2725,8 +2730,10 @@ Transactor::finishApply(
         TxMeta meta = ctx_.generateProvisionalMeta();
         meta.setResult(result, 0);
 
+        // Hooks are shown trust line balances in the legacy form only.
         std::shared_ptr<STObject const> proMeta =
-            std::make_shared<STObject const>(meta.getAsObject());
+            std::make_shared<STObject const>(
+                withLegacyTrustLines(meta.getAsObject(), LegacyView::replace));
 
         // perform callback logic if applicable
         if (ctx_.tx.isFieldPresent(sfEmitDetails))

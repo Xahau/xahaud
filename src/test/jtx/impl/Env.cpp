@@ -45,6 +45,7 @@
 #include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/SystemParameters.h>
 #include <xrpl/protocol/TER.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/jss.h>
@@ -197,7 +198,7 @@ Env::balance(Account const& account, Issue const& issue) const
     auto const sle = le(keylet::line(account.id(), issue));
     if (!sle)
         return {STAmount(issue, 0), account.name()};
-    auto amount = sle->getFieldAmount(sfBalance);
+    auto amount = trustBalance(*sle);
     amount.setIssuer(issue.account);
     if (account.id() > issue.account)
         amount.negate();

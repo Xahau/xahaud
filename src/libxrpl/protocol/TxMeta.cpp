@@ -21,6 +21,7 @@
 #include <xrpl/basics/contract.h>
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/STAccount.h>
+#include <xrpl/protocol/TrustBalance.h>
 #include <xrpl/protocol/TxMeta.h>
 #include <string>
 
@@ -232,6 +233,13 @@ TxMeta::setResult(TER res, int index)
 {
     mResult = TERtoInt(res);
     mIndex = index;
+}
+
+Json::Value
+TxMeta::getJson(JsonOptions p) const
+{
+    // Trust line nodes report the legacy Balance alongside BalanceInt.
+    return withLegacyTrustLines(getAsObject()).getJson(p);
 }
 
 STObject
