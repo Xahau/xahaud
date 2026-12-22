@@ -19,7 +19,9 @@
 
 #include <test/jtx.h>
 #include <test/jtx/AMM.h>
+
 #include <xrpld/app/ledger/LedgerMaster.h>
+
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/jss.h>
 
@@ -1017,8 +1019,8 @@ public:
 
                 if (hasEscrow)
                 {
-                    env(escrow(user, user, gw["USD"](2000)),
-                        finish_time(env.now() + 1s),
+                    env(escrow::create(user, user, gw["USD"](2000)),
+                        escrow::finish_time(env.now() + 1s),
                         fee(XRP(1)));
                     env.close();
                 }

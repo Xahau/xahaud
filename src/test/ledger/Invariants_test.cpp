@@ -20,10 +20,11 @@
 #include <test/jtx.h>
 #include <test/jtx/AMM.h>
 #include <test/jtx/Env.h>
+
 #include <xrpld/app/tx/apply.h>
 #include <xrpld/app/tx/detail/ApplyContext.h>
 #include <xrpld/app/tx/detail/InvariantCheck.h>
-#include <xrpld/app/tx/detail/Transactor.h>
+
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/protocol/InnerObjectFormats.h>
 #include <xrpl/protocol/Protocol.h>
@@ -79,8 +80,8 @@ class Invariants_test : public beast::unit_test::suite
         Preclose const& preclose = {})
     {
         using namespace test::jtx;
-        FeatureBitset amendments =
-            supported_amendments() | featureInvariantsV1_1 | featureAMM;
+        FeatureBitset amendments = supported_amendments() |
+            featureInvariantsV1_1 | featureAMM | featureSingleAssetVault;
         Env env{*this, amendments};
 
         Account const A1{"A1"};
@@ -790,7 +791,7 @@ class Invariants_test : public beast::unit_test::suite
         testcase << "valid new account root";
 
         doInvariantCheck(
-            {{"account root created by a non-Payment"}},
+            {{"account root created illegally"}},
             [](Account const&, Account const&, ApplyContext& ac) {
                 // Insert a new account root created by a non-payment into
                 // the view.
@@ -833,6 +834,74 @@ class Invariants_test : public beast::unit_test::suite
             },
             XRPAmount{},
             STTx{ttPAYMENT, [](STObject& tx) {}});
+
+        doInvariantCheck(
+            {{"pseudo-account created by a wrong transaction type"}},
+            [](Account const&, Account const&, ApplyContext& ac) {
+                Account const A3{"A3"};
+                Keylet const acctKeylet = keylet::account(A3);
+                auto const sleNew = std::make_shared<SLE>(acctKeylet);
+                sleNew->setFieldU32(sfSequence, 0);
+                sleNew->setFieldH256(sfAMMID, uint256(1));
+                sleNew->setFieldU32(
+                    sfFlags,
+                    lsfDisableMaster | lsfDefaultRipple | lsfDefaultRipple);
+                ac.view().insert(sleNew);
+                return true;
+            },
+            XRPAmount{},
+            STTx{ttPAYMENT, [](STObject& tx) {}});
+
+        doInvariantCheck(
+            {{"account created with wrong starting sequence number"}},
+            [](Account const&, Account const&, ApplyContext& ac) {
+                Account const A3{"A3"};
+                Keylet const acctKeylet = keylet::account(A3);
+                auto const sleNew = std::make_shared<SLE>(acctKeylet);
+                sleNew->setFieldU32(sfSequence, ac.view().seq());
+                sleNew->setFieldH256(sfAMMID, uint256(1));
+                sleNew->setFieldU32(
+                    sfFlags,
+                    lsfDisableMaster | lsfDefaultRipple | lsfDepositAuth);
+                ac.view().insert(sleNew);
+                return true;
+            },
+            XRPAmount{},
+            STTx{ttAMM_CREATE, [](STObject& tx) {}});
+
+        doInvariantCheck(
+            {{"pseudo-account created with wrong flags"}},
+            [](Account const&, Account const&, ApplyContext& ac) {
+                Account const A3{"A3"};
+                Keylet const acctKeylet = keylet::account(A3);
+                auto const sleNew = std::make_shared<SLE>(acctKeylet);
+                sleNew->setFieldU32(sfSequence, 0);
+                sleNew->setFieldH256(sfAMMID, uint256(1));
+                sleNew->setFieldU32(
+                    sfFlags, lsfDisableMaster | lsfDefaultRipple);
+                ac.view().insert(sleNew);
+                return true;
+            },
+            XRPAmount{},
+            STTx{ttVAULT_CREATE, [](STObject& tx) {}});
+
+        doInvariantCheck(
+            {{"pseudo-account created with wrong flags"}},
+            [](Account const&, Account const&, ApplyContext& ac) {
+                Account const A3{"A3"};
+                Keylet const acctKeylet = keylet::account(A3);
+                auto const sleNew = std::make_shared<SLE>(acctKeylet);
+                sleNew->setFieldU32(sfSequence, 0);
+                sleNew->setFieldH256(sfAMMID, uint256(1));
+                sleNew->setFieldU32(
+                    sfFlags,
+                    lsfDisableMaster | lsfDefaultRipple | lsfDepositAuth |
+                        lsfRequireDestTag);
+                ac.view().insert(sleNew);
+                return true;
+            },
+            XRPAmount{},
+            STTx{ttAMM_CREATE, [](STObject& tx) {}});
     }
 
     void
@@ -983,6 +1052,30 @@ class Invariants_test : public beast::unit_test::suite
     }
 
     void
+    createPermissionedDomain(
+        ApplyContext& ac,
+        std::shared_ptr<SLE>& sle,
+        test::jtx::Account const& A1,
+        test::jtx::Account const& A2)
+    {
+        sle->setAccountID(sfOwner, A1);
+        sle->setFieldU32(sfSequence, 10);
+
+        STArray credentials(sfAcceptedCredentials, 2);
+        for (std::size_t n = 0; n < 2; ++n)
+        {
+            auto cred = STObject::makeInnerObject(sfCredential);
+            cred.setAccountID(sfIssuer, A2);
+            auto credType = "cred_type" + std::to_string(n);
+            cred.setFieldVL(
+                sfCredentialType, Slice(credType.c_str(), credType.size()));
+            credentials.push_back(std::move(cred));
+        }
+        sle->setFieldArray(sfAcceptedCredentials, credentials);
+        ac.view().insert(sle);
+    };
+
+    void
     testPermissionedDomainInvariants()
     {
         using namespace test::jtx;
@@ -1093,37 +1186,15 @@ class Invariants_test : public beast::unit_test::suite
             STTx{ttPERMISSIONED_DOMAIN_SET, [](STObject& tx) {}},
             {tecINVARIANT_FAILED, tecINVARIANT_FAILED});
 
-        auto const createPD = [](ApplyContext& ac,
-                                 std::shared_ptr<SLE>& sle,
-                                 Account const& A1,
-                                 Account const& A2) {
-            sle->setAccountID(sfOwner, A1);
-            sle->setFieldU32(sfSequence, 10);
-
-            STArray credentials(sfAcceptedCredentials, 2);
-            for (std::size_t n = 0; n < 2; ++n)
-            {
-                auto cred = STObject::makeInnerObject(sfCredential);
-                cred.setAccountID(sfIssuer, A2);
-                auto credType = "cred_type" + std::to_string(n);
-                cred.setFieldVL(
-                    sfCredentialType, Slice(credType.c_str(), credType.size()));
-                credentials.push_back(std::move(cred));
-            }
-            sle->setFieldArray(sfAcceptedCredentials, credentials);
-            ac.view().insert(sle);
-        };
-
         testcase << "PermissionedDomain Set 1";
         doInvariantCheck(
             {{"permissioned domain with no rules."}},
-            [createPD](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet =
-                    keylet::permissionedDomain(A1.id(), uint32_t(10));
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
                 auto slePd = std::make_shared<SLE>(pdKeylet);
 
                 // create PD
-                createPD(ac, slePd, A1, A2);
+                createPermissionedDomain(ac, slePd, A1, A2);
 
                 // update PD with empty rules
                 {
@@ -1142,13 +1213,12 @@ class Invariants_test : public beast::unit_test::suite
         doInvariantCheck(
             {{"permissioned domain bad credentials size " +
               std::to_string(tooBig)}},
-            [createPD](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet =
-                    keylet::permissionedDomain(A1.id(), uint32_t(10));
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
                 auto slePd = std::make_shared<SLE>(pdKeylet);
 
                 // create PD
-                createPD(ac, slePd, A1, A2);
+                createPermissionedDomain(ac, slePd, A1, A2);
 
                 // update PD
                 {
@@ -1178,13 +1248,12 @@ class Invariants_test : public beast::unit_test::suite
         testcase << "PermissionedDomain Set 3";
         doInvariantCheck(
             {{"permissioned domain credentials aren't sorted"}},
-            [createPD](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet =
-                    keylet::permissionedDomain(A1.id(), uint32_t(10));
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
                 auto slePd = std::make_shared<SLE>(pdKeylet);
 
                 // create PD
-                createPD(ac, slePd, A1, A2);
+                createPermissionedDomain(ac, slePd, A1, A2);
 
                 // update PD
                 {
@@ -1214,13 +1283,12 @@ class Invariants_test : public beast::unit_test::suite
         testcase << "PermissionedDomain Set 4";
         doInvariantCheck(
             {{"permissioned domain credentials aren't unique"}},
-            [createPD](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet =
-                    keylet::permissionedDomain(A1.id(), uint32_t(10));
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
                 auto slePd = std::make_shared<SLE>(pdKeylet);
 
                 // create PD
-                createPD(ac, slePd, A1, A2);
+                createPermissionedDomain(ac, slePd, A1, A2);
 
                 // update PD
                 {
@@ -1362,6 +1430,175 @@ class Invariants_test : public beast::unit_test::suite
                 ac.view().insert(sle);
                 return true;
             });
+    }
+
+    void
+    testPermissionedDEX()
+    {
+        using namespace test::jtx;
+        testcase << "PermissionedDEX";
+
+        doInvariantCheck(
+            {{"domain doesn't exist"}},
+            [](Account const& A1, Account const&, ApplyContext& ac) {
+                Keylet const offerKey = keylet::offer(A1.id(), uint32_t(10));
+                auto sleOffer = std::make_shared<SLE>(offerKey);
+                sleOffer->setAccountID(sfAccount, A1);
+                sleOffer->setFieldAmount(sfTakerPays, A1["USD"](10));
+                sleOffer->setFieldAmount(sfTakerGets, XRP(1));
+                ac.view().insert(sleOffer);
+                return true;
+            },
+            XRPAmount{},
+            STTx{
+                ttOFFER_CREATE,
+                [](STObject& tx) {
+                    tx.setFieldH256(
+                        sfDomainID,
+                        uint256{
+                            "F10D0CC9A0F9A3CBF585B80BE09A186483668FDBDD39AA7E33"
+                            "70F3649CE134E5"});
+                    Account const A1{"A1"};
+                    tx.setFieldAmount(sfTakerPays, A1["USD"](10));
+                    tx.setFieldAmount(sfTakerGets, XRP(1));
+                }},
+            {tecINVARIANT_FAILED, tecINVARIANT_FAILED});
+
+        // missing domain ID in offer object
+        doInvariantCheck(
+            {{"hybrid offer is malformed"}},
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                auto slePd = std::make_shared<SLE>(pdKeylet);
+                createPermissionedDomain(ac, slePd, A1, A2);
+
+                Keylet const offerKey = keylet::offer(A2.id(), uint32_t(10));
+                auto sleOffer = std::make_shared<SLE>(offerKey);
+                sleOffer->setAccountID(sfAccount, A2);
+                sleOffer->setFieldAmount(sfTakerPays, A1["USD"](10));
+                sleOffer->setFieldAmount(sfTakerGets, XRP(1));
+                sleOffer->setFlag(lsfHybrid);
+
+                STArray bookArr;
+                bookArr.push_back(STObject::makeInnerObject(sfBook));
+                sleOffer->setFieldArray(sfAdditionalBooks, bookArr);
+                ac.view().insert(sleOffer);
+                return true;
+            },
+            XRPAmount{},
+            STTx{ttOFFER_CREATE, [&](STObject& tx) {}},
+            {tecINVARIANT_FAILED, tecINVARIANT_FAILED});
+
+        // more than one entry in sfAdditionalBooks
+        doInvariantCheck(
+            {{"hybrid offer is malformed"}},
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                auto slePd = std::make_shared<SLE>(pdKeylet);
+                createPermissionedDomain(ac, slePd, A1, A2);
+
+                Keylet const offerKey = keylet::offer(A2.id(), uint32_t(10));
+                auto sleOffer = std::make_shared<SLE>(offerKey);
+                sleOffer->setAccountID(sfAccount, A2);
+                sleOffer->setFieldAmount(sfTakerPays, A1["USD"](10));
+                sleOffer->setFieldAmount(sfTakerGets, XRP(1));
+                sleOffer->setFlag(lsfHybrid);
+                sleOffer->setFieldH256(sfDomainID, pdKeylet.key);
+
+                STArray bookArr;
+                bookArr.push_back(STObject::makeInnerObject(sfBook));
+                bookArr.push_back(STObject::makeInnerObject(sfBook));
+                sleOffer->setFieldArray(sfAdditionalBooks, bookArr);
+                ac.view().insert(sleOffer);
+                return true;
+            },
+            XRPAmount{},
+            STTx{ttOFFER_CREATE, [&](STObject& tx) {}},
+            {tecINVARIANT_FAILED, tecINVARIANT_FAILED});
+
+        // hybrid offer missing sfAdditionalBooks
+        doInvariantCheck(
+            {{"hybrid offer is malformed"}},
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                auto slePd = std::make_shared<SLE>(pdKeylet);
+                createPermissionedDomain(ac, slePd, A1, A2);
+
+                Keylet const offerKey = keylet::offer(A2.id(), uint32_t(10));
+                auto sleOffer = std::make_shared<SLE>(offerKey);
+                sleOffer->setAccountID(sfAccount, A2);
+                sleOffer->setFieldAmount(sfTakerPays, A1["USD"](10));
+                sleOffer->setFieldAmount(sfTakerGets, XRP(1));
+                sleOffer->setFlag(lsfHybrid);
+                sleOffer->setFieldH256(sfDomainID, pdKeylet.key);
+                ac.view().insert(sleOffer);
+                return true;
+            },
+            XRPAmount{},
+            STTx{ttOFFER_CREATE, [&](STObject& tx) {}},
+            {tecINVARIANT_FAILED, tecINVARIANT_FAILED});
+
+        doInvariantCheck(
+            {{"transaction consumed wrong domains"}},
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                auto slePd = std::make_shared<SLE>(pdKeylet);
+                createPermissionedDomain(ac, slePd, A1, A2);
+
+                Keylet const badDomainKeylet =
+                    keylet::permissionedDomain(A1.id(), 20);
+                auto sleBadPd = std::make_shared<SLE>(badDomainKeylet);
+                createPermissionedDomain(ac, sleBadPd, A1, A2);
+
+                Keylet const offerKey = keylet::offer(A2.id(), uint32_t(10));
+                auto sleOffer = std::make_shared<SLE>(offerKey);
+                sleOffer->setAccountID(sfAccount, A2);
+                sleOffer->setFieldAmount(sfTakerPays, A1["USD"](10));
+                sleOffer->setFieldAmount(sfTakerGets, XRP(1));
+                sleOffer->setFieldH256(sfDomainID, pdKeylet.key);
+                ac.view().insert(sleOffer);
+                return true;
+            },
+            XRPAmount{},
+            STTx{
+                ttOFFER_CREATE,
+                [&](STObject& tx) {
+                    Account const A1{"A1"};
+                    Keylet const badDomainKey =
+                        keylet::permissionedDomain(A1.id(), 20);
+                    tx.setFieldH256(sfDomainID, badDomainKey.key);
+                    tx.setFieldAmount(sfTakerPays, A1["USD"](10));
+                    tx.setFieldAmount(sfTakerGets, XRP(1));
+                }},
+            {tecINVARIANT_FAILED, tecINVARIANT_FAILED});
+
+        doInvariantCheck(
+            {{"domain transaction affected regular offers"}},
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                auto slePd = std::make_shared<SLE>(pdKeylet);
+                createPermissionedDomain(ac, slePd, A1, A2);
+
+                Keylet const offerKey = keylet::offer(A2.id(), uint32_t(10));
+                auto sleOffer = std::make_shared<SLE>(offerKey);
+                sleOffer->setAccountID(sfAccount, A2);
+                sleOffer->setFieldAmount(sfTakerPays, A1["USD"](10));
+                sleOffer->setFieldAmount(sfTakerGets, XRP(1));
+                ac.view().insert(sleOffer);
+                return true;
+            },
+            XRPAmount{},
+            STTx{
+                ttOFFER_CREATE,
+                [&](STObject& tx) {
+                    Account const A1{"A1"};
+                    Keylet const domainKey =
+                        keylet::permissionedDomain(A1.id(), 10);
+                    tx.setFieldH256(sfDomainID, domainKey.key);
+                    tx.setFieldAmount(sfTakerPays, A1["USD"](10));
+                    tx.setFieldAmount(sfTakerGets, XRP(1));
+                }},
+            {tecINVARIANT_FAILED, tecINVARIANT_FAILED});
     }
 
 public:
@@ -1509,6 +1746,7 @@ public:
         testPermissionedDomainInvariants();
         testLockedBalance();
         testAppLoader();
+        testPermissionedDEX();
     }
 };
 

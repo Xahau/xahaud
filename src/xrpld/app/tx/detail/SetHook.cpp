@@ -17,13 +17,13 @@
 */
 //==============================================================================
 
-#include <xrpld/app/tx/detail/SetHook.h>
-
 #include <xrpld/app/hook/applyHook.h>
 #include <xrpld/app/ledger/Ledger.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/OpenLedger.h>
+#include <xrpld/app/tx/detail/SetHook.h>
 #include <xrpld/ledger/ApplyView.h>
+
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/UTF8.h>
 #include <xrpl/hook/Enum.h>
@@ -36,20 +36,22 @@
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TxFlags.h>
+
+#include <wasmedge/wasmedge.h>
+
+#include <stdio.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <optional>
 #include <ostream>
-#include <stack>
-#include <stdio.h>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
-#include <wasmedge/wasmedge.h>
 
 #define DEBUG_GUARD_CHECK 1
 #define HS_ACC() \
@@ -143,8 +145,8 @@ validateHookGrants(SetHookCtx& ctx, STArray const& hookGrants)
 bool
 validateHookParams(SetHookCtx& ctx, STArray const& hookParams)
 {
-    const int paramKeyMax = maxHookParameterKeySize;
-    const int paramValueMax = maxHookParameterValueSize;
+    int const paramKeyMax = maxHookParameterKeySize;
+    int const paramValueMax = maxHookParameterValueSize;
 
     int paramCount = (int)(hookParams.size());
     if (paramCount > 16)
@@ -920,7 +922,7 @@ TER
 SetHook::destroyNamespace(
     SetHookCtx& ctx,
     ApplyView& view,
-    const AccountID& account,
+    AccountID const& account,
     uint256 ns)
 {
     JLOG(ctx.j.trace()) << "HookSet(" << hook::log::NSDELETE << ")[" << HS_ACC()
@@ -1143,8 +1145,8 @@ updateHookParameters(
     ripple::STArray const& oldParameters,
     ripple::STObject& newHook)
 {
-    const int paramKeyMax = maxHookParameterKeySize;
-    const int paramValueMax = maxHookParameterValueSize;
+    int const paramKeyMax = maxHookParameterKeySize;
+    int const paramValueMax = maxHookParameterValueSize;
 
     std::map<ripple::Blob, std::optional<ripple::Blob>> parameters;
 
@@ -1258,7 +1260,7 @@ updateHookParameters(
 
     STArray newParameters{
         sfHookParameters, static_cast<std::size_t>(parameterCount)};
-    for (const auto& [parameterName, parameterValue] : parameters)
+    for (auto const& [parameterName, parameterValue] : parameters)
     {
         if (!parameterValue)
         {
@@ -1315,7 +1317,7 @@ SetHook::computeHookReserve(STObject const& hookObj)
 struct KeyletComparator
 {
     bool
-    operator()(const Keylet& lhs, const Keylet& rhs) const
+    operator()(Keylet const& lhs, Keylet const& rhs) const
     {
         return lhs.type < rhs.type ||
             (lhs.type == rhs.type && lhs.key < rhs.key);
@@ -1341,7 +1343,7 @@ SetHook::setHook()
         .app = ctx_.app,
         .rules = ctx_.view().rules()};
 
-    const int blobMax = hook::maxHookWasmSize();
+    int const blobMax = hook::maxHookWasmSize();
     auto const accountKeylet = keylet::account(account_);
     auto const hookKeylet = keylet::hook(account_);
 
