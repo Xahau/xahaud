@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <test/jtx.h>
+#include <test/jtx/Oracle.h>
 #include <xrpl/beast/unit_test.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -531,6 +532,83 @@ public:
             R"({"account": ")" + becky.human() + R"(", "marker": ")" +
                 aliceMarker + R"("})");
         BEAST_EXPECT(beckyLines[jss::result].isMember(jss::error_message));
+    }
+
+    void
+    testAccountLinesCronAndOracleMarker()
+    {
+        testcase("Entry pointed to by marker is a cron or an oracle");
+        using namespace test::jtx;
+        Env env(*this);
+
+        Account const alice{"alice"};
+        Account const becky{"becky"};
+        Account const gw1{"gw1"};
+        env.fund(XRP(10000), alice, becky, gw1);
+        env.close();
+
+        oracle::Oracle const oracle(env, {.owner = alice, .close = true});
+        env(cron::set(alice),
+            cron::startTime(0),
+            cron::delay(100),
+            cron::repeat(1),
+            fee(XRP(1)));
+        for (int i = 0; i < 32; ++i)
+            env(uritoken::mint(alice, "uri-" + std::to_string(i)));
+        auto const EUR = gw1["EUR"];
+        env(trust(alice, EUR(200)));
+        env.close();
+
+        for (std::string const type : {"cron", "oracle"})
+        {
+            Json::Value const objects = env.rpc(
+                "json",
+                "account_objects",
+                R"({"account": ")" + alice.human() + R"(", "type": ")" + type +
+                    R"("})");
+            if (!BEAST_EXPECT(
+                    objects[jss::result][jss::account_objects].size() == 1))
+                continue;
+            std::string const index =
+                objects[jss::result][jss::account_objects][0u][jss::index]
+                    .asString();
+
+            std::string objectMarker;
+            std::size_t foundLines = 0;
+            Json::Value aliceLines = env.rpc(
+                "json",
+                "account_lines",
+                R"({"account": ")" + alice.human() + R"(", "limit": 1})");
+            BEAST_EXPECT(!aliceLines[jss::result].isMember(jss::error_message));
+            foundLines += aliceLines[jss::result][jss::lines].size();
+            while (aliceLines[jss::result].isMember(jss::marker))
+            {
+                std::string const marker =
+                    aliceLines[jss::result][jss::marker].asString();
+                if (marker.substr(0, marker.find(',')) == index)
+                    objectMarker = marker;
+                aliceLines = env.rpc(
+                    "json",
+                    "account_lines",
+                    R"({"account": ")" + alice.human() +
+                        R"(", "limit": 1, )"
+                        R"("marker": ")" +
+                        marker + R"("})");
+                BEAST_EXPECT(
+                    !aliceLines[jss::result].isMember(jss::error_message));
+                foundLines += aliceLines[jss::result][jss::lines].size();
+            }
+            BEAST_EXPECT(foundLines == 1);
+            if (!BEAST_EXPECT(!objectMarker.empty()))
+                continue;
+
+            auto const beckyLines = env.rpc(
+                "json",
+                "account_lines",
+                R"({"account": ")" + becky.human() + R"(", "marker": ")" +
+                    objectMarker + R"("})");
+            BEAST_EXPECT(beckyLines[jss::result].isMember(jss::error_message));
+        }
     }
 
     void
@@ -1553,6 +1631,7 @@ public:
         testAccountLines();
         testAccountLinesMarker();
         testAccountLinesURITokenMarker();
+        testAccountLinesCronAndOracleMarker();
         testAccountLineDelete();
         testAccountLinesWalkMarkers();
         testAccountLines2();
