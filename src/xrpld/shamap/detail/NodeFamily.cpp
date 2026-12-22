@@ -20,6 +20,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/main/Tuning.h>
+#include <xrpld/core/ConfigSections.h>
 #include <xrpld/shamap/NodeFamily.h>
 #include <sstream>
 
@@ -44,6 +45,12 @@ NodeFamily::NodeFamily(Application& app, CollectorManager& cm)
               app.config().getValueFor(SizedItem::treeCacheAge)),
           stopwatch(),
           j_))
+    , largeLeaves_(std::make_unique<LargeLeafStore>(
+          LargeLeafStore::setup(
+              app.config().section(ConfigSection::nodeDatabase()),
+              app.config().legacy("database_path"),
+              nullBackend_),
+          app.journal("LargeLeafStore")))
 {
 }
 

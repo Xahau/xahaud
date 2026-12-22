@@ -575,6 +575,9 @@ JSS(ports);             // out: NetworkOPs
 JSS(previous);          // out: Reservations
 JSS(previous_ledger);   // out: LedgerPropose
 JSS(price);             // out: amm_info, AuctionSlot
+JSS(pq);                // in: TransactionSign
+JSS(pq_bind);           // in: TransactionSign
+JSS(pq_seed);           // in: TransactionSign
 JSS(proof);             // in: BookOffers
 JSS(propose_seq);       // out: LedgerPropose
 JSS(proposers);         // out: NetworkOPs, LedgerConsensus

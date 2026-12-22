@@ -1571,13 +1571,23 @@ checkXUSHTransaction(
                 app.getHashRouter(),
                 *stx,
                 app.getLedgerMaster().getValidatedRules(),
-                app.config());
+                app.config(),
+                tapNONE,
+                app.openLedger().current());
             validity != Validity::Valid)
         {
             JLOG(j.trace())
                 << "XUSH: transaction " << txID << " failed checks: " << reason;
             if (validity == Validity::Refused)
                 return;
+            // featurePQSignatures: refused by this server's open ledger.
+            // Dropped, but not marked bad: see PeerImp::checkTransaction.
+            if (validity == Validity::PQRefused)
+            {
+                usage.charge(
+                    Resource::feeUselessData, "XUSH tx post-quantum refused");
+                return;
+            }
             app.getHashRouter().setFlags(txID, SF_BAD);
             usage.charge(Resource::feeInvalidSignature, "XUSH tx signature");
             return;

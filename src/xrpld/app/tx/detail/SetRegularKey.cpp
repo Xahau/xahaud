@@ -17,9 +17,11 @@
 */
 //==============================================================================
 
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/app/tx/detail/SetRegularKey.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/TxFlags.h>
 
 namespace ripple {
@@ -28,11 +30,18 @@ XRPAmount
 SetRegularKey::calculateBaseFee(ReadView const& view, STTx const& tx)
 {
     auto const id = tx.getAccountID(sfAccount);
-    auto const spk = tx.getSigningPubKey();
+    // featurePQSignatures: the classical key, which is all of the field
+    // unless a post-quantum key is appended to it.
+    auto const signingPubKey = tx.getSigningPubKey();
+    Slice const spk = pq::classicalSigningKey(
+        view.rules().enabled(featurePQSignatures), makeSlice(signingPubKey));
 
-    if (publicKeyType(makeSlice(spk)))
+    // A transaction that binds a post-quantum key stores 46 KB and pays for
+    // it: it takes the ordinary path, which charges the bytes, and leaves
+    // the account's one free SetRegularKey for another time.
+    if (publicKeyType(spk) && pqkey::unboundKeyBytes(view, tx) == 0)
     {
-        if (calcAccountID(PublicKey(makeSlice(spk))) == id)
+        if (calcAccountID(PublicKey(spk)) == id)
         {
             auto const sle = view.read(keylet::account(id));
 

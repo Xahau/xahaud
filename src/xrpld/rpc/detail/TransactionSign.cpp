@@ -26,6 +26,7 @@
 #include <xrpld/app/paths/Pathfinder.h>
 #include <xrpld/app/tx/apply.h>  // Validity::Valid
 #include <xrpld/app/tx/applySteps.h>
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/rpc/detail/LegacyPathFind.h>
 #include <xrpld/rpc/detail/RPCHelpers.h>
 #include <xrpld/rpc/detail/TransactionSign.h>
@@ -34,6 +35,7 @@
 #include <xrpl/json/json_writer.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/RPCErr.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/STParsedJSON.h>
@@ -54,6 +56,10 @@ private:
     AccountID const* const multiSigningAcctID_;
     std::optional<PublicKey> multiSignPublicKey_;
     Buffer multiSignature_;
+    // featurePQSignatures: the signer's post-quantum signature, and its
+    // key if the Signer entry is to carry (and so bind) it.
+    Blob pqSignature_;
+    Blob pqPublicKey_;
 
 public:
     explicit SigningForParams() : multiSigningAcctID_(nullptr)
@@ -127,7 +133,133 @@ public:
     {
         multiSignature_ = std::move(multiSignature);
     }
+
+    Blob const&
+    getPQSignature() const
+    {
+        return pqSignature_;
+    }
+
+    Blob const&
+    getPQPublicKey() const
+    {
+        return pqPublicKey_;
+    }
+
+    void
+    setPQ(Blob&& signature, Blob const& publicKey)
+    {
+        pqSignature_ = std::move(signature);
+        pqPublicKey_ = publicKey;
+    }
 };
+
+//------------------------------------------------------------------------------
+
+/** featurePQSignatures: how, if at all, to co-sign with a post-quantum key.
+
+    Request fields, all optional:
+
+      pq       true: sign with both keys. false: classical only. Absent:
+               sign with both if `pq_seed` is given, if `pq_bind` is true, or
+               if the current ledger binds a post-quantum key to the
+               classical signing key (a classical-only signature would then
+               be refused).
+      pq_seed  A family seed used for the post-quantum key only, for when
+               the classical key does not come from a family seed the
+               post-quantum key should share. Without it the post-quantum key
+               is derived from the same seed as the classical key.
+      pq_bind  true: append the post-quantum public key to SigningPubKey,
+               which binds it to the classical key when the transaction is
+               applied and costs one drop per byte. false: do not. Absent:
+               carry it if the current ledger has no binding yet (never when
+               `offline`).
+*/
+struct PQSigner
+{
+    pq::SecretSeed secret;
+    // set if the key is to be carried inline
+    std::optional<Blob> publicKey;
+};
+
+static constexpr pq::KeyType pqSigningType = pq::KeyType::uovIp;
+
+static Expected<std::optional<PQSigner>, Json::Value>
+pqSignerFor(
+    Json::Value const& params,
+    std::optional<std::pair<Seed, KeyType>> const& seedAndType,
+    PublicKey const& pk,
+    bool verify,
+    Application& app)
+{
+    for (auto const& name : {jss::pq, jss::pq_bind})
+        if (params.isMember(name) && !params[name].isBool())
+            return Unexpected(RPC::expected_field_error(name, "boolean"));
+
+    std::optional<Seed> pqOnlySeed;
+    if (params.isMember(jss::pq_seed))
+    {
+        if (!params[jss::pq_seed].isString())
+            return Unexpected(
+                RPC::expected_field_error(jss::pq_seed, "string"));
+        pqOnlySeed = parseBase58<Seed>(params[jss::pq_seed].asString());
+        if (!pqOnlySeed)
+            return Unexpected(RPC::make_error(
+                rpcBAD_SEED, RPC::invalid_field_message(jss::pq_seed)));
+    }
+
+    // What the current ledger says, when there is one to ask.
+    bool enabled = true;
+    bool bound = false;
+    if (verify)
+    {
+        auto const ledger = app.openLedger().current();
+        enabled = ledger->rules().enabled(featurePQSignatures);
+        bound = enabled && pqkey::read(*ledger, calcAccountID(pk)) != nullptr;
+    }
+
+    bool const bindAsked =
+        params.isMember(jss::pq_bind) && params[jss::pq_bind].asBool();
+
+    bool const use = params.isMember(jss::pq)
+        ? params[jss::pq].asBool()
+        : (pqOnlySeed || bindAsked || bound);
+    if (!use)
+    {
+        if (pqOnlySeed || bindAsked)
+            return Unexpected(RPC::make_param_error(
+                "pq_seed and pq_bind cannot be used with pq set to false."));
+        return std::optional<PQSigner>{};
+    }
+
+    if (!enabled)
+        return Unexpected(RPC::make_error(
+            rpcNOT_ENABLED, "The PQSignatures amendment is not enabled."));
+
+    if (!pqOnlySeed && !seedAndType)
+        return Unexpected(RPC::make_error(
+            rpcINTERNAL, "No seed to derive the post-quantum key from."));
+
+    PQSigner signer{
+        pqOnlySeed
+            ? pq::deriveSecretSeed(*pqOnlySeed, pqSigningType, std::nullopt)
+            : pq::deriveSecretSeed(
+                  seedAndType->first, pqSigningType, seedAndType->second),
+        std::nullopt};
+
+    bool const carry = params.isMember(jss::pq_bind)
+        ? params[jss::pq_bind].asBool()
+        : (verify && !bound);
+    if (carry)
+    {
+        signer.publicKey = pq::derivePublicKey(pqSigningType, signer.secret);
+        if (!signer.publicKey)
+            return Unexpected(RPC::make_error(
+                rpcINTERNAL, "Unable to derive the post-quantum key."));
+    }
+
+    return std::optional<PQSigner>{std::move(signer)};
+}
 
 //------------------------------------------------------------------------------
 
@@ -399,8 +531,10 @@ transactionPreProcessImpl(
     auto j = app.journal("RPCHandler");
 
     Json::Value jvResult;
+    std::optional<std::pair<Seed, KeyType>> seedAndType;
     std::optional<std::pair<PublicKey, SecretKey>> keyPair =
-        keypairForSignature(params, jvResult);
+        keypairForSignature(
+            params, jvResult, RPC::apiVersionIfUnspecified, &seedAndType);
     if (!keyPair || contains_error(jvResult))
         return jvResult;
 
@@ -476,7 +610,34 @@ transactionPreProcessImpl(
         }
     }
 
+    // featurePQSignatures: decide whether to co-sign, and whether the
+    // transaction is to carry (and so bind) the post-quantum key.
+    auto pqSigner = pqSignerFor(params, seedAndType, pk, verify, app);
+    if (!pqSigner)
+        return std::move(pqSigner.error());
+
     {
+        // featurePQSignatures: binding a key costs a drop per byte, and the
+        // fee that checkFee() fills in is computed from tx_json. So when
+        // the fee is to be filled in for a transaction that will carry its
+        // key, let the computation see the SigningPubKey the transaction
+        // will have. The byte charge is then added exactly when the ledger
+        // would charge it (not for a key that is already bound), and is
+        // scaled with the load and held to the fee limits like the rest of
+        // the fee. tx_json is put back as it was: the field is set from
+        // the key pair below, whatever tx_json says.
+        bool const priceCarriedKey = !tx_json.isMember(jss::Fee) &&
+            signingArgs.isSingleSigning() && *pqSigner &&
+            (*pqSigner)->publicKey;
+        std::optional<Json::Value> givenSigningPubKey;
+        if (priceCarriedKey)
+        {
+            if (tx_json.isMember(jss::SigningPubKey))
+                givenSigningPubKey = tx_json[jss::SigningPubKey];
+            tx_json[jss::SigningPubKey] = strHex(
+                pq::join(pk.slice(), makeSlice(*(*pqSigner)->publicKey)));
+        }
+
         Json::Value err = checkFee(
             params,
             role,
@@ -485,6 +646,14 @@ transactionPreProcessImpl(
             app.getFeeTrack(),
             app.getTxQ(),
             app);
+
+        if (priceCarriedKey)
+        {
+            if (givenSigningPubKey)
+                tx_json[jss::SigningPubKey] = *givenSigningPubKey;
+            else
+                tx_json.removeMember(jss::SigningPubKey.c_str());
+        }
 
         if (RPC::contains_error(err))
             return err;
@@ -558,6 +727,16 @@ transactionPreProcessImpl(
             sfSigningPubKey,
             signingArgs.isMultiSigning() ? Slice(nullptr, 0) : pk.slice());
 
+        // featurePQSignatures: a single-signed transaction that binds its
+        // post-quantum key carries it after the classical key. The field
+        // is a signing field, so it goes in before anything is signed. (A
+        // multi-signer's key goes in its Signers entry.)
+        if (signingArgs.isSingleSigning() && *pqSigner &&
+            (*pqSigner)->publicKey)
+            parsed.object->setFieldVL(
+                sfSigningPubKey,
+                pq::join(pk.slice(), makeSlice(*(*pqSigner)->publicKey)));
+
         stTx = std::make_shared<STTx>(std::move(parsed.object.value()));
     }
     catch (STObject::FieldErr& err)
@@ -580,13 +759,35 @@ transactionPreProcessImpl(
     {
         Serializer s = buildMultiSigningData(*stTx, signingArgs.getSigner());
 
+        // featurePQSignatures: a signer that carries its post-quantum key
+        // signs over it (see STTx::checkPQSign).
+        if (*pqSigner && (*pqSigner)->publicKey)
+            s.addRaw(makeSlice(*(*pqSigner)->publicKey));
+
         auto multisig = ripple::sign(pk, sk, s.slice());
+
+        if (*pqSigner)
+        {
+            auto const message = pq::signingData(
+                s.slice(), Slice{multisig.data(), multisig.size()});
+            auto pqSig = pq::sign(
+                pqSigningType, (*pqSigner)->secret, makeSlice(message));
+            if (!pqSig)
+                return RPC::make_error(
+                    rpcINTERNAL, "Unable to make the post-quantum signature.");
+            signingArgs.setPQ(
+                std::move(*pqSig), (*pqSigner)->publicKey.value_or(Blob{}));
+        }
 
         signingArgs.moveMultiSignature(std::move(multisig));
     }
     else if (signingArgs.isSingleSigning())
     {
         stTx->sign(pk, sk);
+
+        if (*pqSigner && !stTx->signPQ(pqSigningType, (*pqSigner)->secret))
+            return RPC::make_error(
+                rpcINTERNAL, "Unable to make the post-quantum signature.");
     }
 
     return transactionPreProcessResult{std::move(stTx)};
@@ -631,6 +832,12 @@ transactionConstructImpl(
                     app.getHashRouter(),
                     sttxNew->getTransactionID(),
                     Validity::SigGoodOnly);
+            // featurePQSignatures: no ledger is passed. This is a check
+            // that what was just built holds together, and whether some
+            // ledger accepts its post-quantum signatures is not part of
+            // that: `sign` and `sign_for` must work offline and ahead of a
+            // binding, and the submitting commands get that answer, as an
+            // engine result, from processTransaction.
             if (checkValidity(
                     app.getHashRouter(), *sttxNew, rules, app.config())
                     .first != Validity::Valid)
@@ -1143,6 +1350,23 @@ transactionSignFor(
         signer.setFieldVL(sfTxnSignature, signForParams.getSignature());
         signer.setFieldVL(
             sfSigningPubKey, signForParams.getPublicKey().slice());
+
+        // featurePQSignatures: the post-quantum parts are appended to the
+        // classical ones (L | R).
+        if (!signForParams.getPQSignature().empty())
+            signer.setFieldVL(
+                sfTxnSignature,
+                pq::join(
+                    Slice{
+                        signForParams.getSignature().data(),
+                        signForParams.getSignature().size()},
+                    makeSlice(signForParams.getPQSignature())));
+        if (!signForParams.getPQPublicKey().empty())
+            signer.setFieldVL(
+                sfSigningPubKey,
+                pq::join(
+                    signForParams.getPublicKey().slice(),
+                    makeSlice(signForParams.getPQPublicKey())));
 
         // If there is not yet a Signers array, make one.
         if (!sttx->isFieldPresent(sfSigners))

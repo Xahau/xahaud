@@ -126,10 +126,11 @@ missingManifestNodes(
             sle->getFieldU32(sfSequence) !=
                 std::numeric_limits<std::uint32_t>::max())
         {
+            // The ephemeral key, alone or followed by a post-quantum key.
             auto const signing = sle->getFieldVL(sfSigningPubKey);
-            if (publicKeyType(makeSlice(signing)))
+            if (auto const parts = pq::splitSigningKey(makeSlice(signing)))
                 pending.push_back(
-                    keylet::manifest(PublicKey{makeSlice(signing)}).key);
+                    keylet::manifest(PublicKey{parts->classical}).key);
         }
     }
 

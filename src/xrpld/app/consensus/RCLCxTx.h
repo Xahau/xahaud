@@ -145,7 +145,7 @@ public:
               code uses the shared_ptr semantics to know whether the find
               was successful and properly creates a Tx as needed.
     */
-    boost::intrusive_ptr<SHAMapItem const> const&
+    boost::intrusive_ptr<SHAMapItem const>
     find(Tx::ID const& entry) const
     {
         return map_->peekItem(entry);

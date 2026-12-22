@@ -39,6 +39,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 namespace ripple {
 
@@ -898,10 +899,13 @@ class JSONTxSignatures_test : public beast::unit_test::suite
         return STTx(si);
     }
 
+    // Rules keeps a reference to the set it is given, so the set must
+    // outlive it.
     static Rules
     noRules()
     {
-        return Rules{std::unordered_set<uint256, beast::uhash<>>{}};
+        static std::unordered_set<uint256, beast::uhash<>> const none{};
+        return Rules{none};
     }
 
     static std::string

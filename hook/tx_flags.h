@@ -33,6 +33,9 @@ enum AccountFlags : uint32_t {
     asfDisallowIncomingTrustline = 15,
     asfDisallowIncomingRemit = 16,
     asfAllowTrustLineClawback = 17,
+    // featurePQSignatures. Not an account flag: as SetFlag it removes the
+    // post-quantum key bound to the key that signs the AccountSet.
+    asfRemovePQKey = 18,
 };
 
 enum OfferCreateFlags : uint32_t {

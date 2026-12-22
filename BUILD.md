@@ -205,6 +205,13 @@ It patches their CMake to correctly import its dependencies.
    conan export external/wasmedge --version 0.11.2 --user xahaud --channel stable
    ```
 
+Export our [Conan recipe for pqov](./external/pqov).
+It only fetches the upstream sources, pinned by hash; xahaud compiles them.
+
+   ```
+   conan export external/pqov --user xahaud --channel stable
+   ```
+
 Export our [Conan recipe for NuDB](./external/nudb).
 It fixes some source files to add missing `#include`s.
 

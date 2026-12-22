@@ -21,6 +21,7 @@
 #include <xrpld/app/ledger/InboundLedgers.h>
 #include <xrpld/app/ledger/InboundTransactions.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/LoadFeeTrack.h>
@@ -1938,8 +1939,13 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMProposeSet> const& m)
     auto const sig = makeSlice(set.signature());
 
     // Preliminary check for the validity of the signature: A DER encoded
-    // signature can't be longer than 72 bytes.
-    if ((std::clamp<std::size_t>(sig.size(), 64, 72) != sig.size()) ||
+    // signature can't be longer than 72 bytes. A post-quantum signature may
+    // follow it (L | R); the split leaves anything else whole, and so too
+    // long.
+    auto const classicalSig =
+        pq::splitSignature(KeyType::secp256k1, sig).classical;
+    if ((std::clamp<std::size_t>(classicalSig.size(), 64, 72) !=
+         classicalSig.size()) ||
         (publicKeyType(makeSlice(set.nodepubkey())) != KeyType::secp256k1))
     {
         JLOG(p_journal_.warn()) << "Proposal: malformed";
@@ -3329,7 +3335,9 @@ PeerImp::checkTransaction(
                 app_.getHashRouter(),
                 *stx,
                 app_.getLedgerMaster().getValidatedRules(),
-                app_.config());
+                app_.config(),
+                tapNONE,
+                app_.openLedger().current());
             valid != Validity::Valid)
         {
             if (!validReason.empty())
@@ -3340,6 +3348,19 @@ PeerImp::checkTransaction(
 
             if (valid == Validity::Refused)
                 return;
+
+            // featurePQSignatures: refused by this server's open ledger,
+            // which may simply be behind the sender's (a signature that
+            // waits for a binding this ledger does not have yet). Not a
+            // bad signature and not to be remembered as one; but nothing
+            // this server can use either.
+            if (valid == Validity::PQRefused)
+            {
+                charge(
+                    Resource::feeUselessData,
+                    "post-quantum signature refused by the open ledger");
+                return;
+            }
 
             // Probably not necessary to set SF_BAD, but doesn't hurt.
             app_.getHashRouter().setFlags(stx->getTransactionID(), SF_BAD);
@@ -3390,7 +3411,9 @@ PeerImp::checkPropose(
 
     XRPL_ASSERT(packet, "ripple::PeerImp::checkPropose : non-null packet");
 
-    if (!cluster() && !peerPos.checkSign())
+    // In the form the signing key has to sign in: classical alone, or with
+    // a post-quantum signature after it if its manifest binds such a key.
+    if (!cluster() && !peerPos.checkSign(app_.validatorManifests()))
     {
         std::string desc{"Proposal fails sig check"};
         JLOG(p_journal_.warn()) << desc;
@@ -3428,7 +3451,16 @@ PeerImp::checkValidation(
     uint256 const& key,
     std::shared_ptr<protocol::TMValidation> const& packet)
 {
-    if (!val->isValid())
+    // In the form the signing key has to sign in: classical alone, or with
+    // a post-quantum signature after it if its manifest binds such a key.
+    if (!val->isValid([this](
+                          PublicKey const& signingKey,
+                          uint256 const& digest,
+                          Slice const& signature,
+                          bool mustBeFullyCanonical) {
+            return app_.validatorManifests().verifyDigest(
+                signingKey, digest, signature, mustBeFullyCanonical);
+        }))
     {
         std::string desc{"Validation forwarded by peer is invalid"};
         JLOG(p_journal_.debug()) << desc;

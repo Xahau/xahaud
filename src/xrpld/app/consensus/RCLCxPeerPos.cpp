@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <xrpld/app/consensus/RCLCxPeerPos.h>
+#include <xrpld/app/misc/Manifest.h>
 #include <xrpld/core/Config.h>
 #include <xrpl/protocol/HashPrefix.h>
 #include <xrpl/protocol/Serializer.h>
@@ -36,8 +37,9 @@ RCLCxPeerPos::RCLCxPeerPos(
     , suppression_(suppression)
     , proposal_(std::move(proposal))
 {
-    // The maximum allowed size of a signature is 72 bytes; we verify
-    // this elsewhere, but we want to be extra careful here:
+    // The maximum allowed size of a signature is 72 bytes, or that and a
+    // post-quantum signature after it; we verify this elsewhere, but we want
+    // to be extra careful here:
     XRPL_ASSERT(
         signature.size() != 0 && signature.size() <= signature_.capacity(),
         "ripple::RCLCxPeerPos::RCLCxPeerPos : valid signature size");
@@ -50,6 +52,13 @@ bool
 RCLCxPeerPos::checkSign() const
 {
     return verifyDigest(
+        publicKey(), proposal_.signingHash(), signature(), false);
+}
+
+bool
+RCLCxPeerPos::checkSign(ManifestCache const& manifests) const
+{
+    return manifests.verifyDigest(
         publicKey(), proposal_.signingHash(), signature(), false);
 }
 

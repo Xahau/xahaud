@@ -36,7 +36,7 @@ namespace ripple {
 
 bool
 SHAMap::walkBranch(
-    SHAMapTreeNode* node,
+    std::shared_ptr<SHAMapTreeNode> node,
     boost::intrusive_ptr<SHAMapItem const> const& otherMapItem,
     bool isFirstMap,
     Delta& differences,
@@ -44,28 +44,30 @@ SHAMap::walkBranch(
 {
     // Walk a branch of a SHAMap that's matched by an empty branch or single
     // item in the other map
-    std::stack<SHAMapTreeNode*, std::vector<SHAMapTreeNode*>> nodeStack;
-    nodeStack.push(node);
+    // Held here, as a large leaf may not stay attached to its parent.
+    using Node = std::shared_ptr<SHAMapTreeNode>;
+    std::stack<Node, std::vector<Node>> nodeStack;
+    nodeStack.push(std::move(node));
 
     bool emptyBranch = !otherMapItem;
 
     while (!nodeStack.empty())
     {
-        node = nodeStack.top();
+        node = std::move(nodeStack.top());
         nodeStack.pop();
 
         if (node->isInner())
         {
             // This is an inner node, add all non-empty branches
-            auto inner = static_cast<SHAMapInnerNode*>(node);
+            auto inner = static_cast<SHAMapInnerNode*>(node.get());
             for (int i = 0; i < 16; ++i)
                 if (!inner->isEmptyBranch(i))
-                    nodeStack.push({descendThrow(inner, i)});
+                    nodeStack.push(descendSharedThrow(inner, i));
         }
         else
         {
             // This is a leaf node, process its item
-            auto item = static_cast<SHAMapLeafNode*>(node)->peekItem();
+            auto item = static_cast<SHAMapLeafNode*>(node.get())->peekItem();
 
             if (emptyBranch || (item->key() != otherMapItem->key()))
             {
@@ -135,14 +137,16 @@ SHAMap::compare(SHAMap const& otherMap, Delta& differences, int maxCount) const
     if (getHash() == otherMap.getHash())
         return true;
 
-    using StackEntry = std::pair<SHAMapTreeNode*, SHAMapTreeNode*>;
+    // Held here, as a large leaf may not stay attached to its parent.
+    using StackEntry = std::
+        pair<std::shared_ptr<SHAMapTreeNode>, std::shared_ptr<SHAMapTreeNode>>;
     std::stack<StackEntry, std::vector<StackEntry>>
         nodeStack;  // track nodes we've pushed
 
-    nodeStack.push({root_.get(), otherMap.root_.get()});
+    nodeStack.push({root_, otherMap.root_});
     while (!nodeStack.empty())
     {
-        auto [ourNode, otherNode] = nodeStack.top();
+        auto [ourNode, otherNode] = std::move(nodeStack.top());
         nodeStack.pop();
 
         if (!ourNode || !otherNode)
@@ -154,8 +158,8 @@ SHAMap::compare(SHAMap const& otherMap, Delta& differences, int maxCount) const
         if (ourNode->isLeaf() && otherNode->isLeaf())
         {
             // two leaves
-            auto ours = static_cast<SHAMapLeafNode*>(ourNode);
-            auto other = static_cast<SHAMapLeafNode*>(otherNode);
+            auto ours = static_cast<SHAMapLeafNode*>(ourNode.get());
+            auto other = static_cast<SHAMapLeafNode*>(otherNode.get());
             if (ours->peekItem()->key() == other->peekItem()->key())
             {
                 if (ours->peekItem()->slice() != other->peekItem()->slice())
@@ -184,31 +188,31 @@ SHAMap::compare(SHAMap const& otherMap, Delta& differences, int maxCount) const
         }
         else if (ourNode->isInner() && otherNode->isLeaf())
         {
-            auto ours = static_cast<SHAMapInnerNode*>(ourNode);
-            auto other = static_cast<SHAMapLeafNode*>(otherNode);
+            auto ours = static_cast<SHAMapInnerNode*>(ourNode.get());
+            auto other = static_cast<SHAMapLeafNode*>(otherNode.get());
             if (!walkBranch(
-                    ours, other->peekItem(), true, differences, maxCount))
+                    ourNode, other->peekItem(), true, differences, maxCount))
                 return false;
         }
         else if (ourNode->isLeaf() && otherNode->isInner())
         {
-            auto ours = static_cast<SHAMapLeafNode*>(ourNode);
-            auto other = static_cast<SHAMapInnerNode*>(otherNode);
+            auto ours = static_cast<SHAMapLeafNode*>(ourNode.get());
+            auto other = static_cast<SHAMapInnerNode*>(otherNode.get());
             if (!otherMap.walkBranch(
-                    other, ours->peekItem(), false, differences, maxCount))
+                    otherNode, ours->peekItem(), false, differences, maxCount))
                 return false;
         }
         else if (ourNode->isInner() && otherNode->isInner())
         {
-            auto ours = static_cast<SHAMapInnerNode*>(ourNode);
-            auto other = static_cast<SHAMapInnerNode*>(otherNode);
+            auto ours = static_cast<SHAMapInnerNode*>(ourNode.get());
+            auto other = static_cast<SHAMapInnerNode*>(otherNode.get());
             for (int i = 0; i < 16; ++i)
                 if (ours->getChildHash(i) != other->getChildHash(i))
                 {
                     if (other->isEmptyBranch(i))
                     {
                         // We have a branch, the other tree does not
-                        SHAMapTreeNode* iNode = descendThrow(ours, i);
+                        auto iNode = descendSharedThrow(ours, i);
                         if (!walkBranch(
                                 iNode, nullptr, true, differences, maxCount))
                             return false;
@@ -216,15 +220,15 @@ SHAMap::compare(SHAMap const& otherMap, Delta& differences, int maxCount) const
                     else if (ours->isEmptyBranch(i))
                     {
                         // The other tree has a branch, we do not
-                        SHAMapTreeNode* iNode = otherMap.descendThrow(other, i);
+                        auto iNode = otherMap.descendSharedThrow(other, i);
                         if (!otherMap.walkBranch(
                                 iNode, nullptr, false, differences, maxCount))
                             return false;
                     }
                     else  // The two trees have different non-empty branches
                         nodeStack.push(
-                            {descendThrow(ours, i),
-                             otherMap.descendThrow(other, i)});
+                            {descendSharedThrow(ours, i),
+                             otherMap.descendSharedThrow(other, i)});
                 }
         }
         else

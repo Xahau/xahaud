@@ -23,6 +23,7 @@
 #include <xrpl/basics/Log.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/protocol/FeeUnits.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/SecretKey.h>
@@ -125,6 +126,48 @@ public:
     [[nodiscard]] bool
     isValid() const noexcept;
 
+    /** Checks a signature made over a digest by a validator's signing key.
+
+        Supplied by whoever knows how that key has to sign: classical alone,
+        or classical followed by post-quantum because its manifest binds a
+        post-quantum key to it (ManifestCache::verifyDigest).
+    */
+    using SignatureCheck = std::function<bool(
+        PublicKey const& signingKey,
+        uint256 const& digest,
+        Slice const& signature,
+        bool mustBeFullyCanonical)>;
+
+    /**
+     * Whether this validation carries a good signature, as judged by `check`.
+     *
+     * isValid() without a check accepts a classical signature and nothing
+     * else, which is what a validation from a network without post-quantum
+     * keys must be held to (Import). A validation from this network is
+     * checked with this instead, so that a two-part signature is accepted,
+     * and demanded of a signing key that is bound to a post-quantum key.
+     *
+     * The answer is remembered, and is then also what isValid() reports.
+     */
+    [[nodiscard]] bool
+    isValid(SignatureCheck const& check) const noexcept;
+
+    /** Append the post-quantum signature to a validation this node just
+        signed, for a signing key that its manifest binds to a post-quantum
+        key.
+
+        sfSignature becomes the classical signature followed by the
+        signature of `secret` over the signing hash and the classical
+        signature (pq::cosign). The signing hash does not cover sfSignature,
+        so nothing else changes.
+
+        @param secret The secret of the post-quantum key the manifest binds
+        @return `false`, leaving the validation as it was, if the signature
+            could not be made or the validation already carries one
+    */
+    [[nodiscard]] bool
+    cosign(pq::SecretSeed const& secret);
+
     bool
     isFull() const noexcept;
 
@@ -169,6 +212,9 @@ public:
 private:
     static SOTemplate const&
     validationFormat();
+
+    bool
+    checkValid(SignatureCheck const* check) const noexcept;
 
     STBase*
     copy(std::size_t n, void* buf) const override;

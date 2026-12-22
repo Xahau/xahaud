@@ -462,7 +462,7 @@ getVLInfo(Json::Value const& xpop, beast::Journal const& j)
         return {};
     }
     auto const sequence = list[jss::sequence].asUInt();
-    auto const m = deserializeManifest(base64_decode(
+    auto const m = deserializeClassicalManifest(base64_decode(
         xpop[jss::validation][jss::unl][jss::manifest].asString()));
     if (!m)
     {

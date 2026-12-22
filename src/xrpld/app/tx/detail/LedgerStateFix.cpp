@@ -20,6 +20,7 @@
 #include <xrpld/app/tx/detail/LedgerStateFix.h>
 
 #include <xrpld/app/tx/detail/NFTokenUtils.h>
+#include <xrpld/app/tx/detail/PQKeyLedger.h>
 #include <xrpld/ledger/View.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
@@ -50,7 +51,11 @@ LedgerStateFix::calculateBaseFee(ReadView const& view, STTx const& tx)
 {
     // The fee required for LedgerStateFix is one owner reserve, just like
     // the fee for AccountDelete.
-    return calculateOwnerReserveFee(view, tx);
+    // featurePQSignatures: plus a drop per byte of any post-quantum key the
+    // transaction binds, which Transactor::calculateBaseFee charges for
+    // every type that goes through it.
+    return calculateOwnerReserveFee(view, tx) +
+        XRPAmount{static_cast<std::int64_t>(pqkey::unboundKeyBytes(view, tx))};
 }
 
 TER

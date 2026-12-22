@@ -106,6 +106,18 @@ STValidation::getSeenTime() const noexcept
 bool
 STValidation::isValid() const noexcept
 {
+    return checkValid(nullptr);
+}
+
+bool
+STValidation::isValid(SignatureCheck const& check) const noexcept
+{
+    return checkValid(&check);
+}
+
+bool
+STValidation::checkValid(SignatureCheck const* check) const noexcept
+{
     if (!valid_)
     {
         XRPL_ASSERT(
@@ -132,11 +144,22 @@ STValidation::isValid() const noexcept
         // throwing. valid_ stays unset, so a later call checks again.
         try
         {
-            valid_ = verifyDigest(
-                getSignerPublic(),
-                getSigningHash(),
-                makeSlice(getFieldVL(sfSignature)),
-                (getFlags() & vfFullyCanonicalSig) != 0u);
+            auto const signature = getFieldVL(sfSignature);
+            bool const canonical = (getFlags() & vfFullyCanonicalSig) != 0u;
+
+            // Without a check the whole field has to be one classical
+            // signature. With one, the check decides which forms the
+            // signing key may sign in.
+            valid_ = (check && *check) ? (*check)(
+                                             getSignerPublic(),
+                                             getSigningHash(),
+                                             makeSlice(signature),
+                                             canonical)
+                                       : verifyDigest(
+                                             getSignerPublic(),
+                                             getSigningHash(),
+                                             makeSlice(signature),
+                                             canonical);
         }
         catch (std::exception const& e)
         {
@@ -151,6 +174,29 @@ STValidation::isValid() const noexcept
     }
 
     return valid_.value();
+}
+
+bool
+STValidation::cosign(pq::SecretSeed const& secret)
+{
+    auto const digest = getSigningHash();
+    auto const classical = getFieldVL(sfSignature);
+
+    // Once only.
+    if (!pq::splitSignature(KeyType::secp256k1, makeSlice(classical))
+             .pq.empty())
+        return false;
+
+    auto const both = pq::cosign(
+        pq::KeyType::uovIp,
+        secret,
+        Slice{digest.data(), digest.size()},
+        makeSlice(classical));
+    if (!both)
+        return false;
+
+    setFieldVL(sfSignature, *both);
+    return true;
 }
 
 bool
