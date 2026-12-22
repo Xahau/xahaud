@@ -1783,7 +1783,9 @@ TxQ::accept(Application& app, OpenView& view)
 
         // Snapshot value-owned work so TxQ::mutex_ can be released during
         // preclaim/doApply without holding pointers into TxQ containers.
-        auto workTxn = candidateIter->txn;
+        // Keeps the STTx alive while TxQ::mutex_ is released: the copied
+        // preflight result (workPf) holds a reference to it.
+        [[maybe_unused]] auto workTxn = candidateIter->txn;
         auto const workAccount = candidateIter->account;
         auto const workSeqProxy = candidateIter->seqProxy;
         auto const workTxID = candidateIter->txID;
@@ -1800,8 +1802,11 @@ TxQ::accept(Application& app, OpenView& view)
         if (acctIt == byAccount_.end())
             continue;
         auto txIt = acctIt->second.transactions.find(workSeqProxy);
-        // The transaction may already have been applied to the view even if a
-        // concurrent dry run replaced or removed the queue entry meanwhile.
+        // Re-validate (account, SeqProxy, txID) after re-locking. A concurrent
+        // simulate (tapDRY_RUN) can replace or remove the queue entry while
+        // the mutex is released; if the original tx already applied,
+        // ledgerChanged stays true and the replacement remains queued for a
+        // later ledger.
         if (didApply)
             ledgerChanged = true;
         if (txIt == acctIt->second.transactions.end() ||

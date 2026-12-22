@@ -107,8 +107,9 @@ class TxQBench_test : public beast::unit_test::suite
                 for (std::size_t s = 0; s < txsPerAccount; ++s)
                 {
                     // Ascending fee: seq 0 has lowest fee, seq (k-1) has
-                    // highest (worst-case jump-back order in byFee_).
-                    // Descending fee: seq 0 has highest fee.
+                    // highest, so each account's next-sequence tx is promoted
+                    // into the ready-head index (byReady_) ahead of other
+                    // accounts. Descending fee: seq 0 has highest fee.
                     std::uint64_t feeDrops = ascendingFeePerAccount
                         ? (10 + (s + 1) * 10 + (a % 7))
                         : (10 + (txsPerAccount - s) * 10 + (a % 7));

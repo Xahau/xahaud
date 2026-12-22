@@ -1638,7 +1638,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
         bool const fixUnivNumber = snapRules.enabled(fixUniversalNumber);
         std::vector<std::optional<PreflightResult>> preflights(
             transactions.size());
-        auto runPreflight = [&](std::size_t idx) {
+        for (std::size_t idx = 0; idx < transactions.size(); ++idx)
+        {
             auto const& e = transactions[idx];
             ApplyFlags flags = tapNONE;
             if (e.admin)
@@ -1653,9 +1654,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 *e.transaction->getSTransaction(),
                 flags,
                 m_journal));
-        };
-        for (std::size_t idx = 0; idx < transactions.size(); ++idx)
-            runPreflight(idx);
+        }
 
         std::unique_lock masterLock{app_.getMasterMutex(), std::defer_lock};
         bool changed = false;
