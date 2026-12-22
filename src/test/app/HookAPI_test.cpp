@@ -16,8 +16,8 @@
     OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 */
 //==============================================================================
-#include <test/app/Import_json.h>
 #include <test/jtx.h>
+#include <test/jtx/Import_json.h>
 #include <test/jtx/hook.h>
 #include <xrpld/app/hook/HookAPI.h>
 #include <xrpld/app/hook/applyHook.h>
@@ -25,6 +25,7 @@
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/json/json_writer.h>
+#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -371,7 +372,9 @@ public:
             // AffectedNodes are the net change, threaded to it, and the
             // payment is in its Subledger
             auto const bobPrevTxn = bobBefore->getFieldH256(sfPreviousTxnID);
-            auto txMeta = applyCtx.apply(tesSUCCESS);
+            auto outcome = applyCtx.apply(tesSUCCESS);
+            BEAST_EXPECT(!outcome.metaDataTooLarge);
+            auto& txMeta = outcome.metadata;
             BEAST_EXPECT(txMeta.has_value());
             BEAST_EXPECT(ov.txCount() == 1);
             BEAST_EXPECT(ov.txExists(otxn.getTransactionID()));
@@ -694,7 +697,9 @@ public:
                              .read(keylet::account(alice.id()))
                              ->isFieldPresent(sfDomain));
 
-            auto const txMeta = applyCtx.apply(tesSUCCESS);
+            auto const outcome = applyCtx.apply(tesSUCCESS);
+            BEAST_EXPECT(!outcome.metaDataTooLarge);
+            auto const& txMeta = outcome.metadata;
             BEAST_EXPECT(txMeta && txMeta->hasSubledger());
             // the real cursor advanced once (bob's one draw), and was
             // written back on commit
@@ -3355,15 +3360,11 @@ public:
             auto& api = hookCtx.api();
             BEAST_EXPECT(
                 api.hook_param_set(
-                       hash,
-                       Bytes(hook::maxHookParameterKeySize() + 1, 1),
-                       Bytes{})
+                       hash, Bytes(maxHookParameterKeySize + 1, 1), Bytes{})
                     .error() == TOO_BIG);
             BEAST_EXPECT(
                 api.hook_param_set(
-                       hash,
-                       Bytes{1},
-                       Bytes(hook::maxHookParameterValueSize() + 1, 1))
+                       hash, Bytes{1}, Bytes(maxHookParameterValueSize + 1, 1))
                     .error() == TOO_BIG);
             BEAST_EXPECT(
                 api.hook_param_set(hash, Bytes{1}, Bytes{1}).error() ==
@@ -5719,6 +5720,17 @@ public:
         BEAST_EXPECT(accid.has_value());
         auto aliceid = alice.id();
         BEAST_EXPECT(accid.value() == Bytes(aliceid.begin(), aliceid.end()));
+
+        // Valid base58check tokens whose payload is not exactly 20 bytes
+        // must be rejected
+        for (std::size_t const len : {1, 19, 21})
+        {
+            std::string const payload(len, '\x01');
+            auto const token = encodeBase58Token(
+                TokenType::AccountID, payload.data(), payload.size());
+            auto const r = api.util_accid(token);
+            BEAST_EXPECT(!r && r.error() == INVALID_ARGUMENT);
+        }
 
         // Bytes outside the base58 alphabet, including >= 0x80, must be
         // rejected wherever they appear (signed-char lookup regression)

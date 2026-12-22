@@ -122,8 +122,13 @@ public:
         transaction) and its Subledger array lists the subledger's
         transactions with their own metadata. Only this transaction is
         added to the base's transaction list.
+
+        If the outcome says the metadata is too large to record, nothing was
+        written to the base. Call discard() before touching the view again
+        (this also drops the subledger, which has already been folded into
+        the working view).
     */
-    std::optional<TxMeta> apply(TER);
+    [[nodiscard]] ApplyOutcome apply(TER);
 
     /** Outcome of applyToSubledger(). */
     struct SubledgerResult
@@ -296,7 +301,7 @@ private:
     bool
     stillApplies(ReadView const& after) const;
 
-    std::optional<TxMeta>
+    ApplyOutcome
     commitSubledger(TER ter);
 
     // copy subledgerEntries_ into the working view's Subledger metadata

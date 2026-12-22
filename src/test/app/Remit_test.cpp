@@ -2925,6 +2925,164 @@ struct Remit_test : public beast::unit_test::suite
     }
 
     void
+    testIssuerReserve(FeatureBitset features)
+    {
+        testcase("remit to issuer reserve");
+        using namespace test::jtx;
+
+        // fixRemitIssuerReserve: an IOU returned to its issuer redeems on the
+        // source's trust line and creates no object, so no trust line reserve
+        // may be charged for it. Without the fix one object reserve per such
+        // entry was taken from the source and paid to the issuer.
+        for (bool const withFix : {false, true})
+        {
+            auto const amend =
+                withFix ? features : features - fixRemitIssuerReserve;
+
+            // single entry, with the issuer on either side of the line
+            for (auto const& gwName : {"zzgateway", "aagateway"})
+            {
+                Env env{*this, amend};
+                auto const gw = Account(gwName);
+                auto const alice = Account("mmalice");
+                auto const USD = gw["USD"];
+                env.fund(XRP(10000), alice, gw);
+                env.close();
+                env.trust(USD(100000), alice);
+                env(pay(gw, alice, USD(1000)));
+                env.close();
+
+                auto const base = env.current()->fees().base;
+                auto const inc = env.current()->fees().increment;
+                auto const a0 = env.balance(alice);
+                auto const g0 = env.balance(gw);
+                auto const go0 = ownerDirCount(*env.current(), gw);
+
+                env(remit::remit(alice, gw),
+                    remit::amts({USD(100)}),
+                    ter(tesSUCCESS));
+                env.close();
+
+                auto const over = withFix ? XRPAmount{0} : inc;
+                BEAST_EXPECT(a0 - env.balance(alice) == base + over);
+                BEAST_EXPECT(env.balance(gw) - g0 == over);
+                BEAST_EXPECT(ownerDirCount(*env.current(), gw) == go0);
+                BEAST_EXPECT(!env.le(keylet::line(gw, gw, USD.currency)));
+            }
+
+            // several currencies to the issuer, then XAH plus one IOU
+            {
+                Env env{*this, amend};
+                auto const gw = Account("gateway");
+                auto const alice = Account("alice");
+                std::vector<IOU> const ious = {
+                    gw["USD"], gw["EUR"], gw["GBP"], gw["JPY"], gw["CHF"]};
+                env.fund(XRP(10000), alice, gw);
+                env.close();
+                for (auto const& iou : ious)
+                    env.trust(iou(100000), alice);
+                env.close();
+                for (auto const& iou : ious)
+                    env(pay(gw, alice, iou(1000)));
+                env.close();
+
+                auto const base = env.current()->fees().base;
+                auto const inc = env.current()->fees().increment;
+                std::vector<STAmount> amts;
+                for (auto const& iou : ious)
+                    amts.push_back(iou(100));
+
+                auto a0 = env.balance(alice);
+                auto g0 = env.balance(gw);
+                env(remit::remit(alice, gw),
+                    remit::amts(amts),
+                    ter(tesSUCCESS));
+                env.close();
+                auto const over = withFix
+                    ? XRPAmount{0}
+                    : inc * static_cast<std::int64_t>(ious.size());
+                BEAST_EXPECT(a0 - env.balance(alice) == base + over);
+                BEAST_EXPECT(env.balance(gw) - g0 == over);
+
+                a0 = env.balance(alice);
+                g0 = env.balance(gw);
+                auto const sent = XRP(5).value().xrp();
+                env(remit::remit(alice, gw),
+                    remit::amts({XRP(5), ious[0](50)}),
+                    ter(tesSUCCESS));
+                env.close();
+                auto const over1 = withFix ? XRPAmount{0} : inc;
+                BEAST_EXPECT(a0 - env.balance(alice) == base + sent + over1);
+                BEAST_EXPECT(env.balance(gw) - g0 == sent + over1);
+            }
+
+            // to the issuer, plus an IOU of another issuer the destination
+            // holds no line for: only the latter is charged a reserve
+            {
+                Env env{*this, amend};
+                auto const gw = Account("gateway");
+                auto const gw2 = Account("gateway2");
+                auto const alice = Account("alice");
+                auto const USD = gw["USD"];
+                auto const EUR = gw2["EUR"];
+                env.fund(XRP(10000), alice, gw, gw2);
+                env.close();
+                env.trust(USD(100000), alice);
+                env.trust(EUR(100000), alice);
+                env.close();
+                env(pay(gw, alice, USD(1000)));
+                env(pay(gw2, alice, EUR(1000)));
+                env.close();
+
+                auto const base = env.current()->fees().base;
+                auto const inc = env.current()->fees().increment;
+                auto const a0 = env.balance(alice);
+                auto const g0 = env.balance(gw);
+
+                env(remit::remit(alice, gw),
+                    remit::amts({USD(100), EUR(100)}),
+                    ter(tesSUCCESS));
+                env.close();
+
+                auto const over = withFix ? inc : inc * 2;
+                BEAST_EXPECT(a0 - env.balance(alice) == base + over);
+                BEAST_EXPECT(env.balance(gw) - g0 == over);
+                BEAST_EXPECT(env.balance(gw, EUR.issue()) == EUR(100));
+            }
+
+            // new destination: account and trust line reserves still charged
+            {
+                Env env{*this, amend};
+                auto const gw = Account("gateway");
+                auto const alice = Account("alice");
+                auto const bob = Account("bob");
+                auto const USD = gw["USD"];
+                env.memoize(bob);
+                env.fund(XRP(10000), alice, gw);
+                env.close();
+                env.trust(USD(100000), alice);
+                env.close();
+                env(pay(gw, alice, USD(1000)));
+                env.close();
+
+                auto const base = env.current()->fees().base;
+                auto const inc = env.current()->fees().increment;
+                auto const acctRes = env.current()->fees().accountReserve(0);
+                auto const a0 = env.balance(alice);
+
+                env(remit::remit(alice, bob),
+                    remit::amts({USD(100)}),
+                    ter(tesSUCCESS));
+                env.close();
+
+                BEAST_EXPECT(a0 - env.balance(alice) == base + acctRes + inc);
+                BEAST_EXPECT(env.balance(bob) == acctRes + inc);
+                BEAST_EXPECT(env.balance(bob, USD.issue()) == USD(100));
+            }
+        }
+    }
+
+    void
     testWithFeats(FeatureBitset features)
     {
         testEnabled(features);
@@ -2946,6 +3104,7 @@ struct Remit_test : public beast::unit_test::suite
         testURIToken(features);
         testOptionals(features);
         testDestAMM(features);
+        testIssuerReserve(features);
     }
 
 public:

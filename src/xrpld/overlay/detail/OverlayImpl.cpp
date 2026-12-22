@@ -1274,8 +1274,16 @@ OverlayImpl::relay(
     if (relay)
     {
         auto& txn = tx->get();
-        SerialIter sit(makeSlice(txn.rawtransaction()));
-        relay = !isPseudoTx(STTx{sit});
+        try
+        {
+            SerialIter sit(makeSlice(txn.rawtransaction()));
+            relay = !isPseudoTx(STTx{sit});
+        }
+        catch (std::exception const&)
+        {
+            // Unreadable: do not relay it.
+            relay = false;
+        }
     }
 
     Overlay::PeerSequence peers = {};
@@ -1568,6 +1576,8 @@ checkXUSHTransaction(
         {
             JLOG(j.trace())
                 << "XUSH: transaction " << txID << " failed checks: " << reason;
+            if (validity == Validity::Refused)
+                return;
             app.getHashRouter().setFlags(txID, SF_BAD);
             usage.charge(Resource::feeInvalidSignature, "XUSH tx signature");
             return;

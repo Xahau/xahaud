@@ -99,7 +99,9 @@ bool
 canEmit(ripple::TxType txType, ripple::uint256 hookCanEmit);
 
 ripple::uint256
-getHookCanEmit(ripple::STObject const& hookObj, SLE::pointer const& hookDef);
+getHookCanEmit(
+    ripple::STObject const& hookObj,
+    std::shared_ptr<SLE const> const& hookDef);
 
 ripple::uint256
 getHookOn(
@@ -209,6 +211,10 @@ struct SlotEntry
 struct HookContext
 {
     ripple::ApplyContext& applyCtx;
+    // log sink for this execution; resolved once instead of per host call
+    // (Logs::get takes a global mutex). Sinks are never removed from Logs,
+    // and thresholds live in the sink, so this stays valid and current.
+    beast::Journal j{applyCtx.app.journal("View")};
     // slots are used up by requesting objects from inside the hook
     // the map stores pairs consisting of a memory view and whatever shared or
     // unique ptr is required to keep the underlying object alive for the
@@ -235,6 +241,8 @@ struct HookContext
         0;  // used for caching, only generated when txn_burden is called
     std::map<uint32_t, uint32_t>
         guard_map{};  // iteration guard map <id -> upto_iteration>
+    // calls to _g, over all ids, in this execution
+    uint32_t guard_calls{0};
     HookResult result;
     std::optional<ripple::STObject>
         emitFailure;  // if this is a callback from a failed
@@ -294,7 +302,7 @@ removeEmissionEntry(ripple::ApplyContext& applyCtx);
 
 bool /* retval of true means an error */
 gatherHookParameters(
-    std::shared_ptr<ripple::STLedgerEntry> const& hookDef,
+    std::shared_ptr<ripple::STLedgerEntry const> const& hookDef,
     ripple::STObject const& hookObj,
     std::map<std::vector<uint8_t>, std::vector<uint8_t>>& parameters,
     beast::Journal const& j_);

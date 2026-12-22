@@ -225,7 +225,7 @@ ApplyContext::discard()
     rng_.reset();
 }
 
-std::optional<TxMeta>
+ApplyOutcome
 ApplyContext::apply(TER ter)
 {
     if (subledger_)
@@ -518,7 +518,7 @@ ApplyContext::concretizeSubledger()
     return true;
 }
 
-std::optional<TxMeta>
+ApplyOutcome
 ApplyContext::commitSubledger(TER ter)
 {
     // Every path that turns a transaction with a subledger into a tec goes

@@ -30,16 +30,16 @@
 
 namespace ripple {
 
+template <>
 NotTEC
-Cron::preflight(PreflightContext const& ctx)
+Transactor::invokePreflight<Cron>(PreflightContext const& ctx)
 {
     if (!ctx.rules.enabled(featureCron))
         return temDISABLED;
 
-    auto const ret = preflight0(ctx);
-    if (!isTesSuccess(ret))
+    // 0 means "Allow any flags"
+    if (auto const ret = preflight0(ctx, 0))
         return ret;
-
     auto account = ctx.tx.getAccountID(sfAccount);
     if (account != beast::zero)
     {
@@ -60,6 +60,14 @@ Cron::preflight(PreflightContext const& ctx)
     {
         JLOG(ctx.j.warn()) << "Cron: Bad signature";
         return temBAD_SIGNATURE;
+    }
+
+    // Cron skips preflight1, where every other transaction type has these
+    // gated on featureJsonTx; same reasoning as Change::preflight.
+    if (ctx.tx.isFieldPresent(sfTime) || ctx.tx.isFieldPresent(sfJsonTxDelta))
+    {
+        JLOG(ctx.j.warn()) << "Cron: JsonTx fields on a pseudo-transaction";
+        return temMALFORMED;
     }
 
     if (ctx.tx.getFieldU32(sfSequence) != 0 ||
@@ -131,6 +139,17 @@ Cron::doApply()
     uint32_t afterTime = lastStartTime + delay;
     if (afterTime < lastStartTime)
         return tefINTERNAL;
+
+    // Never reschedule into the past. Crons run oldest first and only so many
+    // fit in a ledger, so a cron whose next start time stays behind the
+    // clock, as it does when the delay is shorter than a ledger, would
+    // otherwise be at the front of that queue every ledger for as long as it
+    // repeats, ahead of every cron that falls due on time.
+    {
+        uint32_t const now = view.parentCloseTime().time_since_epoch().count();
+        if (afterTime < now)
+            afterTime = now;
+    }
 
     // in all circumstances the Cron object is deleted...
     // if there are further crons to do then a new one is created at the next
