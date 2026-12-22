@@ -888,7 +888,7 @@ private:
     {
         testcase("emitted txn with oversize metadata");
         using namespace jtx;
-        Env env{*this, supported_amendments()};
+        Env env{*this, testable_amendments()};
         Account const alice{"alice"}, bob{"bob"};
         env.fund(XRP(10000), alice);
         env.fund(XRP(1000000), bob);
@@ -1054,7 +1054,7 @@ public:
     run() override
     {
         using namespace test::jtx;
-        testCreateLedgerEntry(supported_amendments());
+        testCreateLedgerEntry(testable_amendments());
         testEmittedOversize();
     }
 };

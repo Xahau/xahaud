@@ -503,7 +503,7 @@ public:
     run() override
     {
         using namespace jtx;
-        auto const sa = supported_amendments();
+        auto const sa = testable_amendments();
         // fix off (bug reproduced), fix on, and the legacy pre-IOUIssuerWeakTSH
         // path, where the fix is not consulted
         for (auto const& features :

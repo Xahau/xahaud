@@ -80,8 +80,8 @@ class Invariants_test : public beast::unit_test::suite
         Preclose const& preclose = {})
     {
         using namespace test::jtx;
-        FeatureBitset amendments = supported_amendments() |
-            featureInvariantsV1_1 | featureAMM | featureSingleAssetVault;
+        FeatureBitset amendments = testable_amendments() |
+            featureInvariantsV1_1 | featureSingleAssetVault;
         Env env{*this, amendments};
 
         Account const A1{"A1"};
@@ -1608,7 +1608,7 @@ public:
         using namespace test::jtx;
         testcase("AMM delete invariants");
 
-        Env env(*this, supported_amendments() | featureAMM);
+        Env env(*this, testable_amendments());
         Account const issuer{"issuer"};
         Issue const lptIssue{Currency(0x4c50540000000000), issuer.id()};
         STAmount const zeroLP{lptIssue, 0};
@@ -1750,6 +1750,6 @@ public:
     }
 };
 
-BEAST_DEFINE_TESTSUITE(Invariants, ledger, ripple);
+BEAST_DEFINE_TESTSUITE(Invariants, app, ripple);
 
 }  // namespace ripple

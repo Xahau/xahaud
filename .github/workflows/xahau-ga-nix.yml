@@ -323,6 +323,7 @@ jobs:
         run: |
           # Ensure the binary exists before trying to run
           if [ -f "${{ env.build_dir }}/rippled" ]; then
+            cd ${{ env.build_dir }}
             # The runners share one host, and every job would start as many
             # test processes as the host has cores. When several jobs start
             # testing together, the wall-clock check in Regression_test (a
@@ -330,7 +331,8 @@ jobs:
             # the cores, all seven runners together stay near 2.3 processes
             # per core. It costs about 25 seconds: the longest suite bounds
             # the run.
-            ${{ env.build_dir }}/rippled --unittest --unittest-jobs $(( $(nproc) / 3 ))
+            ./rippled --unittest --unittest-jobs $(( $(nproc) / 3 ))
+            ctest -j $(nproc) --output-on-failure
           else
              echo "Error: rippled executable not found in ${{ env.build_dir }}"
              exit 1
