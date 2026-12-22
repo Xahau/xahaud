@@ -15,6 +15,9 @@ env:
 
 jobs:
   checkout:
+    # build publishes to build.xahau.tech, so this workflow only runs from
+    # Xahau/xahaud. build and tests are skipped along with this job.
+    if: github.repository == 'Xahau/xahaud'
     runs-on: [self-hosted, vanity]
     outputs:
       checkout_path: ${{ steps.vars.outputs.checkout_path }}
@@ -35,6 +38,9 @@ jobs:
   build:
     runs-on: [self-hosted, xahaud-build]
     needs: [checkout]
+    permissions:
+      contents: read
+      statuses: write
     defaults:
       run:
         working-directory: ${{ needs.checkout.outputs.checkout_path }}
@@ -45,6 +51,25 @@ jobs:
 
       - name: Build using Docker
         run: /bin/bash release-builder.sh
+
+      # Shows the published binary version (e.g. 2026.10.24-HEAD+4205) in the
+      # PR merge box so nobody has to dig it out of the build log.
+      - name: Report build version as commit status
+        # Fork PRs get a read-only GITHUB_TOKEN; never fail the build over this.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # On pull_request github.sha is the merge commit; the PR page shows
+          # statuses of the head commit.
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BUILD_DIR: ${{ github.ref_name == 'release' && 'candidate/' || '' }}
+        run: |
+          VERSION=$(cat release-build/version)
+          curl -sSf -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/statuses/$SHA" \
+            -d "{\"state\":\"success\",\"context\":\"xahaud build\",\"description\":\"$VERSION\",\"target_url\":\"http://build.xahau.tech/${BUILD_DIR}${VERSION}\"}"
 
       - name: Stop Container (Cleanup)
         if: always()
@@ -86,10 +111,16 @@ jobs:
   cleanup:
     runs-on: [self-hosted, xahaud-build]
     needs: [tests, checkout]
-    if: always()
+    if: always() && github.repository == 'Xahau/xahaud'
     steps:
       - name: Cleanup workspace
         run: |
           CHECKOUT_PATH="${{ needs.checkout.outputs.checkout_path }}"
+          # A run cancelled before checkout has no path; an empty one would
+          # make the rm below delete every run's checkout on the runner.
+          if [[ -z "${CHECKOUT_PATH}" ]]; then
+            echo "No checkout path (cancelled before checkout); nothing to clean"
+            exit 0
+          fi
           echo "Cleaning workspace for ${CHECKOUT_PATH}"
           rm -rf "${{ github.workspace }}/${CHECKOUT_PATH}"

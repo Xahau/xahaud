@@ -34,18 +34,21 @@ GenesisMint::makeTxConsequences(PreflightContext const& ctx)
     return TxConsequences{ctx.tx, TxConsequences::normal};
 }
 
+uint32_t
+GenesisMint::getFlagsMask(PreflightContext const& ctx)
+{
+    return 0;
+}
+
+bool
+GenesisMint::checkExtraFeatures(PreflightContext const& ctx)
+{
+    return ctx.rules.enabled(featureHooks);
+}
+
 NotTEC
 GenesisMint::preflight(PreflightContext const& ctx)
 {
-    if (!ctx.rules.enabled(featureHooks))
-        return temDISABLED;
-
-    if (!ctx.rules.enabled(featureXahauGenesis))
-        return temDISABLED;
-
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
     auto& tx = ctx.tx;
 
     auto const id = ctx.tx[sfAccount];
@@ -74,8 +77,6 @@ GenesisMint::preflight(PreflightContext const& ctx)
             << "GenesisMint: destinations array exceeds 512 entries.";
         return temMALFORMED;
     }
-
-    bool const allowDuplicates = ctx.rules.enabled(fixXahauV1);
 
     std::unordered_set<AccountID> alreadySeen;
     for (auto const& dest : dests)
@@ -139,31 +140,14 @@ GenesisMint::preflight(PreflightContext const& ctx)
                                   "disallowed account zero or one.";
             return temMALFORMED;
         }
-
-        if (allowDuplicates)
-            continue;
-
-        if (alreadySeen.find(accid) != alreadySeen.end())
-        {
-            JLOG(ctx.j.warn()) << "GenesisMint: duplicate in destinations.";
-            return temMALFORMED;
-        }
-
-        alreadySeen.emplace(accid);
     }
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
 GenesisMint::preclaim(PreclaimContext const& ctx)
 {
-    if (!ctx.view.rules().enabled(featureHooks))
-        return temDISABLED;
-
-    if (!ctx.view.rules().enabled(featureXahauGenesis))
-        return temDISABLED;
-
     // RH UPTO:
     // check that printing won't exceed 200% of the total coins on the ledger
     // this will act as a hard cap against malfunction
@@ -177,99 +161,8 @@ GenesisMint::doApply()
 {
     auto const& dests = ctx_.tx.getFieldArray(sfGenesisMints);
 
-    if (!view().rules().enabled(fixXahauV1))
-    {
-        STAmount dropsAdded{0};
-        for (auto const& dest : dests)
-        {
-            auto const amt = dest[~sfAmount];
-
-            if (amt && !isXRP(*amt))
-            {
-                JLOG(ctx_.journal.warn()) << "GenesisMint: Non-xrp amount.";
-                return tecINTERNAL;
-            }
-
-            auto const flags = dest[~sfGovernanceFlags];
-            auto const marks = dest[~sfGovernanceMarks];
-
-            auto const id = dest.getAccountID(sfDestination);
-            auto const k = keylet::account(id);
-            auto sle = view().peek(k);
-
-            bool const created = !sle;
-
-            if (created)
-            {
-                // Create the account.
-                std::uint32_t const seqno{
-                    view().info().parentCloseTime.time_since_epoch().count()};
-
-                sle = std::make_shared<SLE>(k);
-                sle->setAccountID(sfAccount, id);
-
-                sle->setFieldU32(sfSequence, seqno);
-
-                if (amt)
-                {
-                    sle->setFieldAmount(sfBalance, *amt);
-                    dropsAdded += *amt;
-                }
-                else  // give them 2 XRP if the account didn't exist, same as
-                      // ttIMPORT
-                {
-                    XRPAmount const initialXrp =
-                        Import::computeStartingBonus(ctx_.view());
-                    sle->setFieldAmount(sfBalance, initialXrp);
-                    dropsAdded += initialXrp;
-                }
-            }
-            else if (amt)
-            {
-                // Credit the account
-                STAmount startBal = sle->getFieldAmount(sfBalance);
-                STAmount finalBal = startBal + *amt;
-                if (finalBal <= startBal)
-                {
-                    JLOG(ctx_.journal.warn())
-                        << "GenesisMint: cannot credit " << dest
-                        << " due to balance overflow";
-                    return tecINTERNAL;
-                }
-
-                sle->setFieldAmount(sfBalance, finalBal);
-                dropsAdded += *amt;
-            }
-
-            // set flags and marks as applicable
-            if (flags)
-                sle->setFieldH256(sfGovernanceFlags, *flags);
-
-            if (marks)
-                sle->setFieldH256(sfGovernanceMarks, *marks);
-
-            if (created)
-                view().insert(sle);
-            else
-                view().update(sle);
-        }
-
-        // update ledger header
-        if (dropsAdded < beast::zero ||
-            dropsAdded.xrp() + view().info().drops < view().info().drops)
-        {
-            JLOG(ctx_.journal.warn()) << "GenesisMint: dropsAdded overflowed\n";
-            return tecINTERNAL;
-        }
-
-        if (dropsAdded > beast::zero)
-            ctx_.rawView().rawDestroyXRP(-dropsAdded.xrp());
-
-        return tesSUCCESS;
-    }
-
     // RH NOTE:
-    // As of fixXahauV1, duplicate accounts are allowed
+    // duplicate accounts are allowed
     // so we first do a summation loop then an actioning loop
     // if amendment is not active then there's exactly one entry per
 
@@ -347,8 +240,7 @@ GenesisMint::doApply()
         if (created)
         {
             // Create the account.
-            std::uint32_t const seqno{
-                view().info().parentCloseTime.time_since_epoch().count()};
+            std::uint32_t const seqno = newAccountSeqNo(view());
 
             sle = std::make_shared<SLE>(k);
             sle->setAccountID(sfAccount, id);

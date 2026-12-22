@@ -122,16 +122,10 @@ AMMTestBase::testAMM(
 
     for (auto const& features : arg.features)
     {
-        // Env env{
-        //     *this,
-        //     features,
-        //     arg.noLog ? std::make_unique<CaptureLogs>(&logs) : nullptr};
-        Env env(
+        Env env{
             *this,
-            envconfig(),
             features,
-            nullptr,
-            beast::severities::kDisabled);
+            arg.noLog ? std::make_unique<CaptureLogs>(&logs) : nullptr};
 
         auto const [asset1, asset2] =
             arg.pool ? *arg.pool : std::make_pair(XRP(10000), USD(10000));
@@ -180,7 +174,7 @@ AMMTest::reserve(jtx::Env& env, std::uint32_t count) const
 XRPAmount
 AMMTest::ammCrtFee(jtx::Env& env) const
 {
-    return env.current()->fees().increment;
+    return env.current()->fees().increment + env.current()->fees().base;
 }
 
 jtx::Env
@@ -197,7 +191,8 @@ AMMTest::pathTestEnv()
             cfg->PATH_SEARCH_MAX = 10;
             return cfg;
         }),
-        supported_amendments() - featureXahauGenesis - featureTouch);
+        (supported_amendments() | featureAMM | featureAMMClawback) -
+            featureXahauGenesis - featureTouch);
 }
 
 Json::Value

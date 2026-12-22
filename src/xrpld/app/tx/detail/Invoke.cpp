@@ -26,18 +26,15 @@
 
 namespace ripple {
 
-TxConsequences
-Invoke::makeTxConsequences(PreflightContext const& ctx)
+uint32_t
+Invoke::getFlagsMask(PreflightContext const& ctx)
 {
-    return TxConsequences{ctx.tx, TxConsequences::normal};
+    return 0;
 }
 
 NotTEC
 Invoke::preflight(PreflightContext const& ctx)
 {
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
     auto& tx = ctx.tx;
 
     if (tx.getFieldVL(sfBlob).size() > (128 * 1024))
@@ -47,15 +44,12 @@ Invoke::preflight(PreflightContext const& ctx)
         return temMALFORMED;
     }
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
 Invoke::preclaim(PreclaimContext const& ctx)
 {
-    if (!ctx.view.rules().enabled(featureHooks))
-        return temDISABLED;
-
     auto const id = ctx.tx[sfAccount];
 
     auto const sle = ctx.view.read(keylet::account(id));
@@ -88,30 +82,8 @@ Invoke::calculateBaseFee(ReadView const& view, STTx const& tx)
 {
     XRPAmount extraFee{0};
 
-    if (tx.isFieldPresent(sfBlob))
-        extraFee +=
-            XRPAmount{static_cast<XRPAmount>(tx.getFieldVL(sfBlob).size())};
-
-    // old code (prior to fixXahauV1)
-    if (!view.rules().enabled(fixXahauV1))
-    {
-        if (tx.isFieldPresent(sfHookParameters))
-        {
-            uint64_t paramBytes = 0;
-            auto const& params = tx.getFieldArray(sfHookParameters);
-            for (auto const& param : params)
-            {
-                paramBytes +=
-                    (param.isFieldPresent(sfHookParameterName)
-                         ? param.getFieldVL(sfHookParameterName).size()
-                         : 0) +
-                    (param.isFieldPresent(sfHookParameterValue)
-                         ? param.getFieldVL(sfHookParameterValue).size()
-                         : 0);
-            }
-            extraFee += XRPAmount{static_cast<XRPAmount>(paramBytes)};
-        }
-    }
+    if (auto const blob = tx[~sfBlob])
+        extraFee += XRPAmount{static_cast<XRPAmount>(blob->size())};
 
     return Transactor::calculateBaseFee(view, tx) + extraFee;
 }

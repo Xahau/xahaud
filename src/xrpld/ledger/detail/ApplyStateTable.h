@@ -20,6 +20,7 @@
 #ifndef RIPPLE_LEDGER_APPLYSTATETABLE_H_INCLUDED
 #define RIPPLE_LEDGER_APPLYSTATETABLE_H_INCLUDED
 
+#include <xrpld/ledger/ApplyView.h>
 #include <xrpld/ledger/OpenView.h>
 #include <xrpld/ledger/RawView.h>
 #include <xrpld/ledger/ReadView.h>
@@ -89,7 +90,15 @@ public:
         beast::Journal j,
         bool isProvisional = false);
 
-    std::optional<TxMeta>
+    /**
+     * Writes the transaction and its changes to the base view.
+     *
+     * On a closed ledger or in a dry run the metadata is built first. If its
+     * serialized form is larger than a transaction entry can hold, nothing is
+     * written, not even the owner entries threaded while building it, and
+     * the outcome says so.
+     */
+    [[nodiscard]] ApplyOutcome
     apply(
         OpenView& to,
         STTx const& tx,
@@ -97,6 +106,7 @@ public:
         std::optional<STAmount> const& deliver,
         std::vector<STObject> const& hookExecution,
         std::vector<STObject> const& hookEmission,
+        std::optional<uint256> const& randomData,
         bool isDryRun,
         beast::Journal j);
 

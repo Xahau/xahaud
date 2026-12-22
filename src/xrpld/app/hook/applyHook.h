@@ -15,6 +15,8 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <set>
+#include <utility>
 #include <vector>
 #include <wasmedge/wasmedge.h>
 
@@ -81,13 +83,18 @@ namespace hook_api {
 namespace hook {
 
 bool
-canHook(ripple::TxType txType, ripple::uint256 hookOn);
+canHook(
+    STTx const& tx,
+    ripple::uint256 hookOn,
+    std::optional<ripple::Blob> hookName);
 
 bool
 canEmit(ripple::TxType txType, ripple::uint256 hookCanEmit);
 
 ripple::uint256
-getHookCanEmit(ripple::STObject const& hookObj, SLE::pointer const& hookDef);
+getHookCanEmit(
+    ripple::STObject const& hookObj,
+    std::shared_ptr<SLE const> const& hookDef);
 
 ripple::uint256
 getHookOn(
@@ -124,7 +131,11 @@ apply(
     uint32_t wasmParam,
     uint8_t hookChainPosition,
     // result of apply() if this is weak exec
-    std::shared_ptr<STObject const> const& provisionalMeta);
+    std::shared_ptr<STObject const> const& provisionalMeta,
+    // fix20261005: the original emitted transaction for a ttEMIT_FAILURE
+    // callback, captured before the cleanup pseudo removed its
+    // ltEMITTED_TXN entry. Ignored before the fix.
+    std::optional<ripple::STObject> const& emitFailureTxn = std::nullopt);
 
 struct HookContext;
 
@@ -174,6 +185,8 @@ struct HookResult
         false;  // hook_again allows strong pre-apply to nominate
                 // additional weak post-apply execution
     std::shared_ptr<STObject const> provisionalMeta;
+    std::set<std::pair<AccountID, uint256 /* namespace */>>
+        foreignStateGrantCache;  // add found grants here to avoid rechecking
 };
 
 class HookExecutor;
@@ -188,6 +201,10 @@ struct SlotEntry
 struct HookContext
 {
     ripple::ApplyContext& applyCtx;
+    // log sink for this execution; resolved once instead of per host call
+    // (Logs::get takes a global mutex). Sinks are never removed from Logs,
+    // and thresholds live in the sink, so this stays valid and current.
+    beast::Journal j{applyCtx.app.journal("View")};
     // slots are used up by requesting objects from inside the hook
     // the map stores pairs consisting of a memory view and whatever shared or
     // unique ptr is required to keep the underlying object alive for the
@@ -200,6 +217,7 @@ struct HookContext
     uint16_t emit_nonce_counter{
         0};  // incremented whenever nonce is called to ensure unique nonces
     uint16_t ledger_nonce_counter{0};
+    uint16_t rng_draws{0};  // featureRNG: dice/random calls this execution
     int64_t expected_etxn_count{-1};  // make this a 64bit int so the uint32
                                       // from the hookapi cant overflow it
     std::map<ripple::uint256, bool> nonce_used{};
@@ -209,6 +227,8 @@ struct HookContext
         0;  // used for caching, only generated when txn_burden is called
     std::map<uint32_t, uint32_t>
         guard_map{};  // iteration guard map <id -> upto_iteration>
+    // calls to _g, over all ids, in this execution
+    uint32_t guard_calls{0};
     HookResult result;
     std::optional<ripple::STObject>
         emitFailure;  // if this is a callback from a failed
@@ -251,11 +271,15 @@ finalizeHookResult(
     bool doEmit);
 
 // write state map to ledger
+// if `written` is supplied, every account whose hook state was successfully
+// written is inserted into it (own and foreign namespaces alike); deleting an
+// entry that does not exist is not a write
 ripple::TER
 finalizeHookState(
     HookStateMap const&,
     ripple::ApplyContext&,
-    ripple::uint256 const&);
+    ripple::uint256 const&,
+    std::set<ripple::AccountID>* written = nullptr);
 
 // if the txn being executed was an emitted txn then this removes it from the
 // emission directory
@@ -264,7 +288,7 @@ removeEmissionEntry(ripple::ApplyContext& applyCtx);
 
 bool /* retval of true means an error */
 gatherHookParameters(
-    std::shared_ptr<ripple::STLedgerEntry> const& hookDef,
+    std::shared_ptr<ripple::STLedgerEntry const> const& hookDef,
     ripple::STObject const& hookObj,
     std::map<std::vector<uint8_t>, std::vector<uint8_t>>& parameters,
     beast::Journal const& j_);
