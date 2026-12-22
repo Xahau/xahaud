@@ -52,6 +52,33 @@ STLedgerEntry::STLedgerEntry(Keylet const& k)
 STLedgerEntry::STLedgerEntry(SerialIter& sit, uint256 const& index)
     : STObject(sfLedgerEntry), key_(index)
 {
+    // In canonical serialization sfLedgerEntryType (type=1, field=1) is the
+    // first field. Parse directly into its template slots when present first.
+    if (!sit.empty())
+    {
+        SerialIter const start = sit;
+        int fieldType = 0;
+        int field = 0;
+        sit.getFieldID(fieldType, field);
+        if (fieldType == STI_UINT16 && field == 1)
+        {
+            std::uint16_t const rawType = sit.get16();
+            if (auto const format = LedgerFormats::getInstance().findByType(
+                    safe_cast<LedgerEntryType>(rawType)))
+            {
+                type_ = format->getType();
+                setWithTemplate(
+                    sit,
+                    format->getSOTemplate(),
+                    0,
+                    &sfLedgerEntryType,
+                    rawType);
+                return;
+            }
+        }
+        sit = start;
+    }
+
     set(sit);
     setSLEType();
 }

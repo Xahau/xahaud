@@ -133,6 +133,20 @@ public:
     bool
     set(SerialIter& u, int depth = 0);
 
+    /** Deserialize directly into template slots without a separate
+        applyTemplate pass. If preParsedField is non-null, it supplies an
+        already-consumed leading uint16 field (e.g. sfLedgerEntryType or
+        sfTransactionType).
+    */
+    bool
+    setWithTemplate(
+        SerialIter& sit,
+        SOTemplate const& type,
+        int depth = 0,
+        SField const* preParsedField = nullptr,
+        std::uint16_t preParsedU16 = 0,
+        bool rejectEndOfObject = false);
+
     SerializedTypeID
     getSType() const override;
 

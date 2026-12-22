@@ -19,6 +19,7 @@
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/contract.h>
+#include <xrpl/protocol/InnerObjectFormats.h>
 #include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/STBase.h>
 
@@ -100,9 +101,19 @@ STArray::STArray(SerialIter& sit, SField const& f, int depth) : STBase(f)
             Throw<std::runtime_error>("Non-object in array");
         }
 
-        v_.emplace_back(sit, fn, depth + 1);
-
-        v_.back().applyTemplateFromSField(fn);  // May throw
+        if (SOTemplate const* innerTpl =
+                InnerObjectFormats::getInstance().findSOTemplateBySField(fn))
+        {
+            if (depth + 1 > 10)
+                Throw<std::runtime_error>(
+                    "Maximum nesting depth of STObject exceeded");
+            v_.emplace_back(fn);
+            v_.back().setWithTemplate(sit, *innerTpl, depth + 1);  // May throw
+        }
+        else
+        {
+            v_.emplace_back(sit, fn, depth + 1);
+        }
     }
 }
 

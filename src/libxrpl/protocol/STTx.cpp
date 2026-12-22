@@ -71,6 +71,34 @@ STTx::STTx(SerialIter& sit) : STObject(sfTransaction)
     if ((length < txMinSizeBytes) || (length > txMaxSizeBytes))
         Throw<std::runtime_error>("Transaction length invalid");
 
+    // In canonical serialization sfTransactionType (type=1, field=2) is the
+    // first field. Parse directly into its template slots when present first.
+    {
+        SerialIter const start = sit;
+        int fieldType = 0;
+        int field = 0;
+        sit.getFieldID(fieldType, field);
+        if (fieldType == STI_UINT16 && field == 2)
+        {
+            std::uint16_t const rawType = sit.get16();
+            if (auto const format = TxFormats::getInstance().findByType(
+                    safe_cast<TxType>(rawType)))
+            {
+                tx_type_ = format->getType();
+                setWithTemplate(
+                    sit,
+                    format->getSOTemplate(),
+                    0,
+                    &sfTransactionType,
+                    rawType,
+                    /*rejectEndOfObject=*/true);
+                tid_ = getHash(HashPrefix::transactionID);
+                return;
+            }
+        }
+        sit = start;
+    }
+
     if (set(sit))
         Throw<std::runtime_error>("Transaction contains an object terminator");
 

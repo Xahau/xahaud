@@ -93,6 +93,17 @@ public:
     STVar(nonPresentObject_t, SField const& name);
     STVar(SerialIter& sit, SField const& name, int depth = 0);
 
+    void
+    emplace(SerialIter& sit, SField const& name, int depth = 0);
+
+    template <class T, class... Args>
+    void
+    emplace(Args&&... args)
+    {
+        destroy();
+        construct<T>(std::forward<Args>(args)...);
+    }
+
     STBase&
     get()
     {

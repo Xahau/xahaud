@@ -119,6 +119,15 @@ STVar::STVar(SerialIter& sit, SField const& name, int depth)
     constructST(name.fieldType, depth, sit, name);
 }
 
+void
+STVar::emplace(SerialIter& sit, SField const& name, int depth)
+{
+    if (depth > 10)
+        Throw<std::runtime_error>("Maximum nesting depth of STVar exceeded");
+    destroy();
+    constructST(name.fieldType, depth, sit, name);
+}
+
 STVar::STVar(SerializedTypeID id, SField const& name)
 {
     XRPL_ASSERT(
