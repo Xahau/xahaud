@@ -1,0 +1,517 @@
+//------------------------------------------------------------------------------
+/*
+    This file is part of xahaud: https://github.com/xahau/xahaud
+    Copyright (c) 2026, the Xahaud developers.
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose  with  or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE  SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH  REGARD  TO  THIS  SOFTWARE  INCLUDING  ALL  IMPLIED  WARRANTIES  OF
+    MERCHANTABILITY  AND  FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY  SPECIAL ,  DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER  RESULTING  FROM  LOSS  OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION  OF  CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+//==============================================================================
+
+#include <test/jtx.h>
+#include <test/jtx/hook.h>
+#include <xrpl/hook/Enum.h>
+#include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/jss.h>
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace ripple {
+namespace test {
+
+// fixWeakTSHDeletedLines: under IOUIssuerWeakTSH the weak transactional
+// stakeholders are collected from the trust line balance changes of the
+// transaction. The "before" state of each changed entry was read from a view
+// that already held the transaction's changes, so a trust line the
+// transaction deleted read back as missing and neither of its ends was added
+// as a weak TSH. With the fix both ends of a deleted line that held a balance
+// before the transaction (read from the parent view) are weak TSH too.
+struct WeakTSHDeletedLines_test : public beast::unit_test::suite
+{
+private:
+    // tsh.c from SetHookTSH_test: accepts, and returns 0 when run strongly
+    // and 1 when run weakly.
+    const std::vector<uint8_t> TshHook = {
+        0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x28U,
+        0x06U, 0x60U, 0x05U, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x01U, 0x7EU,
+        0x60U, 0x04U, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x01U, 0x7EU, 0x60U, 0x00U,
+        0x01U, 0x7EU, 0x60U, 0x03U, 0x7FU, 0x7FU, 0x7EU, 0x01U, 0x7EU, 0x60U,
+        0x02U, 0x7FU, 0x7FU, 0x01U, 0x7FU, 0x60U, 0x01U, 0x7FU, 0x01U, 0x7EU,
+        0x02U, 0x45U, 0x05U, 0x03U, 0x65U, 0x6EU, 0x76U, 0x05U, 0x74U, 0x72U,
+        0x61U, 0x63U, 0x65U, 0x00U, 0x00U, 0x03U, 0x65U, 0x6EU, 0x76U, 0x0AU,
+        0x6FU, 0x74U, 0x78U, 0x6EU, 0x5FU, 0x70U, 0x61U, 0x72U, 0x61U, 0x6DU,
+        0x00U, 0x01U, 0x03U, 0x65U, 0x6EU, 0x76U, 0x0AU, 0x68U, 0x6FU, 0x6FU,
+        0x6BU, 0x5FU, 0x61U, 0x67U, 0x61U, 0x69U, 0x6EU, 0x00U, 0x02U, 0x03U,
+        0x65U, 0x6EU, 0x76U, 0x06U, 0x61U, 0x63U, 0x63U, 0x65U, 0x70U, 0x74U,
+        0x00U, 0x03U, 0x03U, 0x65U, 0x6EU, 0x76U, 0x02U, 0x5FU, 0x67U, 0x00U,
+        0x04U, 0x03U, 0x02U, 0x01U, 0x05U, 0x05U, 0x03U, 0x01U, 0x00U, 0x02U,
+        0x06U, 0x2BU, 0x07U, 0x7FU, 0x01U, 0x41U, 0xC0U, 0x8BU, 0x04U, 0x0BU,
+        0x7FU, 0x00U, 0x41U, 0x80U, 0x08U, 0x0BU, 0x7FU, 0x00U, 0x41U, 0xBCU,
+        0x0BU, 0x0BU, 0x7FU, 0x00U, 0x41U, 0x80U, 0x08U, 0x0BU, 0x7FU, 0x00U,
+        0x41U, 0xC0U, 0x8BU, 0x04U, 0x0BU, 0x7FU, 0x00U, 0x41U, 0x00U, 0x0BU,
+        0x7FU, 0x00U, 0x41U, 0x01U, 0x0BU, 0x07U, 0x08U, 0x01U, 0x04U, 0x68U,
+        0x6FU, 0x6FU, 0x6BU, 0x00U, 0x05U, 0x0AU, 0x8EU, 0x84U, 0x00U, 0x01U,
+        0x8AU, 0x84U, 0x00U, 0x02U, 0x09U, 0x7EU, 0x05U, 0x7FU, 0x02U, 0x40U,
+        0x02U, 0x40U, 0x23U, 0x00U, 0x21U, 0x0AU, 0x20U, 0x0AU, 0x41U, 0x10U,
+        0x6BU, 0x21U, 0x0AU, 0x20U, 0x0AU, 0x24U, 0x00U, 0x20U, 0x0AU, 0x20U,
+        0x00U, 0x36U, 0x02U, 0x0CU, 0x41U, 0x9EU, 0x0BU, 0x41U, 0x0FU, 0x41U,
+        0xC1U, 0x09U, 0x41U, 0x0EU, 0x41U, 0x00U, 0x10U, 0x00U, 0x21U, 0x02U,
+        0x20U, 0x02U, 0x1AU, 0x20U, 0x0AU, 0x41U, 0x0BU, 0x6AU, 0x21U, 0x00U,
+        0x20U, 0x00U, 0x41U, 0x01U, 0x41U, 0xBDU, 0x09U, 0x41U, 0x03U, 0x10U,
+        0x01U, 0x21U, 0x01U, 0x20U, 0x01U, 0x42U, 0x01U, 0x51U, 0x21U, 0x00U,
+        0x20U, 0x00U, 0x41U, 0x01U, 0x71U, 0x21U, 0x00U, 0x20U, 0x00U, 0x45U,
+        0x21U, 0x00U, 0x20U, 0x00U, 0x45U, 0x21U, 0x00U, 0x0BU, 0x20U, 0x00U,
+        0x04U, 0x40U, 0x02U, 0x40U, 0x02U, 0x40U, 0x10U, 0x02U, 0x21U, 0x03U,
+        0x20U, 0x03U, 0x1AU, 0x0BU, 0x01U, 0x0BU, 0x05U, 0x01U, 0x0BU, 0x0BU,
+        0x02U, 0x7EU, 0x02U, 0x40U, 0x20U, 0x0AU, 0x28U, 0x02U, 0x0CU, 0x21U,
+        0x00U, 0x02U, 0x40U, 0x02U, 0x40U, 0x02U, 0x40U, 0x02U, 0x40U, 0x02U,
+        0x40U, 0x20U, 0x00U, 0x0EU, 0x03U, 0x02U, 0x01U, 0x00U, 0x04U, 0x0BU,
+        0x02U, 0x40U, 0x02U, 0x40U, 0x02U, 0x40U, 0x41U, 0xDBU, 0x09U, 0x41U,
+        0xC3U, 0x00U, 0x41U, 0x80U, 0x08U, 0x41U, 0xC2U, 0x00U, 0x41U, 0x00U,
+        0x10U, 0x00U, 0x21U, 0x04U, 0x20U, 0x04U, 0x1AU, 0x0BU, 0x0CU, 0x06U,
+        0x0BU, 0x00U, 0x0BU, 0x00U, 0x0BU, 0x02U, 0x40U, 0x02U, 0x40U, 0x02U,
+        0x40U, 0x41U, 0x9FU, 0x0AU, 0x41U, 0x3DU, 0x41U, 0xC2U, 0x08U, 0x41U,
+        0x3CU, 0x41U, 0x00U, 0x10U, 0x00U, 0x21U, 0x05U, 0x20U, 0x05U, 0x1AU,
+        0x0BU, 0x0CU, 0x05U, 0x0BU, 0x00U, 0x0BU, 0x00U, 0x0BU, 0x02U, 0x40U,
+        0x02U, 0x40U, 0x02U, 0x40U, 0x41U, 0xDDU, 0x0AU, 0x41U, 0xC0U, 0x00U,
+        0x41U, 0xFEU, 0x08U, 0x41U, 0x3FU, 0x41U, 0x00U, 0x10U, 0x00U, 0x21U,
+        0x06U, 0x20U, 0x06U, 0x1AU, 0x0BU, 0x01U, 0x0BU, 0x0BU, 0x0BU, 0x0BU,
+        0x0BU, 0x02U, 0x7EU, 0x02U, 0x7EU, 0x41U, 0xAEU, 0x0BU, 0x41U, 0x0DU,
+        0x41U, 0xCFU, 0x09U, 0x41U, 0x0CU, 0x41U, 0x00U, 0x10U, 0x00U, 0x21U,
+        0x07U, 0x20U, 0x07U, 0x1AU, 0x20U, 0x0AU, 0x41U, 0x07U, 0x6AU, 0x21U,
+        0x0CU, 0x20U, 0x0CU, 0x21U, 0x00U, 0x20U, 0x0AU, 0x20U, 0x00U, 0x36U,
+        0x02U, 0x00U, 0x20U, 0x0AU, 0x28U, 0x02U, 0x0CU, 0x21U, 0x00U, 0x20U,
+        0x00U, 0xADU, 0x21U, 0x01U, 0x20U, 0x01U, 0x42U, 0x18U, 0x88U, 0x21U,
+        0x01U, 0x20U, 0x01U, 0x42U, 0xFFU, 0x01U, 0x83U, 0x21U, 0x01U, 0x20U,
+        0x01U, 0xA7U, 0x21U, 0x00U, 0x20U, 0x0AU, 0x28U, 0x02U, 0x00U, 0x21U,
+        0x0BU, 0x20U, 0x0BU, 0x20U, 0x00U, 0x3AU, 0x00U, 0x00U, 0x20U, 0x0AU,
+        0x28U, 0x02U, 0x0CU, 0x21U, 0x00U, 0x20U, 0x00U, 0xADU, 0x21U, 0x01U,
+        0x20U, 0x01U, 0x42U, 0x10U, 0x88U, 0x21U, 0x01U, 0x20U, 0x01U, 0x42U,
+        0xFFU, 0x01U, 0x83U, 0x21U, 0x01U, 0x20U, 0x01U, 0xA7U, 0x21U, 0x00U,
+        0x20U, 0x0AU, 0x28U, 0x02U, 0x00U, 0x21U, 0x0BU, 0x20U, 0x0BU, 0x20U,
+        0x00U, 0x3AU, 0x00U, 0x01U, 0x20U, 0x0AU, 0x28U, 0x02U, 0x0CU, 0x21U,
+        0x00U, 0x20U, 0x00U, 0xADU, 0x21U, 0x01U, 0x20U, 0x01U, 0x42U, 0x08U,
+        0x88U, 0x21U, 0x01U, 0x20U, 0x01U, 0x42U, 0xFFU, 0x01U, 0x83U, 0x21U,
+        0x01U, 0x20U, 0x01U, 0xA7U, 0x21U, 0x00U, 0x20U, 0x0AU, 0x28U, 0x02U,
+        0x00U, 0x21U, 0x0BU, 0x20U, 0x0BU, 0x20U, 0x00U, 0x3AU, 0x00U, 0x02U,
+        0x20U, 0x0AU, 0x28U, 0x02U, 0x0CU, 0x21U, 0x00U, 0x20U, 0x00U, 0xADU,
+        0x21U, 0x01U, 0x20U, 0x01U, 0x42U, 0x00U, 0x88U, 0x21U, 0x01U, 0x20U,
+        0x01U, 0x42U, 0xFFU, 0x01U, 0x83U, 0x21U, 0x01U, 0x20U, 0x01U, 0xA7U,
+        0x21U, 0x00U, 0x20U, 0x0AU, 0x28U, 0x02U, 0x00U, 0x21U, 0x0BU, 0x20U,
+        0x0BU, 0x20U, 0x00U, 0x3AU, 0x00U, 0x03U, 0x20U, 0x0CU, 0x21U, 0x00U,
+        0x20U, 0x00U, 0x41U, 0x04U, 0x42U, 0x1CU, 0x10U, 0x03U, 0x21U, 0x08U,
+        0x20U, 0x08U, 0x1AU, 0x41U, 0x01U, 0x41U, 0x01U, 0x10U, 0x04U, 0x21U,
+        0x0DU, 0x20U, 0x0DU, 0x1AU, 0x20U, 0x0AU, 0x41U, 0x10U, 0x6AU, 0x21U,
+        0x00U, 0x20U, 0x00U, 0x24U, 0x00U, 0x42U, 0x00U, 0x21U, 0x09U, 0x42U,
+        0x00U, 0x0BU, 0x0BU, 0x0BU, 0x0BU, 0x0BU, 0xC3U, 0x03U, 0x01U, 0x00U,
+        0x41U, 0x80U, 0x08U, 0x0BU, 0xBBU, 0x03U, 0x74U, 0x73U, 0x68U, 0x2EU,
+        0x63U, 0x3AU, 0x20U, 0x57U, 0x65U, 0x61U, 0x6BU, 0x20U, 0x41U, 0x67U,
+        0x61U, 0x69U, 0x6EU, 0x2EU, 0x20U, 0x45U, 0x78U, 0x65U, 0x63U, 0x75U,
+        0x74U, 0x65U, 0x20U, 0x41U, 0x46U, 0x54U, 0x45U, 0x52U, 0x20U, 0x74U,
+        0x72U, 0x61U, 0x6EU, 0x73U, 0x61U, 0x63U, 0x74U, 0x69U, 0x6FU, 0x6EU,
+        0x20U, 0x69U, 0x73U, 0x20U, 0x61U, 0x70U, 0x70U, 0x6CU, 0x69U, 0x65U,
+        0x64U, 0x20U, 0x74U, 0x6FU, 0x20U, 0x6CU, 0x65U, 0x64U, 0x67U, 0x65U,
+        0x72U, 0x00U, 0x74U, 0x73U, 0x68U, 0x2EU, 0x63U, 0x3AU, 0x20U, 0x57U,
+        0x65U, 0x61U, 0x6BU, 0x2EU, 0x20U, 0x45U, 0x78U, 0x65U, 0x63U, 0x75U,
+        0x74U, 0x65U, 0x20U, 0x41U, 0x46U, 0x54U, 0x45U, 0x52U, 0x20U, 0x74U,
+        0x72U, 0x61U, 0x6EU, 0x73U, 0x61U, 0x63U, 0x74U, 0x69U, 0x6FU, 0x6EU,
+        0x20U, 0x69U, 0x73U, 0x20U, 0x61U, 0x70U, 0x70U, 0x6CU, 0x69U, 0x65U,
+        0x64U, 0x20U, 0x74U, 0x6FU, 0x20U, 0x6CU, 0x65U, 0x64U, 0x67U, 0x65U,
+        0x72U, 0x00U, 0x74U, 0x73U, 0x68U, 0x2EU, 0x63U, 0x3AU, 0x20U, 0x53U,
+        0x74U, 0x72U, 0x6FU, 0x6EU, 0x67U, 0x2EU, 0x20U, 0x45U, 0x78U, 0x65U,
+        0x63U, 0x75U, 0x74U, 0x65U, 0x20U, 0x42U, 0x45U, 0x46U, 0x4FU, 0x52U,
+        0x45U, 0x20U, 0x74U, 0x72U, 0x61U, 0x6EU, 0x73U, 0x61U, 0x63U, 0x74U,
+        0x69U, 0x6FU, 0x6EU, 0x20U, 0x69U, 0x73U, 0x20U, 0x61U, 0x70U, 0x70U,
+        0x6CU, 0x69U, 0x65U, 0x64U, 0x20U, 0x74U, 0x6FU, 0x20U, 0x6CU, 0x65U,
+        0x64U, 0x67U, 0x65U, 0x72U, 0x00U, 0x41U, 0x41U, 0x57U, 0x00U, 0x74U,
+        0x73U, 0x68U, 0x2EU, 0x63U, 0x3AU, 0x20U, 0x53U, 0x74U, 0x61U, 0x72U,
+        0x74U, 0x2EU, 0x00U, 0x74U, 0x73U, 0x68U, 0x2EU, 0x63U, 0x3AU, 0x20U,
+        0x45U, 0x6EU, 0x64U, 0x2EU, 0x00U, 0x22U, 0x74U, 0x73U, 0x68U, 0x2EU,
+        0x63U, 0x3AU, 0x20U, 0x57U, 0x65U, 0x61U, 0x6BU, 0x20U, 0x41U, 0x67U,
+        0x61U, 0x69U, 0x6EU, 0x2EU, 0x20U, 0x45U, 0x78U, 0x65U, 0x63U, 0x75U,
+        0x74U, 0x65U, 0x20U, 0x41U, 0x46U, 0x54U, 0x45U, 0x52U, 0x20U, 0x74U,
+        0x72U, 0x61U, 0x6EU, 0x73U, 0x61U, 0x63U, 0x74U, 0x69U, 0x6FU, 0x6EU,
+        0x20U, 0x69U, 0x73U, 0x20U, 0x61U, 0x70U, 0x70U, 0x6CU, 0x69U, 0x65U,
+        0x64U, 0x20U, 0x74U, 0x6FU, 0x20U, 0x6CU, 0x65U, 0x64U, 0x67U, 0x65U,
+        0x72U, 0x22U, 0x00U, 0x22U, 0x74U, 0x73U, 0x68U, 0x2EU, 0x63U, 0x3AU,
+        0x20U, 0x57U, 0x65U, 0x61U, 0x6BU, 0x2EU, 0x20U, 0x45U, 0x78U, 0x65U,
+        0x63U, 0x75U, 0x74U, 0x65U, 0x20U, 0x41U, 0x46U, 0x54U, 0x45U, 0x52U,
+        0x20U, 0x74U, 0x72U, 0x61U, 0x6EU, 0x73U, 0x61U, 0x63U, 0x74U, 0x69U,
+        0x6FU, 0x6EU, 0x20U, 0x69U, 0x73U, 0x20U, 0x61U, 0x70U, 0x70U, 0x6CU,
+        0x69U, 0x65U, 0x64U, 0x20U, 0x74U, 0x6FU, 0x20U, 0x6CU, 0x65U, 0x64U,
+        0x67U, 0x65U, 0x72U, 0x22U, 0x00U, 0x22U, 0x74U, 0x73U, 0x68U, 0x2EU,
+        0x63U, 0x3AU, 0x20U, 0x53U, 0x74U, 0x72U, 0x6FU, 0x6EU, 0x67U, 0x2EU,
+        0x20U, 0x45U, 0x78U, 0x65U, 0x63U, 0x75U, 0x74U, 0x65U, 0x20U, 0x42U,
+        0x45U, 0x46U, 0x4FU, 0x52U, 0x45U, 0x20U, 0x74U, 0x72U, 0x61U, 0x6EU,
+        0x73U, 0x61U, 0x63U, 0x74U, 0x69U, 0x6FU, 0x6EU, 0x20U, 0x69U, 0x73U,
+        0x20U, 0x61U, 0x70U, 0x70U, 0x6CU, 0x69U, 0x65U, 0x64U, 0x20U, 0x74U,
+        0x6FU, 0x20U, 0x6CU, 0x65U, 0x64U, 0x67U, 0x65U, 0x72U, 0x22U, 0x00U,
+        0x22U, 0x74U, 0x73U, 0x68U, 0x2EU, 0x63U, 0x3AU, 0x20U, 0x53U, 0x74U,
+        0x61U, 0x72U, 0x74U, 0x2EU, 0x22U, 0x00U, 0x22U, 0x74U, 0x73U, 0x68U,
+        0x2EU, 0x63U, 0x3AU, 0x20U, 0x45U, 0x6EU, 0x64U, 0x2EU, 0x22U};
+
+    static void
+    overrideFlag(Json::Value& jv)
+    {
+        jv[jss::Flags] = hsfOVERRIDE;
+    }
+
+    static void
+    collectFlag(Json::Value& jv)
+    {
+        jv[jss::Flags] = hsfOVERRIDE | hsfCOLLECT;
+    }
+
+    // install the TSH hook. 'collect' sets hsfCOLLECT on the hook and
+    // asfTshCollect on the account, both of which a weak run requires.
+    void
+    setHook(jtx::Env& env, jtx::Account const& acc, bool collect = true)
+    {
+        using namespace jtx;
+        if (collect)
+        {
+            env(fset(acc, asfTshCollect));
+            env.close();
+        }
+        env(hook(
+                acc, {{hso(TshHook, collect ? collectFlag : overrideFlag)}}, 0),
+            fee(XRP(2)),
+            ter(tesSUCCESS));
+        env.close();
+    }
+
+    // number of hook executions on 'acc' in the last transaction's metadata,
+    // optionally only those with the given return string
+    std::size_t
+    execs(
+        jtx::Env& env,
+        jtx::Account const& acc,
+        std::string const& ret = std::string{})
+    {
+        auto const meta = env.meta();
+        if (!meta || !meta->isFieldPresent(sfHookExecutions))
+            return 0;
+        auto const jv = meta->getJson(JsonOptions::none);
+        auto const& arr = jv[sfHookExecutions.jsonName];
+        std::size_t n = 0;
+        for (auto const& e : arr)
+        {
+            auto const& ex = e[sfHookExecution.jsonName];
+            if (ex[sfHookAccount.jsonName].asString() != acc.human())
+                continue;
+            if (!ret.empty() &&
+                ex[sfHookReturnString.jsonName].asString() != ret)
+                continue;
+            ++n;
+        }
+        return n;
+    }
+
+    static constexpr char const* WEAK = "00000001";
+    static constexpr char const* STRONG = "00000000";
+
+    bool
+    fixOn(jtx::Env& env)
+    {
+        return env.current()->rules().enabled(fixWeakTSHDeletedLines) &&
+            env.current()->rules().enabled(featureIOUIssuerWeakTSH);
+    }
+
+    // An offer maker holds USD on a line it has set to a zero limit. A taker
+    // crosses the whole offer, which drains the line to zero and deletes it.
+    // The maker is not a TSH of the taker's OfferCreate, so its only claim to
+    // a weak run is the deleted line. With 'keepLimit' the line keeps its
+    // limit and is only modified, which is the control case.
+    void
+    testOfferMakerLine(FeatureBitset features, bool keepLimit)
+    {
+        testcase(
+            std::string("offer maker, ") +
+            (keepLimit ? "kept limit (modified line)"
+                       : "zero limit (deleted line)"));
+        using namespace jtx;
+        Env env{
+            *this,
+            network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+            features};
+
+        auto const gw = Account("gw");
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const USD = gw["USD"];
+        env.fund(XRP(10000), gw, alice, bob);
+        env.close();
+        env(trust(alice, USD(1000)));
+        env(trust(bob, USD(1000)));
+        env.close();
+        env(pay(gw, alice, USD(100)));
+        env.close();
+        if (!keepLimit)
+        {
+            env(trust(alice, USD(0)));
+            env.close();
+        }
+
+        env(offer(alice, XRP(100), USD(100)));
+        env.close();
+        setHook(env, alice);
+        setHook(env, gw);
+
+        env(offer(bob, USD(100), XRP(100)));
+        env.close();
+
+        bool const deleted = !env.le(keylet::line(alice, USD.issue()));
+        BEAST_EXPECT(deleted == !keepLimit);
+        BEAST_EXPECT(env.balance(bob, USD) == USD(100));
+
+        std::size_t const expected = (keepLimit || fixOn(env)) ? 1 : 0;
+        BEAST_EXPECT(execs(env, alice) == expected);
+        BEAST_EXPECT(execs(env, alice, WEAK) == expected);
+        // gw also holds bob's modified line, so it runs once either way
+        BEAST_EXPECT(execs(env, gw) == 1);
+        BEAST_EXPECT(execs(env, gw, WEAK) == 1);
+    }
+
+    // The issuer redeems its own IOU through its own offer. The holder (the
+    // sender) gives back its whole balance on a zero-limit line, which
+    // deletes the line. That line is the only one of the issuer's the
+    // transaction touches. The sender also has a collect hook and must still
+    // run only once, as the originating account.
+    void
+    testIssuerOnlyLineDeleted(FeatureBitset features)
+    {
+        testcase("issuer whose only touched line is deleted");
+        using namespace jtx;
+        Env env{
+            *this,
+            network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+            features};
+
+        auto const ian = Account("ian");
+        auto const alice = Account("alice");
+        auto const IAN = ian["IAN"];
+        env.fund(XRP(10000), ian, alice);
+        env.close();
+        env(trust(alice, IAN(1000)));
+        env.close();
+        env(pay(ian, alice, IAN(100)));
+        env.close();
+        env(trust(alice, IAN(0)));
+        env.close();
+
+        // ian buys back its IOU for XRP
+        env(offer(ian, IAN(100), XRP(100)));
+        env.close();
+        setHook(env, ian);
+        setHook(env, alice);
+
+        env(offer(alice, XRP(100), IAN(100)), fee(XRP(1)));
+        env.close();
+
+        BEAST_EXPECT(!env.le(keylet::line(alice, IAN.issue())));
+        BEAST_EXPECT(env.balance(ian, IAN) == IAN(0));
+
+        std::size_t const expected = fixOn(env) ? 1 : 0;
+        BEAST_EXPECT(execs(env, ian) == expected);
+        BEAST_EXPECT(execs(env, ian, WEAK) == expected);
+        // the sender runs once, as the originating account, never as a TSH
+        BEAST_EXPECT(execs(env, alice) == 1);
+        BEAST_EXPECT(execs(env, alice, WEAK) == 0);
+    }
+
+    // No account runs more than once. The maker has a deleted USD line and a
+    // modified EUR line in the same transaction, and gw is an end of four
+    // changed lines, one of them deleted.
+    void
+    testNoDoubleFireWeak(FeatureBitset features)
+    {
+        testcase("no double fire: deleted and modified lines");
+        using namespace jtx;
+        Env env{
+            *this,
+            network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+            features};
+
+        auto const gw = Account("gw");
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const USD = gw["USD"];
+        auto const EUR = gw["EUR"];
+        env.fund(XRP(10000), gw, alice, bob);
+        env.close();
+        env(trust(alice, USD(1000)));
+        env(trust(alice, EUR(1000)));
+        env(trust(bob, USD(1000)));
+        env(trust(bob, EUR(1000)));
+        env.close();
+        env(pay(gw, alice, USD(100)));
+        env(pay(gw, bob, EUR(100)));
+        env.close();
+        env(trust(alice, USD(0)));
+        env.close();
+
+        env(offer(alice, EUR(100), USD(100)));
+        env.close();
+        setHook(env, alice);
+        setHook(env, gw);
+
+        env(offer(bob, USD(100), EUR(100)));
+        env.close();
+
+        BEAST_EXPECT(!env.le(keylet::line(alice, USD.issue())));
+        BEAST_EXPECT(env.balance(alice, EUR) == EUR(100));
+        BEAST_EXPECT(execs(env, alice) == 1);
+        BEAST_EXPECT(execs(env, alice, WEAK) == 1);
+        BEAST_EXPECT(execs(env, gw) == 1);
+        BEAST_EXPECT(execs(env, gw, WEAK) == 1);
+    }
+
+    // A strong TSH is not rerun as weak. The check's creator is a strong TSH
+    // of CheckCash, and cashing the check drains and deletes its zero-limit
+    // line, which with the fix also nominates it as weak.
+    void
+    testNoDoubleFireStrong(FeatureBitset features)
+    {
+        testcase("no double fire: strong TSH with a deleted line");
+        using namespace jtx;
+        Env env{
+            *this,
+            network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+            features};
+
+        auto const gw = Account("gw");
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const USD = gw["USD"];
+        env.fund(XRP(10000), gw, alice, bob);
+        env.close();
+        env(trust(alice, USD(1000)));
+        env(trust(bob, USD(1000)));
+        env.close();
+        env(pay(gw, alice, USD(100)));
+        env.close();
+        env(trust(alice, USD(0)));
+        env.close();
+
+        uint256 const checkId{keylet::check(alice, env.seq(alice)).key};
+        env(check::create(alice, bob, USD(100)));
+        env.close();
+        setHook(env, alice);
+        setHook(env, gw);
+
+        env(check::cash(bob, checkId, USD(100)), fee(XRP(1)));
+        env.close();
+
+        BEAST_EXPECT(!env.le(keylet::line(alice, USD.issue())));
+        BEAST_EXPECT(env.balance(bob, USD) == USD(100));
+        BEAST_EXPECT(execs(env, alice) == 1);
+        BEAST_EXPECT(execs(env, alice, STRONG) == 1);
+        BEAST_EXPECT(execs(env, alice, WEAK) == 0);
+        // gw is an end of bob's new line, which makes it a weak TSH under
+        // IOUIssuerWeakTSH. Before that amendment CheckCash added no weak
+        // TSH from balance changes.
+        std::size_t const gwRuns =
+            env.current()->rules().enabled(featureIOUIssuerWeakTSH) ? 1 : 0;
+        BEAST_EXPECT(execs(env, gw) == gwRuns);
+        BEAST_EXPECT(execs(env, gw, WEAK) == gwRuns);
+    }
+
+    // A weak run still needs both asfTshCollect on the account and
+    // hsfCOLLECT on the hook. The maker from testOfferMakerLine has a deleted
+    // line but is missing one or the other, so it never runs.
+    void
+    testCollectFlagRequired(FeatureBitset features, bool accountFlag)
+    {
+        testcase(
+            std::string("collect required: ") +
+            (accountFlag ? "hook without hsfCOLLECT"
+                         : "account without asfTshCollect"));
+        using namespace jtx;
+        Env env{
+            *this,
+            network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+            features};
+
+        auto const gw = Account("gw");
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const USD = gw["USD"];
+        env.fund(XRP(10000), gw, alice, bob);
+        env.close();
+        env(trust(alice, USD(1000)));
+        env(trust(bob, USD(1000)));
+        env.close();
+        env(pay(gw, alice, USD(100)));
+        env.close();
+        env(trust(alice, USD(0)));
+        env.close();
+
+        env(offer(alice, XRP(100), USD(100)));
+        env.close();
+        if (accountFlag)
+        {
+            // account flag set, hook installed without hsfCOLLECT
+            env(fset(alice, asfTshCollect));
+            env.close();
+            env(hook(alice, {{hso(TshHook, overrideFlag)}}, 0),
+                fee(XRP(2)),
+                ter(tesSUCCESS));
+        }
+        else
+        {
+            // hook has hsfCOLLECT, account flag not set
+            env(hook(alice, {{hso(TshHook, collectFlag)}}, 0),
+                fee(XRP(2)),
+                ter(tesSUCCESS));
+        }
+        env.close();
+
+        env(offer(bob, USD(100), XRP(100)));
+        env.close();
+
+        BEAST_EXPECT(!env.le(keylet::line(alice, USD.issue())));
+        BEAST_EXPECT(execs(env, alice) == 0);
+    }
+
+    void
+    testAll(FeatureBitset features)
+    {
+        testOfferMakerLine(features, false);
+        testOfferMakerLine(features, true);
+        testIssuerOnlyLineDeleted(features);
+        testNoDoubleFireWeak(features);
+        testNoDoubleFireStrong(features);
+        testCollectFlagRequired(features, true);
+        testCollectFlagRequired(features, false);
+    }
+
+public:
+    void
+    run() override
+    {
+        using namespace jtx;
+        auto const sa = supported_amendments();
+        // fix off (bug reproduced), fix on, and the legacy pre-IOUIssuerWeakTSH
+        // path, where the fix is not consulted
+        for (auto const& features :
+             {sa - fixWeakTSHDeletedLines, sa, sa - featureIOUIssuerWeakTSH})
+            testAll(features);
+    }
+};
+
+BEAST_DEFINE_TESTSUITE(WeakTSHDeletedLines, app, ripple);
+
+}  // namespace test
+}  // namespace ripple

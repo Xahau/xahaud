@@ -91,6 +91,10 @@ class Cron;
 class Export;
 class Ingest;
 
+/** The hooks of one account that asked, through hook_again, to be executed
+    again as weak: hook hash -> chain positions (0 based) it asked from. */
+using AgainAsWeakRequests = std::map<uint256, std::set<uint8_t>>;
+
 class Transactor
 {
 protected:
@@ -248,7 +252,7 @@ protected:
     void
     doAgainAsWeak(
         AccountID const& hookAccountID,
-        std::set<uint256> const& hookHashes,
+        AgainAsWeakRequests const& requests,
         hook::HookStateMap& stateMap,
         std::vector<hook::HookResult>& results,
         std::shared_ptr<STObject const> const& provisionalMeta);
@@ -313,7 +317,7 @@ protected:
     finishApply(
         TER result,
         bool hooksEnabled,
-        std::map<AccountID, std::set<uint256>>& aawMap,
+        std::map<AccountID, AgainAsWeakRequests>& aawMap,
         std::vector<std::pair<AccountID, bool>>& tsh);
 
     ///////////////////////////////////////////////////
@@ -371,6 +375,24 @@ protected:
 private:
     std::pair<TER, XRPAmount>
     reset(XRPAmount fee);
+
+    /**
+     * Roll the transaction's effects back to a fee claim for `result` and
+     * re-check the invariants against it.
+     *
+     * The transaction's effects are gone, so the invariants are re-run
+     * against the fee claim alone, and a failure excludes the claim from the
+     * ledger.
+     *
+     * @param result the tec result to record for the fee claim.
+     * @param fee    the fee the transaction specified.
+     *
+     * @return `result` and the fee actually charged when the claim stands;
+     *         tefINTERNAL when the fee could not be charged;
+     *         tefINVARIANT_FAILED when the claim breaks an invariant.
+     */
+    std::pair<TER, XRPAmount>
+    resetToFeeClaim(TER result, XRPAmount fee);
 
     TER
     consumeSeqProxy(SLE::pointer const& sleAccount);
