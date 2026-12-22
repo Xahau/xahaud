@@ -35,6 +35,10 @@
 // in include/xrpl/protocol/Feature.h.
 
 XRPL_FIX    (GuardWce,                   Supported::yes, VoteBehavior::DefaultNo)
+XRPL_FIX    (NamedHooksAgainAsWeak,      Supported::yes, VoteBehavior::DefaultNo)
+XRPL_FIX    (WeakTSHDeletedLines,        Supported::yes, VoteBehavior::DefaultNo)
+XRPL_FIX    (RemitIssuerReserve,         Supported::yes, VoteBehavior::DefaultNo)
+XRPL_FIX    (ClaimRewardOptOutFlags,     Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(JsonTx,                     Supported::no,  VoteBehavior::DefaultNo)
 XRPL_FEATURE(RNG,                        Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(PWALoader,                  Supported::yes, VoteBehavior::DefaultNo)
