@@ -26,7 +26,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/resource/ResourceManager.h>
-#include <xrpl/resource/detail/Tuning.h>
+#include <xrpl/resource/Tuning.h>
 
 #include <boost/asio/ip/udp.hpp>
 

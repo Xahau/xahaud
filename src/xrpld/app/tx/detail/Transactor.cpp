@@ -44,6 +44,7 @@
 #include <xrpl/protocol/UintTypes.h>
 #include <limits>
 #include <set>
+#include <tuple>
 
 namespace ripple {
 
@@ -509,12 +510,11 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
         auto const& params = tx.getFieldArray(sfHookParameters);
         for (auto const& param : params)
         {
-            paramBytes += (param.isFieldPresent(sfHookParameterName)
-                               ? param.getFieldVL(sfHookParameterName).size()
-                               : 0) +
-                (param.isFieldPresent(sfHookParameterValue)
-                     ? param.getFieldVL(sfHookParameterValue).size()
-                     : 0);
+            // sizes only: read the fields in place instead of copying them
+            auto const name = param[~sfHookParameterName];
+            auto const value = param[~sfHookParameterValue];
+            paramBytes +=
+                (name ? name->size() : 0) + (value ? value->size() : 0);
         }
         accumulator += XRPAmount{static_cast<XRPAmount>(paramBytes)};
     }
@@ -549,26 +549,40 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
     // negatives we will do each operation with an overflow check between and if
     // there is a problem then return the highest possible fee to fail to the
     // transaction.
-    do
-    {
-        if (accumulator * burden < accumulator)
-            break;
+    //
+    // The arithmetic is done unsigned and checked by division: comparing a
+    // product with one of its factors does not detect every overflow, and a
+    // signed overflow is undefined behaviour besides. No fee above the total
+    // supply can be paid, so that is the ceiling at every step.
+    std::uint64_t const ceiling =
+        static_cast<std::uint64_t>(INITIAL_XRP.drops());
+    XRPAmount const unpayable{INITIAL_XRP.drops()};
 
-        accumulator *= burden;
+    if (accumulator.drops() < 0 || baseFee.drops() < 0 ||
+        hookExecutionFee.drops() < 0 || burden == 0)
+        return unpayable;
 
-        if (accumulator + (signerCount * baseFee) < accumulator)
-            break;
+    std::uint64_t total = static_cast<std::uint64_t>(accumulator.drops());
+    if (total > ceiling / burden)
+        return unpayable;
+    total *= burden;
 
-        accumulator += signerCount * baseFee;
+    std::uint64_t const base = static_cast<std::uint64_t>(baseFee.drops());
+    if (signerCount != 0 && base > ceiling / signerCount)
+        return unpayable;
+    total += signerCount * base;
+    if (total > ceiling)
+        return unpayable;
 
-        if (accumulator + hookExecutionFee < accumulator)
-            break;
+    std::uint64_t const hookFee =
+        static_cast<std::uint64_t>(hookExecutionFee.drops());
+    if (hookFee > ceiling)
+        return unpayable;
+    total += hookFee;
+    if (total > ceiling)
+        return unpayable;
 
-        accumulator += hookExecutionFee;
-
-        return accumulator;
-    } while (0);
-    return XRPAmount{INITIAL_XRP.drops()};
+    return XRPAmount{static_cast<XRPAmount::value_type>(total)};
 }
 
 // Returns the fee in fee units, not scaled for load.
@@ -1546,6 +1560,23 @@ Transactor::reset(XRPAmount fee)
     return {ter, fee};
 }
 
+std::pair<TER, XRPAmount>
+Transactor::resetToFeeClaim(TER result, XRPAmount fee)
+{
+    auto const [resetResult, resetFee] = reset(fee);
+    if (!isTesSuccess(resetResult))
+        return {resetResult, resetFee};
+
+    // Re-check invariants against the post-reset (fee-claim only) state.
+    // The transaction's effects are gone, so the invariants are re-run
+    // against the fee claim alone. A failure here excludes the tx from the
+    // ledger, whatever the result being claimed was.
+    if (ctx_.checkInvariants(result, resetFee) != result)
+        return {tefINVARIANT_FAILED, resetFee};
+
+    return {result, resetFee};
+}
+
 TER
 Transactor::executeHookChain(
     std::shared_ptr<ripple::STLedgerEntry const> const& hookSLE,
@@ -1582,7 +1613,7 @@ Transactor::executeHookChain(
         }
 
         auto const& hookDef =
-            ctx_.view().peek(keylet::hookDefinition(hookHash));
+            ctx_.view().read(keylet::hookDefinition(hookHash));
         if (!hookDef)
         {
             // LCOV_EXCL_START
@@ -1634,6 +1665,16 @@ Transactor::executeHookChain(
 
         bool hasCallback = hookDef->isFieldPresent(sfHookCallbackFee);
 
+        // A weakly executed hook cannot reject the transaction,
+        // so nothing downstream looks at how it exited, and whatever it wrote
+        // to the shared state map before calling rollback (or trapping) was
+        // committed with everything else. Keep a copy of the map to put back
+        // if this execution does not end in accept. A strong execution that
+        // fails needs none: it fails the transaction and the map is dropped.
+        std::optional<hook::HookStateMap> weakSnapshot;
+        if (!strong)
+            weakSnapshot.emplace(stateMap);
+
         try
         {
             results.push_back(hook::apply(
@@ -1675,6 +1716,8 @@ Transactor::executeHookChain(
                         << "]: Execution failure (no exit type specified) "
                         << "HookHash: " << hookHash;
                 }
+                if (weakSnapshot)
+                    stateMap = std::move(*weakSnapshot);
                 return tecHOOK_REJECTED;
             }
 
@@ -1703,6 +1746,8 @@ Transactor::executeHookChain(
                 << "]: Execution failure (exceptional) "
                 << "Exception: " << e.what() << " HookHash: " << hookHash;
 
+            if (weakSnapshot)
+                stateMap = std::move(*weakSnapshot);
             return tecHOOK_REJECTED;
         }
     }
@@ -1744,8 +1789,8 @@ Transactor::doHookCallback(
         emitDetails.getAccountID(sfEmitCallback);
     uint256 const& callbackHookHash = emitDetails.getFieldH256(sfEmitHookHash);
 
-    auto const& hooksCallback = view().peek(keylet::hook(callbackAccountID));
-    auto const& hookDef = view().peek(keylet::hookDefinition(callbackHookHash));
+    auto const& hooksCallback = view().read(keylet::hook(callbackAccountID));
+    auto const& hookDef = view().read(keylet::hookDefinition(callbackHookHash));
     if (!hookDef)
     {
         JLOG(j_.warn()) << "HookError[]: Hook def missing on callback";
@@ -2063,12 +2108,12 @@ Transactor::doTSH(
 void
 Transactor::doAgainAsWeak(
     AccountID const& hookAccountID,
-    std::set<uint256> const& hookHashes,
+    AgainAsWeakRequests const& requests,
     hook::HookStateMap& stateMap,
     std::vector<hook::HookResult>& results,
     std::shared_ptr<STObject const> const& provisionalMeta)
 {
-    auto const& hooksArray = view().peek(keylet::hook(hookAccountID));
+    auto const& hooksArray = view().read(keylet::hook(hookAccountID));
     if (!hooksArray)
     {
         JLOG(j_.warn()) << "HookError[]: Hook missing on aaw account: "
@@ -2093,11 +2138,22 @@ Transactor::doAgainAsWeak(
 
         uint256 const& hookHash = hookObj.getFieldH256(sfHookHash);
 
-        if (hookHashes.find(hookObj.getFieldH256(sfHookHash)) ==
-            hookHashes.end())
+        auto const request = requests.find(hookHash);
+        if (request == requests.end())
             continue;
 
-        auto const& hookDef = view().peek(keylet::hookDefinition(hookHash));
+        // fixNamedHooksAgainAsWeak: the request is made by a hook at a
+        // position in the chain, not by every position that holds the same
+        // hash. Another position with the same hash may carry a HookName or
+        // HookOn that kept it from executing for this transaction at all, and
+        // it must not be run here. This also keeps the set of hooks run
+        // here a subset of what calculateHookChainFee charged for.
+        if (view().rules().enabled(fixNamedHooksAgainAsWeak) &&
+            request->second.find(static_cast<uint8_t>(hook_no - 1)) ==
+                request->second.end())
+            continue;
+
+        auto const& hookDef = view().read(keylet::hookDefinition(hookHash));
         if (!hookDef)
         {
             JLOG(j_.warn())
@@ -2121,6 +2177,10 @@ Transactor::doAgainAsWeak(
                 << "HookError[]: Failure: gatherHookParameters failed)";
             return;
         }
+
+        // as for a weak execution in executeHookChain: put the state map
+        // back if this execution does not end in accept
+        hook::HookStateMap weakSnapshot = stateMap;
 
         try
         {
@@ -2149,12 +2209,16 @@ Transactor::doAgainAsWeak(
             JLOG(j_.trace()) << "HookInfo[" << hookAccountID << "-"
                              << ctx_.tx.getAccountID(sfAccount)
                              << "]: aaw Hook ExitCode = " << aawResult.exitCode;
+
+            if (aawResult.exitType != hook_api::ExitType::ACCEPT)
+                stateMap = std::move(weakSnapshot);
         }
         catch (std::exception& e)
         {
             JLOG(j_.fatal()) << "HookError[" << hookAccountID << "-"
                              << ctx_.tx.getAccountID(sfAccount)
                              << "]: aaw failure " << e.what();
+            stateMap = std::move(weakSnapshot);
         }
     }
 }
@@ -2220,7 +2284,7 @@ Transactor::operator()()
     // AgainAsWeak map stores information about accounts whose strongly executed
     // hooks request an additional weak execution after the otxn has finished
     // application to the ledger
-    std::map<AccountID, std::set<uint256>> aawMap;
+    std::map<AccountID, AgainAsWeakRequests> aawMap;
 
     std::vector<std::pair<AccountID, bool>> tsh =
         hook::getTransactionalStakeHolders(ctx_.tx, ctx_.view());
@@ -2266,9 +2330,17 @@ Transactor::operator()()
         if (isTesSuccess(result))
         {
             std::set<AccountID> written;
-            hook::finalizeHookState(
+            TER const finalizeResult = hook::finalizeHookState(
                 stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
             touchHookStateOwners(written);
+
+            // finalizeHookState stops at the first entry the
+            // ledger refuses, leaving the entries after it unwritten. The
+            // hooks were told those writes succeeded, so do not let the
+            // transaction go ahead on half of them. Nothing has been applied
+            // yet, and a tec result discards what was written above.
+            if (!isTesSuccess(finalizeResult))
+                result = tecHOOK_REJECTED;
         }
 
         // write hook results
@@ -2281,10 +2353,8 @@ Transactor::operator()()
             hook::finalizeHookResult(hookResult, ctx_, isTesSuccess(result));
             if (hookResult.executeAgainAsWeak)
             {
-                if (aawMap.find(hookResult.account) == aawMap.end())
-                    aawMap[hookResult.account] = {hookResult.hookHash};
-                else
-                    aawMap[hookResult.account].emplace(hookResult.hookHash);
+                aawMap[hookResult.account][hookResult.hookHash].insert(
+                    hookResult.hookChainPosition);
             }
         }
     }
@@ -2327,7 +2397,7 @@ ApplyResult
 Transactor::finishApply(
     TER result,
     bool hooksEnabled,
-    std::map<AccountID, std::set<uint256>>& aawMap,
+    std::map<AccountID, AgainAsWeakRequests>& aawMap,
     std::vector<std::pair<AccountID, bool>>& tsh)
 {
     bool applied = isTesSuccess(result);
@@ -2461,18 +2531,9 @@ Transactor::finishApply(
 
         if (result == tecINVARIANT_FAILED)
         {
-            // if invariants checking failed again, reset the context and
-            // attempt to only claim a fee.
-            auto const resetResult = reset(fee);
-            if (!isTesSuccess(resetResult.first))
-                result = resetResult.first;
-
-            fee = resetResult.second;
-
-            // Check invariants again to ensure the fee claiming doesn't
-            // violate invariants.
-            if (isTesSuccess(result) || isTecClaim(result))
-                result = ctx_.checkInvariants(result, fee);
+            // Fee-claim reset: roll the transaction's effects back so that
+            // only the fee deduction remains.
+            std::tie(result, fee) = resetToFeeClaim(result, fee);
         }
 
         // We ran through the invariant checker, which can, in some cases,
@@ -2489,11 +2550,8 @@ Transactor::finishApply(
 
         uint32_t lgrCur = view().seq();
 
-        bool const has240819 = view().rules().enabled(fix240819);
         bool const hasIOURewardClaim =
             view().rules().enabled(featureIOURewardClaim);
-        auto const& sfRewardFields =
-            *(ripple::SField::knownCodeToField.at(917511 - has240819));
 
         // iterate all affected balances
         for (auto const& node : meta.getFieldArray(sfAffectedNodes))
@@ -2587,7 +2645,7 @@ Transactor::finishApply(
             }
 
             // ltAccountRoot
-            if (!node.isFieldPresent(sfRewardFields) ||
+            if (!node.isFieldPresent(sfPreviousFields) ||
                 !node.isFieldPresent(sfLedgerIndex))
                 continue;
 
@@ -2603,7 +2661,7 @@ Transactor::finishApply(
                 continue;
 
             STObject& finalFields = (const_cast<STObject&>(node))
-                                        .getField(sfRewardFields)
+                                        .getField(sfPreviousFields)
                                         .downcast<STObject>();
 
             if (!finalFields.isFieldPresent(sfBalance))
@@ -2687,6 +2745,32 @@ Transactor::finishApply(
             // trust line balance, add high and low accounts to weakTSH.
             ApplyViewImpl& avi = dynamic_cast<ApplyViewImpl&>(ctx_.view());
             addWeakTSHFromBalanceChanges(avi);
+
+            if (view().rules().enabled(fixWeakTSHDeletedLines))
+            {
+                // The balance changes above read each entry's "before" state
+                // from ctx_.view(), which already holds this transaction's
+                // changes, so a trust line the transaction deleted reads back
+                // as missing and neither of its ends is added. ctx_.visit()
+                // reads the "before" state from the parent view instead. Add
+                // both ends of every deleted line that held a balance before
+                // this transaction. Lines deleted while already at zero (such
+                // as AMMDelete's LP token lines) are left out, as before.
+                ctx_.visit([this](
+                               uint256 const&,
+                               bool isDelete,
+                               std::shared_ptr<SLE const> const& before,
+                               std::shared_ptr<SLE const> const&) {
+                    if (!isDelete || !before ||
+                        before->getType() != ltRIPPLE_STATE ||
+                        (*before)[sfBalance] == beast::zero)
+                        return;
+                    additionalWeakTSH_.emplace(
+                        (*before)[sfLowLimit].getIssuer());
+                    additionalWeakTSH_.emplace(
+                        (*before)[sfHighLimit].getIssuer());
+                });
+            }
         }
 
         if (!view().rules().enabled(featureIOUIssuerWeakTSH))
@@ -2700,8 +2784,8 @@ Transactor::finishApply(
         doTSH(false, tsh, stateMap, weakResults, proMeta);
 
         // execute any hooks that nominated for 'again as weak'
-        for (auto const& [accID, hookHashes] : aawMap)
-            doAgainAsWeak(accID, hookHashes, stateMap, weakResults, proMeta);
+        for (auto const& [accID, requests] : aawMap)
+            doAgainAsWeak(accID, requests, stateMap, weakResults, proMeta);
 
         // write hook results
         {
@@ -2710,8 +2794,14 @@ Transactor::finishApply(
                 stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
             touchHookStateOwners(written);
         }
+        // as with its state, a weakly executed hook that did not end in
+        // accept does not get to emit
         for (auto& weakResult : weakResults)
-            hook::finalizeHookResult(weakResult, ctx_, isTesSuccess(result));
+            hook::finalizeHookResult(
+                weakResult,
+                ctx_,
+                isTesSuccess(result) &&
+                    weakResult.exitType == hook_api::ExitType::ACCEPT);
 
         if (ctx_.size() > oversizeMetaDataCap)
             result = tecOVERSIZE;
@@ -2737,7 +2827,47 @@ Transactor::finishApply(
             ctx_.destroyXRP(fee);
 
         // Once we call apply, we will no longer be able to look at view()
-        metadata = ctx_.apply(result);
+        auto outcome = ctx_.apply(result);
+
+        if (outcome.metaDataTooLarge)
+        {
+            // The metadata does not fit in a transaction entry, so nothing was
+            // written. Replace the result with a tecOVERSIZE fee claim from a
+            // plain reset.
+            //
+            // tapFAIL_HARD is not re-checked here. It is only ever set on the
+            // open-ledger submission path, and metadata is only built on a
+            // closed ledger or in a dry run, so this branch cannot run with
+            // it.
+            std::tie(result, fee) = resetToFeeClaim(tecOVERSIZE, fee);
+            if (result != tecOVERSIZE)
+            {
+                JLOG(j_.trace()) << "not applied " << transToken(result);
+                return {result, false};
+            }
+
+            // The reset discarded the removal of the emission entry along
+            // with the view. An emitted transaction that only claims a fee
+            // still has to leave the emission directory.
+            if (hooksEnabled)
+                hook::removeEmissionEntry(ctx_);
+
+            // The reset discarded the fee destroyed above along with the view.
+            if (!view().open() && fee != beast::zero)
+                ctx_.destroyXRP(fee);
+
+            outcome = ctx_.apply(result);
+            if (outcome.metaDataTooLarge)
+            {
+                // Fee claims also consume the Ticket. If that metadata cannot
+                // fit, reject without charging or applying anything.
+                discardView();
+                JLOG(j_.trace()) << "not applied " << transToken(tefTOO_BIG);
+                return {tefTOO_BIG, false};
+            }
+        }
+
+        metadata = std::move(outcome.metadata);
     }
 
     if (ctx_.flags() & tapDRY_RUN)
