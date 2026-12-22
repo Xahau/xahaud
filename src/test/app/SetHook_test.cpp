@@ -16,9 +16,9 @@
     OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 */
 //==============================================================================
-#include <test/app/Import_json.h>
 #include <test/app/SetHook_wasm.h>
 #include <test/jtx.h>
+#include <test/jtx/Import_json.h>
 #include <test/jtx/hook.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/tx/detail/SetHook.h>
@@ -635,6 +635,19 @@ public:
             env.close();
         }
 
+        // can't set api version (invalid value)
+        {
+            Json::Value iv;
+            iv[jss::HookHash] = accept_hash_str;
+            iv[jss::HookApiVersion] = 1U;
+            jv[jss::Hooks][0U][jss::Hook] = iv;
+            env(jv,
+                M("Hook Install operation cannot set invalid apiversion"),
+                HSFEE,
+                ter(temMALFORMED));
+            env.close();
+        }
+
         // can't set non-existent hook
         {
             Json::Value iv;
@@ -775,6 +788,36 @@ public:
             env.close();
         }
 
+        // malformed grants / parameters
+        {
+            Json::Value grants{Json::arrayValue};
+            grants[0U][jss::Memo] = Json::Value{};
+            grants[0U][jss::Memo][jss::MemoFormat] =
+                strHex(std::string(12, 'a'));
+            grants[0U][jss::Memo][jss::MemoData] = strHex(std::string(12, 'a'));
+
+            Json::Value params{Json::arrayValue};
+            params[0U][jss::HookParameter] = Json::Value{};
+            params[0U][jss::HookParameter][jss::HookParameterName] =
+                strHex(std::string(33, 'a'));
+
+            for (auto const& [key, value] : JSSMap{
+                     {jss::HookGrants, grants},
+                     {jss::HookParameters, params},
+                 })
+            {
+                auto iv = hso_delete();
+                iv[key] = value;
+                jv[jss::Hooks][0U][jss::Hook] = iv;
+                env(jv,
+                    M("Hook DELETE operation cannot include malformed grants "
+                      "or parameters"),
+                    HSFEE,
+                    ter(temMALFORMED));
+                env.close();
+            }
+        }
+
         // create and delete single hook
         {
             {
@@ -905,7 +948,6 @@ public:
         using namespace jtx;
         Env env{*this, features};
 
-        bool const fixNS = env.current()->rules().enabled(fixNSDelete);
         bool const hasHookCanEmit =
             env.current()->rules().enabled(featureHookCanEmit);
         bool const hasNamedHooks =
@@ -963,6 +1005,38 @@ public:
                 HSFEE,
                 ter(temMALFORMED));
             env.close();
+        }
+
+        // malformed grants / parameters
+        {
+            Json::Value grants{Json::arrayValue};
+            grants[0U][jss::Memo] = Json::Value{};
+            grants[0U][jss::Memo][jss::MemoFormat] =
+                strHex(std::string(12, 'a'));
+            grants[0U][jss::Memo][jss::MemoData] = strHex(std::string(12, 'a'));
+
+            Json::Value params{Json::arrayValue};
+            params[0U][jss::HookParameter] = Json::Value{};
+            params[0U][jss::HookParameter][jss::HookParameterName] =
+                strHex(std::string(33, 'a'));
+
+            for (auto const& [key, value] : JSSMap{
+                     {jss::HookGrants, grants},
+                     {jss::HookParameters, params},
+                 })
+            {
+                Json::Value iv;
+                iv[jss::Flags] = hsfNSDELETE;
+                iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+                iv[key] = value;
+                jv[jss::Hooks][0U][jss::Hook] = iv;
+                env(jv,
+                    M("Hook NSDELETE operation cannot include malformed grants "
+                      "or parameters"),
+                    HSFEE,
+                    ter(temMALFORMED));
+                env.close();
+            }
         }
 
         auto const key = uint256::fromVoid(
@@ -1043,7 +1117,7 @@ public:
 
             // ensure the state object is gone
             BEAST_EXPECT(!env.le(stateKeylet));
-            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == (fixNS ? 1 : 2));
+            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
             BEAST_EXPECT(!(env.le("alice")->isFieldPresent(sfHookStateCount)));
         }
 
@@ -1146,9 +1220,7 @@ public:
             env.close();
 
             // Verify state cleanup
-            BEAST_EXPECT(
-                (*env.le(carol))[sfOwnerCount] == features[fixNSDelete] ? 1
-                                                                        : 26);
+            BEAST_EXPECT((*env.le(carol))[sfOwnerCount] == 1);
             BEAST_EXPECT(!env.le(carol)->isFieldPresent(sfHookStateCount));
         }
     }
@@ -1201,7 +1273,6 @@ public:
             0x6aU, 0x24U, 0x00U, 0x0bU};
 
         Env env{*this, features};
-        bool const fixNS = env.current()->rules().enabled(fixNSDelete);
 
         auto const bob = Account{"bob"};
         auto const alice = Account{"alice"};
@@ -1234,47 +1305,36 @@ public:
             iv[jss::Flags] = hsfNSDELETE;
             iv[jss::HookNamespace] = to_string(uint256{beast::zero});
             jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, HSFEE, ter(fixNS ? tesPARTIAL : tesSUCCESS));
+            env(jv, HSFEE, ter(tesPARTIAL));
             env.close();
 
             // ensure the directory is still there
             auto const dirKeylet = keylet::hookStateDir(
                 Account("alice").id(), uint256{beast::zero});
-            if (fixNS)
-            {
-                BEAST_EXPECT(env.le(dirKeylet));
-                BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 2);
-            }
-            else
-            {
-                BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 258);
-                BEAST_EXPECT(!env.le(dirKeylet));
-            }
+            BEAST_EXPECT(env.le(dirKeylet));
+            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 2);
         }
 
         // delete the namespace pass 2
-        if (fixNS)
-        {
-            Json::Value jv;
-            jv[jss::Account] = alice.human();
-            jv[jss::TransactionType] = jss::SetHook;
-            jv[jss::Flags] = 0;
-            jv[jss::Hooks] = Json::Value{Json::arrayValue};
-            Json::Value iv;
-            iv[jss::Flags] = hsfNSDELETE;
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, HSFEE, ter(tesSUCCESS));
-            env.close();
+        Json::Value jv;
+        jv[jss::Account] = alice.human();
+        jv[jss::TransactionType] = jss::SetHook;
+        jv[jss::Flags] = 0;
+        jv[jss::Hooks] = Json::Value{Json::arrayValue};
+        Json::Value iv;
+        iv[jss::Flags] = hsfNSDELETE;
+        iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+        jv[jss::Hooks][0U][jss::Hook] = iv;
+        env(jv, HSFEE, ter(tesSUCCESS));
+        env.close();
 
-            // ensure the directory is gone
-            auto const dirKeylet = keylet::hookStateDir(
-                Account("alice").id(), uint256{beast::zero});
-            BEAST_EXPECT(!env.le(dirKeylet));
+        // ensure the directory is gone
+        auto const dirKeylet =
+            keylet::hookStateDir(Account("alice").id(), uint256{beast::zero});
+        BEAST_EXPECT(!env.le(dirKeylet));
 
-            // ensure the owner count is 1
-            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
-        }
+        // ensure the owner count is 1
+        BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
     }
 
     void
@@ -1288,8 +1348,6 @@ public:
             *this,
             makePageCapConfig(features, 21337, "10", "1000000", "200000", 0),
             features};
-
-        bool const hasFix = env.current()->rules().enabled(fixPageCap);
 
         auto const alice = Account{"alice"};
         env.memoize(alice);
@@ -1330,18 +1388,12 @@ public:
         auto const preHookCount = (*env.le(alice))[sfHookStateCount];
         auto const preOwnerCount = (*env.le(alice))[sfOwnerCount];
 
-        env(invoke::invoke(alice),
-            M("test simple"),
-            fee(XRP(1)),
-            ter(hasFix ? TER{tesSUCCESS} : TER{tecHOOK_REJECTED}));
+        env(invoke::invoke(alice), M("test simple"), fee(XRP(1)));
         env.close();
 
         BEAST_EXPECT(
-            (*env.le(alice))[sfHookStateCount] ==
-            (hasFix ? preHookCount + 201 : preHookCount));
-        BEAST_EXPECT(
-            (*env.le(alice))[sfOwnerCount] ==
-            (hasFix ? preOwnerCount + 201 : preOwnerCount));
+            (*env.le(alice))[sfHookStateCount] == (preHookCount + 201));
+        BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == (preOwnerCount + 201));
     }
 
     void
@@ -1452,6 +1504,47 @@ public:
             deleteHook(alice);
             deleteHook(bob);
         }
+
+        // create with no hookOn fields
+        {
+            auto jv = hso(accept_wasm);
+            jv.removeMember(jss::HookOn);
+            jv.removeMember(jss::HookOnIncoming);
+            jv.removeMember(jss::HookOnOutgoing);
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Create with no hookOn fields"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        // create with only HookOnOutgoing
+        {
+            auto jv = hso(accept_wasm);
+            jv.removeMember(jss::HookOn);
+            jv[jss::HookOnOutgoing] =
+                "00000000000000000000000000000000000000000000000000000000000000"
+                "02";
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Create with only HookOnOutgoing"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        // create with HookOn, HookOnIncoming and HookOnOutgoing
+        {
+            auto jv = hso(accept_wasm);
+            jv[jss::HookOnIncoming] =
+                "00000000000000000000000000000000000000000000000000000000000000"
+                "01";
+            jv[jss::HookOnOutgoing] =
+                "00000000000000000000000000000000000000000000000000000000000000"
+                "02";
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Create with HookOn, HookOnIncoming and HookOnOutgoing"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
         if (!hookOnV2)
             return;
 
@@ -2567,6 +2660,28 @@ public:
             env.close();
         }
 
+        // payload too large together with an amendment gated field:
+        // the amendment check takes precedence
+        {
+            auto jvc = hso(long_wasm);
+            jvc[jss::HookCanEmit] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000000";
+            env(ripple::test::jtx::hook(alice, {{jvc}}, 0),
+                M("Too large CreateCode with HookCanEmit"),
+                HSFEE,
+                hasHookCanEmit ? ter(temMALFORMED) : ter(temDISABLED));
+            env.close();
+
+            auto jvn = hso(long_wasm);
+            jvn[jss::HookName] = strHex(std::string{"DEADBEEF"});
+            env(ripple::test::jtx::hook(alice, {{jvn}}, 0),
+                M("Too large CreateCode with HookName"),
+                HSFEE,
+                hasNamedHooks ? ter(temMALFORMED) : ter(temDISABLED));
+            env.close();
+        }
+
         // namespace missing
         {
             Json::Value iv;
@@ -2671,6 +2786,22 @@ public:
             jv[jss::Hooks][0U] = iv;
             env(jv,
                 M("Cannot have both CreateCode and HookHash"),
+                HSFEE,
+                ter(temMALFORMED));
+            env.close();
+        }
+
+        // hook hash present with well-formed / malformed parameters
+        for (auto const nameLen : {32, 33})
+        {
+            Json::Value jv =
+                ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0);
+            auto& hook = jv[jss::Hooks][0U][jss::Hook];
+            hook[jss::HookHash] = to_string(uint256{beast::zero});
+            hook[jss::HookParameters][0U][jss::HookParameter]
+                [jss::HookParameterName] = strHex(std::string(nameLen, 'a'));
+            env(jv,
+                M("Cannot have both CreateCode and HookHash (with params)"),
                 HSFEE,
                 ter(temMALFORMED));
             env.close();
@@ -2891,6 +3022,21 @@ public:
 
             env(jv,
                 M("ApiVersion not allowed in update"),
+                HSFEE,
+                ter(temMALFORMED));
+            env.close();
+        }
+
+        // invalid api version in update
+        {
+            Json::Value iv;
+            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+            iv[jss::HookApiVersion] = 1U;
+            jv[jss::Hooks][0U] = Json::Value{};
+            jv[jss::Hooks][0U][jss::Hook] = iv;
+
+            env(jv,
+                M("Invalid ApiVersion not allowed in update"),
                 HSFEE,
                 ter(temMALFORMED));
             env.close();
@@ -16791,6 +16937,268 @@ public:
         }
     }
 
+    // fixNamedHooksAgainAsWeak: a hook that calls hook_again() in its strong
+    // execution is executed again as weak after the transaction has applied.
+    // Only the hook position that made the request may be run again. Before the
+    // fix every position holding the same hook hash was run again, including a
+    // position whose HookName or HookOn kept it from executing at all.
+    // HookOn is active low, bit 0 is ttPAYMENT: this position never fires on
+    // a Payment
+    static constexpr char const* const kNoPaymentHookOn =
+        "0000000000000000000000000000000000000000000000000000000000000001";
+    static constexpr char const* const kHookName = "41424344";  // "ABCD"
+
+    // (strong executions, weak executions) recorded in the meta of the last
+    // transaction; the hook used here calls hook_again() on every strong
+    // execution, so every weak execution in the meta is an again-as-weak one
+    std::pair<std::size_t, std::size_t>
+    againAsWeakExecutions(test::jtx::Env& env)
+    {
+        std::size_t strong = 0;
+        std::size_t weak = 0;
+        auto const meta = env.meta();
+        if (!BEAST_EXPECT(meta) || !meta->isFieldPresent(sfHookExecutions))
+            return {0, 0};
+        for (auto const& e : meta->getFieldArray(sfHookExecutions))
+        {
+            if (e.getFieldU32(sfFlags) & hefSTRONG)
+                ++strong;
+            else
+                ++weak;
+        }
+        return {strong, weak};
+    }
+
+    void
+    installAgainAsWeakHooks(
+        test::jtx::Env& env,
+        test::jtx::Account const& acc,
+        std::vector<Json::Value> const& hooks)
+    {
+        using namespace test::jtx;
+        env(ripple::test::jtx::hook(acc, hooks, 0),
+            fee(100'000'000),
+            memo("install", "", ""));
+        env.close();
+    }
+
+    void
+    testNamedPosition(FeatureBitset features)
+    {
+        testcase("named position is not run again as weak");
+        using namespace test::jtx;
+        bool const fixed = features[fixNamedHooksAgainAsWeak];
+
+        Env env{*this, features};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+
+        TestHook hook_wasm = wasm[
+            R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_again (void);
+            #define PREREQUISITE_NOT_MET	(-9)
+            #define ALREADY_SET (-8)
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                if (r > 0)
+                {
+                    if (hook_again() != PREREQUISITE_NOT_MET)
+                        return rollback(0,0,253);
+
+                    return accept(0,0,1);
+                }
+                
+                if (hook_again() != 1)
+                    return rollback(0,0,254);
+                               
+                if (hook_again() != ALREADY_SET)
+                    return rollback(0,0,255);
+ 
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // position 1 is named, position 2 is the same hook without a name
+        auto named = hso(hook_wasm);
+        named[jss::HookName] = kHookName;
+        auto const plain = hso(hook_wasm);
+        installAgainAsWeakHooks(env, alice, {named, plain});
+
+        // no HookName on the transaction: only position 2 fires, strongly
+        env(invoke::invoke(alice), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 1);
+            // before the fix the named position is run again as weak as well
+            BEAST_EXPECT(weak == (fixed ? 1 : 2));
+        }
+
+        // a different name behaves like no name
+        {
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "41424345";
+            env(jv, fee(XRP(1)));
+            env.close();
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 1);
+            BEAST_EXPECT(weak == (fixed ? 1 : 2));
+        }
+
+        // the matching name: both positions fire and both ask to be run
+        // again, with or without the fix
+        {
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = kHookName;
+            env(jv, fee(XRP(1)));
+            env.close();
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 2);
+            BEAST_EXPECT(weak == 2);
+        }
+    }
+
+    void
+    testHookOnPosition(FeatureBitset features)
+    {
+        testcase("position excluded by HookOn is not run again as weak");
+        using namespace test::jtx;
+        bool const fixed = features[fixNamedHooksAgainAsWeak];
+
+        Env env{*this, features};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+
+        TestHook hook_wasm = wasm[
+            R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_again (void);
+            #define PREREQUISITE_NOT_MET	(-9)
+            #define ALREADY_SET (-8)
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                if (r > 0)
+                {
+                    if (hook_again() != PREREQUISITE_NOT_MET)
+                        return rollback(0,0,253);
+
+                    return accept(0,0,1);
+                }
+                
+                if (hook_again() != 1)
+                    return rollback(0,0,254);
+                               
+                if (hook_again() != ALREADY_SET)
+                    return rollback(0,0,255);
+ 
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // position 1 does not fire on Payment, position 2 fires on everything
+        auto noPay = hso(hook_wasm);
+        noPay[jss::HookOn] = kNoPaymentHookOn;
+        auto const plain = hso(hook_wasm);
+        installAgainAsWeakHooks(env, alice, {noPay, plain});
+
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 1);
+            // before the fix the excluded position is run again as weak
+            BEAST_EXPECT(weak == (fixed ? 1 : 2));
+        }
+
+        // a transaction type that both positions fire on
+        env(invoke::invoke(alice), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 2);
+            BEAST_EXPECT(weak == 2);
+        }
+    }
+
+    void
+    testNormalAgainAsWeak(FeatureBitset features)
+    {
+        testcase("again as weak still works");
+        using namespace test::jtx;
+
+        Env env{*this, features};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+
+        TestHook hook_wasm = wasm[
+            R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_again (void);
+            #define PREREQUISITE_NOT_MET	(-9)
+            #define ALREADY_SET (-8)
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                if (r > 0)
+                {
+                    if (hook_again() != PREREQUISITE_NOT_MET)
+                        return rollback(0,0,253);
+
+                    return accept(0,0,1);
+                }
+                
+                if (hook_again() != 1)
+                    return rollback(0,0,254);
+                               
+                if (hook_again() != ALREADY_SET)
+                    return rollback(0,0,255);
+ 
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // a single hook
+        installAgainAsWeakHooks(env, alice, {hso(hook_wasm)});
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 1);
+            BEAST_EXPECT(weak == 1);
+        }
+
+        // the same hook at two positions, both fire and both ask again
+        installAgainAsWeakHooks(
+            env,
+            alice,
+            {hso(hook_wasm, overrideFlag), hso(hook_wasm, overrideFlag)});
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 2);
+            BEAST_EXPECT(weak == 2);
+        }
+    }
+
     void
     testWithFeatures(FeatureBitset features)
     {
@@ -16816,7 +17224,19 @@ public:
 
         testHookOnV2((features | featureHookOnV2) - featureHookOnV2_1);
         testHookOnV2((features | featureHookOnV2_1) - featureHookOnV2);
+        testHookOnV2(features - featureHookOnV2 - featureHookOnV2_1);
         testHookName(features);
+
+        // fixNamedHooksAgainAsWeak: run with the fix off and on. A HookName
+        // can only be set where NamedHooks is enabled, but HookOn can exclude
+        // a position either way
+        for (auto const& f : {features - fixNamedHooksAgainAsWeak, features})
+        {
+            if (f[featureNamedHooks])
+                testNamedPosition(f);
+            testHookOnPosition(f);
+            testNormalAgainAsWeak(f);
+        }
 
         testFillCopy(features);
 
@@ -16924,12 +17344,10 @@ public:
         using namespace test::jtx;
         static FeatureBitset const all{supported_amendments()};
 
-        static std::array<FeatureBitset, 6> const feats{
+        static std::array<FeatureBitset, 4> const feats{
             all,
-            all - fixNSDelete,
-            all - fixNSDelete - fixPageCap,
-            all - fixNSDelete - fixPageCap - featureHookCanEmit,
-            all - fixNSDelete - fixPageCap - featureExtendedHookState,
+            all - featureHookCanEmit,
+            all - featureExtendedHookState,
             all - featureNamedHooks,
         };
 
@@ -17296,16 +17714,12 @@ protected:
 
 SETHOOK_TEST(1, false)
 SETHOOK_TEST(2, false)
-SETHOOK_TEST(3, false)
-SETHOOK_TEST(4, false)
-SETHOOK_TEST(5, true)
+SETHOOK_TEST(3, true)
 
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook0, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook1, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook2, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook3, app, ripple, 2);
-BEAST_DEFINE_TESTSUITE_PRIO(SetHook4, app, ripple, 2);
-BEAST_DEFINE_TESTSUITE_PRIO(SetHook5, app, ripple, 2);
 }  // namespace test
 }  // namespace ripple
 #undef M
