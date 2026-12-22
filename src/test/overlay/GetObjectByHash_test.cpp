@@ -173,6 +173,7 @@ public:
             peer->onMessageBegin(
                 protocol::mtGET_OBJECTS, packet, size, size, false);
             peer->onMessage(packet);
+            env.app().getJobQueue().rendezvous();
             peer->onMessageEnd(protocol::mtGET_OBJECTS, packet);
         };
 
