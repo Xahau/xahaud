@@ -39,6 +39,7 @@ XRPL_FIX    (WeakTSHDeletedLines,        Supported::yes, VoteBehavior::DefaultNo
 XRPL_FIX    (RemitIssuerReserve,         Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (ClaimRewardOptOutFlags,     Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(JsonTx,                     Supported::no,  VoteBehavior::DefaultNo)
+XRPL_FEATURE(CreditNote,                 Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(RNG,                        Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FEATURE(PWALoader,                  Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (20261005,                   Supported::yes, VoteBehavior::DefaultYes)
