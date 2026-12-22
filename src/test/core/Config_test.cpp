@@ -488,6 +488,20 @@ port_wss_admin
     }
 
     void
+    testLegacyGetObjectByHash()
+    {
+        testcase("legacy_get_object_by_hash");
+
+        Config off;
+        off.loadFromString("");
+        BEAST_EXPECT(!off.LEGACY_GET_OBJECT_BY_HASH);
+
+        Config on;
+        on.loadFromString("[overlay]\nlegacy_get_object_by_hash = 1\n");
+        BEAST_EXPECT(on.LEGACY_GET_OBJECT_BY_HASH);
+    }
+
+    void
     testNetworkID()
     {
         testcase("network id");
@@ -1857,6 +1871,7 @@ r.ripple.com:51235
         testNetworkID();
         testEarlyManifestSync();
         testUdpHighway();
+        testLegacyGetObjectByHash();
     }
 };
 
