@@ -663,7 +663,9 @@ check_guard(
             }
             else if (fc_type == 10)  // memory.copy
             {
-                if (rulesVersion & hook_api::GuardRuleFix20250131)
+                if ((rulesVersion & hook_api::GuardRuleFix20250131) &&
+                    !(rulesVersion &
+                      hook_api::GuardRuleFeatureHooksMemoryFillCopy))
                     GUARD_ERROR("Memory.copy instruction is not allowed.");
 
                 REQUIRE(2);
@@ -671,7 +673,9 @@ check_guard(
             }
             else if (fc_type == 11)  // memory.fill
             {
-                if (rulesVersion & hook_api::GuardRuleFix20250131)
+                if ((rulesVersion & hook_api::GuardRuleFix20250131) &&
+                    !(rulesVersion &
+                      hook_api::GuardRuleFeatureHooksMemoryFillCopy))
                     GUARD_ERROR("Memory.fill instruction is not allowed.");
 
                 ADVANCE(1);
@@ -1286,9 +1290,10 @@ validateGuards(
                 }
                 uint64_t const memory_min = parseLeb128(wasm, i, &i);
                 CHECK_SHORT_HOOK();
+                uint64_t memory_max = 0;
                 if (limits_type == 0x01U)
                 {
-                    parseLeb128(wasm, i, &i);  // maximum
+                    memory_max = parseLeb128(wasm, i, &i);  // maximum
                     CHECK_SHORT_HOOK();
                 }
                 if (memory_min > hook_api::max_memory_pages)
@@ -1298,6 +1303,32 @@ validateGuards(
                         << "Hook declared a memory of more than "
                         << hook_api::max_memory_pages << " pages.\n";
                     return {};
+                }
+                if (rulesVersion &
+                    hook_api::GuardRuleFeatureHooksMemoryFillCopy)
+                {
+                    // memory.fill and memory.copy are allowed, so limit the
+                    // initial number of pages to 2 or less
+                    if (memory_min > 2)
+                    {
+                        GUARDLOG(hook::log::WASM_VALIDATION)
+                            << "Malformed transaction. "
+                            << "Hook memory initial pages (" << memory_min
+                            << ") exceeds maximum allowed (2)."
+                            << "\n";
+                        return {};
+                    }
+
+                    // if the maximum number of pages is specified, reject it
+                    if (limits_type == 0x01U)
+                    {
+                        GUARDLOG(hook::log::MEMORY_MAX_PAGES)
+                            << "Malformed transaction. "
+                            << "Hook memory maximum pages (" << memory_max
+                            << ") is not allowed."
+                            << "\n";
+                        return {};
+                    }
                 }
                 if (memory_min >= 1)
                     has_memory = true;

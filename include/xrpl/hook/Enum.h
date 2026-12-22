@@ -18,6 +18,7 @@
 #define featureRNG "1"
 #define fix20250131 "1"
 #define fixGuardDepth32 "1"
+#define featureHooksMemoryFillCopy "1"
 namespace hook_api {
 struct Rules
 {
@@ -253,12 +254,13 @@ enum hook_log_code : uint16_t {
     SECTIONS_OUT_OF_SEQUENCE =
         85,  // the wasm contained sections out of sequence
     CUSTOM_SECTION_DISALLOWED =
-        86,               // the wasm contained a custom section (id=0)
-    INTERNAL_ERROR = 87,  // an internal error described by the log text
-    TABLE_EXCESS = 88,    // the wasm declared tables that are too large
-    MEMORY_EXCESS = 89,   // the wasm declared a memory that is too large
-    LIMITS_INVALID = 90,  // a table or memory used an unsupported limits type
-    MEMORY_MISSING = 91,  // the wasm declared no memory of at least one page
+        86,                 // the wasm contained a custom section (id=0)
+    INTERNAL_ERROR = 87,    // an internal error described by the log text
+    TABLE_EXCESS = 88,      // the wasm declared tables that are too large
+    MEMORY_EXCESS = 89,     // the wasm declared a memory that is too large
+    LIMITS_INVALID = 90,    // a table or memory used an unsupported limits type
+    MEMORY_MISSING = 91,    // the wasm declared no memory of at least one page
+    MEMORY_MAX_PAGES = 92,  // hook memory section maximum pages is not allowed
     // RH NOTE: only HookSet msgs got log codes, possibly all Hook log lines
     // should get a code?
 };
@@ -458,6 +460,7 @@ getImportWhitelist(Rules const& rules)
 enum GuardRulesVersion : uint64_t {
     GuardRuleFix20250131 = 0x00000001,
     GuardRuleDepth32 = 0x00000002,
+    GuardRuleFeatureHooksMemoryFillCopy = 0x00000004,
 };
 
 inline uint64_t
@@ -468,6 +471,8 @@ getGuardRulesVersion(Rules const& rules)
         version |= GuardRuleFix20250131;
     if (rules.enabled(fixGuardDepth32))
         version |= GuardRuleDepth32;
+    if (rules.enabled(featureHooksMemoryFillCopy))
+        version |= GuardRuleFeatureHooksMemoryFillCopy;
     return version;
 }
 
