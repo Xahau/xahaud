@@ -1461,7 +1461,11 @@ public:
         testcase("object has pseudo-account");
         using namespace test::jtx;
 
-        // AMM: object deleted without its pseudo-account
+        // AMM: object deleted without its pseudo-account. Use AMMWithdraw,
+        // which ValidAMM allows to delete the AMM with a non-zero LP balance,
+        // so this is the only invariant that fails. With AMMDelete, ValidAMM
+        // would log first and the "Invariant failed:" prefix check in
+        // doInvariantCheck fails in builds without BEAST_ENHANCED_LOGGING.
         uint256 ammID{};
         Account const gw{"gw"};
         doInvariantCheck(
@@ -1474,7 +1478,7 @@ public:
                 return true;
             },
             XRPAmount{},
-            STTx{ttAMM_DELETE, [](STObject&) {}},
+            STTx{ttAMM_WITHDRAW, [](STObject&) {}},
             {tecINVARIANT_FAILED, tefINVARIANT_FAILED},
             [&ammID, &gw](Account const&, Account const&, Env& env) {
                 env.fund(XRP(1'000), gw);
