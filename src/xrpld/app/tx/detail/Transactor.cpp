@@ -636,10 +636,15 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
     if (total > ceiling)
         return unpayable;  // LCOV_EXCL_LINE
 
-    // hookCostToFee never returns a negative amount: a uint64 divided by the
-    // cost units per drop always fits in an int64.
+    // Under HookFeeV2 pricing hookCostToFee never returns a negative amount (a
+    // uint64 divided by the cost units per drop always fits in an int64).
+    // Under HookFeeV3 the cost is priced with the ledger's gas price and
+    // narrowed to an int64, so a negative result is treated as unpayable.
+    XRPAmount const hookCostDrops = hook::hookCostToFee(view, hookCost);
+    if (hookCostDrops.drops() < 0)
+        return unpayable;  // LCOV_EXCL_LINE
     std::uint64_t const hookCostFee =
-        static_cast<std::uint64_t>(hook::hookCostToFee(hookCost).drops());
+        static_cast<std::uint64_t>(hookCostDrops.drops());
     if (hookCostFee > ceiling)
         return unpayable;  // LCOV_EXCL_LINE
     total += hookCostFee;
@@ -2094,7 +2099,7 @@ Transactor::doTSH(
                 view, ctx_.tx, klTshHook, false, !canRollback);
             XRPAmount tshFeeDrops{tshFee.first};
 
-            tshFeeDrops += hook::hookCostToFee(tshFee.second);
+            tshFeeDrops += hook::hookCostToFee(view, tshFee.second);
 
             // no hooks to execute, skip tsh
             if (tshFeeDrops == 0)
