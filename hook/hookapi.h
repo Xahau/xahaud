@@ -44,6 +44,13 @@
 #define COMPARE_LESS 2U
 #define COMPARE_GREATER 4U
 
+// float_mode
+#define FLOAT_MODE_NEAREST 0U
+#define FLOAT_MODE_TOWARDS_ZERO 1U
+#define FLOAT_MODE_DOWNWARD 2U
+#define FLOAT_MODE_UPWARD 3U
+#define FLOAT_MODE_AWAY_FROM_ZERO 4U
+
 #include "error.h"
 #include "extern.h"
 #include "macro.h"

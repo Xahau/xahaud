@@ -6892,6 +6892,266 @@ public:
     }
 
     void
+    test_float_mode(FeatureBitset features)
+    {
+        testcase("Test float_mode");
+        using namespace jtx;
+
+        auto const alice = Account{"alice"};
+        auto const bob = Account{"bob"};
+
+        TestHook hook_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t float_mode (uint32_t mode);
+            extern int64_t float_set (int32_t exponent, int64_t mantissa);
+            extern int64_t float_divide (int64_t float1, int64_t float2);
+            extern int64_t float_sum (int64_t float1, int64_t float2);
+            extern int64_t float_mantissa (int64_t float1);
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+            #define INVALID_ARGUMENT -7
+            #define NEAREST 0
+            #define TOWARDS_ZERO 1
+            #define DOWNWARD 2
+            #define UPWARD 3
+            #define AWAY_FROM_ZERO 4
+            int64_t hook(uint32_t reserved )
+            {
+                _g(1,1);
+                int64_t one = float_set(0, 1);
+                int64_t two = float_set(0, 2);
+                int64_t three = float_set(0, 3);
+                int64_t neg_two = float_set(0, -2);
+                int64_t tiny = float_set(-30, 1);
+
+                // every execution starts out truncating
+                ASSERT(float_mantissa(float_divide(two, three)) ==
+                    6666666666666666LL);
+                ASSERT(float_sum(one, tiny) == one);
+
+                ASSERT(float_mode(5) == INVALID_ARGUMENT);
+
+                ASSERT(float_mode(NEAREST) == TOWARDS_ZERO);
+                ASSERT(float_mantissa(float_divide(two, three)) ==
+                    6666666666666667LL);
+                ASSERT(float_sum(one, tiny) == one);
+
+                ASSERT(float_mode(DOWNWARD) == NEAREST);
+                ASSERT(float_mantissa(float_divide(two, three)) ==
+                    6666666666666666LL);
+                ASSERT(float_mantissa(float_divide(neg_two, three)) ==
+                    6666666666666667LL);
+
+                ASSERT(float_mode(UPWARD) == DOWNWARD);
+                ASSERT(float_mantissa(float_divide(two, three)) ==
+                    6666666666666667LL);
+                ASSERT(float_mantissa(float_divide(neg_two, three)) ==
+                    6666666666666666LL);
+                ASSERT(float_mantissa(float_sum(one, tiny)) ==
+                    1000000000000001LL);
+
+                ASSERT(float_mode(AWAY_FROM_ZERO) == UPWARD);
+                ASSERT(float_mantissa(float_divide(neg_two, three)) ==
+                    6666666666666667LL);
+                ASSERT(float_mantissa(float_sum(one, tiny)) ==
+                    1000000000000001LL);
+
+                ASSERT(float_mode(TOWARDS_ZERO) == AWAY_FROM_ZERO);
+                ASSERT(float_mantissa(float_divide(two, three)) ==
+                    6666666666666666LL);
+
+                // left set: the next execution must not see it
+                ASSERT(float_mode(UPWARD) == TOWARDS_ZERO);
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // the second hook of a chain starts out truncating too
+        TestHook next_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t float_mode (uint32_t mode);
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+            int64_t hook(uint32_t reserved )
+            {
+                _g(1,1);
+                // 1 is TOWARDS_ZERO
+                ASSERT(float_mode(1) == 1);
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // float_mode cannot be imported without its amendment, nor without
+        // fixHookXFL, whose paths it controls
+        for (auto const& missing : {featureHookFloatMode, fixHookXFL})
+        {
+            Env env{*this, features - missing};
+            env.fund(XRP(10000), alice);
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+                M("set float_mode"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        Env env{*this, features};
+        env.fund(XRP(10000), alice);
+        env.fund(XRP(10000), bob);
+
+        env(ripple::test::jtx::hook(
+                alice,
+                {{hso(hook_wasm, overrideFlag), hso(next_wasm, overrideFlag)}},
+                0),
+            M("set float_mode"),
+            HSFEE);
+        env.close();
+
+        // twice (the submissions may be applied on different threads, so this
+        // only checks that the hook passes on both; the chain and
+        // again-as-weak checks in test_float_mode_executions are the proof
+        // that the mode does not carry over)
+        env(pay(bob, alice, XRP(1)), M("test float_mode"), fee(XRP(1)));
+        env(pay(bob, alice, XRP(1)), M("test float_mode again"), fee(XRP(1)));
+        env.close();
+    }
+
+    // every execution starts out truncating: the weak re-execution of a hook
+    // and the next hook of a chain, on one thread within one Transactor call
+    void
+    test_float_mode_executions(FeatureBitset features)
+    {
+        testcase("Test float_mode per execution");
+        using namespace jtx;
+
+        auto const bob = Account{"bob"};
+        auto const carol = Account{"carol"};
+        auto const dave = Account{"dave"};
+
+        // strong: asserts, hook_again, leaves UPWARD. weak: asserts again
+        // (other codes), leaves AWAY_FROM_ZERO.
+        TestHook again_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_again (void);
+            extern int64_t float_mode (uint32_t mode);
+            extern int64_t float_set (int32_t exponent, int64_t mantissa);
+            extern int64_t float_divide (int64_t float1, int64_t float2);
+            extern int64_t float_mantissa (int64_t float1);
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+                int64_t q = float_divide(float_set(0, 2), float_set(0, 3));
+                if (r > 0)
+                {
+                    if (float_mantissa(q) != 6666666666666666LL)
+                        return rollback(0,0,201);
+                    if (float_mode(4) != 1)
+                        return rollback(0,0,202);
+                    return accept(0,0,1);
+                }
+
+                if (float_mantissa(q) != 6666666666666666LL)
+                    return rollback(0,0,101);
+                if (float_mode(3) != 1)
+                    return rollback(0,0,102);
+                hook_again();
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // first hook of a chain: leaves AWAY_FROM_ZERO
+        TestHook first_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t float_mode (uint32_t mode);
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+                float_mode(4);
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // second hook: starts out truncating, by a computed result
+        TestHook second_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t float_mode (uint32_t mode);
+            extern int64_t float_set (int32_t exponent, int64_t mantissa);
+            extern int64_t float_divide (int64_t float1, int64_t float2);
+            extern int64_t float_mantissa (int64_t float1);
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+                int64_t q = float_divide(float_set(0, 2), float_set(0, 3));
+                if (float_mantissa(q) != 6666666666666666LL)
+                    return rollback(0,0,301);
+                if (float_mode(1) != 1)
+                    return rollback(0,0,302);
+                return accept(0,0,7);
+            }
+        )[test.hook]"];
+
+        Env env{*this, features};
+        env.fund(XRP(10000), bob, carol, dave);
+
+        env(ripple::test::jtx::hook(
+                carol, {{hso(again_wasm, overrideFlag)}}, 0),
+            M("set float_mode again"),
+            HSFEE);
+        env(ripple::test::jtx::hook(
+                dave,
+                {{hso(first_wasm, overrideFlag),
+                  hso(second_wasm, overrideFlag)}},
+                0),
+            M("set float_mode chain"),
+            HSFEE);
+        env.close();
+
+        // a weak rollback does not fail the transaction: read the executions
+        env(pay(bob, carol, XRP(1)), M("float_mode again"), fee(XRP(1)));
+        env.close();
+        {
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta);
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+            auto const ex = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(ex.size() == 2);
+            // strong, then weak
+            BEAST_EXPECT(ex[0].getFieldU32(sfFlags) == 5);
+            BEAST_EXPECT(ex[1].getFieldU32(sfFlags) == 0);
+            BEAST_EXPECT(ex[0].getFieldU64(sfHookReturnCode) == 0);
+            BEAST_EXPECT(ex[1].getFieldU64(sfHookReturnCode) == 1);
+        }
+
+        env(pay(bob, dave, XRP(1)), M("float_mode chain"), fee(XRP(1)));
+        env.close();
+        {
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta);
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+            auto const ex = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(ex.size() == 2);
+            BEAST_EXPECT(ex[0].getFieldU64(sfHookReturnCode) == 0);
+            BEAST_EXPECT(ex[1].getFieldU64(sfHookReturnCode) == 7);
+        }
+    }
+
+    void
     test_float_negate(FeatureBitset features)
     {
         testcase("Test float_negate");
@@ -17095,22 +17355,24 @@ public:
 
         test_ledger_keylet(features);  //
 
-        test_float_compare(features);   //
-        test_float_divide(features);    //
-        test_float_int(features);       //
-        test_float_invert(features);    //
-        test_float_log(features);       //
-        test_float_mantissa(features);  //
-        test_float_mulratio(features);  //
-        test_float_multiply(features);  //
-        test_float_negate(features);    //
-        test_float_one(features);       //
-        test_float_root(features);      //
-        test_float_set(features);       //
-        test_float_sign(features);      //
-        test_float_sto(features);       //
-        test_float_sto_set(features);   //
-        test_float_sum(features);       //
+        test_float_compare(features);          //
+        test_float_divide(features);           //
+        test_float_int(features);              //
+        test_float_invert(features);           //
+        test_float_log(features);              //
+        test_float_mantissa(features);         //
+        test_float_mulratio(features);         //
+        test_float_multiply(features);         //
+        test_float_mode(features);             //
+        test_float_mode_executions(features);  //
+        test_float_negate(features);           //
+        test_float_one(features);              //
+        test_float_root(features);             //
+        test_float_set(features);              //
+        test_float_sign(features);             //
+        test_float_sto(features);              //
+        test_float_sto_set(features);          //
+        test_float_sum(features);              //
 
         test_hook_account(features);    //
         test_hook_again(features);      //

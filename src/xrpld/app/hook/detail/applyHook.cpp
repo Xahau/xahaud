@@ -1105,8 +1105,14 @@ hook::apply(
 
     HookExecutor executor{hookCtx};
 
-    executor.executeWasm(
-        wasm.data(), (size_t)wasm.size(), isCallback, wasmParam, j);
+    {
+        // every execution starts truncating, and whatever mode the hook sets
+        // with float_mode ends with it. (The host functions run on this
+        // thread: the VM call blocks.)
+        XFLRoundModeGuard const rm{XFL::towards_zero};
+        executor.executeWasm(
+            wasm.data(), (size_t)wasm.size(), isCallback, wasmParam, j);
+    }
 
     JLOG(j.trace()) << "HookInfo[" << HC_ACC() << "]: "
                     << (hookCtx.result.exitType == hook_api::ExitType::ROLLBACK
@@ -3885,6 +3891,19 @@ DEFINE_HOOK_FUNCTION(int64_t, float_root, int64_t float1, uint32_t n)
     RETURN_IF_INVALID_FLOAT(float1);
 
     auto const result = api.float_root(float1, n);
+    if (!result)
+        return result.error();
+    return result.value();
+
+    HOOK_TEARDOWN();
+}
+
+// featureHookFloatMode: set the rounding mode of the float APIs
+DEFINE_HOOK_FUNCTION(int64_t, float_mode, uint32_t mode)
+{
+    HOOK_SETUP();
+
+    auto const result = api.float_mode(mode);
     if (!result)
         return result.error();
     return result.value();
