@@ -718,6 +718,64 @@ class RCLConsensusEntropySet_test : public beast::unit_test::suite
     }
 
     void
+    testLateTransaction()
+    {
+        testcase("A listed transaction that arrives after we closed");
+        using namespace jtx;
+        using namespace std::chrono_literals;
+
+        Env env{*this, envconfig(validator, ""), supported_amendments()};
+        prepare(env);
+
+        auto& ops = env.app().getOPs();
+        auto const prev = env.closed()->info().hash;
+        auto const seq = env.closed()->info().seq + 1;
+
+        startRound(env);
+        closeOpenLedger(env);
+
+        // A transaction reaches us after we closed. It is in our open
+        // ledger and not in our position.
+        env(pay(Account{"alice"}, Account{"bob"}, XRP(2)));
+        auto const later = openTxns(env);
+        if (!BEAST_EXPECT(later.size() == 2))
+            return;
+
+        // A validator that closed after us holds it, and lists it with the
+        // rest of its base. Nothing we have had in a base of this round
+        // goes by one of the short IDs, so the entropy set waits.
+        auto const e5 = entropyTx(seq, 5);
+        auto const theirBase = makeSet(env, later);
+        auto const p5 = makeSet(env, with(later, {e5}));
+        auto const info = entropy_set::describe(
+            *theirBase, entropy_set::shortIDKey(prev, hashOf(p5)));
+        BEAST_EXPECT(info.txns.size() == 2 * entropy_set::shortIDBytes);
+        BEAST_EXPECT(ops.processEntropySet(
+            prev, hashOf(p5), {e5}, info.hash, info.txns));
+        BEAST_EXPECT(!have(env, hashOf(p5)));
+
+        // Another message does not send us back to the open ledger.
+        BEAST_EXPECT(ops.processEntropySet(
+            prev, hashOf(p5), {e5}, info.hash, info.txns));
+        BEAST_EXPECT(!have(env, hashOf(p5)));
+
+        // The next timer tick does. The round is too young for the tick to
+        // do anything else: the base is put together with the transaction
+        // the open ledger has by now, and the set is built from it.
+        ops.getConsensus().timerEntry(
+            env.app().timeKeeper().closeTime() + 20min);
+        BEAST_EXPECT(have(env, hashOf(p5)));
+
+        // The next validator on that base only names it.
+        auto const e6 = entropyTx(seq, 6);
+        auto const p6 = makeSet(env, with(later, {e6}));
+        BEAST_EXPECT(ops.processEntropySet(prev, hashOf(p6), {e6}, info.hash));
+        BEAST_EXPECT(have(env, hashOf(p6)));
+
+        BEAST_EXPECT(phase(env) == ConsensusPhase::establish);
+    }
+
+    void
     testTracking()
     {
         testcase("Tracking server");
@@ -779,6 +837,7 @@ public:
         testNotValidating();
         testOtherBase();
         testNamedBase();
+        testLateTransaction();
         testTracking();
     }
 };

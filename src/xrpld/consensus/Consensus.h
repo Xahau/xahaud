@@ -447,12 +447,17 @@ public:
     /** The transaction set of our current position.
 
         @return The set, or nullopt outside the establish phase, when we have
-                no position.
+                no position. Also nullopt while we know we are on the wrong
+                ledger and have not switched yet (see handleWrongLedger):
+                the position we hold was taken on the ledger we are leaving,
+                and prevLedgerID() already names the one we are going to, so
+                it is not a position of the round callers ask about.
     */
     std::optional<TxSet_t>
     ourTxSet() const
     {
-        if (phase_ != ConsensusPhase::establish || !result_)
+        if (phase_ != ConsensusPhase::establish || !result_ ||
+            previousLedger_.id() != prevLedgerID_)
             return std::nullopt;
         return result_->txns;
     }

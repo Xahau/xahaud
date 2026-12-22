@@ -1362,6 +1362,36 @@ class RCLEntropySet_test : public beast::unit_test::suite
             BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p3));
         }
 
+        // A list that turned out wrong makes way for the next one pushed
+        // for the same base. The entropy set that came with the wrong list
+        // is built from the right one, short IDs and all: they are those of
+        // the position the right list came with.
+        {
+            Assembler a;
+            a.round(prev, seq);
+            a.base(*makeSet(f, with(ours, {o4})));
+
+            auto wrong =
+                describe(*makeSet(f, ours), shortIDKey(prev, hashOf(p3)));
+            wrong.hash = hashOf(theirBase);
+            a.push(prev, hashOf(p3), items({e3}), wrong);
+            BEAST_EXPECT(a.build().empty());
+            BEAST_EXPECT(a.waiting() == 1 && a.starved() == 0);
+
+            a.push(prev, hashOf(p4), items({e4}), listed(p4));
+            auto const built = a.build();
+            BEAST_EXPECT(built.size() == 2);
+            for (auto const& position : {p3, p4})
+            {
+                BEAST_EXPECT(
+                    std::count_if(
+                        built.begin(), built.end(), [&](auto const& set) {
+                            return hashOf(set) == hashOf(position);
+                        }) == 1);
+            }
+            BEAST_EXPECT(a.waiting() == 0 && a.starved() == 0);
+        }
+
         // A validator with nothing but its contribution: the empty base
         // needs no list.
         {
@@ -1554,6 +1584,32 @@ class RCLEntropySet_test : public beast::unit_test::suite
                 next,
                 Assembler::contentOf(
                     next, hashOf(np), items({n1}), hashOf(base))));
+        }
+
+        // Named first and listed by a later copy, both ahead of the round:
+        // the list waits with the entropy set, and is put to use once we
+        // get there.
+        {
+            Blob const n1 = entropyTx(seq + 1, 1);
+            auto const np = makeSet(f, with(ours, {n1}));
+            Assembler b;
+            b.round(prev, seq);
+            b.push(next, hashOf(np), items({n1}), BaseInfo{hashOf(base), {}});
+            b.push(
+                next,
+                hashOf(np),
+                items({n1}),
+                describe(*base, shortIDKey(next, hashOf(np))));
+            BEAST_EXPECT(!b.described(next, hashOf(base)));
+
+            b.round(next, seq + 1);
+            BEAST_EXPECT(b.waiting() == 1);
+            BEAST_EXPECT(b.described(next, hashOf(base)));
+
+            // We hold the transactions of that base, and one more.
+            b.base(*makeSet(f, with(ours, {otherTx(seq + 1, 9)})));
+            auto const built = b.build();
+            BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(np));
         }
     }
 

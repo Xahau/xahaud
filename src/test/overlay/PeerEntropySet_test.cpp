@@ -649,6 +649,63 @@ class PeerEntropySet_test : public beast::unit_test::suite
     }
 
     void
+    testBase()
+    {
+        testcase("Base named");
+        using namespace jtx;
+
+        Env env{*this, config(), supported_amendments()};
+        establish(env);
+
+        auto const prev = env.closed()->info().hash;
+        auto const seq = env.closed()->info().seq + 1;
+        auto const base = openTxns(env);
+        auto const a = makePeer(env, 1);
+        auto const b = makePeer(env, 2);
+
+        // What our position holds besides what we added when we closed.
+        uint256 const ourBase = setHash(env, base, {});
+
+        // A validator on the transactions we hold names them. Its set is
+        // built from ours, and its entropy set goes on as it arrived, with
+        // what it says about the base.
+        {
+            Txns const txns{entropyTx(seq, 1)};
+            auto const set = setHash(env, base, txns);
+            auto const m = makePacket(v1_, prev, set, txns);
+            m->set_basehash(ourBase.begin(), ourBase.size());
+            sign(*m, v1_);
+
+            receive(env, *a, m);
+            BEAST_EXPECT(have(env, set));
+            BEAST_EXPECT(relayed(*a).empty());
+            auto const sets = relayed(*b);
+            if (BEAST_EXPECT(sets.size() == 1))
+            {
+                BEAST_EXPECT(
+                    sets[0].SerializeAsString() == m->SerializeAsString());
+            }
+        }
+
+        // One that names transactions we do not hold is not built from
+        // ours, though ours would make the set it names. It is a validator's
+        // all the same, and for our round, so it is relayed.
+        {
+            Txns const txns{entropyTx(seq, 2)};
+            auto const set = setHash(env, base, txns);
+            auto const m = makePacket(v2_, prev, set, txns);
+            uint256 const other = sha512Half(ourBase);
+            m->set_basehash(other.begin(), other.size());
+            sign(*m, v2_);
+
+            receive(env, *a, m);
+            BEAST_EXPECT(!have(env, set));
+            BEAST_EXPECT(relayed(*a).empty());
+            BEAST_EXPECT(relayed(*b).size() == 1);
+        }
+    }
+
+    void
     testMalformed()
     {
         testcase("Malformed");
@@ -809,6 +866,7 @@ public:
         testRelayedInRound();
         testPushed();
         testStale();
+        testBase();
         testMalformed();
     }
 };
