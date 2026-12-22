@@ -3,7 +3,6 @@ libxrpl.crypto > xrpl.basics
 libxrpl.json > xrpl.basics
 libxrpl.json > xrpl.json
 libxrpl.protocol > xrpl.basics
-libxrpl.protocol > xrpl.hook
 libxrpl.protocol > xrpl.json
 libxrpl.protocol > xrpl.protocol
 libxrpl.resource > xrpl.basics
@@ -12,6 +11,8 @@ libxrpl.server > xrpl.basics
 libxrpl.server > xrpl.json
 libxrpl.server > xrpl.protocol
 libxrpl.server > xrpl.server
+test.app > test.jtx
+test.app > test.rpc
 test.app > test.shamap
 test.app > test.toplevel
 test.app > test.unit_test
@@ -21,6 +22,7 @@ test.app > xrpld.core
 test.app > xrpld.ledger
 test.app > xrpld.nodestore
 test.app > xrpld.overlay
+test.app > xrpld.peerfinder
 test.app > xrpld.rpc
 test.app > xrpld.shamap
 test.app > xrpl.hook
@@ -98,6 +100,7 @@ test.overlay > test.unit_test
 test.overlay > xrpl.basics
 test.overlay > xrpld.app
 test.overlay > xrpld.core
+test.overlay > xrpld.nodestore
 test.overlay > xrpld.overlay
 test.overlay > xrpld.peerfinder
 test.overlay > xrpld.shamap
@@ -166,9 +169,11 @@ xrpld.app > test.unit_test
 xrpld.app > xrpl.basics
 xrpld.app > xrpld.conditions
 xrpld.app > xrpld.consensus
+xrpld.app > xrpld.nodestore
 xrpld.app > xrpld.perflog
 xrpld.app > xrpl.hook
 xrpld.app > xrpl.json
+xrpld.app > xrpl.protocol
 xrpld.app > xrpl.resource
 xrpld.conditions > xrpl.basics
 xrpld.conditions > xrpl.protocol
