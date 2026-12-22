@@ -51,6 +51,37 @@ public:
     operator()(Env&, JTx& jtx) const;
 };
 
+/** Sets the optional TransferFee on a URITokenMint. */
+class transferFee
+{
+private:
+    std::uint16_t fee_;
+
+public:
+    explicit transferFee(std::uint16_t fee) : fee_(fee)
+    {
+    }
+
+    void
+    operator()(Env&, JTx& jtx) const;
+};
+
+/** Sets the optional TransferFeeRecipient on a URITokenMint. */
+class transferFeeRecipient
+{
+private:
+    jtx::Account recipient_;
+
+public:
+    explicit transferFeeRecipient(jtx::Account const& recipient)
+        : recipient_(recipient)
+    {
+    }
+
+    void
+    operator()(Env&, JTx& jtx) const;
+};
+
 /** Sets the optional Amount on a JTx. */
 class amt
 {

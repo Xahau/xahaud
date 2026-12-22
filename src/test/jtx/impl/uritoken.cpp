@@ -55,6 +55,18 @@ amt::operator()(Env& env, JTx& jt) const
     jt.jv[sfAmount.jsonName] = amt_.getJson(JsonOptions::none);
 }
 
+void
+transferFee::operator()(Env& env, JTx& jt) const
+{
+    jt.jv[sfTransferFee.jsonName] = fee_;
+}
+
+void
+transferFeeRecipient::operator()(Env& env, JTx& jt) const
+{
+    jt.jv[sfTransferFeeRecipient.jsonName] = recipient_.human();
+}
+
 Json::Value
 burn(jtx::Account const& account, std::string const& id)
 {

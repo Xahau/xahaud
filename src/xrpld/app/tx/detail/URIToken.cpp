@@ -23,7 +23,9 @@
 #include <xrpl/basics/UTF8.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/Quality.h>
+#include <xrpl/protocol/Rate.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -113,6 +115,30 @@ URIToken::preflight(PreflightContext const& ctx)
     if (ctx.tx.isFieldPresent(sfDestination) &&
         ctx.tx.getAccountID(sfAccount) == ctx.tx.getAccountID(sfDestination))
         return temREDUNDANT;
+
+    // transfer fee: only on mint, only once the amendment is live
+    if (ctx.tx.isFieldPresent(sfTransferFee) ||
+        ctx.tx.isFieldPresent(sfTransferFeeRecipient))
+    {
+        if (!ctx.rules.enabled(featureURITokenTransferFee))
+            return temDISABLED;
+
+        if (ctx.tx.isFieldPresent(sfTransferFee) &&
+            ctx.tx.getFieldU16(sfTransferFee) > maxTransferFee)
+        {
+            JLOG(ctx.j.warn()) << "Malformed transaction. TransferFee "
+                                  "exceeds the 50% maximum.";
+            return temBAD_TRANSFER_FEE;
+        }
+
+        if (ctx.tx.isFieldPresent(sfTransferFeeRecipient) &&
+            ctx.tx.getAccountID(sfTransferFeeRecipient).isZero())
+        {
+            JLOG(ctx.j.warn()) << "Malformed transaction. "
+                                  "TransferFeeRecipient is empty.";
+            return temMALFORMED;
+        }
+    }
 
     return tesSUCCESS;
 }
@@ -376,6 +402,17 @@ URIToken::doApply()
             if (flags & tfBurnable)
                 sleU->setFlag(tfBurnable);
 
+            // fee terms are fixed at mint; a zero fee stores nothing
+            if (sb.rules().enabled(featureURITokenTransferFee))
+            {
+                if (auto const fee = ctx_.tx[~sfTransferFee]; fee && *fee > 0)
+                {
+                    sleU->setFieldU16(sfTransferFee, *fee);
+                    if (auto const recipient = ctx_.tx[~sfTransferFeeRecipient])
+                        sleU->setAccountID(sfTransferFeeRecipient, *recipient);
+                }
+            }
+
             auto const page = sb.dirInsert(
                 keylet::ownerDir(account_), *kl, describeOwnerDir(account_));
 
@@ -469,12 +506,73 @@ URIToken::doApply()
                     return tecINSUFFICIENT_FUNDS;
             }
 
+            // transfer fee: paid out of the purchase amount on secondary
+            // sales. Primary sales (seller is the issuer) and sales where the
+            // fee would go to the buyer or the seller carry no fee.
+            STAmount sellerAmount = purchaseAmount;
+            std::optional<AccountID> royaltyRecipient;
+            if (sb.rules().enabled(featureURITokenTransferFee) &&
+                sleU->isFieldPresent(sfTransferFee) &&
+                purchaseAmount != beast::zero)
+            {
+                std::uint16_t const feeRate = sleU->getFieldU16(sfTransferFee);
+
+                // the named recipient, falling back to the issuer if that
+                // account no longer exists
+                AccountID recipient = *issuer;
+                if (sleU->isFieldPresent(sfTransferFeeRecipient))
+                {
+                    auto const named =
+                        sleU->getAccountID(sfTransferFeeRecipient);
+                    if (sb.exists(keylet::account(named)))
+                        recipient = named;
+                }
+
+                if (feeRate > 0 && *owner != *issuer && *owner != recipient &&
+                    account_ != recipient)
+                {
+                    STAmount const cut = multiply(
+                        purchaseAmount, nft::transferFeeAsRate(feeRate));
+
+                    if (cut != beast::zero)
+                    {
+                        if (!cut.native())
+                        {
+                            if (TER result = trustTransferAllowed(
+                                    sb, {account_, recipient}, cut.issue(), j);
+                                !isTesSuccess(result))
+                                return result;
+
+                            // the recipient must be able to hold the currency
+                            if (recipient != cut.getIssuer() &&
+                                !sb.exists(
+                                    keylet::line(recipient, cut.issue())))
+                                return tecNO_LINE;
+                        }
+
+                        if (TER result = accountSend(
+                                sb,
+                                account_,
+                                recipient,
+                                cut,
+                                j,
+                                WaiveTransferFee::No,
+                                false);
+                            !isTesSuccess(result))
+                            return result;
+
+                        royaltyRecipient = recipient;
+                        sellerAmount -= cut;
+                    }
+                }
+            }
+
             // execute the funds transfer, we'll check reserves last
             if (TER result = accountSend(
                     sb,
                     account_,
                     *owner,
-                    purchaseAmount,
+                    sellerAmount,
                     j,
                     WaiveTransferFee::No,
                     false);
@@ -552,6 +650,13 @@ URIToken::doApply()
             sb.update(sleU);
             sb.update(sleOwner);
             sb.apply(ctx_.rawView());
+
+            // the purchase is committed: let the recipient's hooks see the
+            // royalty (weak). Nominating earlier would charge a recipient's
+            // hook for a purchase that a later reserve check rolled back.
+            if (royaltyRecipient)
+                additionalWeakTSH_.emplace(*royaltyRecipient);
+
             return tesSUCCESS;
         }
 
