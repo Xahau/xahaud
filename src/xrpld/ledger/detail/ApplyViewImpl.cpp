@@ -28,7 +28,7 @@ ApplyViewImpl::ApplyViewImpl(ReadView const* base, ApplyFlags flags)
 {
 }
 
-std::optional<TxMeta>
+ApplyOutcome
 ApplyViewImpl::apply(
     OpenView& to,
     STTx const& tx,

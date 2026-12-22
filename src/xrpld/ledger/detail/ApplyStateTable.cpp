@@ -300,7 +300,7 @@ ApplyStateTable::generateTxMeta(
     return {meta, newMod};
 }
 
-std::optional<TxMeta>
+ApplyOutcome
 ApplyStateTable::apply(
     OpenView& to,
     STTx const& tx,
@@ -316,7 +316,7 @@ ApplyStateTable::apply(
     auto const sTx = std::make_shared<Serializer>();
     tx.add(*sTx);
     std::shared_ptr<Serializer> sMeta;
-    std::optional<TxMeta> metadata;
+    ApplyOutcome outcome;
     if (!to.open() || isDryRun)
     {
         // generate meta
@@ -328,6 +328,21 @@ ApplyStateTable::apply(
         if (randomData)
             meta.setRandomData(*randomData);
 
+        sMeta = std::make_shared<Serializer>();
+        meta.addRaw(*sMeta, ter, to.txCount());
+
+        // A transaction entry cannot hold metadata longer than
+        // Serializer::kMaxValueOfLengthFor3ByteHeader bytes.
+        if (sMeta->getDataLength() >
+            Serializer::kMaxValueOfLengthFor3ByteHeader)
+        {
+            JLOG(j.debug()) << "Transaction " << tx.getTransactionID()
+                            << " metadata is too large to record: "
+                            << sMeta->getDataLength() << " bytes";
+            outcome.metaDataTooLarge = true;
+            return outcome;
+        }
+
         if (!isDryRun)
         {
             // add any new modified nodes to the modification set
@@ -335,14 +350,11 @@ ApplyStateTable::apply(
                 to.rawReplace(mod.second);
         }
 
-        sMeta = std::make_shared<Serializer>();
-        meta.addRaw(*sMeta, ter, to.txCount());
-
         // VFALCO For diagnostics do we want to show
         //        metadata even when the base view is open?
         JLOG(j.trace()) << "metadata " << meta.getJson(JsonOptions::none);
 
-        metadata = meta;
+        outcome.metadata = std::move(meta);
     }
 
     if (!isDryRun)
@@ -350,7 +362,7 @@ ApplyStateTable::apply(
         to.rawTxInsert(tx.getTransactionID(), sTx, sMeta);
         apply(to);
     }
-    return metadata;
+    return outcome;
 }
 
 //---

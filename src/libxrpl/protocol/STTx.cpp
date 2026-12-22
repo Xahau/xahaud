@@ -21,7 +21,6 @@
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/basics/contract.h>
 #include <xrpl/basics/safe_cast.h>
-#include <xrpl/hook/Enum.h>
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
@@ -468,8 +467,8 @@ STTx::checkMultiSign(
 static bool
 isMemoOkay(STObject const& st, std::string& reason)
 {
-    auto const maxKey = hook::maxHookParameterKeySize();
-    auto const maxVal = hook::maxHookParameterValueSize();
+    auto const maxKey = maxHookParameterKeySize;
+    auto const maxVal = maxHookParameterValueSize;
 
     // piggyback otxn hookparameter checking here
     if (st.isFieldPresent(sfHookParameters))
@@ -656,6 +655,25 @@ invalidMPTAmountInTx(STObject const& tx)
 }
 
 bool
+roundTripsSerialization(STObject const& st)
+{
+    try
+    {
+        Serializer s1;
+        st.add(s1);
+        SerialIter sit1(s1.slice());
+        STTx const rt{sit1};
+        Serializer s2;
+        rt.add(s2);
+        return s1.peekData() == s2.peekData();
+    }
+    catch (std::exception const&)
+    {
+        return false;
+    }
+}
+
+bool
 passesLocalChecks(STObject const& st, std::string& reason)
 {
     if (!isMemoOkay(st, reason))
@@ -676,6 +694,18 @@ passesLocalChecks(STObject const& st, std::string& reason)
     if (invalidMPTAmountInTx(st))
     {
         reason = "Amount can not be MPT.";
+        return false;
+    }
+
+    // Local policy only (checkValidity maps this to SigGoodOnly, which
+    // preflight2 accepts): refuse a transaction whose serialization does
+    // not read back to the same bytes. Open ledgers store the canonical
+    // re-serialization and re-parse it on every iteration, so one that
+    // throws (e.g. an all-zero account step in Paths) breaks them.
+    bool const ok = roundTripsSerialization(st);
+    if (!ok)
+    {
+        reason = "Transaction does not round-trip its serialization.";
         return false;
     }
 

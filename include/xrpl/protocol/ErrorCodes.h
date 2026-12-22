@@ -157,9 +157,13 @@ enum error_code_i {
     // Simulate
     rpcTX_SIGNED = 97,
 
+    // ledger_entry
+    rpcENTRY_NOT_FOUND = 98,
+    rpcUNEXPECTED_LEDGER_TYPE = 99,
+
     // account_by_index
-    rpcACT_INDEX_BUILDING = 98,
-    rpcACT_NUMBER_MISMATCH = 99,
+    rpcACT_INDEX_BUILDING = 100,
+    rpcACT_NUMBER_MISMATCH = 101,
 
     // rpcLAST should always equal the last code.
     rpcLAST = rpcACT_NUMBER_MISMATCH
