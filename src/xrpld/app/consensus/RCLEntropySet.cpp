@@ -689,6 +689,19 @@ Assembler::build()
         }
     }
 
+    // Copies of an entropy set we built from that came before it in the
+    // list: ones that named a base we do not hold, or carried other
+    // transactions for the same set. We hold the set now, so nothing is
+    // waiting to build it any more (as in base()). Left behind, they would
+    // count as waiting, and as starved, for the rest of the round.
+    if (!done.empty())
+    {
+        std::erase_if(pending_, [&](auto const& pending) {
+            return pending.prevLedger == round_ &&
+                done.count(pending.setHash) != 0;
+        });
+    }
+
     // The set nobody has named yet: every contribution we know of, on each
     // base. Earlier ones are kept, for validators that had seen less.
     if (!txns_.empty())

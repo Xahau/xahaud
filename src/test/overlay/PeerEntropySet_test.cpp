@@ -609,6 +609,110 @@ class PeerEntropySet_test : public beast::unit_test::suite
             false));
     }
 
+    // The transactions of a base as the entropy set for a position lists
+    // them: their short IDs, ascending.
+    static Blob
+    listOf(Txns const& base, uint256 const& prevLedger, uint256 const& set)
+    {
+        auto const key = entropy_set::shortIDKey(prevLedger, set);
+        std::vector<std::uint64_t> ids;
+        for (auto const& tx : base)
+            ids.push_back(entropy_set::shortID(key, tx->key()));
+        std::sort(ids.begin(), ids.end());
+
+        Blob listed;
+        for (auto const id : ids)
+        {
+            for (std::size_t i = entropy_set::shortIDBytes; i-- > 0;)
+                listed.push_back(static_cast<unsigned char>(id >> (8 * i)));
+        }
+        return listed;
+    }
+
+    void
+    testPushedBaseListed()
+    {
+        testcase("Pushed on a base another validator has listed");
+        using namespace jtx;
+
+        Env env{*this, config(), supported_amendments()};
+        prepare(env);
+
+        auto const prev = env.closed()->info().hash;
+        auto const seq = env.closed()->info().seq + 1;
+        auto const base = openTxns(env);
+        auto const a = makePeer(env, 1);
+        auto const b = makePeer(env, 2);
+
+        // A validator that closed before we started the round, on the
+        // transactions we hold. It is the first on that base in this round,
+        // so it lists them.
+        Txns const txns{entropyTx(seq, 1)};
+        auto const set = setHash(env, base, txns);
+        uint256 const baseHash = setHash(env, base, {});
+        auto const early = makePacket(v1_, prev, set, txns);
+        early->set_basehash(baseHash.begin(), baseHash.size());
+        {
+            auto const listed = listOf(base, prev, set);
+            BEAST_EXPECT(!listed.empty());
+            early->set_basetxns(listed.data(), listed.size());
+        }
+        sign(*early, v1_);
+
+        receive(env, *a, early);
+        BEAST_EXPECT(!have(env, set));
+        BEAST_EXPECT(relayed(*a).empty());
+        BEAST_EXPECT(relayed(*b).empty());
+
+        // We start the round and close. That validator's set is built, and
+        // our own position goes out with our proposal.
+        startRound(env);
+        BEAST_EXPECT(have(env, set));
+
+        // Whatever else a peer was sent, our own entropy set is among it.
+        auto const ours =
+            [&](PeerTest& peer) -> std::optional<protocol::TMEntropySet> {
+            for (auto const& m : relayed(peer))
+            {
+                PublicKey const pk{makeSlice(m.nodepubkey())};
+                if (pk == env.app().getValidationPublicKey())
+                    return m;
+            }
+            return std::nullopt;
+        };
+        auto const sentA = ours(*a);
+        auto const sentB = ours(*b);
+        if (!BEAST_EXPECT(sentA && sentB))
+            return;
+        auto const& m = *sentB;
+        BEAST_EXPECT(m.SerializeAsString() == sentA->SerializeAsString());
+
+        if (!BEAST_EXPECT(m.has_basehash() && m.transactions_size() == 1))
+            return;
+        auto const item = entropy_set::makeItem(makeSlice(m.transactions(0)));
+        auto const named = baseOf(m);
+        if (!BEAST_EXPECT(item && named))
+            return;
+
+        // Our position is on the same base. The round has had its list, so
+        // we name it and leave the list out,
+        BEAST_EXPECT(uint256{m.sethash()} == setHash(env, base, {item}));
+        BEAST_EXPECT(named->hash == baseHash);
+        BEAST_EXPECT(named->txns.empty());
+
+        // and that is what we signed: a base hash with no list.
+        PublicKey const pk{makeSlice(m.nodepubkey())};
+        BEAST_EXPECT(verifyDigest(
+            pk,
+            entropy_set::digest(
+                prev,
+                uint256{m.sethash()},
+                std::vector<uint256>{item->key()},
+                &*named),
+            makeSlice(m.signature()),
+            false));
+    }
+
     void
     testStale()
     {
@@ -865,6 +969,7 @@ public:
         testNotRelayed();
         testRelayedInRound();
         testPushed();
+        testPushedBaseListed();
         testStale();
         testBase();
         testMalformed();

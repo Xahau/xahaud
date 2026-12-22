@@ -525,7 +525,11 @@ class RCLEntropySet_test : public beast::unit_test::suite
             b.push(prev, hashOf(p1), items({e1}));
             auto const built = b.build();
             BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p1));
-            BEAST_EXPECT(b.waiting() == 2);
+            // The wrong one for that set goes with it: we hold the set.
+            // The one for a set nobody can build is still waiting.
+            BEAST_EXPECT(b.waiting() == 1);
+            BEAST_EXPECT(b.build().empty());
+            BEAST_EXPECT(b.waiting() == 1);
         }
 
         // The oldest base makes room for a newer one, and comes back when
@@ -1218,10 +1222,11 @@ class RCLEntropySet_test : public beast::unit_test::suite
             auto const built = a.build();
             BEAST_EXPECT(built.size() == 1 && hashOf(built[0]) == hashOf(p2));
         }
-        // the copy that named a base nobody has is never built
-        BEAST_EXPECT(a.waiting() == 1);
+        // The copy that named a base nobody has came first, and is never
+        // built. It does not go on waiting either: we hold its set.
+        BEAST_EXPECT(a.waiting() == 0);
         BEAST_EXPECT(a.build().empty());
-        BEAST_EXPECT(a.waiting() == 1);
+        BEAST_EXPECT(a.waiting() == 0);
 
         // Copies that say different things about the base are each built
         // once at most.
