@@ -34,7 +34,7 @@ Expected<Bytes, HookReturnCode>
 HookAPI::util_accid(std::string raddress) const
 {
     auto const result = decodeBase58Token(raddress, TokenType::AccountID);
-    if (result.empty())
+    if (result.size() != AccountID::bytes)
         return Unexpected(INVALID_ARGUMENT);
     return Bytes(result.data(), result.data() + result.size());
 }
@@ -546,6 +546,8 @@ HookAPI::emit(Slice const& txBlob) const
     if (hookCtx.result.emittedTxn.size() >= hookCtx.expected_etxn_count)
         return Unexpected(TOO_MANY_EMITTED_TXN);
 
+    auto const s = j.trace();
+
     std::shared_ptr<STTx const> stpTrans;
     try
     {
@@ -554,14 +556,21 @@ HookAPI::emit(Slice const& txBlob) const
     }
     catch (std::exception const& e)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC() << "]: Failed " << e.what();
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: Failed " << e.what();
+        return Unexpected(EMISSION_FAILURE);
+    }
+
+    if (!roundTripsSerialization(*stpTrans))
+    {
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: Emitted txn does not round-trip its serialization.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (isPseudoTx(*stpTrans))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Attempted to emit pseudo txn.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: Attempted to emit pseudo txn.";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -570,8 +579,7 @@ HookAPI::emit(Slice const& txBlob) const
     ripple::uint256 const& hookCanEmit = hookCtx.result.hookCanEmit;
     if (!hook::canEmit(txType, hookCanEmit))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Hook cannot emit this txn.";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: Hook cannot emit this txn.";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -593,8 +601,8 @@ HookAPI::emit(Slice const& txBlob) const
     if (!stpTrans->isFieldPresent(sfAccount) ||
         stpTrans->getAccountID(sfAccount) != hookCtx.result.account)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfAccount does not match hook account";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfAccount does not match hook account";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -602,64 +610,62 @@ HookAPI::emit(Slice const& txBlob) const
     if (!stpTrans->isFieldPresent(sfSequence) ||
         stpTrans->getFieldU32(sfSequence) != 0)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfSequence missing or non-zero";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfSequence missing or non-zero";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 2: sfSigningPubKey must be present and 00...00
     if (!stpTrans->isFieldPresent(sfSigningPubKey))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfSigningPubKey missing";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: sfSigningPubKey missing";
         return Unexpected(EMISSION_FAILURE);
     }
 
     auto const pk = stpTrans->getSigningPubKey();
     if (pk.size() != 33 && pk.size() != 0)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfSigningPubKey present but wrong size";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfSigningPubKey present but wrong size";
         return Unexpected(EMISSION_FAILURE);
     }
 
     for (int i = 0; i < pk.size(); ++i)
         if (pk[i] != 0)
         {
-            JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                            << "]: sfSigningPubKey present but non-zero.";
+            JLOG(s) << "HookEmit[" << HC_ACC()
+                    << "]: sfSigningPubKey present but non-zero.";
             return Unexpected(EMISSION_FAILURE);
         }
 
     // rule 2.a: no signers
     if (stpTrans->isFieldPresent(sfSigners))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfSigners not allowed in emitted txns.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfSigners not allowed in emitted txns.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 2.b: ticketseq cannot be used
     if (stpTrans->isFieldPresent(sfTicketSequence))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfTicketSequence not allowed in emitted txns.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfTicketSequence not allowed in emitted txns.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 2.c sfAccountTxnID not allowed
     if (stpTrans->isFieldPresent(sfAccountTxnID))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfAccountTxnID not allowed in emitted txns.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfAccountTxnID not allowed in emitted txns.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 3: sfEmitDetails must be present and valid
     if (!stpTrans->isFieldPresent(sfEmitDetails))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitDetails missing.";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: sfEmitDetails missing.";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -673,16 +679,15 @@ HookAPI::emit(Slice const& txBlob) const
         !emitDetails.isFieldPresent(sfEmitNonce) ||
         !emitDetails.isFieldPresent(sfEmitHookHash))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitDetails malformed.";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: sfEmitDetails malformed.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 8: emit generation cannot exceed 10
     if (emitDetails.getFieldU32(sfEmitGeneration) >= 10)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitGeneration was 10 or more.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitGeneration was 10 or more.";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -701,68 +706,65 @@ HookAPI::emit(Slice const& txBlob) const
 
     if (gen != gen_proper)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitGeneration provided in EmitDetails "
-                        << "not correct (" << gen << ") "
-                        << "should be " << gen_proper;
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitGeneration provided in EmitDetails "
+                << "not correct (" << gen << ") " << "should be " << gen_proper;
         return Unexpected(EMISSION_FAILURE);
     }
 
     uint64_t bur_proper = static_cast<uint64_t>(etxn_burden().value());
     if (bur != bur_proper)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitBurden provided in EmitDetails "
-                        << "was not correct (" << bur << ") "
-                        << "should be " << bur_proper;
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitBurden provided in EmitDetails "
+                << "was not correct (" << bur << ") " << "should be "
+                << bur_proper;
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (pTxnID != applyCtx.tx.getTransactionID())
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitParentTxnID provided in EmitDetails"
-                        << "was not correct";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitParentTxnID provided in EmitDetails"
+                << "was not correct";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (hookCtx.nonce_used.find(nonce) == hookCtx.nonce_used.end())
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitNonce provided in EmitDetails was not "
-                           "generated by nonce api";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitNonce provided in EmitDetails was not "
+                   "generated by nonce api";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (callback && *callback != hookCtx.result.account)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitCallback account must be the account of "
-                           "the emitting hook";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitCallback account must be the account of "
+                   "the emitting hook";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (hash != hookCtx.result.hookHash)
     {
-        JLOG(j.trace())
-            << "HookEmit[" << HC_ACC()
-            << "]: sfEmitHookHash must be the hash of the emitting hook";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitHookHash must be the hash of the emitting hook";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 4: sfTxnSignature must be absent
     if (stpTrans->isFieldPresent(sfTxnSignature))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfTxnSignature is present but should not be";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfTxnSignature is present but should not be";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 5: LastLedgerSeq must be present and after current ledger
     if (!stpTrans->isFieldPresent(sfLastLedgerSequence))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfLastLedgerSequence missing";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: sfLastLedgerSequence missing";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -770,15 +772,14 @@ HookAPI::emit(Slice const& txBlob) const
     uint32_t ledgerSeq = view.info().seq;
     if (tx_lls < ledgerSeq + 1)
     {
-        JLOG(j.trace())
-            << "HookEmit[" << HC_ACC()
-            << "]: sfLastLedgerSequence invalid (less than next ledger)";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfLastLedgerSequence invalid (less than next ledger)";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (tx_lls > ledgerSeq + 5)
     {
-        JLOG(j.trace())
+        JLOG(s)
             << "HookEmit[" << HC_ACC()
             << "]: sfLastLedgerSequence cannot be greater than current seq + 5";
         return Unexpected(EMISSION_FAILURE);
@@ -788,9 +789,9 @@ HookAPI::emit(Slice const& txBlob) const
     if (!stpTrans->isFieldPresent(sfFirstLedgerSequence) ||
         stpTrans->getFieldU32(sfFirstLedgerSequence) > tx_lls)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfFirstLedgerSequence must be present and <= "
-                           "LastLedgerSequence";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfFirstLedgerSequence must be present and <= "
+                   "LastLedgerSequence";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -799,23 +800,21 @@ HookAPI::emit(Slice const& txBlob) const
 
     if (minfee < 0)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Fee could not be calculated";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: Fee could not be calculated";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (!stpTrans->isFieldPresent(sfFee))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Fee missing from emitted tx";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: Fee missing from emitted tx";
         return Unexpected(EMISSION_FAILURE);
     }
 
     int64_t fee = stpTrans->getFieldAmount(sfFee).xrp().drops();
     if (fee < minfee)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Fee less than minimum required";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: Fee less than minimum required";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -824,8 +823,7 @@ HookAPI::emit(Slice const& txBlob) const
         std::make_shared<Transaction>(stpTrans, reason, applyCtx.app);
     if (tpTrans->getStatus() != NEW)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: tpTrans->getStatus() != NEW";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: tpTrans->getStatus() != NEW";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -839,9 +837,9 @@ HookAPI::emit(Slice const& txBlob) const
 
     if (!isTesSuccess(preflightResult.ter))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Transaction preflight failure: "
-                        << transHuman(preflightResult.ter);
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: Transaction preflight failure: "
+                << transHuman(preflightResult.ter);
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -855,11 +853,16 @@ HookAPI::etxn_burden() const
         return Unexpected(PREREQUISITE_NOT_MET);
 
     uint64_t last_burden = static_cast<uint64_t>(otxn_burden());
-    uint64_t burden =
-        last_burden * static_cast<uint64_t>(hookCtx.expected_etxn_count);
-    if (burden < last_burden)
+    uint64_t const count = static_cast<uint64_t>(hookCtx.expected_etxn_count);
+
+    // Comparing the product with one of its factors does not detect every
+    // overflow. Divide instead, and keep the result within the 63 bits
+    // otxn_burden reports, so that a burden reads the same wherever it is
+    // used.
+    uint64_t const maxBurden = (1ULL << 63) - 1;
+    if (count == 0 || last_burden > maxBurden / count)
         return Unexpected(FEE_TOO_LARGE);
-    return burden;
+    return last_burden * count;
 }
 
 Expected<uint64_t, HookReturnCode>
@@ -3229,7 +3232,7 @@ HookAPI::get_stobject_length(
             if (upto > end)
                 return Unexpected(pe_unexpected_end);
         }
-        else
+        else if (length > 240 && length < 255)
         {
             int b2 = *upto++;
             if (upto >= end)
@@ -3239,6 +3242,13 @@ HookAPI::get_stobject_length(
             length += 12481 + (b2 * 256) + *upto++;
             if (upto >= end)
                 return Unexpected(pe_unexpected_end);
+            // the encoder never writes a longer VL; match SerialIter
+            if (length > Serializer::kMaxValueOfLengthFor3ByteHeader)
+                return Unexpected(pe_unexpected_end);
+        }
+        else
+        {
+            return Unexpected(pe_unexpected_end);
         }
     }
     else if (
@@ -3277,7 +3287,18 @@ HookAPI::get_stobject_length(
     }
     else if (type == STI_AMOUNT) /* AMOUNT */
     {
-        length = (*upto >> 6 == 1) ? 8 : 48;
+        // The top bit marks an issued currency amount (48 bytes). With it
+        // clear the amount is native (8 bytes) whatever its sign, unless the
+        // MPT bit is set (1 byte of flags, 8 of value, 24 of issuance id).
+        // Testing for "positive and native" alone sized a negative native
+        // amount, and any MPT amount, as 48 bytes.
+        uint8_t const lead = *upto;
+        if (lead & 0x80U)
+            length = 48;
+        else if (lead & 0x20U)
+            length = 33;
+        else
+            length = 8;
         if (upto >= end)
             return Unexpected(pe_unexpected_end);
     }

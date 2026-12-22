@@ -117,6 +117,8 @@ doPing(RPC::JsonContext&);
 Json::Value
 doPWAInfo(RPC::JsonContext&);
 Json::Value
+doPWAList(RPC::JsonContext&);
+Json::Value
 doPWAValidate(RPC::JsonContext&);
 Json::Value
 doPrint(RPC::JsonContext&);
@@ -184,6 +186,8 @@ Json::Value
 doCatalogueStatus(RPC::JsonContext&);
 Json::Value
 doCatalogueLoad(RPC::JsonContext&);
+Json::Value
+doCatalogueUnpin(RPC::JsonContext&);
 }  // namespace ripple
 
 #endif

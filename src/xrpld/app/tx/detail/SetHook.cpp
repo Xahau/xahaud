@@ -398,6 +398,12 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
         }
 
         case hsoINSTALL: {
+            // the name is stored as given, so it needs the same length and
+            // encoding check here as when a hook is created
+            if (hookSetObj.isFieldPresent(sfHookName) &&
+                !validateHookName(hookSetObj.getFieldVL(sfHookName), ctx.j))
+                return false;
+
             // validate hook params structure, if any
             if (hookSetObj.isFieldPresent(sfHookParameters) &&
                 !validateHookParams(
@@ -435,6 +441,12 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
         }
 
         case hsoUPDATE: {
+            // the name is stored as given, so it needs the same length and
+            // encoding check here as when a hook is created
+            if (hookSetObj.isFieldPresent(sfHookName) &&
+                !validateHookName(hookSetObj.getFieldVL(sfHookName), ctx.j))
+                return false;
+
             // must not specify override flag
             if ((flags & hsfOVERRIDE) ||
                 ((flags & hsfNSDELETE) &&
@@ -754,28 +766,16 @@ SetHook::preclaim(ripple::PreclaimContext const& ctx)
     return tesSUCCESS;
 }
 
+std::uint32_t
+SetHook::getFlagsMask(PreflightContext const& ctx)
+{
+    // 0 means "Allow any flags"
+    return ctx.rules.enabled(fixInvalidTxFlags) ? tfUniversalMask : 0;
+}
+
 NotTEC
 SetHook::preflight(PreflightContext const& ctx)
 {
-    if (!ctx.rules.enabled(featureHooks))
-    {
-        JLOG(ctx.j.warn()) << "HookSet(" << hook::log::AMENDMENT_DISABLED
-                           << ")[" << HS_ACC()
-                           << "]: Hooks Amendment not enabled!";
-        return temDISABLED;
-    }
-
-    auto const ret = preflight1(ctx);
-    if (!isTesSuccess(ret))
-        return ret;
-
-    if (ctx.rules.enabled(fixInvalidTxFlags) &&
-        ctx.tx.getFlags() & tfUniversalMask)
-    {
-        JLOG(ctx.j.trace()) << "SetHook: Invalid flags set.";
-        return temINVALID_FLAG;
-    }
-
     if (!ctx.tx.isFieldPresent(sfHooks))
     {
         JLOG(ctx.j.trace())
@@ -889,7 +889,7 @@ SetHook::preflight(PreflightContext const& ctx)
         return temMALFORMED;
     }
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER

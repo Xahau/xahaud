@@ -79,6 +79,8 @@ struct ConfigSection
 #define SECTION_PORT_GRPC "port_grpc"
 #define SECTION_PWA_ALLOWLIST "pwa_allowlist"
 #define SECTION_PWA_BLOCKLIST "pwa_blocklist"
+#define SECTION_PWA_LIST_PROVIDERS "pwa_list_providers"
+#define SECTION_PWA_LIST_FILE "pwa_list_file"
 #define SECTION_PREFETCH_WORKERS "prefetch_workers"
 #define SECTION_REDUCE_RELAY "reduce_relay"
 #define SECTION_RELATIONAL_DB "relational_db"
@@ -102,6 +104,9 @@ struct ConfigSection
 #define SECTION_VALIDATORS "validators"
 #define SECTION_VALIDATOR_TOKEN "validator_token"
 #define SECTION_VETO_AMENDMENTS "veto_amendments"
+// Testnet-only: amendments enabled on-ledger that this node should not treat
+// as unsupported (i.e. should not become amendment blocked over).
+#define SECTION_IGNORE_AMENDMENTS "ignore_amendments"
 #define SECTION_WORKERS "workers"
 
 }  // namespace ripple

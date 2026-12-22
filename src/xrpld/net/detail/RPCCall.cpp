@@ -74,7 +74,7 @@ createHTTPPost(
     //         BuildInfo::getFullVersionString () as well?
 
     s << "POST " << (strPath.empty() ? "/" : strPath) << " HTTP/1.0\r\n"
-      << "User-Agent: " << systemName() << "-json-rpc/v1\r\n"
+      << "User-Agent: " << systemName << "-json-rpc/v1\r\n"
       << "Host: " << strHost << "\r\n"
       << "Content-Type: application/json\r\n"
       << "Content-Length: " << strMsg.size() << "\r\n"
@@ -851,6 +851,22 @@ private:
         return jvRequest;
     }
 
+    // catalogue_unpin <ledger_index_min> <ledger_index_max>
+    Json::Value
+    parseCatalogueUnpin(Json::Value const& jvParams)
+    {
+        Json::Value jvRequest(Json::objectValue);
+
+        if (jvParams.size() >= 2)
+        {
+            // asUInt() throws on non-numeric input rather than yielding 0
+            jvRequest[jss::ledger_index_min] = jvParams[0u].asUInt();
+            jvRequest[jss::ledger_index_max] = jvParams[1u].asUInt();
+        }
+
+        return jvRequest;
+    }
+
     // catalogue_status - no parameters required
     Json::Value
     parseCatalogueStatus(Json::Value const& jvParams)
@@ -1396,6 +1412,35 @@ private:
         return jvRequest;
     }
 
+    /** pwa_list [reload] [allow|block|unallow|unblock <account>]...
+
+        Each operation takes one account and may be repeated; the accounts
+        of one operation are collected into an array under its name.
+        "reload" takes none and may appear once. Anything else, or an
+        operation with no account after it, is invalidParams. */
+    Json::Value
+    parsePWAList(Json::Value const& jvParams)
+    {
+        Json::Value jvRequest(Json::objectValue);
+        for (Json::UInt i = 0; i < jvParams.size(); ++i)
+        {
+            auto const op = jvParams[i].asString();
+            if (op == "reload" && !jvRequest.isMember(op))
+            {
+                jvRequest[op] = true;
+                continue;
+            }
+            if ((op != "allow" && op != "block" && op != "unallow" &&
+                 op != "unblock") ||
+                ++i == jvParams.size())
+                return rpcError(rpcINVALID_PARAMS);
+            if (!jvRequest.isMember(op))
+                jvRequest[op] = Json::arrayValue;
+            jvRequest[op].append(jvParams[i].asString());
+        }
+        return jvRequest;
+    }
+
     // pwa_validate <account> <hash> [<domain>]
     Json::Value
     parsePWAValidate(Json::Value const& jvParams)
@@ -1470,6 +1515,7 @@ public:
             {"catalogue_create", &RPCParser::parseCatalogueCreate, 3, 4},
             {"catalogue_load", &RPCParser::parseCatalogueLoad, 1, 2},
             {"catalogue_status", &RPCParser::parseCatalogueStatus, 0, 0},
+            {"catalogue_unpin", &RPCParser::parseCatalogueUnpin, 2, 2},
             {"channel_authorize", &RPCParser::parseChannelAuthorize, 3, 4},
             {"channel_verify", &RPCParser::parseChannelVerify, 4, 4},
             {"connect", &RPCParser::parseConnect, 1, 2},
@@ -1498,6 +1544,7 @@ public:
             {"ping", &RPCParser::parseAsIs, 0, 0},
             {"print", &RPCParser::parseAsIs, 0, 1},
             {"pwa_info", &RPCParser::parsePWAInfo, 0, 2},
+            {"pwa_list", &RPCParser::parsePWAList, 0, -1},
             {"pwa_validate", &RPCParser::parsePWAValidate, 2, 3},
             //      {   "profile",              &RPCParser::parseProfile, 1,  9
             //      },
