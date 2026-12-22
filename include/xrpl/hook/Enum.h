@@ -18,6 +18,7 @@
 #define featureRNG "1"
 #define fix20250131 "1"
 #define fixGuardDepth32 "1"
+#define fixGuardWce "1"
 namespace hook_api {
 struct Rules
 {
@@ -458,6 +459,7 @@ getImportWhitelist(Rules const& rules)
 enum GuardRulesVersion : uint64_t {
     GuardRuleFix20250131 = 0x00000001,
     GuardRuleDepth32 = 0x00000002,
+    GuardRuleWce = 0x00000004,
 };
 
 inline uint64_t
@@ -468,6 +470,8 @@ getGuardRulesVersion(Rules const& rules)
         version |= GuardRuleFix20250131;
     if (rules.enabled(fixGuardDepth32))
         version |= GuardRuleDepth32;
+    if (rules.enabled(fixGuardWce))
+        version |= GuardRuleWce;
     return version;
 }
 
