@@ -1518,14 +1518,6 @@ Import::doApply()
         return tefINTERNAL;
     }
 
-    // ensure header is not going to overflow
-    if (burn <= beast::zero ||
-        burn.xrp() + view().info().drops < view().info().drops)
-    {
-        JLOG(ctx_.journal.warn()) << "Import: ledger header overflowed\n";
-        return tecINTERNAL;
-    }
-
     uint32_t importSequence = stpTrans->getFieldU32(sfSequence);
     auto const id = ctx_.tx[sfAccount];
     auto sle = view().peek(keylet::account(id));
@@ -1534,6 +1526,20 @@ Import::doApply()
     // the XRPL fee it burned paid for it, so it mints nothing, uses no
     // sequence, installs no keys and runs hooks only as a collect call
     bool const loopback = sle && isLoopback(view().rules(), ctx_.tx);
+
+    // ensure header is not going to overflow. A loopback is taken even if
+    // its inner transaction burned nothing there (a free key reset on one of
+    // the exporter's tickets, say): it mints nothing whatever was burned,
+    // and a tec here would claim no fee, use no sequence and leave its
+    // ticket or record standing, so anyone could import it again without
+    // end.
+    if ((burn <= beast::zero && !loopback) ||
+        burn.xrp() + view().info().drops < view().info().drops)
+    {
+        JLOG(ctx_.journal.warn()) << "Import: ledger header overflowed\n";
+        return tecINTERNAL;
+    }
+
     // the network it comes from (preclaim refused an unknown list) and the
     // account's standing there, made below if a signer list is recorded
     auto const net =
@@ -1787,10 +1793,17 @@ Import::doApply()
                 // never below the high-water mark: a replay of an older
                 // TicketCreate must not revive consumed tickets
                 lo = std::max(lo, next);
-                tickets.add(lo, hi - lo + 1);
-                // not one an export is already in flight on: a ticket is
-                // never both pooled and shadowed (ValidExportTickets)
+                // One TicketCreate makes at most 250 tickets, all in a row.
+                // A wider span is not what that transaction did, so nothing
+                // of it is pooled: the pool is stored a range of 255 at a
+                // time, and a span of the whole number space would make
+                // this entry millions of ranges long. The watermark below
+                // still moves, so it is not imported again.
                 if (hi - lo < 256)
+                {
+                    tickets.add(lo, hi - lo + 1);
+                    // not one an export is already in flight on: a ticket
+                    // is never both pooled and shadowed (ValidExportTickets)
                     for (std::uint32_t t = lo;; ++t)
                     {
                         if (view().exists(keylet::shadowTicket(id, net, t)))
@@ -1798,6 +1811,7 @@ Import::doApply()
                         if (t == hi)
                             break;
                     }
+                }
                 ex->setFieldU32(sfExportTicketNext, hi + 1);
                 // tickets are taken from the sequence there, so it is past
                 // the last one made (a lower bound, should the metadata

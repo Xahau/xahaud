@@ -1783,6 +1783,29 @@ class Export_test : public beast::unit_test::suite
             fee(drops(0)),
             ter(tefALREADY));
 
+        // Whoever holds alice's keys there spent a pooled ticket on
+        // something that burned nothing (a key reset is free on the XRPL).
+        // The Import of it is taken all the same and takes the ticket out
+        // of the pool: ending in a tec it would claim no fee, use no
+        // sequence and record nothing, and could be imported without end.
+        auto const unpaid = [&](STObject& o) {
+            o.setFieldAmount(sfFee, XRPAmount{0});
+        };
+        BEAST_EXPECT(pool().contains(6));
+        env(import(landed(ttREGULAR_KEY_SET, 6, signer, unpaid), 105),
+            seq(0u),
+            fee(drops(0)),
+            ter(tesSUCCESS));
+        BEAST_EXPECT(!pool().contains(6));
+        BEAST_EXPECT(pool().count() == 2);
+        BEAST_EXPECT(!sle()->isFieldPresent(sfRegularKey));
+        BEAST_EXPECT((*sle())[sfSequence] == seqNow);
+        // and only once, whichever ledger's proof brings it
+        env(import(landed(ttREGULAR_KEY_SET, 6, signer, unpaid), 106),
+            seq(0u),
+            fee(drops(0)),
+            ter(tefNO_TICKET));
+
         // A SignerListSet an account signs and imports itself makes it an
         // exporter only if the list names the UNL's export keys: bob's own
         // keys are installed here, as Import always did, and nothing more

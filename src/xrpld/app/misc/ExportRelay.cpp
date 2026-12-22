@@ -1168,6 +1168,16 @@ public:
         cfg_.maxLedgers = sec.get<std::size_t>("max_ledgers").value_or(0);
         cfg_.maxLedgerBytes =
             sec.get<std::uint64_t>("max_ledger_bytes").value_or(0);
+        // Every line is read before any thread starts: a line refused once
+        // a thread was running would unwind past that thread, still
+        // joinable (this destructor does not run for a constructor that
+        // throws), and that ends the process instead of reporting the line.
+        struct Line
+        {
+            std::string host, port;
+            std::optional<PublicKey> pin;
+        };
+        std::vector<Line> peers;
         for (auto const& line : sec.values())
         {
             std::istringstream ss(line);
@@ -1182,9 +1192,11 @@ public:
                         "[" + sec.name() + "] " + host + ": '" + key +
                         "' is not a node public key");
             }
-            threads_.emplace_back(
-                [this, host, port, pin] { Peer(cfg_, host, port, pin).run(); });
+            peers.push_back({host, port, pin});
         }
+        for (auto const& p : peers)
+            threads_.emplace_back(
+                [this, p] { Peer(cfg_, p.host, p.port, p.pin).run(); });
     }
 
     ~Relay() override
