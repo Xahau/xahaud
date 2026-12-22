@@ -97,20 +97,6 @@ public:
     std::unique_ptr<ReadView::sles_type::iter_base>
     slesUpperBound(ReadView const& base, uint256 const& key) const;
 
-    template <class F>
-    void
-    visitKeys(F&& fn) const
-    {
-        for (auto const& item : items_)
-            fn(item.first);
-    }
-
-    bool
-    empty() const noexcept
-    {
-        return items_.empty();
-    }
-
 private:
     enum class Action {
         erase,

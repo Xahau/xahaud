@@ -138,12 +138,6 @@ public:
         return flags_;
     }
 
-    std::vector<uint256>*
-    emittedTxSink() const noexcept
-    {
-        return base_.emittedTxSink();
-    }
-
 private:
     TER
     failInvariantCheck(TER const result);

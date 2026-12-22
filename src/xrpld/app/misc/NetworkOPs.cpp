@@ -28,7 +28,6 @@
 #include <xrpld/app/ledger/ManifestSync.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/ledger/OrderBookDB.h>
-#include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/main/LoadManager.h>
@@ -1631,7 +1630,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
         // Pre-run stateless preflight (including signature/local validity cache
         // warm-up) OUTSIDE masterLock, ledgerLock, and
         // OpenLedger::modify_mutex_ so cryptographic & structural checks do not
-        // serialize RPC/P2P submit.
+        // serialize RPC/P2P submit. TxQ::apply reuses these results when the
+        // rules and flags still match.
         auto const snapView = app_.openLedger().current();
         Rules const snapRules = snapView->rules();
         bool const fixCanonicalize = snapRules.enabled(fixSTAmountCanonicalize);
@@ -1654,12 +1654,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 flags,
                 m_journal));
         };
-        auto const pfThreads = getDefaultParallelTxThreads();
-        if (pfThreads > 1 && transactions.size() >= 4)
-            runOnParallelTxPool(pfThreads, transactions.size(), runPreflight);
-        else
-            for (std::size_t idx = 0; idx < transactions.size(); ++idx)
-                runPreflight(idx);
+        for (std::size_t idx = 0; idx < transactions.size(); ++idx)
+            runPreflight(idx);
 
         std::unique_lock masterLock{app_.getMasterMutex(), std::defer_lock};
         bool changed = false;

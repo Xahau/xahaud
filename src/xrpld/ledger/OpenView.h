@@ -30,7 +30,6 @@
 
 #include <functional>
 #include <utility>
-#include <vector>
 
 namespace ripple {
 
@@ -108,8 +107,6 @@ private:
     detail::RawStateTable items_;
     std::shared_ptr<void const> hold_;
     bool open_ = true;
-    std::vector<key_type>* writeSink_ = nullptr;
-    std::vector<key_type>* emittedTxSink_ = nullptr;
     OpenView const* sameLedgerBase_ = nullptr;
 
 public:
@@ -184,14 +181,6 @@ public:
     */
     OpenView(ReadView const* base, std::shared_ptr<void const> hold = nullptr);
 
-    /** Construct a lightweight overlay with a custom PMR buffer size
-        (used by speculative parallel transaction execution).
-    */
-    OpenView(
-        ReadView const* base,
-        std::size_t bufferSize,
-        std::shared_ptr<void const> hold = nullptr);
-
     /** Construct a lightweight delta overlay over an OpenView of the same
         open ledger. Reads, txCount(), and txExists() delegate to base;
         writes accumulate locally in a small buffer without copying base's maps.
@@ -219,56 +208,6 @@ public:
     /** Apply changes. */
     void
     apply(TxsRawView& to) const;
-
-    /** Apply only state changes (SLEs and dropsDestroyed) without inserting
-        transactions. Used when committing a validated speculative execution
-        with its canonical TransactionIndex metadata.
-    */
-    void
-    applyStateOnly(RawView& to) const;
-
-    /** Return raw serialized (txn, meta) pair for a transaction in this view,
-        or {nullptr, nullptr} if not present.
-    */
-    std::pair<
-        std::shared_ptr<Serializer const>,
-        std::shared_ptr<Serializer const>>
-    txRaw(key_type const& key) const;
-
-    /** Visit every SLE key written (inserted, replaced, or erased) in this
-        view's RawStateTable.
-    */
-    template <class F>
-    void
-    visitWrittenKeys(F&& fn) const
-    {
-        items_.visitKeys(std::forward<F>(fn));
-    }
-
-    /** Optional sink that records every key passed to rawErase, rawInsert, or
-        rawReplace. Set to nullptr to disable.
-    */
-    void
-    setWriteObserver(std::vector<key_type>* sink) noexcept
-    {
-        writeSink_ = sink;
-    }
-
-    /** Optional sink that defers HashRouter SF_EMITTED flag mutations during
-        speculative parallel execution until canonical commit. Set to nullptr
-        to disable.
-    */
-    void
-    setEmittedTxSink(std::vector<key_type>* sink) noexcept
-    {
-        emittedTxSink_ = sink;
-    }
-
-    std::vector<key_type>*
-    emittedTxSink() const noexcept
-    {
-        return emittedTxSink_;
-    }
 
     // ReadView
 

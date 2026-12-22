@@ -26,7 +26,6 @@
 #include <xrpld/app/ledger/LedgerToJson.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/ledger/OrderBookDB.h>
-#include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/ledger/PendingSaves.h>
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/main/Application.h>
@@ -484,16 +483,6 @@ public:
         , grpcServer_(std::make_unique<GRPCServer>(*this))
     {
         initAccountIdCache(config_->getValueFor(SizedItem::accountIdCacheSize));
-
-        // Operator override for optimistic parallel transaction execution.
-        // When [parallel_tx_threads] is omitted the auto-detected default
-        // (min(hardware_concurrency(), 8), or 0 on one core) is kept.
-        if (config_->PARALLEL_TX_THREADS)
-        {
-            int const n = *config_->PARALLEL_TX_THREADS;
-            setDefaultParallelTxThreads(
-                n <= 1 ? std::size_t{0} : static_cast<std::size_t>(n));
-        }
 
         add(m_resourceManager.get());
 

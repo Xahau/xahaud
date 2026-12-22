@@ -21,7 +21,6 @@
 #define RIPPLE_APP_LEDGER_OPENLEDGER_H_INCLUDED
 
 #include <xrpld/app/ledger/Ledger.h>
-#include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/misc/CanonicalTXSet.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/ledger/CachedSLEs.h>
@@ -220,13 +219,6 @@ OpenLedger::apply(
     ApplyFlags flags,
     beast::Journal j)
 {
-    auto const numThreads = getDefaultParallelTxThreads();
-    ParallelExecConfig pcfg;
-    pcfg.numThreads = numThreads;
-
-    // Collect candidate transactions first so we can parallelize large batches
-    // while still guarding against iterator-dereference exceptions.
-    std::vector<std::shared_ptr<STTx const>> batch;
     for (auto iter = txs.begin(); iter != txs.end(); ++iter)
     {
         try
@@ -236,16 +228,9 @@ OpenLedger::apply(
             auto const txId = tx->getTransactionID();
             if (check.txExists(txId))
                 continue;
-            if (numThreads > 1)
-            {
-                batch.push_back(tx);
-            }
-            else
-            {
-                auto const result = apply_one(app, view, tx, true, flags, j);
-                if (result == Result::retry)
-                    retries.insert(tx);
-            }
+            auto const result = apply_one(app, view, tx, true, flags, j);
+            if (result == Result::retry)
+                retries.insert(tx);
         }
         catch (std::exception const& e)
         {
@@ -253,65 +238,23 @@ OpenLedger::apply(
                 << "OpenLedger::apply: Caught exception: " << e.what();
         }
     }
-    if (!batch.empty())
-    {
-        auto const outcomes =
-            applyOpenLedgerTxsParallel(app, view, batch, true, flags, j, pcfg);
-        for (std::size_t i = 0; i < batch.size(); ++i)
-        {
-            if (outcomes[i] == OpenLedgerApplyResult::retry)
-                retries.insert(batch[i]);
-        }
-    }
-
     bool retry = true;
     for (int pass = 0; pass < LEDGER_TOTAL_PASSES; ++pass)
     {
         int changes = 0;
-        if (numThreads > 1 && retries.size() >= pcfg.minBatchSize)
+        auto iter = retries.begin();
+        while (iter != retries.end())
         {
-            std::vector<decltype(retries.begin())> iters;
-            std::vector<std::shared_ptr<STTx const>> retryBatch;
-            iters.reserve(retries.size());
-            retryBatch.reserve(retries.size());
-            for (auto iter = retries.begin(); iter != retries.end(); ++iter)
+            switch (apply_one(app, view, iter->second, retry, flags, j))
             {
-                iters.push_back(iter);
-                retryBatch.push_back(iter->second);
-            }
-            auto const outcomes = applyOpenLedgerTxsParallel(
-                app, view, retryBatch, retry, flags, j, pcfg);
-            for (std::size_t i = 0; i < iters.size(); ++i)
-            {
-                switch (outcomes[i])
-                {
-                    case OpenLedgerApplyResult::success:
-                        ++changes;
-                        [[fallthrough]];
-                    case OpenLedgerApplyResult::failure:
-                        retries.erase(iters[i]);
-                        break;
-                    case OpenLedgerApplyResult::retry:
-                        break;
-                }
-            }
-        }
-        else
-        {
-            auto iter = retries.begin();
-            while (iter != retries.end())
-            {
-                switch (apply_one(app, view, iter->second, retry, flags, j))
-                {
-                    case Result::success:
-                        ++changes;
-                        [[fallthrough]];
-                    case Result::failure:
-                        iter = retries.erase(iter);
-                        break;
-                    case Result::retry:
-                        ++iter;
-                }
+                case Result::success:
+                    ++changes;
+                    [[fallthrough]];
+                case Result::failure:
+                    iter = retries.erase(iter);
+                    break;
+                case Result::retry:
+                    ++iter;
             }
         }
         // A non-retry pass made no changes

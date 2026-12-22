@@ -18,7 +18,6 @@
 //==============================================================================
 
 #include <xrpld/app/ledger/OpenLedger.h>
-#include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/LoadFeeTrack.h>
@@ -31,7 +30,6 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
-#include <unordered_set>
 
 namespace ripple {
 
@@ -1764,53 +1762,6 @@ TxQ::accept(Application& app, OpenView& view)
         }
     };
 
-    std::size_t const numThreads = getDefaultParallelTxThreads();
-    constexpr std::size_t kTxQMinBatch = 32;
-    constexpr std::size_t kTxQMinWave = 4;
-    // Cap TxQ::accept wave workers: accepted waves are small (~50 txs before
-    // the open-ledger fee escalation cuts off), so more than 8 workers only
-    // adds thread-pool dispatch overhead. This keeps 16+ thread hosts at the
-    // 8-thread peak instead of regressing.
-    constexpr std::size_t kTxQMaxWaveThreads = 8;
-    std::size_t const waveThreads =
-        std::min<std::size_t>(numThreads, kTxQMaxWaveThreads);
-    std::size_t const maxWave = std::max<std::size_t>(waveThreads * 8, 64);
-
-    struct WaveEntry
-    {
-        std::shared_ptr<STTx const> txn;
-        AccountID account;
-        SeqProxy seqProxy;
-        TxID txID;
-        FeeLevel64 feeLevel;
-        ApplyFlags flags;
-        std::optional<PreflightResult const> pfresult;
-    };
-
-    std::vector<WaveEntry> waveEntries;
-    std::vector<TxQWaveItem> waveItems;
-    std::vector<TxQWaveOutcome> waveOutcomes;
-    std::vector<uint256> keyBuf;
-    struct KeyFastHash
-    {
-        std::size_t
-        operator()(uint256 const& k) const noexcept
-        {
-            std::size_t h = 0;
-            std::memcpy(&h, k.data(), sizeof(h));
-            return h;
-        }
-    };
-    std::unordered_set<uint256, KeyFastHash> waveKeys;
-    if (numThreads > 1 && byFee_.size() >= kTxQMinBatch)
-    {
-        waveEntries.reserve(maxWave);
-        waveItems.reserve(maxWave);
-        waveOutcomes.reserve(maxWave);
-        keyBuf.reserve(8);
-        waveKeys.reserve(maxWave * 4);
-    }
-
     while (!byReady_.empty())
     {
         auto const candidateIter = byReady_.begin();
@@ -1826,118 +1777,6 @@ TxQ::accept(Application& app, OpenView& view)
                          << " needs at least " << requiredFeeLevel;
         if (feeLevelPaid < requiredFeeLevel)
             break;
-
-        auto& account = byAccount_.at(candidateIter->account);
-
-        // Try to dispatch a pre-grouped wave speculatively in parallel when
-        // the queue has enough backlog to amortize pool dispatch and the
-        // current candidate can start a single-tx-per-account wave.
-        if (numThreads > 1 && byFee_.size() >= kTxQMinBatch &&
-            account.transactions.size() == 1 &&
-            isParallelSafeTxType(candidateIter->txn->getTxnType()) &&
-            !candidateIter->txn->isFieldPresent(sfEmitDetails))
-        {
-            auto const baseRequiredFee = requiredFeeLevel;
-            waveEntries.clear();
-            waveItems.clear();
-            waveKeys.clear();
-
-            for (auto scanIter = candidateIter;
-                 scanIter != byReady_.end() && waveEntries.size() < maxWave;
-                 ++scanIter)
-            {
-                if (scanIter->feeLevel < baseRequiredFee)
-                    break;
-
-                auto const& scanAccount = byAccount_.at(scanIter->account);
-                // If this account has multiple queued txs, applying its front
-                // tx may promote a higher-fee next-sequence tx into byReady_
-                // ahead of later wave entries; stop the wave here so the
-                // sequential path handles the exact promotion order.
-                if (scanAccount.transactions.size() > 1)
-                    break;
-
-                if (!isParallelSafeTxType(scanIter->txn->getTxnType()) ||
-                    scanIter->txn->isFieldPresent(sfEmitDetails))
-                    break;
-
-                extractTxPreGroupKeys(*scanIter->txn, keyBuf);
-                bool collides = false;
-                for (auto const& k : keyBuf)
-                {
-                    if (waveKeys.find(k) != waveKeys.end())
-                    {
-                        collides = true;
-                        break;
-                    }
-                }
-                if (collides)
-                    break;
-
-                for (auto const& k : keyBuf)
-                    waveKeys.insert(k);
-
-                waveEntries.push_back(WaveEntry{
-                    scanIter->txn,
-                    scanIter->account,
-                    scanIter->seqProxy,
-                    scanIter->txID,
-                    scanIter->feeLevel,
-                    scanIter->flags,
-                    scanIter->pfresult});
-            }
-
-            if (waveEntries.size() >= kTxQMinWave)
-            {
-                for (auto const& entry : waveEntries)
-                {
-                    waveItems.push_back(TxQWaveItem{
-                        entry.txn.get(), &*entry.pfresult, entry.flags});
-                }
-
-                // Release TxQ::mutex_ while executing the wave on OpenView so
-                // concurrent readers (getMetrics, getAccountTxs, doRPC, etc.)
-                // are not blocked during transaction execution.
-                lock.unlock();
-                std::size_t const processed = applyTxQWaveParallel(
-                    app,
-                    view,
-                    waveItems,
-                    waveOutcomes,
-                    [&](std::size_t idx) {
-                        auto const req = feeCache.get(view.txCount());
-                        return waveEntries[idx].feeLevel >= req;
-                    },
-                    j_,
-                    waveThreads);
-                lock.lock();
-
-                for (std::size_t idx = 0; idx < processed; ++idx)
-                {
-                    auto const& entry = waveEntries[idx];
-                    auto acctIt = byAccount_.find(entry.account);
-                    if (acctIt == byAccount_.end())
-                        continue;
-                    auto txIt =
-                        acctIt->second.transactions.find(entry.seqProxy);
-                    if (txIt == acctIt->second.transactions.end() ||
-                        txIt->second.txID != entry.txID)
-                        continue;
-
-                    if (waveOutcomes[idx].updatedPreflight)
-                        txIt->second.pfresult.emplace(
-                            *waveOutcomes[idx].updatedPreflight);
-
-                    auto const [txnResult, didApply, _metadata] =
-                        waveOutcomes[idx].result;
-                    handleOutcome(acctIt->second, txIt, txnResult, didApply);
-                }
-
-                if (processed < waveEntries.size())
-                    break;
-                continue;
-            }
-        }
 
         JLOG(j_.trace()) << "Applying queued transaction "
                          << candidateIter->txID << " to open ledger.";

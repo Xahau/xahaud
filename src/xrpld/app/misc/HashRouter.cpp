@@ -19,25 +19,7 @@
 
 #include <xrpld/app/misc/HashRouter.h>
 
-#include <algorithm>
-
 namespace ripple {
-
-namespace {
-thread_local std::vector<uint256> const* tlEmittedOverlay = nullptr;
-}  // namespace
-
-HashRouter::ScopedEmittedOverlay::ScopedEmittedOverlay(
-    std::vector<uint256> const& ids) noexcept
-    : prev_(tlEmittedOverlay)
-{
-    tlEmittedOverlay = &ids;
-}
-
-HashRouter::ScopedEmittedOverlay::~ScopedEmittedOverlay()
-{
-    tlEmittedOverlay = prev_;
-}
 
 auto
 HashRouter::emplace(Shard& shard, uint256 const& key) -> std::pair<Entry&, bool>
@@ -119,12 +101,7 @@ HashRouter::getFlags(uint256 const& key)
     auto& shard = shardFor(key);
     std::lock_guard lock(shard.mutex);
 
-    int flags = emplace(shard, key).first.getFlags();
-    if (auto const* overlay = tlEmittedOverlay; overlay &&
-        !(flags & SF_EMITTED) &&
-        std::find(overlay->begin(), overlay->end(), key) != overlay->end())
-        flags |= SF_EMITTED;
-    return flags;
+    return emplace(shard, key).first.getFlags();
 }
 
 bool

@@ -17,7 +17,6 @@
 */
 //==============================================================================
 
-#include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/shamap/SHAMap.h>
 #include <xrpld/shamap/SHAMapAccountStateLeafNode.h>
 #include <xrpld/shamap/SHAMapInnerNode.h>
@@ -26,7 +25,6 @@
 #include <xrpld/shamap/SHAMapTxLeafNode.h>
 #include <xrpld/shamap/SHAMapTxPlusMetaLeafNode.h>
 #include <xrpl/basics/contract.h>
-#include <array>
 
 #include <atomic>
 
@@ -1254,210 +1252,12 @@ SHAMap::walkSubTree(bool doWrite, NodeObjectType t, FlushSink const* sink)
         return 1;
     }
 
-    node = preFlushNode(std::move(node));
-
-    // When flushing a sufficiently large dirty tree without a custom
-    // non-thread-safe FlushSink, run the CPU-bound tree walk, SHA-512Half
-    // hashing, and serialization in parallel across the root's independent
-    // dirty branches (Phase 1, 100% lock-free), then canonicalize and store
-    // with zero mutex contention (Phase 2).
-    auto const numThreads = getDefaultParallelTxThreads();
-    if (!sink && numThreads > 1)
-    {
-        struct DirtyBranch
-        {
-            int branch;
-            std::shared_ptr<SHAMapTreeNode> child;
-        };
-        std::array<DirtyBranch, branchFactor> dirtyBranches;
-        std::size_t dirtyCount = 0;
-        std::size_t dirtyInnerCount = 0;
-
-        for (int b = 0; b < branchFactor; ++b)
-        {
-            if (node->isEmptyBranch(b))
-                continue;
-            auto child = node->getChild(b);
-            if (child && (child->cowid() != 0))
-            {
-                if (child->isInner())
-                    ++dirtyInnerCount;
-                dirtyBranches[dirtyCount++] = {b, std::move(child)};
-            }
-        }
-
-        if (dirtyCount >= 8 && dirtyInnerCount >= 8)
-        {
-            struct PendingWrite
-            {
-                std::shared_ptr<SHAMapTreeNode> node;
-                std::shared_ptr<SHAMapInnerNode> parent;
-                int branch;
-                Blob serialized;
-            };
-
-            bool const needSerialize = doWrite && !f_.isNullBackend();
-            std::array<std::shared_ptr<SHAMapTreeNode>, branchFactor>
-                flushedChildren;
-            std::array<int, branchFactor> branchFlushed{};
-            std::array<std::vector<PendingWrite>, branchFactor> branchWrites;
-
-            // Phase 1: 100% lock-free parallel hashing + pre-serialization.
-            runOnParallelTxPool(numThreads, dirtyCount, [&](std::size_t idx) {
-                int const b = dirtyBranches[idx].branch;
-                auto sub = preFlushNode(std::move(dirtyBranches[idx].child));
-                int localFlushed = 0;
-                auto& writes = branchWrites[b];
-                if (doWrite)
-                    writes.reserve(64);
-
-                auto recordWrite =
-                    [&](std::shared_ptr<SHAMapTreeNode> const& n,
-                        std::shared_ptr<SHAMapInnerNode> const& par,
-                        int br) {
-                        if (!doWrite)
-                            return;
-                        Blob data;
-                        if (needSerialize)
-                        {
-                            Serializer ser;
-                            n->serializeWithPrefix(ser);
-                            data = std::move(ser.modData());
-                        }
-                        writes.push_back({n, par, br, std::move(data)});
-                    };
-
-                if (!sub->isInner())
-                {
-                    ++localFlushed;
-                    sub->updateHash();
-                    if (!doWrite)
-                        sub->unshare();
-                    recordWrite(sub, node, b);
-                    flushedChildren[b] = std::move(sub);
-                    branchFlushed[b] = localFlushed;
-                    return;
-                }
-
-                using SubStackEntry =
-                    std::pair<std::shared_ptr<SHAMapInnerNode>, int>;
-                std::stack<SubStackEntry, std::vector<SubStackEntry>> subStack;
-                auto cur =
-                    std::static_pointer_cast<SHAMapInnerNode>(std::move(sub));
-                int curPos = 0;
-
-                while (true)
-                {
-                    while (curPos < branchFactor)
-                    {
-                        if (cur->isEmptyBranch(curPos))
-                        {
-                            ++curPos;
-                        }
-                        else
-                        {
-                            int const br = curPos;
-                            auto ch = cur->getChild(curPos++);
-                            if (ch && (ch->cowid() != 0))
-                            {
-                                ch = preFlushNode(std::move(ch));
-                                if (ch->isInner())
-                                {
-                                    subStack.emplace(std::move(cur), br);
-                                    cur = std::static_pointer_cast<
-                                        SHAMapInnerNode>(std::move(ch));
-                                    curPos = 0;
-                                }
-                                else
-                                {
-                                    ++localFlushed;
-                                    XRPL_ASSERT(
-                                        cur->cowid() == cowid_,
-                                        "ripple::SHAMap::walkSubTree : node "
-                                        "cowid do match");
-                                    ch->updateHash();
-                                    if (!doWrite)
-                                        ch->unshare();
-                                    cur->shareChild(br, ch);
-                                    recordWrite(ch, cur, br);
-                                }
-                            }
-                        }
-                    }
-
-                    cur->updateHashDeep();
-                    if (!doWrite)
-                        cur->unshare();
-                    ++localFlushed;
-
-                    if (subStack.empty())
-                    {
-                        recordWrite(cur, node, b);
-                        break;
-                    }
-
-                    auto parent = std::move(subStack.top().first);
-                    curPos = subStack.top().second;
-                    subStack.pop();
-
-                    XRPL_ASSERT(
-                        parent->cowid() == cowid_,
-                        "ripple::SHAMap::walkSubTree : parent cowid do match");
-                    parent->shareChild(curPos, cur);
-                    recordWrite(cur, parent, curPos);
-                    cur = std::move(parent);
-                    ++curPos;
-                }
-
-                flushedChildren[b] = std::move(cur);
-                branchFlushed[b] = localFlushed;
-            });
-
-            // Phase 2: Zero-contention canonicalize + NodeStore writes.
-            for (std::size_t idx = 0; idx < dirtyCount; ++idx)
-            {
-                int const b = dirtyBranches[idx].branch;
-                XRPL_ASSERT(
-                    node->cowid() == cowid_,
-                    "ripple::SHAMap::walkSubTree : root cowid do match");
-                node->shareChild(b, flushedChildren[b]);
-                flushed += branchFlushed[b];
-
-                if (doWrite)
-                {
-                    for (auto& pw : branchWrites[b])
-                    {
-                        pw.node->unshare();
-                        auto canonical = pw.node;
-                        auto const h = canonical->getHash();
-                        canonicalize(h, canonical);
-                        if (canonical != pw.node)
-                            pw.parent->shareChild(pw.branch, canonical);
-                        if (needSerialize)
-                            f_.db().store(
-                                t,
-                                std::move(pw.serialized),
-                                h.as_uint256(),
-                                ledgerSeq_);
-                    }
-                }
-            }
-
-            node->updateHashDeep();
-            node->unshare();
-            if (doWrite)
-                node = std::static_pointer_cast<SHAMapInnerNode>(
-                    writeNode(t, std::move(node), nullptr));
-            ++flushed;
-            root_ = std::move(node);
-            return flushed;
-        }
-    }
-
     // Stack of {parent,index,child} pointers representing
     // inner nodes we are in the process of flushing
     using StackEntry = std::pair<std::shared_ptr<SHAMapInnerNode>, int>;
     std::stack<StackEntry, std::vector<StackEntry>> stack;
+
+    node = preFlushNode(std::move(node));
 
     int pos = 0;
 

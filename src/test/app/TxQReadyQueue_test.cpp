@@ -21,7 +21,6 @@
 #include <test/jtx/envconfig.h>
 #include <test/jtx/ticket.h>
 #include <xrpld/app/ledger/OpenLedger.h>
-#include <xrpld/app/ledger/ParallelTxExecutor.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/LoadFeeTrack.h>
 #include <xrpld/app/misc/TxQ.h>
@@ -43,8 +42,7 @@ namespace test {
 
 // Non-manual unit tests for the TxQ ready-head index (byReady_), the
 // boost::unordered_node_map account table, the mutex release in
-// TxQ::accept(), the incremental open-ledger fee cache, and the parallel
-// wave path inside TxQ::accept().
+// TxQ::accept(), and the incremental open-ledger fee cache.
 class TxQReadyQueue_test : public beast::unit_test::suite
 {
     static std::unique_ptr<Config>
@@ -547,78 +545,6 @@ class TxQReadyQueue_test : public beast::unit_test::suite
     }
 
     void
-    testParallelWavesInAccept()
-    {
-        testcase(
-            "TxQ::accept parallel waves: single-tx accounts, multi-tx stop, "
-            "unsafe types, key collisions");
-        using namespace jtx;
-        if (getDefaultParallelTxThreads() <= 1)
-        {
-            pass();
-            return;
-        }
-
-        Env env(
-            *this,
-            makeConfig(
-                {{"minimum_txn_in_ledger_standalone", "2000"},
-                 {"ledgers_in_queue", "100"},
-                 {"queue_size_min", "5000"},
-                 {"maximum_txn_per_account", "10"}}));
-
-        Account const filler{"wv_filler"};
-        Account const hot{"wv_hot"};
-        env.fund(XRP(100000), noripple(filler, hot));
-        env.close();
-
-        constexpr int kSingles = 48;
-        std::vector<Account> singles;
-        for (int i = 0; i < kSingles; ++i)
-        {
-            singles.emplace_back("wv_s" + std::to_string(i));
-            env.fund(XRP(1000), singles.back());
-        }
-        Account const chain{"wv_chain"};
-        Account const collide{"wv_collide"};
-        Account const unsafe{"wv_unsafe"};
-        env.fund(XRP(10000), noripple(chain, collide, unsafe));
-        env.close();
-        fillLedger(env, filler);
-
-        // 48 single-transaction accounts paying the same hot destination
-        // (destination collisions are detected by TrackingReadView, not by
-        // pre-grouping on the sender), so waves of >= 4 form.
-        for (int i = 0; i < kSingles; ++i)
-            env(pay(singles[i], hot, XRP(1)),
-                fee(drops(40 + (i % 5))),
-                ter(terQUEUED));
-
-        // A multi-tx account in the middle of the fee order stops the wave.
-        auto const chainSeq = env.seq(chain);
-        env(noop(chain), seq(chainSeq), fee(drops(60)), ter(terQUEUED));
-        env(noop(chain), seq(chainSeq + 1), fee(drops(900)), ter(terQUEUED));
-
-        // Two transactions from the same sender collide on the account key.
-        auto const collideSeq = env.seq(collide);
-        env(noop(collide), seq(collideSeq), fee(drops(55)), ter(terQUEUED));
-
-        // A non-parallel-safe transaction type ends a wave.
-        env(noop(unsafe), fee(drops(50)), ter(terQUEUED));
-
-        std::size_t const total = queued(env);
-        BEAST_EXPECT(total == kSingles + 4);
-
-        for (int i = 0; i < 200 && queued(env) > 0; ++i)
-            env.close();
-        BEAST_EXPECT(queued(env) == 0);
-        BEAST_EXPECT(env.seq(chain) == chainSeq + 2);
-        BEAST_EXPECT(env.seq(collide) == collideSeq + 1);
-        for (int i = 0; i < kSingles; ++i)
-            BEAST_EXPECT(queuedFor(env, singles[i]) == 0);
-    }
-
-    void
     testConcurrentReadersDuringAccept()
     {
         testcase("TxQ::mutex_ released during accept(): concurrent readers");
@@ -706,7 +632,6 @@ public:
         testEscalatedFeeStopsAccept();
         testDeferredTicketAndDropLast();
         testAccountMapRehashStability();
-        testParallelWavesInAccept();
         testConcurrentReadersDuringAccept();
     }
 };

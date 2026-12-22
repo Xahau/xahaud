@@ -25,7 +25,6 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <chrono>
 #include <memory>
-#include <set>
 
 namespace ripple {
 
@@ -78,41 +77,6 @@ buildLedger(
     ApplyFlags applyFlags,
     Application& app,
     beast::Journal j);
-
-struct ParallelExecConfig;
-struct ParallelExecStats;
-
-/** Build a new ledger by applying consensus transactions with an explicit
-    parallel thread count (0 = sequential baseline, >= 1 = parallel N threads).
-*/
-std::shared_ptr<Ledger>
-buildLedger(
-    std::shared_ptr<Ledger const> const& parent,
-    NetClock::time_point closeTime,
-    const bool closeTimeCorrect,
-    NetClock::duration closeResolution,
-    Application& app,
-    CanonicalTXSet& txns,
-    std::set<TxID>& failedTxs,
-    beast::Journal j,
-    std::size_t numThreads,
-    ParallelExecStats* stats = nullptr);
-
-/** Build a new ledger by applying consensus transactions with an explicit
-    ParallelExecConfig (thresholds, forceParallel, shadowVerify).
-*/
-std::shared_ptr<Ledger>
-buildLedger(
-    std::shared_ptr<Ledger const> const& parent,
-    NetClock::time_point closeTime,
-    const bool closeTimeCorrect,
-    NetClock::duration closeResolution,
-    Application& app,
-    CanonicalTXSet& txns,
-    std::set<TxID>& failedTxs,
-    beast::Journal j,
-    ParallelExecConfig const& config,
-    ParallelExecStats* stats = nullptr);
 
 }  // namespace ripple
 #endif

@@ -736,16 +736,6 @@ Config::loadFromString(std::string const& fileContents)
                 ": must be between 1 and 1024 inclusive.");
     }
 
-    if (getSingleSection(secConfig, SECTION_PARALLEL_TX_THREADS, strTemp, j_))
-    {
-        PARALLEL_TX_THREADS = beast::lexicalCastThrow<int>(strTemp);
-
-        if (*PARALLEL_TX_THREADS < 0 || *PARALLEL_TX_THREADS > 1024)
-            Throw<std::runtime_error>(
-                "Invalid " SECTION_PARALLEL_TX_THREADS
-                ": must be between 0 and 1024 inclusive.");
-    }
-
     if (getSingleSection(secConfig, SECTION_COMPRESSION, strTemp, j_))
         COMPRESSION = beast::lexicalCastThrow<bool>(strTemp);
 

@@ -27,7 +27,6 @@
 #include <xrpl/beast/container/aged_unordered_map.h>
 
 #include <optional>
-#include <vector>
 
 namespace ripple {
 
@@ -197,29 +196,6 @@ public:
 
     int
     getFlags(uint256 const& key);
-
-    /** Thread-local SF_EMITTED overlay.
-        While a ScopedEmittedOverlay is installed on the calling thread,
-        getFlags() on that thread also reports SF_EMITTED for any id contained
-        in the overlay list, without mutating the shared HashRouter state.
-        Used by the parallel executor's shadow-verify baseline, which captures
-        emitted ids into a local sink instead of flagging them in HashRouter,
-        so the baseline still observes its own emissions. Other threads are
-        unaffected. Overlays nest: the previous overlay is restored on scope
-        exit. The referenced list must outlive the scope.
-    */
-    class ScopedEmittedOverlay
-    {
-    public:
-        explicit ScopedEmittedOverlay(std::vector<uint256> const& ids) noexcept;
-        ~ScopedEmittedOverlay();
-        ScopedEmittedOverlay(ScopedEmittedOverlay const&) = delete;
-        ScopedEmittedOverlay&
-        operator=(ScopedEmittedOverlay const&) = delete;
-
-    private:
-        std::vector<uint256> const* prev_;
-    };
 
     /** Determines whether the hashed item should be relayed.
 

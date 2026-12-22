@@ -293,11 +293,6 @@ public:
     int IO_WORKERS = 0;        // io svc thread count. default: 2
     int PREFETCH_WORKERS = 0;  // prefetch thread count. default: 4
 
-    // Parallel transaction execution thread count ([parallel_tx_threads]).
-    // Unset: auto-detect min(hardware_concurrency(), 8). 0 or 1: disabled
-    // (serial). N > 1: use N threads.
-    std::optional<int> PARALLEL_TX_THREADS;
-
     // Can only be set in code, specifically unit tests
     bool FORCE_MULTI_THREAD = false;
 
