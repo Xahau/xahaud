@@ -228,7 +228,14 @@ public:
 
     boost::asio::signal_set m_signals;
 
-    std::atomic_flag isTimeToStop;
+    // Shutdown signalling. isTimeToStop is polled lock-free via isStopping();
+    // the main thread blocks on stopCond_ in run(). Do not replace this with
+    // std::atomic::wait: libstdc++ 11.2 (gcc-toolset-11, used by the release
+    // builder) can spin forever in atomic::wait when an unrelated atomic that
+    // hashes to the same waiter-pool bucket is notified.
+    std::atomic<bool> isTimeToStop{false};
+    std::mutex stopMutex_;
+    std::condition_variable stopCond_;
 
     std::atomic<bool> checkSigs_;
 
@@ -1444,6 +1451,8 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
         {
             auto setup = setup_ServerHandler(
                 *config_, beast::logstream{m_journal.error()});
+            setup_PWAPolicy(
+                *config_, setup, beast::logstream{m_journal.error()});
             setup.makeContexts();
             serverHandler_->setup(setup, m_journal);
             fixConfigPorts(*config_, serverHandler_->endpoints());
@@ -1597,7 +1606,10 @@ ApplicationImp::run()
         getLoadManager().activateDeadlockDetector();
     }
 
-    isTimeToStop.wait(false, std::memory_order_relaxed);
+    {
+        std::unique_lock lock(stopMutex_);
+        stopCond_.wait(lock, [this] { return isTimeToStop.load(); });
+    }
 
     JLOG(m_journal.debug()) << "Application stopping";
 
@@ -1684,15 +1696,18 @@ ApplicationImp::run()
 void
 ApplicationImp::signalStop(std::string msg)
 {
-    if (!isTimeToStop.test_and_set(std::memory_order_acquire))
     {
-        if (msg.empty())
-            JLOG(m_journal.warn()) << "Server stopping";
-        else
-            JLOG(m_journal.warn()) << "Server stopping: " << msg;
-
-        isTimeToStop.notify_all();
+        std::lock_guard lock(stopMutex_);
+        if (isTimeToStop.exchange(true))
+            return;
     }
+
+    if (msg.empty())
+        JLOG(m_journal.warn()) << "Server stopping";
+    else
+        JLOG(m_journal.warn()) << "Server stopping: " << msg;
+
+    stopCond_.notify_all();
 }
 
 bool
@@ -1710,7 +1725,7 @@ ApplicationImp::checkSigs(bool check)
 bool
 ApplicationImp::isStopping() const
 {
-    return isTimeToStop.test(std::memory_order_relaxed);
+    return isTimeToStop.load(std::memory_order_relaxed);
 }
 
 int

@@ -16,12 +16,13 @@
     OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 */
 //==============================================================================
-#include <test/app/Import_json.h>
 #include <test/jtx.h>
+#include <test/jtx/Import_json.h>
 #include <xrpld/app/hook/HookAPI.h>
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/json/json_writer.h>
+#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAccount.h>
 #include <limits>
@@ -2448,15 +2449,11 @@ public:
             auto& api = hookCtx.api();
             BEAST_EXPECT(
                 api.hook_param_set(
-                       hash,
-                       Bytes(hook::maxHookParameterKeySize() + 1, 1),
-                       Bytes{})
+                       hash, Bytes(maxHookParameterKeySize + 1, 1), Bytes{})
                     .error() == TOO_BIG);
             BEAST_EXPECT(
                 api.hook_param_set(
-                       hash,
-                       Bytes{1},
-                       Bytes(hook::maxHookParameterValueSize() + 1, 1))
+                       hash, Bytes{1}, Bytes(maxHookParameterValueSize + 1, 1))
                     .error() == TOO_BIG);
             BEAST_EXPECT(
                 api.hook_param_set(hash, Bytes{1}, Bytes{1}).error() ==
@@ -4812,6 +4809,17 @@ public:
         BEAST_EXPECT(accid.has_value());
         auto aliceid = alice.id();
         BEAST_EXPECT(accid.value() == Bytes(aliceid.begin(), aliceid.end()));
+
+        // Valid base58check tokens whose payload is not exactly 20 bytes
+        // must be rejected
+        for (std::size_t const len : {1, 19, 21})
+        {
+            std::string const payload(len, '\x01');
+            auto const token = encodeBase58Token(
+                TokenType::AccountID, payload.data(), payload.size());
+            auto const r = api.util_accid(token);
+            BEAST_EXPECT(!r && r.error() == INVALID_ARGUMENT);
+        }
 
         // Bytes outside the base58 alphabet, including >= 0x80, must be
         // rejected wherever they appear (signed-char lookup regression)
