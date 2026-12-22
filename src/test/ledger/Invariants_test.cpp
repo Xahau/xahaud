@@ -135,9 +135,12 @@ class Invariants_test : public beast::unit_test::suite
                 msg.starts_with("Transaction caused an exception");
 #endif
 
-            // A passing check logs no invariant failure.
+            // A passing check must not log an invariant failure.
             if (terExpect != tesSUCCESS)
                 BEAST_EXPECT(hasExpectedPrefix);
+            else
+                BEAST_EXPECT(
+                    msg.find("Invariant failed:") == std::string::npos);
             for (auto const& m : expect_logs)
             {
                 if (sink.messages().str().find(m) == std::string::npos)
@@ -574,10 +577,10 @@ class Invariants_test : public beast::unit_test::suite
         {
             doInvariantCheck(
                 fixEnabled ? failLog : noLog,
-                [&, badFlags, goodFlags](
+                [&, bad = badFlags, good = goodFlags](
                     Account const& A1, Account const& A2, ApplyContext& ac) {
                     Account const A3{"A3"};
-                    return insertPair(ac, A1, A2, A3, badFlags, goodFlags);
+                    return insertPair(ac, A1, A2, A3, bad, good);
                 },
                 XRPAmount{},
                 STTx{ttACCOUNT_SET, [](STObject&) {}},
