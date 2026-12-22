@@ -27,6 +27,8 @@ using GuardLog =
                           << "]: "
 
 // web assembly contains a lot of run length encoding in LEB128 format
+// An encoding that does not fit in 64 bits is refused, rather than shifted
+// by 64 or more, which is undefined behaviour.
 inline uint64_t
 parseLeb128(
     std::vector<unsigned char> const& buf,
@@ -34,17 +36,18 @@ parseLeb128(
     int* end_offset)
 {
     uint64_t val = 0, shift = 0, i = start_offset;
+
     while (i < buf.size())
     {
-        uint64_t b = (uint64_t)(buf[i]);
-        uint64_t last = val;
-        val += (b & 0x7FU) << shift;
-        if (val < last)
-        {
-            // overflow
-            throw std::overflow_error{"leb128 overflow"};
-        }
+        uint64_t const b = (uint64_t)(buf[i]);
         ++i;
+
+        // the tenth byte holds bit 63 only
+        if (shift > 63 || (shift == 63 && (b & 0x7EU)))
+            throw std::overflow_error{"leb128 overflow"};
+
+        val |= (b & 0x7FU) << shift;
+
         if (b & 0x80U)
         {
             shift += 7;
@@ -53,43 +56,45 @@ parseLeb128(
             continue;
         }
         *end_offset = i;
-
         return val;
     }
     return 0;
 }
 
+// As for parseLeb128. The value is sign extended from the top of its last
+// group.
 inline int64_t
 parseSignedLeb128(
     std::vector<unsigned char> const& buf,
     int start_offset,
     int* end_offset)
 {
-    int64_t val = 0;
-    uint64_t shift = 0, i = start_offset;
+    uint64_t val = 0, shift = 0, i = start_offset;
+
     while (i < buf.size())
     {
-        uint64_t b = (uint64_t)(buf[i]);
-        int64_t last = val;
-        val += (b & 0x7FU) << shift;
-        if (val < last)
-        {
-            // overflow
-            throw std::overflow_error{"leb128 overflow"};
-        }
+        uint64_t const b = (uint64_t)(buf[i]);
         ++i;
+
+        // the tenth byte holds bit 63 and six bits of sign extension,
+        // which must all agree with it
+        if (shift > 63 ||
+            (shift == 63 && (b & 0x7FU) != 0x00U && (b & 0x7FU) != 0x7FU))
+            throw std::overflow_error{"leb128 overflow"};
+
+        val |= (b & 0x7FU) << shift;
+        shift += 7;
+
         if (b & 0x80U)
         {
-            shift += 7;
             if (!(i < buf.size()))
                 throw std::length_error{"leb128 short or invalid"};
             continue;
         }
         *end_offset = i;
         if (shift < 64 && (b & 0x40U))
-            val |= (~int64_t{0} << shift);
-
-        return val;
+            val |= (~uint64_t{0} << shift);
+        return static_cast<int64_t>(val);
     }
     return 0;
 }
@@ -266,10 +271,15 @@ compute_wce(
         instruction_count = 1.0;
 
     // the loop multiplier must apply to the execution cost as well, otherwise
-    // an api call inside a loop is only ever charged for a single iteration
-    execution_cost *= multiplier;
-    if (execution_cost < 1.0)
-        execution_cost = 1.0;
+    // an api call inside a loop is only ever charged for a single iteration.
+    // It is applied in integers and rounded up: the ancestors multiply the
+    // result by the parent's bound again, so rounding down here would leave up
+    // to that many units uncharged.
+    execution_cost =
+        (execution_cost * blk->iteration_bound + parent->iteration_bound - 1) /
+        parent->iteration_bound;
+    if (execution_cost < 1)
+        execution_cost = 1;
 
     PRINT_WCE(3);
     return {instruction_count, execution_cost};
@@ -334,6 +344,9 @@ check_guard(
         std::make_unique<WasmBlkInf>(1, 0, (WasmBlkInf*)0, start_offset, true);
 
     WasmBlkInf* current = &(*root);
+
+    // whether the function contains a loop, see the use below
+    bool has_loop = false;
 
     if (DEBUG_GUARD)
         printf("\n\n\nstart of guard analysis for codesec %d\n", codesec);
@@ -414,8 +427,17 @@ check_guard(
                     GUARD_ERROR(
                         "Missing second i32.const after loop instruction");
                 ADVANCE(1);
-                iteration_bound = LEB();  // second param is the iteration
-                                          // bound, which is important here
+                // second param is the iteration bound, which is important
+                // here. i32.const takes a signed LEB128. Read as unsigned, a
+                // negative constant looks like a small bound here while _g
+                // is passed that constant as a uint32_t at runtime, i.e. a
+                // bound of up to 2^32 - 1.
+                int64_t const bound = SIGNED_LEB();
+                if (bound < 1 || bound > hook_api::max_guard_iterations)
+                    GUARD_ERROR(
+                        "Guard call maxiter must be a constant between 1 "
+                        "and 65535.");
+                iteration_bound = static_cast<uint32_t>(bound);
 
                 // guard call
                 REQUIRE(1);
@@ -454,6 +476,7 @@ check_guard(
                     hook_api::loop_head_guard_instructions +
                     (g != import_cost_map.end() ? g->second
                                                 : hook_api::api_call_cost);
+                has_loop = true;
             }
             continue;
         }
@@ -528,7 +551,8 @@ check_guard(
             REQUIRE(1);
             uint64_t callee_idx = LEB();
             // disallow calling of user defined functions inside a hook
-            if (callee_idx > last_import_idx)
+            if (last_import_idx < 0 ||
+                callee_idx > static_cast<uint64_t>(last_import_idx))
             {
                 GUARDLOG(hook::log::CALL_ILLEGAL)
                     << "GuardCheck "
@@ -653,6 +677,16 @@ check_guard(
 
             if (fc_type >= 12 && fc_type <= 17)  // table instructions
             {
+                // table.init, table.copy, table.grow and table.fill each do
+                // an amount of work chosen at runtime, which the instruction
+                // count cannot account for. Hooks cannot make indirect calls,
+                // so they have no use for them.
+                if (fc_type == 12 || fc_type == 14 || fc_type == 15 ||
+                    fc_type == 17)
+                    GUARD_ERROR(
+                        "Table.init, table.copy, table.grow and table.fill "
+                        "instructions are not allowed.");
+
                 LEB();
                 if (fc_type == 12 ||  // table.init
                     fc_type == 14)    // table.copy
@@ -738,7 +772,9 @@ check_guard(
             if (DEBUG_GUARD_VERBOSE)
                 printf("Guard checker - i.const at %d [%x]\n", i, i);
             REQUIRE(1);
-            LEB();
+            // these take a signed constant: a negative i64 is ten bytes long
+            // and does not fit an unsigned 64 bit read
+            SIGNED_LEB();
             continue;
         }
 
@@ -783,7 +819,11 @@ check_guard(
             REQUIRE(1);
             uint64_t v = LEB();
 
-            if (v <= 11)  // memargs only
+            // 92 and 93 are v128.load32_zero and v128.load64_zero. They take
+            // a memarg like the other loads, and reading on without consuming
+            // it leaves the checker parsing immediates as instructions, out
+            // of step with what the VM executes.
+            if (v <= 11 || v == 92U || v == 93U)  // memargs only
             {
                 REQUIRE(1);
                 LEB();
@@ -832,6 +872,17 @@ check_guard(
         max_level = 32;
     auto [instruction_count, execution_cost] =
         compute_wce(&(*root), 0, max_level, &recursion_limit_reached);
+
+    // A loop block is charged its guard once for each iteration it is allowed.
+    // The guard call that goes over the bound runs as well, and ends the
+    // execution, so there is at most one of those however many loops there
+    // are.
+    if (has_loop)
+    {
+        auto const g = import_cost_map.find(guard_func_idx);
+        execution_cost += hook_api::loop_head_guard_instructions +
+            (g != import_cost_map.end() ? g->second : hook_api::api_call_cost);
+    }
     if (recursion_limit_reached)
     {
         GUARDLOG(hook::log::NESTING_LIMIT)
@@ -935,6 +986,7 @@ validateGuards(
     int last_import_number = -1;
     int import_count = 0;
     int last_section_type = 0;
+    bool has_memory = false;  // a memory of at least one page was declared
     for (int i = 8, j = 0; i < wasm.size();)
     {
         if (j == i)
@@ -1228,9 +1280,126 @@ validateGuards(
                 func_type_map[j] = type_idx;
             }
         }
+        else if (section_type == 4)  // table section
+        {
+            // Tables are allocated in full each time the hook is
+            // instantiated, at no cost to the hook, so bound what a hook may
+            // ask for.
+            uint64_t const table_count = parseLeb128(wasm, i, &i);
+            CHECK_SHORT_HOOK();
+            uint64_t table_elements = 0;
+            for (uint64_t t = 0; t < table_count; ++t)
+            {
+                i++;  // reference type
+                CHECK_SHORT_HOOK();
+                uint8_t const limits_type = wasm[i++];
+                CHECK_SHORT_HOOK();
+                if (limits_type > 0x01U)
+                {
+                    GUARDLOG(hook::log::LIMITS_INVALID)
+                        << "Malformed transaction. "
+                        << "Hook declared a table with an unsupported limits "
+                           "type.\n";
+                    return {};
+                }
+                uint64_t const table_min = parseLeb128(wasm, i, &i);
+                CHECK_SHORT_HOOK();
+                if (limits_type == 0x01U)
+                {
+                    parseLeb128(wasm, i, &i);  // maximum
+                    CHECK_SHORT_HOOK();
+                }
+                if (table_min > hook_api::max_table_elements ||
+                    table_elements + table_min > hook_api::max_table_elements)
+                {
+                    GUARDLOG(hook::log::TABLE_EXCESS)
+                        << "Malformed transaction. "
+                        << "Hook declared tables with more than "
+                        << hook_api::max_table_elements
+                        << " elements in total.\n";
+                    return {};
+                }
+                table_elements += table_min;
+            }
+        }
+        else if (section_type == 5)  // memory section
+        {
+            // memory.grow is not allowed, so the declared minimum is all the
+            // memory the hook will ever have.
+            uint64_t const memory_count = parseLeb128(wasm, i, &i);
+            CHECK_SHORT_HOOK();
+            if (memory_count > 1)
+            {
+                GUARDLOG(hook::log::MEMORY_EXCESS)
+                    << "Malformed transaction. "
+                    << "Hook declared more than one memory.\n";
+                return {};
+            }
+            for (uint64_t m = 0; m < memory_count; ++m)
+            {
+                uint8_t const limits_type = wasm[i++];
+                CHECK_SHORT_HOOK();
+                if (limits_type > 0x01U)
+                {
+                    GUARDLOG(hook::log::LIMITS_INVALID)
+                        << "Malformed transaction. "
+                        << "Hook declared a memory with an unsupported limits "
+                           "type.\n";
+                    return {};
+                }
+                uint64_t const memory_min = parseLeb128(wasm, i, &i);
+                CHECK_SHORT_HOOK();
+                if (limits_type == 0x01U)
+                {
+                    parseLeb128(wasm, i, &i);  // maximum
+                    CHECK_SHORT_HOOK();
+                }
+                if (memory_min > hook_api::max_memory_pages)
+                {
+                    GUARDLOG(hook::log::MEMORY_EXCESS)
+                        << "Malformed transaction. "
+                        << "Hook declared a memory of more than "
+                        << hook_api::max_memory_pages << " pages.\n";
+                    return {};
+                }
+                if (memory_min >= 1)
+                    has_memory = true;
+            }
+        }
 
         i = next_section;
         continue;
+    }
+
+    // the import section is optional in the wasm grammar, so its absence must
+    // be rejected here rather than only inside the import section branch
+    if (guard_import_number == -1)
+    {
+        GUARDLOG(hook::log::GUARD_IMPORT)
+            << "Malformed transaction. "
+            << "Hook did not import _g (guard) function"
+            << "\n";
+        return {};
+    }
+
+    // _g and the other hook APIs fail without a memory to read from, so a hook
+    // with none (or an empty one) is never counted or stopped by its guards
+    if (!has_memory)
+    {
+        GUARDLOG(hook::log::MEMORY_MISSING)
+            << "Malformed transaction. "
+            << "Hook did not declare a memory of at least one page"
+            << "\n";
+        return {};
+    }
+
+    if (!hook_func_idx)
+    {
+        GUARDLOG(hook::log::EXPORT_MISSING)
+            << "Malformed transaction. "
+            << "Hook did not export: int64_t hook(uint32_t); "
+            << "\n";
+        return {};
     }
 
     // we must subtract import_count from the hook and cbak function in order to
@@ -1399,7 +1568,7 @@ validateGuards(
                             "param_count: %d param_type: %x\n",
                             j,
                             *hook_func_idx,
-                            *cbak_func_idx,
+                            (cbak_func_idx ? *cbak_func_idx : -1),
                             param_count,
                             param_type);
 
@@ -1471,7 +1640,7 @@ validateGuards(
                             "result_count: %d result_type: %x\n",
                             j,
                             *hook_func_idx,
-                            *cbak_func_idx,
+                            (cbak_func_idx ? *cbak_func_idx : -1),
                             result_count,
                             result_type);
 

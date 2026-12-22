@@ -155,6 +155,17 @@ public:
         return true;
     }
 
+    std::uint32_t
+    getCurrentTime(jtx::Env& env, FeatureBitset features)
+    {
+        auto const& epoch = env.app()
+                                .getLedgerMaster()
+                                .getValidatedLedger()
+                                ->info()
+                                .parentCloseTime.time_since_epoch();
+        return std::chrono::duration_cast<std::chrono::seconds>(epoch).count();
+    }
+
     void
     testEnabled(FeatureBitset features)
     {
@@ -185,14 +196,7 @@ public:
                 withClaimReward ? ter(tesSUCCESS) : ter(temDISABLED);
 
             auto const currentLedger = env.current()->seq();
-            auto const currentTime =
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    env.app()
-                        .getLedgerMaster()
-                        .getValidatedLedger()
-                        ->info()
-                        .parentCloseTime.time_since_epoch())
-                    .count();
+            auto const currentTime = getCurrentTime(env, amend);
 
             // CLAIM
             env(reward::claim(alice),
@@ -731,14 +735,7 @@ public:
 
         // test claim rewards - no opt out
         auto const currentLedger = env.current()->seq();
-        auto const currentTime =
-            std::chrono::duration_cast<std::chrono::seconds>(
-                env.app()
-                    .getLedgerMaster()
-                    .getValidatedLedger()
-                    ->info()
-                    .parentCloseTime.time_since_epoch())
-                .count();
+        auto const currentTime = getCurrentTime(env, supported_amendments());
 
         auto tx = reward::claim(alice);
         env(tx, reward::issuer(Account::master), fee(XRP(1)), ter(tesSUCCESS));
@@ -764,13 +761,7 @@ public:
             // opt in
             auto const currentLedger = env.current()->seq();
             auto const currentTime =
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    env.app()
-                        .getLedgerMaster()
-                        .getValidatedLedger()
-                        ->info()
-                        .parentCloseTime.time_since_epoch())
-                    .count();
+                getCurrentTime(env, supported_amendments());
 
             auto tx = reward::claim(bob);
             env(tx,
@@ -837,16 +828,6 @@ public:
         using namespace jtx;
         using namespace std::literals::chrono_literals;
 
-        auto const getCurrentTime = [&](Env& env) {
-            return std::chrono::duration_cast<std::chrono::seconds>(
-                       env.app()
-                           .getLedgerMaster()
-                           .getValidatedLedger()
-                           ->info()
-                           .parentCloseTime.time_since_epoch())
-                .count();
-        };
-
         // Native Reward Claim
         {
             Env env{*this, features};
@@ -861,7 +842,7 @@ public:
                 fee(XRP(1)));
             env.close();
 
-            auto const currentTime = getCurrentTime(env);
+            auto const currentTime = getCurrentTime(env, features);
             auto const currentLedger = env.current()->seq();
 
             env(reward::claim(alice), reward::issuer(issuer), fee(XRP(1)));
@@ -909,7 +890,7 @@ public:
             env(pay(gw, user, gw["USD"](10000)));
             env.close();
 
-            auto currentTime = getCurrentTime(env);
+            auto currentTime = getCurrentTime(env, features);
             auto currentLedger = env.current()->seq();
 
             env(reward::claim(user),
@@ -977,7 +958,7 @@ public:
             env(pay(gw, user, gw["USD"](10000)));
             env.close();
 
-            auto currentTime = getCurrentTime(env);
+            auto currentTime = getCurrentTime(env, features);
             auto currentLedger = env.current()->seq();
 
             env(reward::claim(user),
@@ -1042,7 +1023,7 @@ public:
                     env.close();
                 }
 
-                auto currentTime = getCurrentTime(env);
+                auto currentTime = getCurrentTime(env, features);
                 auto currentLedger = env.current()->seq();
 
                 env(reward::claim(user),
@@ -1142,6 +1123,52 @@ public:
     }
 
     void
+    testOptOutWithOtherFlags(FeatureBitset features)
+    {
+        testcase("opt-out with other valid flags");
+        using namespace test::jtx;
+
+        // fixClaimRewardOptOutFlags: tfOptOut is tested as a bit, so a valid
+        // extra flag (tfFullyCanonicalSig) must not hide it.
+        for (bool const withFix : {false, true})
+        {
+            Env env{
+                *this,
+                withFix ? features : features - fixClaimRewardOptOutFlags};
+
+            auto const alice = Account("alice");
+            env.fund(XRP(1000), alice);
+            env.close();
+            env(hook(Account::master, {{hso(jtx::genesis::AcceptHook)}}, 0),
+                fee(XRP(1)));
+            env.close();
+
+            // opt-out with no issuer: fix off rejects it as a claim with no
+            // issuer, fix on opts out.
+            env(reward::claim(alice),
+                reward::issuer(Account::master),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
+            env.close();
+            env(reward::claim(alice),
+                txflags(tfOptOut | tfFullyCanonicalSig),
+                withFix ? ter(tesSUCCESS) : ter(temMALFORMED));
+            env.close();
+            BEAST_EXPECT(expectNoRewards(env, alice) == withFix);
+
+            // opt-out with an issuer: fix off runs it as a claim, fix on
+            // rejects it like a plain tfOptOut with an issuer.
+            env(reward::claim(alice),
+                reward::issuer(Account::master),
+                fee(XRP(1)),
+                txflags(tfOptOut | tfFullyCanonicalSig),
+                withFix ? ter(temMALFORMED) : ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(expectNoRewards(env, alice) == withFix);
+        }
+    }
+
+    void
     testWithFeats(FeatureBitset features)
     {
         testEnabled(features);
@@ -1150,6 +1177,7 @@ public:
         testValidNoHook(features);
         testUsingTickets(features);
         testBalanceChanges(features);
+        testOptOutWithOtherFlags(features);
     }
 
 public:
