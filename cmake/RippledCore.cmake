@@ -107,7 +107,6 @@ target_link_libraries(xrpl.libxrpl.protocol PUBLIC
   xrpl.libxrpl.crypto
   xrpl.libxrpl.json
 )
-
 # Level 05
 add_module(xrpl hook)
 target_link_libraries(xrpl.libxrpl.hook PUBLIC xrpl.libxrpl.protocol)
