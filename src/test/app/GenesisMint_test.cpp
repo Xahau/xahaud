@@ -15,10 +15,10 @@
 */
 //==============================================================================
 
-#include <ripple/protocol/Feature.h>
-#include <ripple/protocol/jss.h>
-#include <optional>
 #include <test/jtx.h>
+#include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/jss.h>
+#include <optional>
 
 namespace ripple {
 namespace test {
@@ -133,7 +133,12 @@ struct GenesisMint_test : public beast::unit_test::suite
         using namespace jtx;
         using namespace std::literals::chrono_literals;
 
-        Env env{*this, envconfig(), features};
+        Env env{
+            *this,
+            envconfig(),
+            features,
+            nullptr,
+            beast::severities::kDisabled};
         auto const alice = Account("alice");
         auto const bob = Account("bob");
         auto const invoker = Account("invoker");
@@ -186,9 +191,11 @@ struct GenesisMint_test : public beast::unit_test::suite
                     10123000000ULL);
             }
             auto const postCoins = env.current()->info().drops;
+            auto const txnFee =
+                env.current()->rules().enabled(fixHookAPI20251128) ? 0 : 10;
             BEAST_EXPECT(
                 initCoins - 1'000'000 /* txn fee */
-                    - 10              /* emitted txn fee */
+                    - txnFee          /* emitted txn fee */
                     + 123'000'000     /* minted */
                 == postCoins);
         }
@@ -329,10 +336,7 @@ struct GenesisMint_test : public beast::unit_test::suite
             env.close();
 
             // validate emitted txn
-            auto const txResult = env.current()->rules().enabled(fixXahauV1)
-                ? "tesSUCCESS"
-                : "tecINTERNAL";
-            validateEmittedTxn(env, txResult, __LINE__);
+            validateEmittedTxn(env, "tesSUCCESS", __LINE__);
         }
 
         // missing an amount
@@ -562,39 +566,25 @@ struct GenesisMint_test : public beast::unit_test::suite
             validateEmittedTxn(env, "tesSUCCESS", __LINE__);
         }
 
-        auto const amtResult = env.current()->rules().enabled(fixXahauV1)
-            ? 30000000ULL
-            : 10000000ULL;
         // try to include the same destination twice
-        {
-            auto const txResult = env.current()->rules().enabled(fixXahauV1)
-                ? ter(tesSUCCESS)
-                : ter(tecHOOK_REJECTED);
-            env(invoke::invoke(
-                    invoker,
-                    env.master,
-                    genesis::makeBlob({
-                        {greg.id(),
-                         XRP(10).value(),
-                         std::nullopt,
-                         std::nullopt},
-                        {greg.id(),
-                         XRP(10).value(),
-                         std::nullopt,
-                         std::nullopt},
-                    })),
-                fee(XRP(1)),
-                txResult);
-            env.close();
-            env.close();
-        }
+        env(invoke::invoke(
+                invoker,
+                env.master,
+                genesis::makeBlob({
+                    {greg.id(), XRP(10).value(), std::nullopt, std::nullopt},
+                    {greg.id(), XRP(10).value(), std::nullopt, std::nullopt},
+                })),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+        env.close();
+        env.close();
 
         // check
         {
             auto const le = env.le(keylet::account(greg.id()));
             BEAST_EXPECT(
                 !!le &&
-                le->getFieldAmount(sfBalance).xrp().drops() == amtResult);
+                le->getFieldAmount(sfBalance).xrp().drops() == 30000000ULL);
         }
 
         // trip the supply cap invariant
@@ -619,11 +609,14 @@ struct GenesisMint_test : public beast::unit_test::suite
             auto const le = env.le(keylet::account(greg.id()));
             BEAST_EXPECT(
                 !!le &&
-                le->getFieldAmount(sfBalance).xrp().drops() == amtResult);
+                le->getFieldAmount(sfBalance).xrp().drops() == 30000000ULL);
 
             auto const postCoins = env.current()->info().drops;
+            auto const txnFee =
+                env.current()->rules().enabled(fixHookAPI20251128) ? 0 : 10;
             BEAST_EXPECT(
-                initCoins - 1'000'000 /* txn fee  */ - 10 /* emitted txn fee */
+                initCoins - 1'000'000 /* txn fee  */ -
+                    txnFee /* emitted txn fee */
                 == postCoins);
         }
     }
@@ -688,7 +681,7 @@ public:
         using namespace test::jtx;
         auto const sa = supported_amendments();
         testWithFeats(sa);
-        testWithFeats(sa - fixXahauV1);
+        testWithFeats(sa - fixHookAPI20251128);
     }
 };
 

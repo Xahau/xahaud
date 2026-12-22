@@ -16,17 +16,18 @@
     OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 */
 //==============================================================================
-#include <ripple/app/hook/Enum.h>
-#include <ripple/app/ledger/LedgerMaster.h>
-#include <ripple/app/tx/impl/SetHook.h>
-#include <ripple/json/json_reader.h>
-#include <ripple/json/json_writer.h>
-#include <ripple/protocol/TxFlags.h>
-#include <ripple/protocol/jss.h>
-#include <test/app/Import_json.h>
 #include <test/app/SetHook_wasm.h>
 #include <test/jtx.h>
+#include <test/jtx/Import_json.h>
 #include <test/jtx/hook.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/app/tx/detail/SetHook.h>
+#include <xrpl/hook/Enum.h>
+#include <xrpl/hook/Guard.h>
+#include <xrpl/json/json_reader.h>
+#include <xrpl/json/json_writer.h>
+#include <xrpl/protocol/TxFlags.h>
+#include <xrpl/protocol/jss.h>
 #include <unordered_map>
 
 namespace ripple {
@@ -74,6 +75,23 @@ using JSSMap =
         ripple::sha512Half_s(ripple::Slice(x##_wasm.data(), x##_wasm.size())); \
     [[maybe_unused]] std::string const x##_hash_str = to_string(x##_hash);     \
     [[maybe_unused]] Keylet const x##_keylet = keylet::hookDefinition(x##_hash);
+
+// Class-scope variant: gcc 11 ignores [[maybe_unused]] on data members
+#define HASH_WASM_MEMBER(x)                                                    \
+    uint256 const x##_hash =                                                   \
+        ripple::sha512Half_s(ripple::Slice(x##_wasm.data(), x##_wasm.size())); \
+    std::string const x##_hash_str = to_string(x##_hash);                      \
+    Keylet const x##_keylet = keylet::hookDefinition(x##_hash);
+
+#define EXPECT_HOOK_FEE(x, fee)                               \
+    do                                                        \
+    {                                                         \
+        auto const hookSLE = env.le(x##_keylet);              \
+        BEAST_EXPECTS(                                        \
+            hookSLE->getFieldAmount(sfFee) == XRPAmount{fee}, \
+            "Hook fee mismatch: expected " #fee " got " +     \
+                to_string(hookSLE->getFieldAmount(sfFee)));   \
+    } while (false)
 
 class SetHook0_test : public beast::unit_test::suite
 {
@@ -238,7 +256,12 @@ public:
 
         using namespace jtx;
 
-        Env env{*this, features};
+        Env env{
+            *this,
+            envconfig(),
+            features,
+            nullptr,
+            beast::severities::kDisabled};
 
         auto const alice = Account{"alice"};
         auto const gw = Account{"gateway"};
@@ -279,9 +302,7 @@ public:
         iv[jss::CreateCode] = "";
         jv[jss::Hooks][0U][jss::Hook] = iv;
 
-        bool const fixV1 = env.current()->rules().enabled(fixXahauV1);
-        auto const txResult = fixV1 ? ter(tesSUCCESS) : ter(tefBAD_LEDGER);
-        env(jv, HSFEE, txResult);
+        env(jv, HSFEE, ter(tesSUCCESS));
         env.close();
     }
 
@@ -614,6 +635,19 @@ public:
             env.close();
         }
 
+        // can't set api version (invalid value)
+        {
+            Json::Value iv;
+            iv[jss::HookHash] = accept_hash_str;
+            iv[jss::HookApiVersion] = 1U;
+            jv[jss::Hooks][0U][jss::Hook] = iv;
+            env(jv,
+                M("Hook Install operation cannot set invalid apiversion"),
+                HSFEE,
+                ter(temMALFORMED));
+            env.close();
+        }
+
         // can't set non-existent hook
         {
             Json::Value iv;
@@ -675,6 +709,8 @@ public:
 
         bool const hasHookCanEmit =
             env.current()->rules().enabled(featureHookCanEmit);
+        bool const hasNamedHooks =
+            env.current()->rules().enabled(featureNamedHooks);
 
         auto const alice = Account{"alice"};
         env.fund(XRP(10000), alice);
@@ -710,21 +746,33 @@ public:
             env.close();
         }
 
-        // grants, parameters, hookon, hookcanemit, hookapiversion,
-        // hooknamespace keys must be absent
+        // grants, parameters, hookon, hookonincoming, hookonoutgoing,
+        // hookcanemit, hookapiversion, hooknamespace, hookname keys must be
+        // absent
         for (auto const& [key, value] : JSSMap{
                  {jss::HookGrants, Json::arrayValue},
                  {jss::HookParameters, Json::arrayValue},
                  {jss::HookOn,
                   "000000000000000000000000000000000000000000000000000000000000"
                   "0000"},
+                 {jss::HookOnIncoming,
+                  "000000000000000000000000000000000000000000000000000000000000"
+                  "0000"},
+                 {jss::HookOnOutgoing,
+                  "000000000000000000000000000000000000000000000000000000000000"
+                  "0000"},
                  {jss::HookCanEmit,
                   "000000000000000000000000000000000000000000000000000000000000"
                   "0000"},
                  {jss::HookApiVersion, "0"},
-                 {jss::HookNamespace, to_string(uint256{beast::zero})}})
+                 {jss::HookNamespace, to_string(uint256{beast::zero})},
+                 {jss::HookName, strHex(std::string{"DEADBEEF"})},
+             })
         {
             if (!hasHookCanEmit && key == jss::HookCanEmit)
+                continue;
+
+            if (!hasNamedHooks && key == jss::HookName)
                 continue;
 
             Json::Value iv;
@@ -733,10 +781,41 @@ public:
             jv[jss::Hooks][0U][jss::Hook] = iv;
             env(jv,
                 M("Hook DELETE operation cannot include: grants, params, "
-                  "hookon, hookcanemit, apiversion, namespace"),
+                  "hookon, HookOnIncoming, HookOnOutgoing, hookcanemit, "
+                  "apiversion, namespace, hookname"),
                 HSFEE,
                 ter(temMALFORMED));
             env.close();
+        }
+
+        // malformed grants / parameters
+        {
+            Json::Value grants{Json::arrayValue};
+            grants[0U][jss::Memo] = Json::Value{};
+            grants[0U][jss::Memo][jss::MemoFormat] =
+                strHex(std::string(12, 'a'));
+            grants[0U][jss::Memo][jss::MemoData] = strHex(std::string(12, 'a'));
+
+            Json::Value params{Json::arrayValue};
+            params[0U][jss::HookParameter] = Json::Value{};
+            params[0U][jss::HookParameter][jss::HookParameterName] =
+                strHex(std::string(33, 'a'));
+
+            for (auto const& [key, value] : JSSMap{
+                     {jss::HookGrants, grants},
+                     {jss::HookParameters, params},
+                 })
+            {
+                auto iv = hso_delete();
+                iv[key] = value;
+                jv[jss::Hooks][0U][jss::Hook] = iv;
+                env(jv,
+                    M("Hook DELETE operation cannot include malformed grants "
+                      "or parameters"),
+                    HSFEE,
+                    ter(temMALFORMED));
+                env.close();
+            }
         }
 
         // create and delete single hook
@@ -869,15 +948,19 @@ public:
         using namespace jtx;
         Env env{*this, features};
 
-        bool const fixNS = env.current()->rules().enabled(fixNSDelete);
         bool const hasHookCanEmit =
             env.current()->rules().enabled(featureHookCanEmit);
+        bool const hasNamedHooks =
+            env.current()->rules().enabled(featureNamedHooks);
 
         auto const alice = Account{"alice"};
         env.fund(XRP(10000), alice);
 
         auto const bob = Account{"bob"};
         env.fund(XRP(10000), bob);
+
+        auto const carol = Account{"carol"};
+        env.fund(XRP(10000), carol);
 
         Json::Value jv;
         jv[jss::Account] = alice.human();
@@ -891,13 +974,23 @@ public:
                  {jss::HookOn,
                   "000000000000000000000000000000000000000000000000000000000000"
                   "0000"},
+                 {jss::HookOnIncoming,
+                  "000000000000000000000000000000000000000000000000000000000000"
+                  "0000"},
+                 {jss::HookOnOutgoing,
+                  "000000000000000000000000000000000000000000000000000000000000"
+                  "0000"},
                  {jss::HookCanEmit,
                   "000000000000000000000000000000000000000000000000000000000000"
                   "0000"},
                  {jss::HookApiVersion, "0"},
+                 {jss::HookName, strHex(std::string{"DEADBEEF"})},
              })
         {
             if (!hasHookCanEmit && key == jss::HookCanEmit)
+                continue;
+
+            if (!hasNamedHooks && key == jss::HookName)
                 continue;
 
             Json::Value iv;
@@ -907,10 +1000,43 @@ public:
             jv[jss::Hooks][0U][jss::Hook] = iv;
             env(jv,
                 M("Hook NSDELETE operation cannot include: grants, params, "
-                  "hookon, hookcanemit, apiversion"),
+                  "hookon, hookonincoming, hookonoutgoing, hookcanemit, "
+                  "apiversion, hookname"),
                 HSFEE,
                 ter(temMALFORMED));
             env.close();
+        }
+
+        // malformed grants / parameters
+        {
+            Json::Value grants{Json::arrayValue};
+            grants[0U][jss::Memo] = Json::Value{};
+            grants[0U][jss::Memo][jss::MemoFormat] =
+                strHex(std::string(12, 'a'));
+            grants[0U][jss::Memo][jss::MemoData] = strHex(std::string(12, 'a'));
+
+            Json::Value params{Json::arrayValue};
+            params[0U][jss::HookParameter] = Json::Value{};
+            params[0U][jss::HookParameter][jss::HookParameterName] =
+                strHex(std::string(33, 'a'));
+
+            for (auto const& [key, value] : JSSMap{
+                     {jss::HookGrants, grants},
+                     {jss::HookParameters, params},
+                 })
+            {
+                Json::Value iv;
+                iv[jss::Flags] = hsfNSDELETE;
+                iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+                iv[key] = value;
+                jv[jss::Hooks][0U][jss::Hook] = iv;
+                env(jv,
+                    M("Hook NSDELETE operation cannot include malformed grants "
+                      "or parameters"),
+                    HSFEE,
+                    ter(temMALFORMED));
+                env.close();
+            }
         }
 
         auto const key = uint256::fromVoid(
@@ -962,6 +1088,7 @@ public:
                 data[3] == 'u' && data[4] == 'e' && data[5] == '\0');
 
             BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 2);
+            BEAST_EXPECT((*env.le(alice))[sfHookStateCount] == 1);
         }
 
         // delete the namespace
@@ -990,7 +1117,111 @@ public:
 
             // ensure the state object is gone
             BEAST_EXPECT(!env.le(stateKeylet));
-            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == fixNS ? 1 : 2);
+            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
+            BEAST_EXPECT(!(env.le("alice")->isFieldPresent(sfHookStateCount)));
+        }
+
+        if (env.current()->rules().enabled(featureExtendedHookState))
+        {
+            // Test hook with scaled state data
+            TestHook scaled_state_wasm = wasm[
+                R"[test.hook](
+                #include <stdint.h>
+                extern int32_t _g           (uint32_t id, uint32_t maxiter);
+                extern int64_t accept       (uint32_t read_ptr, uint32_t
+                read_len, int64_t error_code); extern int64_t rollback
+                (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                extern int64_t state_set    (uint32_t read_ptr, uint32_t
+                read_len, uint32_t kread_ptr, uint32_t kread_len);
+
+                extern int64_t util_keylet(uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+                extern int64_t slot_set(uint32_t, uint32_t, uint32_t);
+                extern int64_t slot_subfield(uint32_t, uint32_t, uint32_t);
+                extern int64_t slot(uint32_t, uint32_t, uint32_t);
+                extern int64_t hook_account(uint32_t, uint32_t);
+                extern int64_t util_keylet(uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+                #define SBUF(x) x, sizeof(x)
+                #define TOO_BIG -3
+                #define DOESNT_EXIST -5
+                #define KEYLET_ACCOUNT 3
+
+                #define sfHookStateScale ((1U << 16U) + 21U)
+
+                #define ASSERT(x)\
+                    if (!(x))\
+                        rollback((uint32_t)#x,sizeof(#x),__LINE__)
+                int64_t hook(uint32_t reserved )
+                {
+                    _g(1,1);
+
+                    uint8_t hook_acc[20];
+                    ASSERT(hook_account(hook_acc, 20) == 20);
+                    uint8_t account_keylet[34];
+                    ASSERT(util_keylet(account_keylet, 34, KEYLET_ACCOUNT,
+                    hook_acc, 20, 0,0,0,0) == 34);
+
+                    ASSERT(slot_set(account_keylet, 34, 1) == 1);
+                    slot_subfield(1, sfHookStateScale, 2);
+                    int64_t scale = slot(0,0,2);
+
+                    if (scale == 5) {
+                        ASSERT(state_set(0, 256, SBUF("test1")) == 256);
+                        ASSERT(state_set(0, 256*2, SBUF("test2")) == 256*2);
+                        ASSERT(state_set(0, 256*3, SBUF("test3")) == 256*3);
+                        ASSERT(state_set(0, 256*4, SBUF("test4")) == 256*4);
+                        ASSERT(state_set(0, 256*5, SBUF("test5")) == 256*5);
+                        ASSERT(state_set(0, 256*5+1, SBUF("test")) == TOO_BIG);
+                        accept(0,0,scale);
+                    }
+                    rollback(0,0,scale);
+                }
+            )[test.hook]"];
+
+            HASH_WASM(scaled_state);
+            BEAST_EXPECT(!env.le(carol)->isFieldPresent(sfHookStateCount));
+
+            // Install hook on carol
+            Json::Value jv =
+                ripple::test::jtx::hook(carol, {{hso(scaled_state_wasm)}}, 0);
+            jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
+            jv[jss::Hooks][0U][jss::Hook][jss::HookOn] =
+                to_string(UINT256_BIT[ttACCOUNT_SET]);
+            env(jv, M("Create scaled state hook"), HSFEE, ter(tesSUCCESS));
+            env.close();
+
+            BEAST_EXPECT((*env.le(carol))[sfOwnerCount] == 1);
+            BEAST_EXPECT(!env.le(carol)->isFieldPresent(sfHookStateCount));
+
+            {
+                // HookStateScale => 5
+                Json::Value jv = noop(carol);
+                jv[sfHookStateScale.fieldName] = 5;
+                env(jv, HSFEE);
+                env.close();
+                BEAST_EXPECT((*env.le(carol))[sfOwnerCount] == 1);
+                BEAST_EXPECT(!env.le(carol)->isFieldPresent(sfHookStateCount));
+
+                Json::Value invoke = invoke::invoke(carol);
+                env(invoke, HSFEE);
+                env.close();
+                BEAST_EXPECT((*env.le(carol))[sfOwnerCount] == 26);
+                BEAST_EXPECT((*env.le(carol))[sfHookStateCount] == 5);
+            }
+
+            // Delete namespace to clean up state
+            Json::Value iv;
+            iv[jss::Flags] = hsfNSDELETE;
+            iv[jss::HookNamespace] = ns_str;
+            jv[jss::Hooks][0U][jss::Hook] = iv;
+            env(jv, M("Delete namespace"), HSFEE);
+            env.close();
+
+            // Verify state cleanup
+            BEAST_EXPECT((*env.le(carol))[sfOwnerCount] == 1);
+            BEAST_EXPECT(!env.le(carol)->isFieldPresent(sfHookStateCount));
         }
     }
 
@@ -1042,7 +1273,6 @@ public:
             0x6aU, 0x24U, 0x00U, 0x0bU};
 
         Env env{*this, features};
-        bool const fixNS = env.current()->rules().enabled(fixNSDelete);
 
         auto const bob = Account{"bob"};
         auto const alice = Account{"alice"};
@@ -1075,47 +1305,36 @@ public:
             iv[jss::Flags] = hsfNSDELETE;
             iv[jss::HookNamespace] = to_string(uint256{beast::zero});
             jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, HSFEE, ter(fixNS ? tesPARTIAL : tesSUCCESS));
+            env(jv, HSFEE, ter(tesPARTIAL));
             env.close();
 
             // ensure the directory is still there
             auto const dirKeylet = keylet::hookStateDir(
                 Account("alice").id(), uint256{beast::zero});
-            if (fixNS)
-            {
-                BEAST_EXPECT(env.le(dirKeylet));
-                BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 2);
-            }
-            else
-            {
-                BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 258);
-                BEAST_EXPECT(!env.le(dirKeylet));
-            }
+            BEAST_EXPECT(env.le(dirKeylet));
+            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 2);
         }
 
         // delete the namespace pass 2
-        if (fixNS)
-        {
-            Json::Value jv;
-            jv[jss::Account] = alice.human();
-            jv[jss::TransactionType] = jss::SetHook;
-            jv[jss::Flags] = 0;
-            jv[jss::Hooks] = Json::Value{Json::arrayValue};
-            Json::Value iv;
-            iv[jss::Flags] = hsfNSDELETE;
-            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
-            jv[jss::Hooks][0U][jss::Hook] = iv;
-            env(jv, HSFEE, ter(tesSUCCESS));
-            env.close();
+        Json::Value jv;
+        jv[jss::Account] = alice.human();
+        jv[jss::TransactionType] = jss::SetHook;
+        jv[jss::Flags] = 0;
+        jv[jss::Hooks] = Json::Value{Json::arrayValue};
+        Json::Value iv;
+        iv[jss::Flags] = hsfNSDELETE;
+        iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+        jv[jss::Hooks][0U][jss::Hook] = iv;
+        env(jv, HSFEE, ter(tesSUCCESS));
+        env.close();
 
-            // ensure the directory is gone
-            auto const dirKeylet = keylet::hookStateDir(
-                Account("alice").id(), uint256{beast::zero});
-            BEAST_EXPECT(!env.le(dirKeylet));
+        // ensure the directory is gone
+        auto const dirKeylet =
+            keylet::hookStateDir(Account("alice").id(), uint256{beast::zero});
+        BEAST_EXPECT(!env.le(dirKeylet));
 
-            // ensure the owner count is 1
-            BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
-        }
+        // ensure the owner count is 1
+        BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == 1);
     }
 
     void
@@ -1130,15 +1349,11 @@ public:
             makePageCapConfig(features, 21337, "10", "1000000", "200000", 0),
             features};
 
-        bool const hasFix = env.current()->rules().enabled(fixPageCap);
-
         auto const alice = Account{"alice"};
         env.memoize(alice);
 
         auto const bob = Account{"bob"};
         env.fund(XRP(10000000), bob);
-
-        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
 
         std::string hook =
             "0061736D01000000012A0660057F7F7F7F7F017E60027F7F017E60027F7F017F60"
@@ -1170,18 +1385,1184 @@ public:
             HSFEE);
         env.close();
 
-        env(invoke::invoke(alice),
-            M("test simple"),
-            fee(XRP(1)),
-            ter(tesSUCCESS));
+        auto const preHookCount = (*env.le(alice))[sfHookStateCount];
+        auto const preOwnerCount = (*env.le(alice))[sfOwnerCount];
+
+        env(invoke::invoke(alice), M("test simple"), fee(XRP(1)));
         env.close();
 
         BEAST_EXPECT(
-            (*env.le(alice))[sfHookStateCount] == hasFix ? preHookCount + 200
-                                                         : preHookCount + 64);
-        BEAST_EXPECT(
-            (*env.le(alice))[sfOwnerCount] == hasFix ? preHookCount + 202
-                                                     : preHookCount + 66);
+            (*env.le(alice))[sfHookStateCount] == (preHookCount + 201));
+        BEAST_EXPECT((*env.le(alice))[sfOwnerCount] == (preOwnerCount + 201));
+    }
+
+    void
+    testFeeRPC(jtx::Env& env, Json::Value tx, std::string expected)
+    {
+        auto const jtx = env.jt(tx);
+
+        auto const feeDrops = env.current()->fees().base;
+
+        // build tx_blob
+        Json::Value params;
+        params[jss::tx_blob] = strHex(jtx.stx->getSerializer().slice());
+
+        // fee request
+        auto const jrr = env.rpc("json", "fee", to_string(params));
+        // std::cout << "RESULT: " << jrr << "\n";
+
+        // verify base fee & open ledger fee
+        auto const drops = jrr[jss::result][jss::drops];
+        auto const baseFee = drops[jss::base_fee_no_hooks];
+        BEAST_EXPECT(baseFee == to_string(feeDrops));
+        auto const openLedgerFee = drops[jss::open_ledger_fee];
+        BEAST_EXPECTS(
+            openLedgerFee == expected,
+            "openLedgerFee: " + openLedgerFee.asString() +
+                ", expected: " + expected);
+
+        // verify hooks fee
+        auto const hooksFee = jrr[jss::result][jss::fee_hooks_feeunits];
+        BEAST_EXPECTS(
+            hooksFee == expected,
+            "hooksFee: " + hooksFee.asString() + ", expected: " + expected);
+    }
+
+    void
+    testHookOnV2(FeatureBitset features)
+    {
+        testcase("Test hook on v2");
+        using namespace jtx;
+        Env env{*this, features};
+
+        bool const hookOnV2 = env.current()->rules().enabled(featureHookOnV2) ||
+            env.current()->rules().enabled(featureHookOnV2_1);
+
+        auto const alice = Account{"alice"};
+        auto const bob = Account{"bob"};
+        env.fund(XRP(10000), alice);
+        env.fund(XRP(10000), bob);
+        env.close();
+
+        auto const deleteHook = [&env](Account const& account) {
+            Json::Value jv;
+            jv[jss::Account] = account.human();
+            jv[jss::TransactionType] = jss::SetHook;
+            jv[jss::Flags] = 0;
+            jv[jss::Hooks] = Json::Value{Json::arrayValue};
+            Json::Value iv;
+            iv[jss::CreateCode] = "";
+            iv[jss::Flags] = hsfOVERRIDE;
+            jv[jss::Hooks][0U][jss::Hook] = iv;
+
+            env(jv, M("hook DELETE"), HSFEE);
+            env.close();
+        };
+
+        // Disabled
+        {
+            auto jv = hso(accept_wasm);
+            jv.removeMember(jss::HookOn);
+            jv[jss::HookOnIncoming] =
+                "00000000000000000000000000000000000000000000000000000000000000"
+                "01";
+            jv[jss::HookOnOutgoing] =
+                "00000000000000000000000000000000000000000000000000000000000000"
+                "02";
+            // create
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Create: Disabled"),
+                HSFEE,
+                !hookOnV2 ? ter(temMALFORMED) : ter(tesSUCCESS));
+            deleteHook(alice);
+
+            // install
+            env(ripple::test::jtx::hook(bob, {{hso(accept_wasm)}}, 0),
+                M("Install: Disabled prepare"),
+                HSFEE);
+            env.close();
+            jv[jss::Flags] = hsfOVERRIDE;
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Install: Disabled"),
+                HSFEE,
+                !hookOnV2 ? ter(temMALFORMED) : ter(tesSUCCESS));
+            env.close();
+            deleteHook(alice);
+            deleteHook(bob);
+
+            // update
+            env(ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0),
+                M("Update: Disabled prepare"),
+                HSFEE);
+            env.close();
+            jv[jss::Flags] = hsfOVERRIDE;
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Update: Disabled"),
+                HSFEE,
+                !hookOnV2 ? ter(temMALFORMED) : ter(tesSUCCESS));
+            env.close();
+            deleteHook(alice);
+            deleteHook(bob);
+        }
+
+        // create with no hookOn fields
+        {
+            auto jv = hso(accept_wasm);
+            jv.removeMember(jss::HookOn);
+            jv.removeMember(jss::HookOnIncoming);
+            jv.removeMember(jss::HookOnOutgoing);
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Create with no hookOn fields"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        // create with only HookOnOutgoing
+        {
+            auto jv = hso(accept_wasm);
+            jv.removeMember(jss::HookOn);
+            jv[jss::HookOnOutgoing] =
+                "00000000000000000000000000000000000000000000000000000000000000"
+                "02";
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Create with only HookOnOutgoing"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        // create with HookOn, HookOnIncoming and HookOnOutgoing
+        {
+            auto jv = hso(accept_wasm);
+            jv[jss::HookOnIncoming] =
+                "00000000000000000000000000000000000000000000000000000000000000"
+                "01";
+            jv[jss::HookOnOutgoing] =
+                "00000000000000000000000000000000000000000000000000000000000000"
+                "02";
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Create with HookOn, HookOnIncoming and HookOnOutgoing"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        if (!hookOnV2)
+            return;
+
+        for (int i = 0; i < 3; i++)
+        {
+            if (i == 0)
+            {
+                // Create
+            }
+            if (i == 1)
+            {
+                // Install
+                env(ripple::test::jtx::hook(bob, {{hso(accept_wasm)}}, 0),
+                    M("Install: prepare"),
+                    HSFEE);
+                env.close();
+            }
+            if (i == 2)
+            {
+                // Update
+                env(ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0),
+                    M("Update: prepare"),
+                    HSFEE);
+                env.close();
+            }
+            auto jv = hso(accept_wasm);
+            jv[jss::Flags] = hsfOVERRIDE;
+            jv.removeMember(jss::HookOn);
+
+            for (auto const& key : {jss::HookOnIncoming, jss::HookOnOutgoing})
+            {
+                jv[key] =
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "0000"
+                    "00";
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                    M("Only Incomig/Outgoing HookOn"),
+                    HSFEE,
+                    ter(temMALFORMED));
+
+                jv[jss::HookOn] =
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "0000"
+                    "00";
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                    M("One Incomig/Outgoing HookOn and HookOn"),
+                    HSFEE,
+                    ter(temMALFORMED));
+                jv.removeMember(key);
+                jv.removeMember(jss::HookOn);
+            }
+            // Incoming == Outgoing
+            jv[jss::HookOnIncoming] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000123";
+            jv[jss::HookOnOutgoing] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000123";
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Incoming == Outgoing"),
+                ter(temMALFORMED));
+            jv.removeMember(jss::HookOnIncoming);
+            jv.removeMember(jss::HookOnOutgoing);
+
+            // HookOn and both Fields
+            jv[jss::HookOn] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000000";
+            jv[jss::HookOnIncoming] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000001";
+            jv[jss::HookOnOutgoing] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000002";
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("HookOn and both Fields"),
+                ter(temMALFORMED));
+            deleteHook(alice);
+            deleteHook(bob);
+        }
+
+        // Execution
+        for (int i = 1; i < 3; i++)
+        {
+            if (i == 0)
+            {
+                // HookOn from HookDefinition object
+            }
+            if (i == 1)
+            {
+                // HookOn from Hook Object (definition: incoming/outgoing)
+                auto jv = hso(accept_wasm);
+                jv.removeMember(jss::HookOn);
+                jv[jss::HookOnIncoming] =
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "000000";
+                jv[jss::HookOnOutgoing] =
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "000001";
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                    M("Execution: Install"),
+                    HSFEE);
+                env.close();
+            }
+            if (i == 2)
+            {
+                // HookOn from Hook Object (definition: HookOn)
+                auto jv = hso(accept_wasm);
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                    M("Execution: Install"),
+                    HSFEE);
+                env.close();
+            }
+
+            auto jv = hso(accept_wasm);
+            jv.removeMember(jss::HookOn);
+            jv[jss::Flags] = hsfOVERRIDE;
+            jv[jss::HookOnIncoming] =
+                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffffbfff"
+                "ff";  // Invoke high
+            jv[jss::HookOnOutgoing] =
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffbfff"
+                "fe";  // Payment high
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Execution: Install"),
+                HSFEE);
+            env.close();
+
+            auto hookExecuted = [this, &env]() -> bool {
+                auto meta = env.meta();
+                BEAST_EXPECT(meta);
+                return meta->isFieldPresent(sfHookExecutions);
+            };
+
+            // Check Incoming high
+            env(invoke::invoke(bob),
+                invoke::dest(alice),
+                M("Incoming high"),
+                fee(XRP(1)));
+            env.close();
+            BEAST_EXPECT(hookExecuted());
+            // Check Incoming low
+            env(pay(bob, alice, XRP(1)), M("Incoming low"), fee(XRP(1)));
+            env.close();
+            BEAST_EXPECT(!hookExecuted());
+            // Check Outgoing high
+            env(pay(alice, bob, XRP(1)), M("Outgoing high"), fee(XRP(1)));
+            env.close();
+            BEAST_EXPECT(hookExecuted());
+            // Check Outgoing low
+            env(invoke::invoke(alice), M("Outgoing high"), fee(XRP(1)));
+            env.close();
+            BEAST_EXPECT(!hookExecuted());
+            deleteHook(alice);
+        }
+
+        {
+            // sfHookOn from Hook Object (definition: incoming/outgoing)
+            {
+                auto jv = hso(accept_wasm);
+                jv.removeMember(jss::HookOn);
+                jv[jss::HookOnIncoming] =
+                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                    "bfffff";  // Invoke high
+                jv[jss::HookOnOutgoing] =
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    "bffffe";  // Payment high
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                    M("Execution: Install"),
+                    HSFEE);
+                env.close();
+            }
+
+            auto jv = hso(accept_wasm);
+            jv[jss::Flags] = hsfOVERRIDE;
+            jv[jss::HookOn] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000000";
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                M("Execution: Install"),
+                HSFEE);
+            env.close();
+
+            auto hookExecuted = [this, &env]() -> bool {
+                auto meta = env.meta();
+                BEAST_EXPECT(meta);
+                return meta->isFieldPresent(sfHookExecutions);
+            };
+
+            // Check Incoming high
+            env(invoke::invoke(bob),
+                invoke::dest(alice),
+                M("Incoming high"),
+                fee(XRP(1)));
+            env.close();
+            BEAST_EXPECT(hookExecuted());
+            // Check Incoming low
+            env(pay(bob, alice, XRP(1)), M("Incoming low"), fee(XRP(1)));
+            env.close();
+            BEAST_EXPECT(hookExecuted());
+            // Check Outgoing high
+            env(pay(alice, bob, XRP(1)), M("Outgoing high"), fee(XRP(1)));
+            env.close();
+            BEAST_EXPECT(hookExecuted());
+            // Check Outgoing low
+            env(invoke::invoke(alice), M("Outgoing high"), fee(XRP(1)));
+            env.close();
+            BEAST_EXPECT(hookExecuted());
+            deleteHook(alice);
+        }
+
+        for (auto const& withFix : {false, true})
+        {
+            // test featureHookOnV2_1 preflight
+            auto f = features - featureHookOnV2 - featureHookOnV2_1;
+            if (withFix)
+                f = f | featureHookOnV2_1;
+            else
+                f = f | featureHookOnV2;
+            Env env{*this, f};
+
+            env.fund(XRP(10000), alice, bob);
+            env.close();
+
+            TER const expected =
+                env.current()->rules().enabled(featureHookOnV2_1)
+                ? TER(temMALFORMED)
+                : TER(tesSUCCESS);
+
+            // 0. only one direction HookOn is not allowed
+            for (auto const& key : {jss::HookOnIncoming, jss::HookOnOutgoing})
+            {
+                auto noopJv = Json::Value{};
+                noopJv[key] =
+                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                    "bfffff";
+
+                env(ripple::test::jtx::hook(alice, {{noopJv}}, 0),
+                    M("Lone direction HookOn NOOP"),
+                    HSFEE,
+                    ter(expected));
+                env.close();
+
+                if (!withFix)
+                    BEAST_EXPECT(!env.le(keylet::hook(alice)));
+            }
+
+            // 1. Create Hook with HookOnIncoming/Outgoing to alice
+            auto jv = hso(accept_wasm);
+            jv.removeMember(jss::HookOn);
+            jv[jss::HookOnIncoming] =
+                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                "bfffff";  // Invoke high
+            jv[jss::HookOnOutgoing] =
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                "bffffe";  // Payment high
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+            env.close();
+
+            // 2. Install Hook with HookOn, Incoming/Outgoing to bob
+            jv = Json::Value{};
+            jv[jss::HookHash] = accept_hash_str;
+            jv[jss::Flags] = hsfOVERRIDE;
+            jv[jss::HookOn] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000000";
+            jv[jss::HookOnIncoming] =
+                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                "bfffff";  // Invoke high
+            jv[jss::HookOnOutgoing] =
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                "bffffe";  // Payment high
+            env(ripple::test::jtx::hook(bob, {{jv}}, 0), HSFEE, ter(expected));
+            env.close();
+
+            // 3. Update Hook with HookOn, Incoming/Outgoing to alice
+            jv = Json::Value{};
+            jv[jss::HookOn] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000000";
+            jv[jss::HookOnIncoming] =
+                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                "bfffff";  // Invoke high
+            jv[jss::HookOnOutgoing] =
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                "bffffe";  // Payment high
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0),
+                HSFEE,
+                ter(expected));
+            env.close();
+        }
+
+        for (auto const& withFix : {false, true})
+        {
+            // test featureHookOnV2_1 install/update
+            auto f = features - featureHookOnV2 - featureHookOnV2_1;
+            if (withFix)
+                f = f | featureHookOnV2_1;
+            else
+                f = f | featureHookOnV2;
+
+            {
+                // install:: HookDefinition: HookOn -> Hook:Incoming/Outgoing
+                // update:: Hook: HookOn -> Hook:Incoming/Outgoing
+                Env env{*this, f};
+
+                env.fund(XRP(10000), alice, bob);
+                env.close();
+
+                // Create Hook with HookOn to alice
+                auto jv = hso(accept_wasm);
+                jv.removeMember(jss::HookOn);
+                jv[jss::HookOn] =
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "000000";
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env.close();
+
+                // Install Hook with Incoming/Outgoing to bob
+                jv = Json::Value{};
+                jv[jss::HookHash] = accept_hash_str;
+                jv[jss::Flags] = hsfOVERRIDE;
+                jv[jss::HookOnIncoming] =
+                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                    "bfffff";  // Invoke high
+                jv[jss::HookOnOutgoing] =
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    "bffffe";  // Payment high
+                env(ripple::test::jtx::hook(bob, {{jv}}, 0), HSFEE);
+                env.close();
+                {
+                    auto const hooksObj = env.le(keylet::hook(bob));
+                    BEAST_EXPECT(hooksObj && hooksObj->isFieldPresent(sfHooks));
+                    auto const& hooks = hooksObj->getFieldArray(sfHooks);
+                    BEAST_EXPECT(hooks.size() == 1);
+                    auto const& h = hooks[0];
+                    BEAST_EXPECT(!h.isFieldPresent(sfHookOn));
+                    BEAST_EXPECT(h.isFieldPresent(sfHookOnOutgoing));
+                    BEAST_EXPECT(h.isFieldPresent(sfHookOnIncoming));
+                }
+
+                // Update Hook with HookOn, Incoming/Outgoing to alice
+                jv = Json::Value{};
+                jv[jss::HookOnIncoming] =
+                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                    "bfffff";  // Invoke high
+                jv[jss::HookOnOutgoing] =
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    "bffffe";  // Payment high
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env.close();
+                {
+                    auto const hooksObj = env.le(keylet::hook(alice));
+                    BEAST_EXPECT(hooksObj && hooksObj->isFieldPresent(sfHooks));
+                    auto const& hooks = hooksObj->getFieldArray(sfHooks);
+                    BEAST_EXPECT(hooks.size() == 1);
+                    auto const& h = hooks[0];
+                    BEAST_EXPECT(!h.isFieldPresent(sfHookOn));
+                    BEAST_EXPECT(h.isFieldPresent(sfHookOnOutgoing));
+                    BEAST_EXPECT(h.isFieldPresent(sfHookOnIncoming));
+                }
+
+                // Re-update Hook with HookOn, Incoming/Outgoing to alice
+                jv = Json::Value{};
+                jv[jss::HookOn] =
+                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                    "bfffff";
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env.close();
+                {
+                    auto const hooksObj = env.le(keylet::hook(alice));
+                    BEAST_EXPECT(hooksObj && hooksObj->isFieldPresent(sfHooks));
+                    auto const& hooks = hooksObj->getFieldArray(sfHooks);
+                    BEAST_EXPECT(hooks.size() == 1);
+                    auto const& h = hooks[0];
+                    BEAST_EXPECT(h.isFieldPresent(sfHookOn));
+                    if (withFix)
+                    {
+                        BEAST_EXPECT(!h.isFieldPresent(sfHookOnOutgoing));
+                        BEAST_EXPECT(!h.isFieldPresent(sfHookOnIncoming));
+                    }
+                    else
+                    {
+                        BEAST_EXPECT(h.isFieldPresent(sfHookOnOutgoing));
+                        BEAST_EXPECT(h.isFieldPresent(sfHookOnIncoming));
+                    }
+                }
+            }
+
+            {
+                // install:: HookDefinition: Incoming/Outgoing -> Hook:HookOn
+                // update:: Hook: Incoming/Outgoing -> Hook:HookOn
+                Env env{*this, f};
+
+                env.fund(XRP(10000), alice, bob);
+                env.close();
+
+                // Create Hook with HookOn to alice
+                auto jv = hso(accept_wasm);
+                jv.removeMember(jss::HookOn);
+                jv[jss::HookOnIncoming] =
+                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                    "bfffff";  // Invoke high
+                jv[jss::HookOnOutgoing] =
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    "bffffe";  // Payment high
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env.close();
+
+                // Install Hook with Incoming/Outgoing to bob
+                jv = Json::Value{};
+                jv[jss::HookHash] = accept_hash_str;
+                jv[jss::Flags] = hsfOVERRIDE;
+                jv[jss::HookOn] =
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "000000";
+                env(ripple::test::jtx::hook(bob, {{jv}}, 0), HSFEE);
+                env.close();
+                {
+                    auto const hooksObj = env.le(keylet::hook(bob));
+                    BEAST_EXPECT(hooksObj && hooksObj->isFieldPresent(sfHooks));
+                    auto const& hooks = hooksObj->getFieldArray(sfHooks);
+                    BEAST_EXPECT(hooks.size() == 1);
+                    auto const& h = hooks[0];
+                    BEAST_EXPECT(h.isFieldPresent(sfHookOn));
+                    BEAST_EXPECT(!h.isFieldPresent(sfHookOnOutgoing));
+                    BEAST_EXPECT(!h.isFieldPresent(sfHookOnIncoming));
+                }
+
+                // Update Hook with HookOn, Incoming/Outgoing to alice
+                jv = Json::Value{};
+                jv[jss::HookOn] =
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "000000";
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env.close();
+                {
+                    auto const hooksObj = env.le(keylet::hook(alice));
+                    BEAST_EXPECT(hooksObj && hooksObj->isFieldPresent(sfHooks));
+                    auto const& hooks = hooksObj->getFieldArray(sfHooks);
+                    BEAST_EXPECT(hooks.size() == 1);
+                    auto const& h = hooks[0];
+                    if (withFix)
+                        BEAST_EXPECT(h.isFieldPresent(sfHookOn));
+                    // Cause different results between gcc and clang due to
+                    // undefined behavior so we don't test it
+                    // else
+                    //     BEAST_EXPECT(!h.isFieldPresent(sfHookOn));
+                    BEAST_EXPECT(!h.isFieldPresent(sfHookOnOutgoing));
+                    BEAST_EXPECT(!h.isFieldPresent(sfHookOnIncoming));
+                }
+
+                // Re-update Hook with HookOn, Incoming/Outgoing to alice
+                jv = Json::Value{};
+                jv[jss::HookOnIncoming] =
+                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                    "bffff0";  // Invoke high
+                jv[jss::HookOnOutgoing] =
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    "bffff1";  // Payment high
+                env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+                env.close();
+                {
+                    auto const hooksObj = env.le(keylet::hook(alice));
+                    BEAST_EXPECT(hooksObj && hooksObj->isFieldPresent(sfHooks));
+                    auto const& hooks = hooksObj->getFieldArray(sfHooks);
+                    BEAST_EXPECT(hooks.size() == 1);
+                    auto const& h = hooks[0];
+                    if (withFix)
+                        BEAST_EXPECT(!h.isFieldPresent(sfHookOn));
+                    // Cause different results between gcc and clang due to
+                    // undefined behavior so we don't test it
+                    // else
+                    //     BEAST_EXPECT(h.isFieldPresent(sfHookOn));
+                    BEAST_EXPECT(h.isFieldPresent(sfHookOnOutgoing));
+                    BEAST_EXPECT(h.isFieldPresent(sfHookOnIncoming));
+                }
+            }
+        }
+
+        // Fee RPC
+        {
+            auto jv = hso(accept_wasm);
+            jv.removeMember(jss::HookOn);
+            jv[jss::HookOnIncoming] =
+                "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                "bfffff";  // Invoke high
+            jv[jss::HookOnOutgoing] =
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                "bffffe";  // Payment high
+            env(ripple::test::jtx::hook(alice, {{jv}}, 0), HSFEE);
+            env.close();
+
+            {
+                // incoming high
+                auto tx = invoke::invoke(bob);
+                tx[jss::Destination] = alice.human();
+                std::string const feeResult = "19";
+                testFeeRPC(env, tx, feeResult);
+            }
+            {
+                // incoming low
+                auto tx = pay(bob, alice, XRP(1));
+                std::string const feeResult = "10";
+                testFeeRPC(env, tx, feeResult);
+            }
+            {
+                // outgoing high
+                auto tx = pay(alice, bob, XRP(1));
+                std::string const feeResult = "19";
+                testFeeRPC(env, tx, feeResult);
+            }
+            {
+                // outgoing low
+                auto tx = invoke::invoke(alice);
+                std::string const feeResult = "10";
+                testFeeRPC(env, tx, feeResult);
+            }
+        }
+    }
+
+    void
+    testHookName(FeatureBitset features)
+    {
+        testcase("Test hook name");
+        using namespace jtx;
+
+        auto const alice = Account{"alice"};
+        auto const bob = Account{"bob"};
+        auto const charlie = Account{"charlie"};
+        auto const USD = alice["USD"];
+
+        Env env{*this, features};
+
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        // Invalid hook name (length=3,17, not utf-8)
+        for (auto const name : {
+                 "414243",                              // ABC (length=3)
+                 "4142434445464748494A4B4C4D4E4F5051",  // ABCDEFGHIJKLMNOPQ
+                                                        // (length=17)
+                 "DEADBEEF",                            // not utf-8
+             })
+        {
+            auto jvh = hso(accept_wasm);
+            jvh[jss::HookName] = name;
+            env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+                M("Hook name must be between 8 and 32 hex characters and be a "
+                  "valid UTF-8 string"),
+                HSFEE,
+                features[featureNamedHooks] ? ter(temMALFORMED)
+                                            : ter(temDISABLED));
+
+            auto jvi = invoke::invoke(alice);
+            jvi[jss::HookName] = name;
+            env(jvi,
+                M("Call named hook with the invalid hook name"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        if (!features[featureNamedHooks])
+            return;
+
+        {
+            /// Create, Install, Update named Hook
+            Env env{*this, features};
+
+            env.fund(XRP(10000), alice, bob, charlie);
+            env.close();
+
+            // Create with hook name
+            auto jvh = hso(accept_wasm);
+            jvh[jss::HookName] = "41424344";
+            env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+                M("Create named hook"),
+                HSFEE);
+            env.close();
+
+            // Check hook definition
+            {
+                auto const hookDef =
+                    env.le(keylet::hookDefinition(accept_hash));
+                BEAST_EXPECT(hookDef);
+                BEAST_EXPECT(!hookDef->isFieldPresent(sfHookName));
+            }
+            // Check Hook
+            {
+                auto const hooks = env.le(keylet::hook(alice));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(hooksArray[0].isFieldPresent(sfHookName));
+                BEAST_EXPECT(
+                    strHex(hooksArray[0].getFieldVL(sfHookName)) == "41424344");
+            }
+
+            // install with hook name
+            jvh[jss::HookName] = "41424344";
+            env(ripple::test::jtx::hook(bob, {{jvh}}, 0),
+                M("Install named hook"),
+                HSFEE);
+            env.close();
+            // Check Hook
+            {
+                auto const hooks = env.le(keylet::hook(bob));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(hooksArray[0].isFieldPresent(sfHookName));
+                BEAST_EXPECT(
+                    strHex(hooksArray[0].getFieldVL(sfHookName)) == "41424344");
+            }
+
+            // install without hook name
+            jvh.removeMember(jss::HookName);
+            env(ripple::test::jtx::hook(charlie, {{jvh}}, 0),
+                M("Install non-named hook"),
+                HSFEE);
+            env.close();
+            // Check Hook
+            {
+                auto const hooks = env.le(keylet::hook(charlie));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(!hooksArray[0].isFieldPresent(sfHookName));
+            }
+
+            // Update named hook to non-named hook
+            jvh[jss::HookName] = "";
+            jvh[jss::Flags] = hsfOVERRIDE;
+            env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+                M("Update named hook to non-named hook"),
+                HSFEE);
+            env.close();
+            // Check Hook
+            {
+                auto const hooks = env.le(keylet::hook(alice));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(!hooksArray[0].isFieldPresent(sfHookName));
+            }
+
+            // Update named hook to named hook
+            jvh[jss::HookName] = "4142434445";
+            jvh[jss::Flags] = hsfOVERRIDE;
+            env(ripple::test::jtx::hook(bob, {{jvh}}, 0),
+                M("Update non-named hook to named hook"),
+                HSFEE);
+            env.close();
+            // Check Hook
+            {
+                auto const hooks = env.le(keylet::hook(bob));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(hooksArray[0].isFieldPresent(sfHookName));
+                BEAST_EXPECT(
+                    strHex(hooksArray[0].getFieldVL(sfHookName)) ==
+                    "4142434445");
+            }
+
+            // Update non-named hook to named hook
+            jvh[jss::HookName] = "41424344";
+            jvh[jss::Flags] = hsfOVERRIDE;
+            env(ripple::test::jtx::hook(charlie, {{jvh}}, 0),
+                M("Update non-named hook to named hook"),
+                HSFEE);
+            env.close();
+            // Check Hook
+            {
+                auto const hooks = env.le(keylet::hook(charlie));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(hooksArray[0].isFieldPresent(sfHookName));
+                BEAST_EXPECT(
+                    strHex(hooksArray[0].getFieldVL(sfHookName)) == "41424344");
+            }
+        }
+
+        {
+            /// Rename and remove the HookName with HookName-only updates
+            Env env{*this, features};
+
+            env.fund(XRP(10000), alice);
+            env.close();
+
+            // Create with hook name
+            auto jvh = hso(accept_wasm);
+            jvh[jss::HookName] = "41424344";
+            env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+                M("Create named hook"),
+                HSFEE);
+            env.close();
+
+            auto const hookNameOnlyUpdate = [&](std::string const& name) {
+                Json::Value jv;
+                jv[jss::Account] = alice.human();
+                jv[jss::TransactionType] = jss::SetHook;
+                jv[jss::Flags] = 0;
+                jv[jss::Hooks] = Json::Value{Json::arrayValue};
+                Json::Value iv;
+                iv[jss::HookName] = name;
+                jv[jss::Hooks][0U][jss::Hook] = iv;
+                return jv;
+            };
+
+            // Rename: update carrying only a non-empty sfHookName
+            env(hookNameOnlyUpdate("4142434445"),
+                M("Rename hook with a HookName-only update"),
+                HSFEE);
+            env.close();
+            {
+                auto const hooks = env.le(keylet::hook(alice));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(hooksArray[0].isFieldPresent(sfHookName));
+                BEAST_EXPECT(
+                    strHex(hooksArray[0].getFieldVL(sfHookName)) ==
+                    "4142434445");
+            }
+
+            // Remove: update carrying only an empty sfHookName
+            env(hookNameOnlyUpdate(""),
+                M("Remove hook name with a HookName-only update"),
+                HSFEE);
+
+            // In the same open ledger as the removal: the open view hands
+            // the next transaction the very sfHooks entry the SetHook just
+            // modified, so the fee calculation and the hook chain must
+            // tolerate the removed name. This is the path that crashed the
+            // node at submit, and crashed every validator replaying the
+            // pair while building the ledger.
+            {
+                auto jv = invoke::invoke(alice);
+                auto const expectedFee =
+                    calculateBaseFee(*env.current(), *env.jt(jv).stx);
+                BEAST_EXPECT(expectedFee == drops(19));
+                env(jv,
+                    M("Invoke in the same open ledger as the removal"),
+                    HSFEE);
+            }
+            env.close();
+            {
+                auto const hookExecutions =
+                    env.meta()->getFieldArray(sfHookExecutions);
+                BEAST_EXPECT(hookExecutions.size() == 1);
+                BEAST_EXPECT(
+                    hookExecutions[0].getFieldH256(sfHookHash) == accept_hash);
+            }
+            {
+                auto const hooks = env.le(keylet::hook(alice));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(!hooksArray[0].isFieldPresent(sfHookName));
+            }
+
+            // The now non-named hook must still be charged for and
+            // executed by transactions in later ledgers, where the entry
+            // is re-read from its serialized form.
+            {
+                auto jv = invoke::invoke(alice);
+                auto const expectedFee =
+                    calculateBaseFee(*env.current(), *env.jt(jv).stx);
+                BEAST_EXPECT(expectedFee == drops(19));
+                env(jv, M("Invoke after removing the hook name"), HSFEE);
+                env.close();
+                auto const hookExecutions =
+                    env.meta()->getFieldArray(sfHookExecutions);
+                BEAST_EXPECT(hookExecutions.size() == 1);
+                BEAST_EXPECT(
+                    hookExecutions[0].getFieldH256(sfHookHash) == accept_hash);
+            }
+
+            // Removing the name of a hook that has none must be a no-op,
+            // not a thrown FieldErr (-> tefEXCEPTION): makeFieldAbsent on
+            // the untemplated entry throws when the field is missing.
+            env(hookNameOnlyUpdate(""),
+                M("Remove hook name again (no-op)"),
+                HSFEE);
+            env.close();
+            {
+                auto const hooks = env.le(keylet::hook(alice));
+                BEAST_EXPECT(hooks && hooks->isFieldPresent(sfHooks));
+                auto const& hooksArray = hooks->getFieldArray(sfHooks);
+                BEAST_EXPECT(hooksArray.size() == 1);
+                BEAST_EXPECT(!hooksArray[0].isFieldPresent(sfHookName));
+            }
+        }
+
+        // Install named hook
+        auto jvh = hso(accept_wasm);
+        jvh[jss::HookName] = "41424344";
+        jvh[jss::Flags] = hsfCOLLECT;
+        auto jvh2 = hso(accept2_wasm);
+        jvh2[jss::Flags] = hsfCOLLECT;
+        env(ripple::test::jtx::hook(alice, {{jvh, jvh2}}, 0),
+            M("Install named hook"),
+            HSFEE);
+        env.close();
+
+        //
+        // Test Strong
+        //
+        // Call named hook without specifying the hook name
+        {
+            auto jv = invoke::invoke(alice);
+            auto expectedFee =
+                calculateBaseFee(*env.current(), *env.jt(jv).stx);
+            BEAST_EXPECT(expectedFee == drops(19));
+            env(jv,
+                M("Call named hook without specifying the hook name"),
+                HSFEE);
+            env.close();
+            // execute only non-named hook
+            auto const hookExecutions =
+                env.meta()->getFieldArray(sfHookExecutions);
+            BEAST_EXPECT(hookExecutions.size() == 1);
+            BEAST_EXPECT(
+                hookExecutions[0].getFieldH256(sfHookHash) == accept2_hash);
+        }
+
+        // Call named hook with the wrong hook name
+        {
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "41424345";
+            auto expectedFee =
+                calculateBaseFee(*env.current(), *env.jt(jv).stx);
+            BEAST_EXPECT(expectedFee == drops(19));
+            env(jv, M("Call named hook with the wrong hook name"), HSFEE);
+            env.close();
+            // execute only non-named hook
+            auto const hookExecutions =
+                env.meta()->getFieldArray(sfHookExecutions);
+            BEAST_EXPECT(hookExecutions.size() == 1);
+            BEAST_EXPECT(
+                hookExecutions[0].getFieldH256(sfHookHash) == accept2_hash);
+        }
+
+        // Call named hook with the correct hook name
+        {
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "41424344";
+            auto expectedFee =
+                calculateBaseFee(*env.current(), *env.jt(jv).stx);
+            BEAST_EXPECT(expectedFee == drops(28));
+            env(jv, M("Call named hook with the correct hook name"), HSFEE);
+            env.close();
+            // execute both named and non-named hooks
+            auto const hookExecutions =
+                env.meta()->getFieldArray(sfHookExecutions);
+            BEAST_EXPECT(hookExecutions.size() == 2);
+            BEAST_EXPECT(
+                hookExecutions[0].getFieldH256(sfHookHash) == accept_hash);
+            BEAST_EXPECT(
+                hookExecutions[1].getFieldH256(sfHookHash) == accept2_hash);
+        }
+
+        //
+        // Test Weak
+        //
+        env(fset(alice, asfTshCollect), fee(XRP(1)));
+        env.close();
+        // Call named hook without specifying the hook name
+        {
+            auto jv = trust(bob, USD(1000));
+            env(jv,
+                M("Call named hook without specifying the hook name"),
+                HSFEE);
+            env.close();
+            // execute only non-named hook
+            auto const hookExecutions =
+                env.meta()->getFieldArray(sfHookExecutions);
+            BEAST_EXPECT(hookExecutions.size() == 1);
+            BEAST_EXPECT(
+                hookExecutions[0].getFieldH256(sfHookHash) == accept2_hash);
+        }
+
+        // Call named hook with the wrong hook name
+        {
+            auto jv = trust(bob, USD(1000));
+            jv[jss::HookName] = "41424345";
+            env(jv, M("Call named hook with the wrong hook name"), HSFEE);
+            env.close();
+            // execute only non-named hook
+            auto const hookExecutions =
+                env.meta()->getFieldArray(sfHookExecutions);
+            BEAST_EXPECT(hookExecutions.size() == 1);
+            BEAST_EXPECT(
+                hookExecutions[0].getFieldH256(sfHookHash) == accept2_hash);
+        }
+
+        // Call named hook with the correct hook name
+        {
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "41424344";
+            env(jv, M("Call named hook with the correct hook name"), HSFEE);
+            env.close();
+            // execute both named and non-named hooks
+            auto const hookExecutions =
+                env.meta()->getFieldArray(sfHookExecutions);
+            BEAST_EXPECT(hookExecutions.size() == 2);
+            BEAST_EXPECT(
+                hookExecutions[0].getFieldH256(sfHookHash) == accept_hash);
+            BEAST_EXPECT(
+                hookExecutions[1].getFieldH256(sfHookHash) == accept2_hash);
+        }
+        env(fclear(alice, asfTshCollect), fee(XRP(1)));
+        env.close();
+
+        //
+        // Callback Execution
+        //
+        jvh = hso(emit_invoke_wasm);
+        jvh[jss::HookName] = "41424344";
+        jvh[jss::Flags] = hsfOVERRIDE;
+        env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+            M("Install named callback hook"),
+            HSFEE);
+        env.close();
+        // Call named hook without specifying the hook name
+        {
+            auto jv = invoke::invoke(alice);
+            env(jv,
+                M("Call named hook without specifying the hook name"),
+                HSFEE);
+            env.close();
+            // execute only non-named hook
+            BEAST_EXPECT(!env.meta()->isFieldPresent(sfHookEmissions));
+        }
+
+        // Call named hook with the wrong hook name (size == 0)
+        for (auto const fix : {true, false})
+        {
+            auto f = features - fix20260929;
+            if (fix)
+                f = f | fix20260929;
+            Env env{*this, f};
+
+            env.fund(XRP(10000), alice);
+            // execute both named and non-named hooks
+
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "";
+
+            auto const expected = fix ? ter(temMALFORMED) : ter(tesSUCCESS);
+            env(jv,
+                M("Call named hook with the wrong hook name (size == 0)"),
+                HSFEE,
+                ter(expected));
+            env.close();
+        }
+
+        // Call a named hook with a HookName containing a noncharacter
+        // (U+FFFF followed by 'A'). Well-formed UTF-8, but always rejected.
+        {
+            Env env{*this, features};
+            env.fund(XRP(10000), alice);
+
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "EFBFBF41";
+            env(jv,
+                M("Call named hook with a noncharacter in the hook name"),
+                HSFEE,
+                ter(temMALFORMED));
+            env.close();
+        }
+
+        // Call a named hook with a HookName ending in a truncated sequence.
+        {
+            Env env{*this, features};
+            env.fund(XRP(10000), alice);
+
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "414243E0";
+            env(jv,
+                M("Call named hook with a truncated hook name"),
+                HSFEE,
+                ter(temMALFORMED));
+            env.close();
+        }
+
+        // Call named hook with the wrong hook name (size > 0)
+        {
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "41424345";
+            env(jv,
+                M("Call named hook with the wrong hook name (size > 0)"),
+                HSFEE);
+            env.close();
+            // execute only non-named hook
+            BEAST_EXPECT(!env.meta()->isFieldPresent(sfHookEmissions));
+        }
+
+        // Call named hook with the correct hook name
+        {
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "41424344";
+            env(jv, M("Call named hook with the correct hook name"), HSFEE);
+            env.close();
+            // execute both named and non-named hooks
+            BEAST_EXPECT(env.meta()->isFieldPresent(sfHookEmissions));
+            auto const hookEmissions =
+                env.meta()->getFieldArray(sfHookEmissions)[0];
+            auto const etxn = hookEmissions.getFieldH256(sfEmittedTxnID);
+            env.close();
+            auto const tx = env.closed()->txRead(etxn);
+            BEAST_EXPECT(tx.first && tx.second);
+            BEAST_EXPECT(!tx.first->isFieldPresent(sfHookName));
+            // Callback transaction doesn't need to have hook name
+            BEAST_EXPECT(tx.second->isFieldPresent(sfHookExecutions));
+        }
     }
 
     void
@@ -1241,6 +2622,8 @@ public:
 
         bool const hasHookCanEmit =
             env.current()->rules().enabled(featureHookCanEmit);
+        bool const hasNamedHooks =
+            env.current()->rules().enabled(featureNamedHooks);
 
         auto const bob = Account{"bob"};
         env.fund(XRP(10000), bob);
@@ -1277,6 +2660,28 @@ public:
             env.close();
         }
 
+        // payload too large together with an amendment gated field:
+        // the amendment check takes precedence
+        {
+            auto jvc = hso(long_wasm);
+            jvc[jss::HookCanEmit] =
+                "0000000000000000000000000000000000000000000000000000000000"
+                "000000";
+            env(ripple::test::jtx::hook(alice, {{jvc}}, 0),
+                M("Too large CreateCode with HookCanEmit"),
+                HSFEE,
+                hasHookCanEmit ? ter(temMALFORMED) : ter(temDISABLED));
+            env.close();
+
+            auto jvn = hso(long_wasm);
+            jvn[jss::HookName] = strHex(std::string{"DEADBEEF"});
+            env(ripple::test::jtx::hook(alice, {{jvn}}, 0),
+                M("Too large CreateCode with HookName"),
+                HSFEE,
+                hasNamedHooks ? ter(temMALFORMED) : ter(temDISABLED));
+            env.close();
+        }
+
         // namespace missing
         {
             Json::Value iv;
@@ -1289,6 +2694,8 @@ public:
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
+            if (hasNamedHooks)
+                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             jv[jss::Hooks][0U] = Json::Value{};
             jv[jss::Hooks][0U][jss::Hook] = iv;
 
@@ -1311,6 +2718,8 @@ public:
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
+            if (hasNamedHooks)
+                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             jv[jss::Hooks][0U] = Json::Value{};
             jv[jss::Hooks][0U][jss::Hook] = iv;
 
@@ -1334,6 +2743,8 @@ public:
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
+            if (hasNamedHooks)
+                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             jv[jss::Hooks][0U] = Json::Value{};
             jv[jss::Hooks][0U][jss::Hook] = iv;
 
@@ -1354,6 +2765,8 @@ public:
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
+            if (hasNamedHooks)
+                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             jv[jss::Hooks][0U] = Json::Value{};
             jv[jss::Hooks][0U][jss::Hook] = iv;
 
@@ -1373,6 +2786,22 @@ public:
             jv[jss::Hooks][0U] = iv;
             env(jv,
                 M("Cannot have both CreateCode and HookHash"),
+                HSFEE,
+                ter(temMALFORMED));
+            env.close();
+        }
+
+        // hook hash present with well-formed / malformed parameters
+        for (auto const nameLen : {32, 33})
+        {
+            Json::Value jv =
+                ripple::test::jtx::hook(alice, {{hso(accept_wasm)}}, 0);
+            auto& hook = jv[jss::Hooks][0U][jss::Hook];
+            hook[jss::HookHash] = to_string(uint256{beast::zero});
+            hook[jss::HookParameters][0U][jss::HookParameter]
+                [jss::HookParameterName] = strHex(std::string(nameLen, 'a'));
+            env(jv,
+                M("Cannot have both CreateCode and HookHash (with params)"),
                 HSFEE,
                 ter(temMALFORMED));
             env.close();
@@ -1502,6 +2931,8 @@ public:
 
         bool const hasHookCanEmit =
             env.current()->rules().enabled(featureHookCanEmit);
+        bool const hasNamedHooks =
+            env.current()->rules().enabled(featureNamedHooks);
 
         auto const alice = Account{"alice"};
         env.fund(XRP(10000), alice);
@@ -1528,6 +2959,8 @@ public:
                 iv[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "000000";
+            if (hasNamedHooks)
+                iv[jss::HookName] = strHex(std::string{"DEADBEEF"});
             iv[jss::HookParameters] = Json::Value{Json::arrayValue};
             iv[jss::HookParameters][0U] = Json::Value{};
             iv[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
@@ -1594,6 +3027,21 @@ public:
             env.close();
         }
 
+        // invalid api version in update
+        {
+            Json::Value iv;
+            iv[jss::HookNamespace] = to_string(uint256{beast::zero});
+            iv[jss::HookApiVersion] = 1U;
+            jv[jss::Hooks][0U] = Json::Value{};
+            jv[jss::Hooks][0U][jss::Hook] = iv;
+
+            env(jv,
+                M("Invalid ApiVersion not allowed in update"),
+                HSFEE,
+                ter(temMALFORMED));
+            env.close();
+        }
+
         // try individually updating the various allowed fields
         {
             Json::Value params{Json::arrayValue};
@@ -1616,9 +3064,14 @@ public:
                       "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFE"
                       "CAFECAFE"},
                      {jss::HookParameters, params},
-                     {jss::HookGrants, grants}})
+                     {jss::HookGrants, grants},
+                     {jss::HookName, strHex(std::string{"DEADBEEF"})},
+                 })
             {
                 if (!hasHookCanEmit && key == jss::HookCanEmit)
+                    continue;
+
+                if (!hasNamedHooks && key == jss::HookName)
                     continue;
 
                 Json::Value iv;
@@ -1692,9 +3145,14 @@ public:
                      {jss::HookCanEmit,
                       "00000000000000000000000000000000000000000000000000000000"
                       "00000000"},
-                     {jss::HookNamespace, to_string(uint256{beast::zero})}})
+                     {jss::HookNamespace, to_string(uint256{beast::zero})},
+                     {jss::HookName, strHex(std::string{"DEADBEEF"})},
+                 })
             {
                 if (key == jss::HookCanEmit && !hasHookCanEmit)
+                    continue;
+
+                if (!hasNamedHooks && key == jss::HookName)
                     continue;
 
                 Json::Value iv;
@@ -1945,9 +3403,14 @@ public:
                       "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFE"
                       "CAFECAFE"},
                      {jss::HookParameters, params},
-                     {jss::HookGrants, grants}})
+                     {jss::HookGrants, grants},
+                     {jss::HookName, strHex(std::string{"DEADBEEF"})},
+                 })
             {
                 if (key == jss::HookCanEmit && !hasHookCanEmit)
+                    continue;
+
+                if (!hasNamedHooks && key == jss::HookName)
                     continue;
 
                 Json::Value iv;
@@ -2128,25 +3591,37 @@ public:
     testInferHookSetOperation()
     {
         testcase("Test operation inference");
+        using namespace jtx;
+
+        auto const alice = Account{"alice"};
+        Env env{*this};
+        env.fund(XRP(10000), alice);
+        env(noop(alice));
+
+        SetHookCtx shCtx{
+            .j = env.app().journal("SetHook"),
+            .tx = *(env.tx()),
+            .app = env.app(),
+            .rules = env.current()->rules()};
 
         // hsoNOOP
         {
             STObject hso{sfHook};
-            BEAST_EXPECT(SetHook::inferOperation(hso) == hsoNOOP);
+            BEAST_EXPECT(SetHook::inferOperation(shCtx, hso) == hsoNOOP);
         }
 
         // hsoCREATE
         {
             STObject hso{sfHook};
             hso.setFieldVL(sfCreateCode, {1});  // non-empty create code
-            BEAST_EXPECT(SetHook::inferOperation(hso) == hsoCREATE);
+            BEAST_EXPECT(SetHook::inferOperation(shCtx, hso) == hsoCREATE);
         }
 
         // hsoDELETE
         {
             STObject hso{sfHook};
             hso.setFieldVL(sfCreateCode, ripple::Blob{});  // empty create code
-            BEAST_EXPECT(SetHook::inferOperation(hso) == hsoDELETE);
+            BEAST_EXPECT(SetHook::inferOperation(shCtx, hso) == hsoDELETE);
         }
 
         // hsoINSTALL
@@ -2154,7 +3629,7 @@ public:
             STObject hso{sfHook};
             hso.setFieldH256(
                 sfHookHash, uint256{beast::zero});  // all zeros hook hash
-            BEAST_EXPECT(SetHook::inferOperation(hso) == hsoINSTALL);
+            BEAST_EXPECT(SetHook::inferOperation(shCtx, hso) == hsoINSTALL);
         }
 
         // hsoNSDELETE
@@ -2163,14 +3638,14 @@ public:
             hso.setFieldH256(
                 sfHookNamespace, uint256{beast::zero});  // all zeros hook hash
             hso.setFieldU32(sfFlags, hsfNSDELETE);
-            BEAST_EXPECT(SetHook::inferOperation(hso) == hsoNSDELETE);
+            BEAST_EXPECT(SetHook::inferOperation(shCtx, hso) == hsoNSDELETE);
         }
 
         // hsoUPDATE
         {
             STObject hso{sfHook};
             hso.setFieldH256(sfHookOn, UINT256_BIT[0]);
-            BEAST_EXPECT(SetHook::inferOperation(hso) == hsoUPDATE);
+            BEAST_EXPECT(SetHook::inferOperation(shCtx, hso) == hsoUPDATE);
         }
 
         // hsoINVALID
@@ -2179,7 +3654,39 @@ public:
             hso.setFieldVL(sfCreateCode, {1});  // non-empty create code
             hso.setFieldH256(
                 sfHookHash, uint256{beast::zero});  // all zeros hook hash
-            BEAST_EXPECT(SetHook::inferOperation(hso) == hsoINVALID);
+            BEAST_EXPECT(SetHook::inferOperation(shCtx, hso) == hsoINVALID);
+
+            for (auto fix : {true, false})
+            {
+                auto feature = supported_amendments() - featureHookOnV2 -
+                    featureHookOnV2_1;
+                if (fix)
+                    feature = feature | featureHookOnV2_1;
+                else
+                    feature = feature | featureHookOnV2;
+                Env env{*this, feature};
+                SetHookCtx shCtx{
+                    .j = env.app().journal("SetHook"),
+                    .tx = *env.tx(),
+                    .app = env.app(),
+                    .rules = env.current()->rules()};
+
+                STObject hso2{sfHook};
+                hso2.setFieldH256(
+                    sfHookOnOutgoing,
+                    uint256{beast::zero});  // all zeros hook on outgoing
+                BEAST_EXPECT(
+                    SetHook::inferOperation(shCtx, hso2) ==
+                    (fix ? hsoINVALID : hsoNOOP));
+
+                STObject hso3{sfHook};
+                hso3.setFieldH256(
+                    sfHookOnIncoming,
+                    uint256{beast::zero});  // all zeros hook on incoming
+                BEAST_EXPECT(
+                    SetHook::inferOperation(shCtx, hso3) ==
+                    (fix ? hsoINVALID : hsoNOOP));
+            }
         }
     }
 
@@ -2202,6 +3709,147 @@ public:
             M("Must only contain hook and cbak"),
             HSFEE,
             ter(temMALFORMED));
+
+        {
+            // No import section at all: hook() calls func1, which calls
+            // itself. Without the _g import requirement the call whitelist
+            // is never armed and this would be accepted.
+            std::vector<uint8_t> wasm = {
+                0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,  // header
+                0x01, 0x06, 0x01, 0x60, 0x01, 0x7F, 0x01, 0x7E,  // type
+                0x03, 0x03, 0x02, 0x00, 0x00,                    // function
+                0x07, 0x08, 0x01, 0x04, 'h',  'o',  'o',  'k',   // export
+                0x00, 0x00, 0x0A, 0x1F, 0x02,              // code: 2 bodies
+                0x06, 0x00, 0x20, 0x00, 0x10, 0x01, 0x0B,  // hook: call 1
+                0x16, 0x00,  // func1: 16 nops, call 1 (itself)
+            };
+            wasm.insert(wasm.end(), 16, 0x01);
+            wasm.insert(wasm.end(), {0x20, 0x00, 0x10, 0x01, 0x0B});
+
+            std::stringstream logStream;
+            BEAST_EXPECT(!validateGuards(
+                wasm,
+                logStream,
+                "",
+                hook_api::getImportWhitelist(env.current()->rules()),
+                hook_api::getGuardRulesVersion(env.current()->rules())));
+            BEAST_EXPECT(
+                logStream.str().find("did not import _g") != std::string::npos);
+
+            env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+                M("Must import guard: no import section"),
+                HSFEE,
+                ter(temMALFORMED));
+        }
+
+        {
+            // Imports _g and exports hook (returns 0) but has no usable
+            // memory. _g fails before counting without one, so guards would
+            // never end a loop. Not executed here.
+            auto const build = [](std::vector<uint8_t> const& memorySection) {
+                std::vector<uint8_t> wasm = {
+                    0x00,
+                    0x61,
+                    0x73,
+                    0x6D,
+                    0x01,
+                    0x00,
+                    0x00,
+                    0x00,
+                    // type: (i32,i32)->i32, (i32)->i64
+                    0x01,
+                    0x0C,
+                    0x02,
+                    0x60,
+                    0x02,
+                    0x7F,
+                    0x7F,
+                    0x01,
+                    0x7F,
+                    0x60,
+                    0x01,
+                    0x7F,
+                    0x01,
+                    0x7E,
+                    // import: env._g, type 0
+                    0x02,
+                    0x0A,
+                    0x01,
+                    0x03,
+                    'e',
+                    'n',
+                    'v',
+                    0x02,
+                    '_',
+                    'g',
+                    0x00,
+                    0x00,
+                    // function: one function of type 1
+                    0x03,
+                    0x02,
+                    0x01,
+                    0x01};
+                wasm.insert(
+                    wasm.end(), memorySection.begin(), memorySection.end());
+                wasm.insert(
+                    wasm.end(),
+                    {// export: hook = func 1
+                     0x07,
+                     0x08,
+                     0x01,
+                     0x04,
+                     'h',
+                     'o',
+                     'o',
+                     'k',
+                     0x00,
+                     0x01,
+                     // code: 10 nops, i64.const 0
+                     0x0A,
+                     0x10,
+                     0x01,
+                     0x0E,
+                     0x00});
+                wasm.insert(wasm.end(), 10, 0x01);
+                wasm.insert(wasm.end(), {0x42, 0x00, 0x0B});
+                return wasm;
+            };
+
+            auto const validate = [&](std::vector<uint8_t> const& wasm,
+                                      std::stringstream& log) {
+                return validateGuards(
+                    wasm,
+                    log,
+                    "",
+                    hook_api::getImportWhitelist(env.current()->rules()),
+                    hook_api::getGuardRulesVersion(env.current()->rules()));
+            };
+
+            // control: one page of memory is accepted
+            {
+                std::stringstream log;
+                BEAST_EXPECT(
+                    validate(build({0x05, 0x03, 0x01, 0x00, 0x01}), log));
+            }
+
+            // no memory section, and a memory of zero pages
+            for (auto const& memorySection :
+                 {std::vector<uint8_t>{},
+                  std::vector<uint8_t>{0x05, 0x03, 0x01, 0x00, 0x00}})
+            {
+                auto const wasm = build(memorySection);
+                std::stringstream log;
+                BEAST_EXPECT(!validate(wasm, log));
+                BEAST_EXPECT(
+                    log.str().find("memory of at least one page") !=
+                    std::string::npos);
+
+                env(ripple::test::jtx::hook(alice, {{hso(wasm)}}, 0),
+                    M("Must declare a memory of at least one page"),
+                    HSFEE,
+                    ter(temMALFORMED));
+            }
+        }
     }
 
     void
@@ -2220,6 +3868,7 @@ public:
             M("Install Accept Hook"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(accept, 9);
 
         env(pay(bob, alice, XRP(1)), M("Test Accept Hook"), fee(XRP(1)));
         env.close();
@@ -2241,12 +3890,86 @@ public:
             M("Install Rollback Hook"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(rollback, 9);
 
         env(pay(bob, alice, XRP(1)),
             M("Test Rollback Hook"),
             fee(XRP(1)),
             ter(tecHOOK_REJECTED));
         env.close();
+    }
+
+    void
+    test_exit_out_of_bounds(FeatureBitset features)
+    {
+        testcase("Test accept()/rollback() with out of bounds reason");
+        using namespace jtx;
+
+        // reason string pointer outside of wasm memory, then fall through
+        TestHook accept_oob_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            int64_t hook(uint32_t reserved )
+            {
+                _g(1,1);
+                accept(0xFFFFFF00U, 32, 42);
+                return 0;
+            }
+        )[test.hook]"];
+
+        TestHook rollback_oob_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            int64_t hook(uint32_t reserved )
+            {
+                _g(1,1);
+                rollback(0xFFFFFF00U, 32, 42);
+                return 0;
+            }
+        )[test.hook]"];
+
+        for (bool const withFix : {true, false})
+        {
+            for (auto const& hook_wasm : {accept_oob_wasm, rollback_oob_wasm})
+            {
+                Env env{*this, withFix ? features : features - fix20260929};
+
+                auto const alice = Account{"alice"};
+                auto const bob = Account{"bob"};
+                env.fund(XRP(10000), alice);
+                env.fund(XRP(10000), bob);
+
+                env(ripple::test::jtx::hook(alice, {{hso(hook_wasm)}}, 0),
+                    M("Install OOB exit hook"),
+                    HSFEE);
+                env.close();
+
+                env(pay(bob, alice, XRP(1)),
+                    M("Test OOB exit hook"),
+                    fee(XRP(1)),
+                    ter(tecHOOK_REJECTED));
+                env.close();
+
+                auto const meta = env.meta();
+                BEAST_REQUIRE(meta && meta->isFieldPresent(sfHookExecutions));
+                auto const& execs = meta->getFieldArray(sfHookExecutions);
+                BEAST_REQUIRE(execs.size() == 1);
+
+                // with the fix: ROLLBACK with OUT_OF_BOUNDS (-1)
+                // without: UNSET (fixXahauV3) with default -1
+                BEAST_EXPECT(
+                    execs[0].getFieldU8(sfHookResult) ==
+                    static_cast<uint8_t>(
+                        withFix ? hook_api::ExitType::ROLLBACK
+                                : hook_api::ExitType::UNSET));
+                BEAST_EXPECT(
+                    execs[0].getFieldU64(sfHookReturnCode) ==
+                    0x8000000000000001ULL);
+                BEAST_EXPECT(execs[0].getFieldVL(sfHookReturnString).empty());
+            }
+        }
     }
 
     void
@@ -2303,7 +4026,7 @@ public:
 
         // same loop again but with a guard call
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 (module
                   (type (;0;) (func (param i32 i32) (result i64)))
                   (type (;1;) (func (param i32 i32) (result i32)))
@@ -2338,15 +4061,17 @@ public:
                   (export "hook" (func 2)))
             )[test.hook]"];
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook)}}, 0),
+            HASH_WASM(hook);
+            env(ripple::test::jtx::hook(alice, {{hso(hook_wasm)}}, 0),
                 M("Loop 1 with guards"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 14);
         }
 
         // simple looping, c
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -2362,11 +4087,14 @@ public:
                     return accept(0,0,2);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("Loop 2 in C"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 100);
 
             env(pay(bob, alice, XRP(1)), M("Test Loop 2"), fee(XRP(1)));
             env.close();
@@ -2374,7 +4102,7 @@ public:
 
         // complex looping, c
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -2406,11 +4134,14 @@ public:
                 return accept(0,0,2);
             }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("Loop 3 in C"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 1944);
 
             env(pay(bob, alice, XRP(1)), M("Test Loop 3"), fee(XRP(1)));
             env.close();
@@ -2418,7 +4149,7 @@ public:
 
         // complex looping missing a guard
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -2452,7 +4183,8 @@ public:
             }
             )[test.hook]"];
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("Loop 4 in C"),
                 HSFEE,
                 ter(temMALFORMED));
@@ -2469,10 +4201,11 @@ public:
 
         auto const alice = Account{"alice"};
         auto const bob = Account{"bob"};
+
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
         #include <stdint.h>
         extern int32_t _g(uint32_t, uint32_t);
         extern int64_t accept (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -2793,10 +4526,12 @@ public:
         }
         )[test.hook]"];
 
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        HASH_WASM(hook);
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set emit"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 342);
 
         Json::Value invoke;
         invoke[jss::TransactionType] = "Invoke";
@@ -2812,8 +4547,6 @@ public:
 
         env(invoke, M("test emit"), fee(XRP(1)));
 
-        bool const fixV2 = env.current()->rules().enabled(fixXahauV2);
-
         std::optional<uint256> emithash;
         {
             auto meta = env.meta();  // meta can close
@@ -2823,9 +4556,7 @@ public:
             BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
 
             auto const hookEmissions = meta->getFieldArray(sfHookEmissions);
-            BEAST_EXPECT(
-                hookEmissions[0u].isFieldPresent(sfEmitNonce) == fixV2 ? true
-                                                                       : false);
+            BEAST_EXPECT(hookEmissions[0u].isFieldPresent(sfEmitNonce));
             BEAST_EXPECT(
                 hookEmissions[0u].getAccountID(sfHookAccount) == alice.id());
 
@@ -2920,8 +4651,7 @@ public:
                 BEAST_EXPECT(hookExecutions[0].getFieldU8(sfHookResult) == 3);
                 BEAST_EXPECT(
                     hookExecutions[0].getFieldU16(sfHookEmitCount) == 2);
-                if (fixV2)
-                    BEAST_EXPECT(hookExecutions[0].getFieldU32(sfFlags) == 2);
+                BEAST_EXPECT(hookExecutions[0].getFieldU32(sfFlags) == 2);
             }
             env.close();
             burden_expected *= 2U;
@@ -2945,8 +4675,7 @@ public:
                 BEAST_EXPECT(
                     hookExecutions[0].getFieldU64(sfHookReturnCode) ==
                     283);  // emission failure on first emit
-                if (fixV2)
-                    BEAST_EXPECT(hookExecutions[0].getFieldU32(sfFlags) == 2);
+                BEAST_EXPECT(hookExecutions[0].getFieldU32(sfFlags) == 2);
             }
             BEAST_EXPECT(txcount == 256);
         }
@@ -2963,6 +4692,603 @@ public:
     }
 
     void
+    test_prepare(FeatureBitset features)
+    {
+        testcase("Test prepare");
+        using namespace jtx;
+        Env env{
+            *this, envconfig(), features, nullptr, beast::severities::kError
+            //            beast::severities::kTrace
+        };
+
+        auto const alice = Account{"alice"};
+        auto const bob = Account{"bob"};
+        env.fund(XRP(10000), alice);
+        env.fund(XRP(10000), bob);
+
+        TestHook hook = wasm[R"[test.hook](
+        #include <stdint.h>
+        extern int32_t _g(uint32_t, uint32_t);
+        extern int64_t accept (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+        extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+        extern int64_t emit (uint32_t, uint32_t, uint32_t, uint32_t);
+        extern int64_t etxn_details (uint32_t, uint32_t);
+        extern int64_t etxn_reserve(uint32_t);
+        extern int64_t otxn_param(uint32_t, uint32_t, uint32_t, uint32_t);
+        extern int64_t prepare(uint32_t, uint32_t, uint32_t, uint32_t);
+        extern int64_t otxn_field (
+            uint32_t write_ptr,
+            uint32_t write_len,
+            uint32_t field_id
+        );
+        #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+        #define OUT_OF_BOUNDS (-1)
+        #define ttPAYMENT 0
+        #define tfCANONICAL 0x80000000UL
+        #define amAMOUNT 1U
+        #define DOESNT_EXIST (-5)
+        #define atDESTINATION 3U
+        #define SBUF(x) (uint32_t)x,sizeof(x)
+
+        #define PREREQUISITE_NOT_MET -9
+        #define ENCODE_DROPS_SIZE 9
+        #define ENCODE_DROPS(buf_out, drops, amount_type ) \
+            {\
+                uint8_t uat = amount_type; \
+                uint64_t udrops = drops; \
+                buf_out[0] = 0x60U +(uat & 0x0FU ); \
+                buf_out[1] = 0b01000000 + (( udrops >> 56 ) & 0b00111111 ); \
+                buf_out[2] = (udrops >> 48) & 0xFFU; \
+                buf_out[3] = (udrops >> 40) & 0xFFU; \
+                buf_out[4] = (udrops >> 32) & 0xFFU; \
+                buf_out[5] = (udrops >> 24) & 0xFFU; \
+                buf_out[6] = (udrops >> 16) & 0xFFU; \
+                buf_out[7] = (udrops >>  8) & 0xFFU; \
+                buf_out[8] = (udrops >>  0) & 0xFFU; \
+                buf_out += ENCODE_DROPS_SIZE; \
+            }
+
+        #define ENCODE_DROPS_AMOUNT(buf_out, drops )\
+            ENCODE_DROPS(buf_out, drops, amAMOUNT );
+        #define _06_01_ENCODE_DROPS_AMOUNT(buf_out, drops )\
+            ENCODE_DROPS_AMOUNT(buf_out, drops );
+
+        #define ENCODE_TT_SIZE 3
+        #define ENCODE_TT(buf_out, tt )\
+            {\
+                uint8_t utt = tt;\
+                buf_out[0] = 0x12U;\
+                buf_out[1] =(utt >> 8 ) & 0xFFU;\
+                buf_out[2] =(utt >> 0 ) & 0xFFU;\
+                buf_out += ENCODE_TT_SIZE; \
+            }
+        #define _01_02_ENCODE_TT(buf_out, tt)\
+            ENCODE_TT(buf_out, tt);
+
+        #define ENCODE_ACCOUNT_SIZE 22
+        #define ENCODE_ACCOUNT(buf_out, account_id, account_type)\
+            {\
+                uint8_t uat = account_type;\
+                buf_out[0] = 0x80U + uat;\
+                buf_out[1] = 0x14U;\
+                *(uint64_t*)(buf_out +  2) = *(uint64_t*)(account_id +  0);\
+                *(uint64_t*)(buf_out + 10) = *(uint64_t*)(account_id +  8);\
+                *(uint32_t*)(buf_out + 18) = *(uint32_t*)(account_id + 16);\
+                buf_out += ENCODE_ACCOUNT_SIZE;\
+            }
+
+        #define ENCODE_ACCOUNT_DST_SIZE 22
+        #define ENCODE_ACCOUNT_DST(buf_out, account_id)\
+            ENCODE_ACCOUNT(buf_out, account_id, atDESTINATION);
+        #define _08_03_ENCODE_ACCOUNT_DST(buf_out, account_id)\
+            ENCODE_ACCOUNT_DST(buf_out, account_id);
+
+        #define ENCODE_UINT32_COMMON_SIZE 5U
+        #define ENCODE_UINT32_COMMON(buf_out, i, field)\
+            {\
+                uint32_t ui = i; \
+                uint8_t uf = field; \
+                buf_out[0] = 0x20U +(uf & 0x0FU); \
+                buf_out[1] =(ui >> 24 ) & 0xFFU; \
+                buf_out[2] =(ui >> 16 ) & 0xFFU; \
+                buf_out[3] =(ui >>  8 ) & 0xFFU; \
+                buf_out[4] =(ui >>  0 ) & 0xFFU; \
+                buf_out += ENCODE_UINT32_COMMON_SIZE; \
+            }
+
+        #define ENCODE_TAG_SRC_SIZE 5
+        #define ENCODE_TAG_SRC(buf_out, tag )\
+            ENCODE_UINT32_COMMON(buf_out, tag, 0x3U );
+        #define _02_03_ENCODE_TAG_SRC(buf_out, tag )\
+            ENCODE_TAG_SRC(buf_out, tag );
+
+        #define ENCODE_TAG_DST_SIZE 5
+        #define ENCODE_TAG_DST(buf_out, tag )\
+            ENCODE_UINT32_COMMON(buf_out, tag, 0xEU );
+        #define _02_14_ENCODE_TAG_DST(buf_out, tag )\
+            ENCODE_TAG_DST(buf_out, tag );
+
+        #define ENCODE_FLAGS_SIZE 5
+        #define ENCODE_FLAGS(buf_out, tag )\
+            ENCODE_UINT32_COMMON(buf_out, tag, 0x2U );
+        #define _02_02_ENCODE_FLAGS(buf_out, tag )\
+            ENCODE_FLAGS(buf_out, tag );
+
+        #define PREPARE_PAYMENT_SIMPLE_SIZE 270U 
+        #define PREPARE_PAYMENT_SIMPLE(prepared_buf, drops_amount_raw, to_address, dest_tag_raw, src_tag_raw)\
+            {\
+                uint8_t* buf_out = prepared_buf;\
+                uint8_t buf[49];\
+                uint8_t* buf_tx = buf;\
+                uint64_t drops_amount = (drops_amount_raw);\
+                uint32_t dest_tag = (dest_tag_raw);\
+                uint32_t src_tag = (src_tag_raw);\
+                _01_02_ENCODE_TT                   (buf_tx, ttPAYMENT                      );      /* uint16  | size   3 */ \
+                _02_02_ENCODE_FLAGS                (buf_tx, tfCANONICAL                    );      /* uint32  | size   5 */ \
+                _02_03_ENCODE_TAG_SRC              (buf_tx, src_tag                        );      /* uint32  | size   5 */ \
+                _02_14_ENCODE_TAG_DST              (buf_tx, dest_tag                       );      /* uint32  | size   5 */ \
+                _06_01_ENCODE_DROPS_AMOUNT         (buf_tx, drops_amount                   );      /* amount  | size   9 */ \
+                _08_03_ENCODE_ACCOUNT_DST          (buf_tx, to_address                     );      /* account | size  22 */ \
+                ASSERT(prepare(buf_out, 1000, SBUF(buf)) > 0);\
+            }
+
+        #define UINT16_FROM_BUF(buf)\
+            (((uint64_t)((buf)[0]) <<  8U) +\
+             ((uint64_t)((buf)[1]) <<  0U))
+
+        #define BUFFER_EQUAL_32(buf1, buf2)\
+            (\
+                *(((uint64_t*)(buf1)) + 0) == *(((uint64_t*)(buf2)) + 0) &&\
+                *(((uint64_t*)(buf1)) + 1) == *(((uint64_t*)(buf2)) + 1) &&\
+                *(((uint64_t*)(buf1)) + 2) == *(((uint64_t*)(buf2)) + 2) &&\
+                *(((uint64_t*)(buf1)) + 3) == *(((uint64_t*)(buf2)) + 3) &&\
+                *(((uint64_t*)(buf1)) + 4) == *(((uint64_t*)(buf2)) + 4) &&\
+                *(((uint64_t*)(buf1)) + 5) == *(((uint64_t*)(buf2)) + 5) &&\
+                *(((uint64_t*)(buf1)) + 6) == *(((uint64_t*)(buf2)) + 6) &&\
+                *(((uint64_t*)(buf1)) + 7) == *(((uint64_t*)(buf2)) + 7))
+
+        #define ASSERT(x)\
+             if (!(x))\
+                rollback((uint32_t)#x,sizeof(#x),__LINE__)
+
+        #define sfDestination ((8U << 16U) + 3U)
+
+        extern int64_t etxn_generation(void);
+        extern int64_t otxn_generation(void);
+        extern int64_t otxn_burden(void);
+        extern int64_t etxn_burden(void);
+
+        int64_t cbak(uint32_t r)
+        {
+            // on callback we emit 2 more txns
+            uint8_t bob[20];
+            ASSERT(otxn_field(SBUF(bob), sfDestination) == 20);
+
+            ASSERT(otxn_generation() + 1 == etxn_generation());
+
+            ASSERT(etxn_burden() == PREREQUISITE_NOT_MET);
+
+            ASSERT(etxn_reserve(2) == 2);
+            
+            ASSERT(otxn_burden() > 0);
+            ASSERT(etxn_burden() == otxn_burden() * 2);
+
+            uint8_t tx[PREPARE_PAYMENT_SIMPLE_SIZE];
+            PREPARE_PAYMENT_SIMPLE(tx, 1000, bob, 0, 0);
+
+            uint8_t hash1[32];
+            ASSERT(emit(SBUF(hash1), SBUF(tx)) == 32);
+
+            ASSERT(etxn_details(tx + 132, 138) == 138);
+            uint8_t hash2[32];
+            ASSERT(emit(SBUF(hash2), SBUF(tx)) == 32);
+
+            ASSERT(!BUFFER_EQUAL_32(hash1, hash2)); 
+
+            return accept(0,0,0);
+        }
+
+        int64_t hook(uint32_t r)
+        {
+            _g(1,1);
+
+            etxn_reserve(1);
+            
+            // bounds checks
+            ASSERT(prepare(1000000, 32, 0, 32) == OUT_OF_BOUNDS);
+            ASSERT(prepare(0,1000000, 0, 32) == OUT_OF_BOUNDS);
+            ASSERT(prepare(0,32, 1000000, 32) == OUT_OF_BOUNDS);
+            ASSERT(prepare(0,32, 0, 1000000) == OUT_OF_BOUNDS);
+
+            uint8_t bob[20];
+            ASSERT(otxn_param(SBUF(bob), "bob", 3) == 20);
+
+            uint8_t tx[PREPARE_PAYMENT_SIMPLE_SIZE];
+            PREPARE_PAYMENT_SIMPLE(tx, 1000, bob, 0, 0);
+
+            uint8_t hash[32];
+            ASSERT(emit(SBUF(hash), SBUF(tx)) == 32);
+
+            return accept(0,0,0);
+        }
+        )[test.hook]"];
+
+        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            M("set emit"),
+            HSFEE);
+        env.close();
+
+        Json::Value invoke;
+        invoke[jss::TransactionType] = "Invoke";
+        invoke[jss::Account] = alice.human();
+
+        Json::Value params{Json::arrayValue};
+        params[0U][jss::HookParameter][jss::HookParameterName] =
+            strHex(std::string("bob"));
+        params[0U][jss::HookParameter][jss::HookParameterValue] =
+            strHex(bob.id());
+
+        invoke[jss::HookParameters] = params;
+
+        env(invoke, M("test emit"), fee(XRP(1)));
+
+        std::optional<uint256> emithash;
+        {
+            auto meta = env.meta();  // meta can close
+
+            // ensure hook execution occured
+            BEAST_REQUIRE(meta);
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+
+            auto const hookEmissions = meta->getFieldArray(sfHookEmissions);
+            BEAST_EXPECT(hookEmissions[0u].isFieldPresent(sfEmitNonce));
+            BEAST_EXPECT(
+                hookEmissions[0u].getAccountID(sfHookAccount) == alice.id());
+
+            auto const hookExecutions = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(hookExecutions.size() == 1);
+
+            // ensure there was one emitted txn
+            BEAST_EXPECT(hookExecutions[0].getFieldU16(sfHookEmitCount) == 1);
+
+            BEAST_REQUIRE(meta->isFieldPresent(sfAffectedNodes));
+
+            BEAST_REQUIRE(meta->getFieldArray(sfAffectedNodes).size() == 3);
+
+            for (auto const& node : meta->getFieldArray(sfAffectedNodes))
+            {
+                SField const& metaType = node.getFName();
+                uint16_t nodeType = node.getFieldU16(sfLedgerEntryType);
+                if (metaType == sfCreatedNode && nodeType == ltEMITTED_TXN)
+                {
+                    BEAST_REQUIRE(node.isFieldPresent(sfNewFields));
+
+                    auto const& nf = const_cast<ripple::STObject&>(node)
+                                         .getField(sfNewFields)
+                                         .downcast<STObject>();
+
+                    auto const& et = const_cast<ripple::STObject&>(nf)
+                                         .getField(sfEmittedTxn)
+                                         .downcast<STObject>();
+
+                    auto const& em = const_cast<ripple::STObject&>(et)
+                                         .getField(sfEmitDetails)
+                                         .downcast<STObject>();
+
+                    BEAST_EXPECT(em.getFieldU32(sfEmitGeneration) == 1);
+                    BEAST_EXPECT(em.getFieldU64(sfEmitBurden) == 1);
+
+                    Blob txBlob = et.getSerializer().getData();
+                    auto const tx = std::make_unique<STTx>(
+                        Slice{txBlob.data(), txBlob.size()});
+                    emithash = tx->getTransactionID();
+
+                    break;
+                }
+            }
+
+            BEAST_REQUIRE(emithash);
+            BEAST_EXPECT(
+                emithash == hookEmissions[0u].getFieldH256(sfEmittedTxnID));
+        }
+
+        {
+            auto balbefore = env.balance(bob).value().xrp().drops();
+
+            env.close();
+
+            auto const ledger = env.closed();
+
+            int txcount = 0;
+            for (auto& i : ledger->txs)
+            {
+                auto const& hash = i.first->getTransactionID();
+                txcount++;
+                BEAST_EXPECT(hash == *emithash);
+            }
+
+            BEAST_EXPECT(txcount == 1);
+
+            auto balafter = env.balance(bob).value().xrp().drops();
+
+            BEAST_EXPECT(balafter - balbefore == 1000);
+
+            env.close();
+        }
+
+        uint64_t burden_expected = 2;
+        for (int j = 0; j < 7; ++j)
+        {
+            auto const ledger = env.closed();
+            for (auto& i : ledger->txs)
+            {
+                auto const& em = const_cast<ripple::STTx&>(*(i.first))
+                                     .getField(sfEmitDetails)
+                                     .downcast<STObject>();
+                BEAST_EXPECT(em.getFieldU64(sfEmitBurden) == burden_expected);
+                BEAST_EXPECT(em.getFieldU32(sfEmitGeneration) == j + 2);
+                BEAST_REQUIRE(i.second->isFieldPresent(sfHookExecutions));
+                auto const hookExecutions =
+                    i.second->getFieldArray(sfHookExecutions);
+                BEAST_EXPECT(hookExecutions.size() == 1);
+                BEAST_EXPECT(
+                    hookExecutions[0].getFieldU64(sfHookReturnCode) == 0);
+                BEAST_EXPECT(hookExecutions[0].getFieldU8(sfHookResult) == 3);
+                BEAST_EXPECT(
+                    hookExecutions[0].getFieldU16(sfHookEmitCount) == 2);
+                BEAST_EXPECT(hookExecutions[0].getFieldU32(sfFlags) == 2);
+            }
+            env.close();
+            burden_expected *= 2U;
+        }
+
+        {
+            auto const ledger = env.closed();
+            int txcount = 0;
+            for (auto& i : ledger->txs)
+            {
+                txcount++;
+                auto const& em = const_cast<ripple::STTx&>(*(i.first))
+                                     .getField(sfEmitDetails)
+                                     .downcast<STObject>();
+                BEAST_EXPECT(em.getFieldU64(sfEmitBurden) == 256);
+                BEAST_EXPECT(em.getFieldU32(sfEmitGeneration) == 9);
+                BEAST_REQUIRE(i.second->isFieldPresent(sfHookExecutions));
+                auto const hookExecutions =
+                    i.second->getFieldArray(sfHookExecutions);
+                BEAST_EXPECT(hookExecutions.size() == 1);
+                BEAST_EXPECT(
+                    hookExecutions[0].getFieldU64(sfHookReturnCode) ==
+                    172);  // emission failure on first emit
+                BEAST_EXPECT(hookExecutions[0].getFieldU32(sfFlags) == 2);
+            }
+            BEAST_EXPECT(txcount == 256);
+        }
+
+        // next close will lead to zero transactions
+        env.close();
+        {
+            auto const ledger = env.closed();
+            int txcount = 0;
+            for ([[maybe_unused]] auto& i : ledger->txs)
+                txcount++;
+            BEAST_EXPECT(txcount == 0);
+        }
+    }
+
+    void
+    test_emit_failure_callback(FeatureBitset features)
+    {
+        testcase("Test emit failure callback");
+        using namespace jtx;
+
+        // An emitted txn that is never applied expires into a ttEMIT_FAILURE
+        // cleanup pseudo, which removes its ltEMITTED_TXN entry and then
+        // runs the emitting Hook's cbak. Before fix20261005 the callback
+        // re-read that (already erased) entry and dereferenced null, taking
+        // the process down, so only the fixed behaviour can be run here.
+        Env env{*this, features | fix20261005};
+
+        auto const alice = Account{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+
+        TestHook hook_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t emit     (uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr, uint32_t read_len);
+            extern int64_t hook_account (uint32_t write_ptr, uint32_t write_len);
+            extern int64_t etxn_reserve (uint32_t);
+            extern int64_t etxn_fee_base (uint32_t read_ptr, uint32_t read_len);
+            extern int64_t etxn_details (uint32_t write_ptr, uint32_t write_len);
+            extern int64_t ledger_seq (void);
+            extern int64_t otxn_id (uint32_t, uint32_t, uint32_t);
+            extern int64_t otxn_type (void);
+            extern int64_t otxn_field (uint32_t write_ptr, uint32_t write_len, uint32_t field_id);
+            extern int64_t state_set (uint32_t, uint32_t, uint32_t, uint32_t);
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+            #define DOESNT_EXIST (-5)
+            #define ttINVOKE 99
+            #define sfAccount ((8U << 16U) + 1U)
+            #define sfLedgerSequence ((2U << 16U) + 6U)
+
+            uint8_t key[32] = { [31] = 1U };
+
+            // an Invoke from the hook account, emitted with a callback
+            uint8_t txn[229] =
+            {
+                /* size, upto, field name               */
+                /*    3,    0, tt = Invoke              */   0x12U, 0x00U, 0x63U,
+                /*    5,    3, flags                    */   0x22U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    5,    8, sequence                 */   0x24U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    6,   13, firstledgersequence      */   0x20U, 0x1AU, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    6,   19, lastledgersequence       */   0x20U, 0x1BU, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    9,   25, fee                      */   0x68U, 0x40U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*   35,   34, signingpubkey            */   0x73U, 0x21U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /*   22,   69, account                  */   0x81U, 0x14U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /*  138,   91, emit details             */
+                /*    0,  229,                          */
+            };
+            #define FLS_OUT (txn + 15U)
+            #define LLS_OUT (txn + 21U)
+            #define FEE_OUT (txn + 26U)
+            #define ACCOUNT_OUT (txn + 71U)
+            #define EMIT_OUT (txn + 91U)
+            #define SET_UINT32(ptr, value)\
+                {\
+                    uint32_t v = (value);\
+                    (ptr)[0] = v >> 24U; (ptr)[1] = v >> 16U; (ptr)[2] = v >> 8U; (ptr)[3] = v;\
+                }
+            #define SET_NATIVE_AMOUNT(ptr, amount)\
+                {\
+                    uint64_t a = (amount);\
+                    (ptr)[0] = 0x40U + ((a >> 56U) & 0x3FU);\
+                    (ptr)[1] = a >> 48U; (ptr)[2] = a >> 40U; (ptr)[3] = a >> 32U;\
+                    (ptr)[4] = a >> 24U; (ptr)[5] = a >> 16U; (ptr)[6] = a >> 8U; (ptr)[7] = a;\
+                }
+            #define ACC_EQ(a, b)\
+                (*(uint64_t*)(a) == *(uint64_t*)(b) &&\
+                 *(uint64_t*)((a) + 8U) == *(uint64_t*)((b) + 8U) &&\
+                 *(uint32_t*)((a) + 16U) == *(uint32_t*)((b) + 16U))
+
+            int64_t cbak(uint32_t r)
+            {
+                _g(1,1);
+
+                // 1 = the emitted txn failed (ttEMIT_FAILURE)
+                ASSERT(r == 1);
+
+                // the otxn is the original emitted txn, not the pseudo
+                ASSERT(otxn_type() == ttINVOKE);
+
+                uint8_t me[20];
+                ASSERT(hook_account(SBUF(me)) == 20);
+                uint8_t acc[20];
+                ASSERT(otxn_field(SBUF(acc), sfAccount) == 20);
+                ASSERT(ACC_EQ(acc, me));
+
+                // carried by the pseudo but not by the emitted txn
+                ASSERT(otxn_field(0, 0, sfLedgerSequence) == DOESNT_EXIST);
+
+                // record the id of the emitted txn that failed
+                uint8_t id[32];
+                ASSERT(otxn_id(SBUF(id), 0) == 32);
+                ASSERT(state_set(SBUF(id), SBUF(key)) == 32);
+
+                return accept(0,0,0);
+            }
+
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                ASSERT(etxn_reserve(1) == 1);
+
+                // FirstLedgerSequence is the current ledger, so by the time
+                // the emission directory is processed for the next ledger it
+                // has already passed: the txn is never applied and expires
+                // once LastLedgerSequence is behind the ledger
+                uint32_t seq = (uint32_t)ledger_seq();
+                SET_UINT32(FLS_OUT, seq);
+                SET_UINT32(LLS_OUT, seq + 1);
+                ASSERT(hook_account(ACCOUNT_OUT, 20) == 20);
+                ASSERT(etxn_details(EMIT_OUT, 138U) == 138);
+                int64_t fee = etxn_fee_base(SBUF(txn));
+                ASSERT(fee > 0);
+                SET_NATIVE_AMOUNT(FEE_OUT, fee);
+
+                uint8_t emithash[32];
+                ASSERT(emit(SBUF(emithash), SBUF(txn)) == 32);
+
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        HASH_WASM(hook);
+
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+            M("set emit failure callback"),
+            HSFEE);
+        env.close();
+
+        env(invoke::invoke(alice),
+            M("emit failure callback: emit"),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+
+        // the emitted txn, from the ltEMITTED_TXN this created
+        std::optional<uint256> emittedID;
+        {
+            auto const meta = env.meta();  // closes the ledger
+            BEAST_REQUIRE(meta);
+            for (auto const& node : meta->getFieldArray(sfAffectedNodes))
+            {
+                if (node.getFName() != sfCreatedNode ||
+                    node.getFieldU16(sfLedgerEntryType) != ltEMITTED_TXN)
+                    continue;
+                auto const& nf = const_cast<ripple::STObject&>(node)
+                                     .getField(sfNewFields)
+                                     .downcast<STObject>();
+                auto const& et = const_cast<ripple::STObject&>(nf)
+                                     .getField(sfEmittedTxn)
+                                     .downcast<STObject>();
+                Serializer s;
+                et.add(s);
+                SerialIter sit(s.slice());
+                emittedID = STTx(sit).getTransactionID();
+            }
+        }
+        BEAST_REQUIRE(emittedID);
+        auto const emittedKeylet = keylet::emittedTxn(*emittedID);
+        BEAST_REQUIRE(env.le(emittedKeylet));
+
+        // close until the cleanup pseudo has been applied
+        std::shared_ptr<STObject const> failureMeta;
+        for (int i = 0; i < 5 && !failureMeta; ++i)
+        {
+            env.close();
+            for (auto const& [tx, meta] : env.closed()->txs)
+            {
+                // the emitted txn itself never makes it into a ledger
+                BEAST_EXPECT(tx->getTransactionID() != *emittedID);
+                if (tx->getTxnType() == ttEMIT_FAILURE &&
+                    tx->getFieldH256(sfTransactionHash) == *emittedID)
+                    failureMeta = meta;
+            }
+        }
+        BEAST_REQUIRE(failureMeta);
+
+        // the cleanup removed the entry and its directory slot
+        BEAST_EXPECT(!env.le(emittedKeylet));
+        BEAST_EXPECT(!env.le(keylet::emittedDir()));
+
+        // the callback ran to accept() with the original emitted txn
+        BEAST_REQUIRE(failureMeta->isFieldPresent(sfHookExecutions));
+        auto const hookExecutions =
+            failureMeta->getFieldArray(sfHookExecutions);
+        BEAST_REQUIRE(hookExecutions.size() == 1);
+        BEAST_EXPECT(hookExecutions[0].getFieldH256(sfHookHash) == hook_hash);
+        BEAST_EXPECT(
+            hookExecutions[0].getAccountID(sfHookAccount) == alice.id());
+        BEAST_EXPECT(hookExecutions[0].getFieldU64(sfHookReturnCode) == 0);
+        BEAST_EXPECT(hookExecutions[0].getFieldU8(sfHookResult) == 3);
+
+        uint256 key;
+        key.data()[31] = 1;
+        auto const state =
+            env.le(keylet::hookState(alice.id(), key, uint256{beast::zero}));
+        BEAST_REQUIRE(state);
+        BEAST_EXPECT(
+            state->getFieldVL(sfHookStateData) ==
+            Blob(emittedID->begin(), emittedID->end()));
+    }
+
+    void
     test_etxn_details(FeatureBitset features)
     {
         // mainly tested in test_emit
@@ -2976,7 +5302,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -2984,6 +5310,7 @@ public:
             extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
             extern int64_t etxn_details (uint32_t, uint32_t);
             extern int64_t etxn_reserve(uint32_t);
+            extern int64_t hook_hash (uint32_t, uint32_t, int32_t);
             #define TOO_SMALL -4
             #define OUT_OF_BOUNDS -1
             #define PREREQUISITE_NOT_MET -9
@@ -3006,15 +5333,56 @@ public:
                 etxn_reserve(1);
                 ASSERT(etxn_details((uint32_t)det, 116) == 116);
 
+                uint8_t expected1[49] = {
+                    0xEDU, 0x20U, 0x2EU, 0x00U, 0x00U, 0x00U, 0x01U, 0x3DU, 0x00U, 0x00U,
+                    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U, 0x5BU, 0xBCU, 0x09U, 0x95U,
+                    0xFDU, 0x03U, 0x0FU, 0xF1U, 0x85U, 0xF4U, 0xECU, 0xACU, 0x94U, 0xDBU,
+                    0x02U, 0x19U, 0x26U, 0xFEU, 0x58U, 0xD4U, 0x8DU, 0x48U, 0x21U, 0xCCU,
+                    0x82U, 0x2EU, 0x4AU, 0x6AU, 0xC9U, 0xC8U, 0xC6U, 0x7CU, 0x88U
+                };
+                // 0x5CU
+                // EmitNonce 32bytes
+                uint8_t expected_emit_nonce[32] = {
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0xFFU, 0xFFU
+                };
+                // 0x5DU, 
+                // EmitHookHash
+                uint8_t expected_hook_hash[32] = {
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+                    0xFFU, 0xFFU,
+                };
+                // 0xE1U
+                
+                // current hook hash
+                ASSERT(hook_hash((uint32_t)expected_hook_hash, 32, -1) == 32);
+
+                for (int i = 0; GUARD(49), i < sizeof(expected1); ++i)
+                    ASSERT(det[i] == expected1[i]);
+                ASSERT(det[49] == 0x5CU);
+                // TODO: need to test this
+                // for (int i = 0; GUARD(32), i < sizeof(expected_emit_nonce); ++i)
+                //     ASSERT(det[50 + i] == expected_emit_nonce[i]);
+                ASSERT(det[82] == 0x5DU);
+                for (int i = 0; GUARD(32), i < sizeof(expected_hook_hash); ++i)
+                    ASSERT(det[83 + i] == expected_hook_hash[i]);
+                ASSERT(det[115] == 0xE1);
+
                 return accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set etxn_details"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 2436);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test etxn_details"), fee(XRP(1)));
@@ -3027,14 +5395,10 @@ public:
         testcase("Test etxn_fee_base");
         using namespace jtx;
 
-        Env env{*this, features};
-
         auto const alice = Account{"alice"};
         auto const bob = Account{"bob"};
-        env.fund(XRP(10000), alice);
-        env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3049,6 +5413,23 @@ public:
             #define ASSERT(x)\
                 if (!(x))\
                     rollback((uint32_t)#x, sizeof(#x), __LINE__);
+
+            // {
+            //     "TransactionType": "Invoke",
+            //     "Account": "rG1QQv2nh2gr7RCZ1P8YYcBUKCCN633jCn",
+            //     "Blob": "DEADBEEF",
+            //     "Sequence": 0,
+            //     "Fee": "0",
+            //     "SigningPubKey": ""
+            // }
+            uint8_t tx[48] = {
+                0x12U,0x00U,0x63U,0x24U,0x00U,0x00U,0x00U,0x00U,0x68U,0x40U,
+                0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x73U,0x00U,0x70U,
+                0x1AU,0x04U,0xDEU,0xADU,0xBEU,0xEFU,0x81U,0x14U,0xAEU,0x12U,
+                0x3AU,0x85U,0x56U,0xF3U,0xCFU,0x91U,0x15U,0x47U,0x11U,0x37U,
+                0x6AU,0xFBU,0x0FU,0x89U,0x4FU,0x83U,0x2BU,0x3DU
+            };
+
             int64_t hook(uint32_t reservmaed )
             {
                 _g(1,1);
@@ -3063,18 +5444,51 @@ public:
                 etxn_reserve(1);
                 ASSERT(etxn_fee_base((uint32_t)det, 116) == INVALID_TXN);
 
-                return accept(0,0,0);
+                int64_t fee = etxn_fee_base((uint32_t)tx, sizeof(tx));
+                return accept(0,0,fee);
             }
         )[test.hook]"];
 
-        // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
-            M("set etxn_fee_base"),
-            HSFEE);
-        env.close();
+        for (auto hasFix : {true, false})
+        {
+            auto f = features;
+            if (!hasFix)
+                f = f - fixHookAPI20251128;
 
-        // invoke the hook
-        env(pay(bob, alice, XRP(1)), M("test etxn_fee_base"), fee(XRP(1)));
+            Env env{*this, f};
+
+            env.fund(XRP(10000), alice);
+            env.fund(XRP(10000), bob);
+            HASH_WASM(hook);
+            // install the hook on alice
+            auto hsobj = hso(hook_wasm, overrideFlag);
+            hsobj[jss::HookOn] =
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFBFFF"
+                "FE";  // payment high
+            env(ripple::test::jtx::hook(alice, {{hsobj}}, 0),
+                M("set etxn_fee_base"),
+                HSFEE);
+            env.close();
+            EXPECT_HOOK_FEE(hook, 77);
+
+            // invoke the hook
+            env(pay(bob, alice, XRP(1)), M("test etxn_fee_base"), fee(XRP(1)));
+            env.close();
+
+            BEAST_EXPECT(env.meta());
+            auto const meta = env.meta();
+            // sfHookExecution
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+            auto const hookExecutions = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(hookExecutions.size() == 1);
+            auto const hookExecution = hookExecutions[0];
+            BEAST_REQUIRE(hookExecution.isFieldPresent(sfHookReturnCode));
+            auto const returnCode = hookExecution.getFieldU64(sfHookReturnCode);
+            if (hasFix)
+                BEAST_EXPECT(returnCode == 14);
+            else
+                BEAST_EXPECT(returnCode == 10);
+        }
     }
 
     void
@@ -3091,7 +5505,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3126,16 +5540,19 @@ public:
                 }
 
                 ASSERT(etxn_nonce((uint32_t)nonce, 116) == TOO_MANY_NONCES);
+                ASSERT(etxn_nonce((uint32_t)nonce, 31) == TOO_MANY_NONCES);
 
                 return accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set etxn_nonce"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 11657);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test etxn_nonce"), fee(XRP(1)));
@@ -3155,7 +5572,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3180,12 +5597,14 @@ public:
                 return accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set etxn_reserve"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 69);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test etxn_reserve"), fee(XRP(1)));
@@ -3204,7 +5623,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3221,12 +5640,14 @@ public:
                 return accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set fee_base"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 20);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test fee_base"), fee(XRP(1)));
@@ -3245,7 +5666,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3354,11 +5775,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_compare"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 583);
 
             env(pay(bob, alice, XRP(1)), M("test float_compare"), fee(XRP(1)));
             env.close();
@@ -3378,7 +5802,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3553,11 +5977,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_divide"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 1799);
 
             env(pay(bob, alice, XRP(1)), M("test float_divide"), fee(XRP(1)));
             env.close();
@@ -3577,7 +6004,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3682,11 +6109,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_int"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 1178);
 
             env(pay(bob, alice, XRP(1)), M("test float_int"), fee(XRP(1)));
             env.close();
@@ -3706,7 +6136,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3770,11 +6200,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_invert"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 329);
 
             env(pay(bob, alice, XRP(1)), M("test float_invert"), fee(XRP(1)));
             env.close();
@@ -3794,7 +6227,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3853,11 +6286,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_log"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 388);
 
             env(pay(bob, alice, XRP(1)), M("test float_log"), fee(XRP(1)));
             env.close();
@@ -3877,7 +6313,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -3982,11 +6418,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_mantissa"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 309);
 
             env(pay(bob, alice, XRP(1)), M("test float_mantissa"), fee(XRP(1)));
             env.close();
@@ -4006,7 +6445,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -4137,11 +6576,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_mulratio"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 1683);
 
             env(pay(bob, alice, XRP(1)), M("test float_mulratio"), fee(XRP(1)));
             env.close();
@@ -4161,7 +6603,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -4436,12 +6878,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_multiply"),
                 HSFEE);
             env.close();
-
+            EXPECT_HOOK_FEE(hook, 3180);
             env(pay(bob, alice, XRP(1)), M("test float_multiply"), fee(XRP(1)));
             env.close();
         }
@@ -4460,7 +6904,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -4507,11 +6951,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_negate"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 105);
 
             env(pay(bob, alice, XRP(1)), M("test float_negate"), fee(XRP(1)));
             env.close();
@@ -4531,7 +6978,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -4548,11 +6995,14 @@ public:
                         : rollback(0,0,1);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_one"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 20);
 
             env(pay(bob, alice, XRP(1)), M("test float_one"), fee(XRP(1)));
             env.close();
@@ -4572,7 +7022,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -4626,11 +7076,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_root"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 257);
 
             env(pay(bob, alice, XRP(1)), M("test float_root"), fee(XRP(1)));
             env.close();
@@ -4642,7 +7095,10 @@ public:
     {
         testcase("Test float_set");
         using namespace jtx;
-        Env env{*this, features};
+        // this hook asserts the pre-fix20261005 INVALID_FLOAT result for an
+        // out of range exponent; the amended EXPONENT_UNDERSIZED/OVERSIZED
+        // behaviour is covered in HookAPI_test
+        Env env{*this, features - fix20261005};
 
         auto const alice = Account{"alice"};
         auto const bob = Account{"bob"};
@@ -4650,7 +7106,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -4699,11 +7155,14 @@ public:
                     return accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_set"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 343);
 
             env(pay(bob, alice, XRP(1)), M("test float_set"), fee(XRP(1)));
             env.close();
@@ -4723,7 +7182,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -4812,11 +7271,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_sign"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 296);
 
             env(pay(bob, alice, XRP(1)), M("test float_sign"), fee(XRP(1)));
             env.close();
@@ -4836,7 +7298,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -5017,11 +7479,14 @@ public:
 
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_sto"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 920);
 
             env(pay(bob, alice, XRP(1)), M("test float_sto"), fee(XRP(1)));
             env.close();
@@ -5041,7 +7506,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -5159,11 +7624,14 @@ public:
 
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_sto_set"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 187);
 
             env(pay(bob, alice, XRP(1)), M("test float_sto_set"), fee(XRP(1)));
             env.close();
@@ -5183,7 +7651,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -5339,11 +7807,14 @@ public:
                         accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set float_sum"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 1735);
 
             env(pay(bob, alice, XRP(1)), M("test float_sum"), fee(XRP(1)));
             env.close();
@@ -5363,7 +7834,7 @@ public:
             env.fund(XRP(10000), alice);
             env.fund(XRP(10000), bob);
 
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -5390,12 +7861,15 @@ public:
                     accept((uint32_t)acc, 20, 0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set hook_account"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 72);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test hook_account"), fee(XRP(1)));
@@ -5423,7 +7897,8 @@ public:
             }
 
             // install the same hook bob
-            env(ripple::test::jtx::hook(bob, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    bob, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set hook_account 2"),
                 HSFEE);
             env.close();
@@ -5485,7 +7960,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -5514,12 +7989,14 @@ public:
                 return accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set hook_again"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 54);
 
         env(pay(bob, alice, XRP(1)), M("test hook_again"), fee(XRP(1)));
         env.close();
@@ -5535,12 +8012,8 @@ public:
         BEAST_REQUIRE(hookExecutions.size() == 2);
 
         // get the data in the return code of the execution
-        bool const fixV2 = env.current()->rules().enabled(fixXahauV2);
-        if (fixV2)
-        {
-            BEAST_EXPECT(hookExecutions[0].getFieldU32(sfFlags) == 5);
-            BEAST_EXPECT(hookExecutions[1].getFieldU32(sfFlags) == 0);
-        }
+        BEAST_EXPECT(hookExecutions[0].getFieldU32(sfFlags) == 5);
+        BEAST_EXPECT(hookExecutions[1].getFieldU32(sfFlags) == 0);
 
         BEAST_EXPECT(hookExecutions[0].getFieldU64(sfHookReturnCode) == 0);
         BEAST_EXPECT(hookExecutions[1].getFieldU64(sfHookReturnCode) == 1);
@@ -5562,7 +8035,7 @@ public:
             env.fund(XRP(10000), alice);
             env.fund(XRP(10000), bob);
 
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -5588,12 +8061,15 @@ public:
                     accept((uint32_t)hash, 32, 0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set hook_hash"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 62);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test hook_hash"), fee(XRP(1)));
@@ -5621,7 +8097,7 @@ public:
                 BEAST_EXPECT(memcmp(hash.data(), retStr.data(), 32) == 0);
             }
 
-            TestHook hook2 = wasm[R"[test.hook](
+            TestHook hook2_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -5647,12 +8123,15 @@ public:
                     accept((uint32_t)hash, 32, 0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook2);
 
             // install a slightly different hook on bob
-            env(ripple::test::jtx::hook(bob, {{hso(hook2, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    bob, {{hso(hook2_wasm, overrideFlag)}}, 0),
                 M("set hook_hash 2"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook2, 62);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test hook_hash 2"), fee(XRP(1)));
@@ -5695,11 +8174,8 @@ public:
                 BEAST_EXPECT(memcmp(hash1.data(), hash2.data(), 32) != 0);
 
                 // compute the hashes
-                auto computedHash2 = ripple::sha512Half_s(
-                    ripple::Slice(hook.data(), hook.size()));
-
-                auto computedHash1 = ripple::sha512Half_s(
-                    ripple::Slice(hook2.data(), hook2.size()));
+                auto computedHash2 = hook_hash;
+                auto computedHash1 = hook2_hash;
 
                 // ensure the computed hashes match
                 BEAST_EXPECT(computedHash1 == hash1);
@@ -5722,7 +8198,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -5804,6 +8280,7 @@ public:
             }
             
         )[test.hook]"];
+        HASH_WASM(hook);
 
         Json::Value jv;
         jv[jss::Account] = alice.human();
@@ -5812,7 +8289,7 @@ public:
         jv[jss::Hooks] = Json::Value{Json::arrayValue};
 
         Json::Value iv;
-        iv[jss::CreateCode] = strHex(hook);
+        iv[jss::CreateCode] = strHex(hook_wasm);
         iv[jss::HookOn] =
             "0000000000000000000000000000000000000000000000000000000000000000";
         iv[jss::HookApiVersion] = 0U;
@@ -5831,6 +8308,7 @@ public:
         jv[jss::Hooks][0U][jss::Hook] = iv;
         env(jv, M("set hook_param"), HSFEE, ter(tesSUCCESS));
         env.close();
+        EXPECT_HOOK_FEE(hook, 2412);
 
         // invoke
         env(pay(bob, alice, XRP(1)), M("test hook_param"), fee(XRP(1)));
@@ -5991,6 +8469,7 @@ public:
         )[test.hook]"];
 
         HASH_WASM(checker);
+        HASH_WASM(setter);
 
         Json::Value jv;
         jv[jss::Account] = alice.human();
@@ -6040,6 +8519,8 @@ public:
 
         env(jv, M("set hook_param_set"), HSFEE, ter(tesSUCCESS));
         env.close();
+        EXPECT_HOOK_FEE(checker, 475);
+        EXPECT_HOOK_FEE(setter, 759);
 
         // invoke
         env(pay(bob, alice, XRP(1)), M("test hook_param_set"), fee(XRP(1)));
@@ -6058,7 +8539,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -6070,14 +8551,21 @@ public:
                 accept(0,0,hook_pos());
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice in all four spots
         env(ripple::test::jtx::hook(
-                alice, {{hso(hook), hso(hook), hso(hook), hso(hook)}}, 0),
+                alice,
+                {{hso(hook_wasm),
+                  hso(hook_wasm),
+                  hso(hook_wasm),
+                  hso(hook_wasm)}},
+                0),
             M("set hook_pos"),
             HSFEE,
             ter(tesSUCCESS));
         env.close();
+        EXPECT_HOOK_FEE(hook, 11);
 
         // invoke the hooks
         env(pay(bob, alice, XRP(1)), M("test hook_pos"), fee(XRP(1)));
@@ -6184,6 +8672,7 @@ public:
             }
         )[test.hook]"];
 
+        HASH_WASM(skip);
         HASH_WASM(pos);
 
         // install the hook on alice in one places
@@ -6198,6 +8687,8 @@ public:
             HSFEE,
             ter(tesSUCCESS));
         env.close();
+        EXPECT_HOOK_FEE(skip, 263);
+        EXPECT_HOOK_FEE(pos, 11);
 
         // invoke the hooks
         {
@@ -6234,7 +8725,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -6312,12 +8803,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set ledger_keylet"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 415);
 
         env(pay(bob, alice, XRP(1)), M("test ledger_keylet"), fee(XRP(1)));
         env.close();
@@ -6336,7 +8829,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -6361,12 +8854,14 @@ public:
                 accept((uint32_t)hash, 32, 0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set ledger_last_hash"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 59);
 
         for (uint32_t i = 0; i < 3; ++i)
         {
@@ -6410,7 +8905,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -6422,12 +8917,14 @@ public:
                 accept(0,0,ledger_last_time());
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set ledger_last_time"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 11);
 
         // invoke the hook a few times
         for (uint32_t i = 0; i < 3; ++i)
@@ -6478,7 +8975,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -6505,12 +9002,14 @@ public:
                 accept((uint32_t)nonce, 64, 0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set ledger_nonce"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 74);
 
         // invoke the hook
         auto const seq =
@@ -6576,7 +9075,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -6588,12 +9087,14 @@ public:
                 accept(0,0,ledger_seq());
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set ledger_seq"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 11);
 
         // invoke the hook a few times
         for (uint32_t i = 0; i < 3; ++i)
@@ -6635,7 +9136,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -6685,12 +9186,14 @@ public:
                 return accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set meta_slot"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 139);
 
         env(pay(bob, alice, XRP(1)), M("test meta_slot"), fee(XRP(1)));
         env.close();
@@ -6718,7 +9221,10 @@ public:
         std::vector<std::string> const keys = {
             "ED74D4036C6591A4BDF9C54CEFA39B996A5DCE5F86D11FDA1874481CE9D5A1CDC"
             "1"};
-        Env env{*this, network::makeNetworkVLConfig(21337, keys)};
+        Env env{
+            *this,
+            network::makeNetworkVLConfig(21337, keys),
+            features - featureHooksUpdate1};
 
         auto const master = Account("masterpassphrase");
         env(noop(master), fee(10'000'000'000), ter(tesSUCCESS));
@@ -6729,7 +9235,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -6795,12 +9301,24 @@ public:
                 return accept(0,0,2);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
+
+        // before featureHooksUpdate1
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+            M("set xpop_slot (disabled)"),
+            HSFEE,
+            ter(temMALFORMED));
+        env.close();
+
+        env.enableFeature(featureHooksUpdate1);
+        env.close();
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set xpop_slot"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 3245);
 
         auto checkResult =
             [this](auto const& meta, uint64_t expectedCode) -> void {
@@ -6840,7 +9358,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -6887,12 +9405,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set otxn_field"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 732);
 
         // invoke the hook
         env(pay(alice, bob, XRP(1)), M("test otxn_field"), fee(XRP(1)));
@@ -6910,7 +9430,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -6970,12 +9490,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set otxn_id"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 1077);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test otxn_id"), fee(XRP(1)));
@@ -6993,7 +9515,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7052,12 +9574,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set otxn_slot"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 6442);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test otxn_slot"), fee(XRP(1)));
@@ -7075,7 +9599,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7112,12 +9636,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set otxn_type"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 51);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test otxn_type"), fee(XRP(1)));
@@ -7146,7 +9672,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -7228,12 +9754,14 @@ public:
             }
             
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set otxn_param"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 2412);
 
         // invoke
         Json::Value invoke;
@@ -7269,7 +9797,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7359,12 +9887,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set slot"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 232);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot"), fee(XRP(1)));
@@ -7382,7 +9912,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7417,12 +9947,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set slot_clear"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 83);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_clear"), fee(XRP(1)));
@@ -7440,7 +9972,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7482,12 +10014,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set slot_count"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 97);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_count"), fee(XRP(1)));
@@ -7505,7 +10039,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7557,12 +10091,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set slot_float"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 112);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_float"), fee(XRP(1)));
@@ -7573,14 +10109,11 @@ public:
     {
         testcase("Test slot_set");
         using namespace jtx;
-        Env env{*this, features};
 
         Account const alice{"alice"};
         Account const bob{"bob"};
-        env.fund(XRP(10000), alice);
-        env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7652,30 +10185,49 @@ public:
                 for (uint32_t i = 2; GUARD(257), i < 256; ++i)
                     ASSERT(s == slot_size(i));
 
-                // slot a txn
+                // slot a txn by hash. With fix20261005 a 32 byte argument is
+                // rejected outright, without it the otxn is slotted.
+                // The result is reported as the accept code.
 
                 uint8_t txn[32];
                 ASSERT(otxn_id(SBUF(txn), 0) == 32);
-                ASSERT(slot_set(SBUF(txn), 1) == 1);
+                int64_t r = slot_set(SBUF(txn), 1);
 
-                uint32_t s2 = slot_size(1);
-               
-                // ensure it's not the same object that was there before 
-                ASSERT(s != s2 && s2 > 0);
+                // ensure it's not the same object that was there before
+                if (r == 1)
+                    ASSERT(s != slot_size(1) && slot_size(1) > 0);
 
                 // done!
-                accept(0,0,0);
+                accept(0,0,r);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
-        // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
-            M("set slot_set"),
-            HSFEE);
-        env.close();
+        for (bool const withFix : {true, false})
+        {
+            Env env{*this, withFix ? features : features - fix20261005};
+            env.fund(XRP(10000), alice, bob);
 
-        // invoke the hook
-        env(pay(bob, alice, XRP(1)), M("test slot_set"), fee(XRP(1)));
+            // install the hook on alice
+            env(ripple::test::jtx::hook(alice, {{hso(hook_wasm)}}, 0),
+                M("set slot_set"),
+                HSFEE);
+            env.close();
+            EXPECT_HOOK_FEE(hook, 11645);
+
+            // invoke the hook
+            env(pay(bob, alice, XRP(1)), M("test slot_set"), fee(XRP(1)));
+            env.close();
+
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta && meta->isFieldPresent(sfHookExecutions));
+            auto const& execs = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(execs.size() == 1);
+            BEAST_EXPECT(
+                execs[0].getFieldU64(sfHookReturnCode) ==
+                (withFix ? 0x8000000000000007ULL /* INVALID_ARGUMENT */
+                         : 1ULL));
+        }
     }
 
     void
@@ -7690,7 +10242,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7746,12 +10298,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set slot_size"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 114);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_size"), fee(XRP(1)));
@@ -7770,7 +10324,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7867,12 +10421,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set slot_subarray"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 6212);
 
         // generate an array of memos to attach
         Json::Value jv;
@@ -7910,7 +10466,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -7987,12 +10543,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set slot_subfield"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 6109);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_subfield"), fee(XRP(1)));
@@ -8013,7 +10571,7 @@ public:
 
         // set up a trustline which we can retrieve later
         env(trust(alice, bob["USD"](600)));
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -8126,12 +10684,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set slot_subfield"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 284);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test slot_type"), fee(XRP(1)));
@@ -8151,7 +10711,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -8210,12 +10770,15 @@ public:
                     return accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set state"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 2254);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test state"), fee(XRP(1)));
@@ -8225,7 +10788,7 @@ public:
         // override hook with a second version that just reads those state
         // objects
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -8266,12 +10829,15 @@ public:
                     return accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set state 2"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 2134);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test state 2"), fee(XRP(1)));
@@ -8292,7 +10858,7 @@ public:
         env.fund(XRP(10000), bob);
 
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -8332,12 +10898,15 @@ public:
                     return accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set state_foreign"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 72);
 
             // invoke the hook
             env(pay(bob, alice, XRP(1)), M("test state_foreign"), fee(XRP(1)));
@@ -8345,7 +10914,7 @@ public:
 
         // set a second hook on bob that will read the state objects from alice
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
                 #include <stdint.h>
                 extern int32_t _g       (uint32_t id, uint32_t maxiter);
                 #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -8422,12 +10991,15 @@ public:
                     return accept(0,0,0);
                 }
             )[test.hook]"];
+            HASH_WASM(hook);
 
             // install the hook on bob
-            env(ripple::test::jtx::hook(bob, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    bob, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set state_foreign 2"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 2408);
 
             // invoke the hook
 
@@ -8443,7 +11015,7 @@ public:
         testcase("Test state_foreign_set max");
         using namespace jtx;
 
-        static const std::vector<uint8_t> ns_maxHook = {
+        static const std::vector<uint8_t> ns_maxHook_wasm = {
             0x00U, 0x61U, 0x73U, 0x6dU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U,
             0x36U, 0x07U, 0x60U, 0x02U, 0x7fU, 0x7fU, 0x01U, 0x7fU, 0x60U,
             0x02U, 0x7fU, 0x7fU, 0x01U, 0x7eU, 0x60U, 0x03U, 0x7fU, 0x7fU,
@@ -8503,6 +11075,7 @@ public:
             0x52U, 0x65U, 0x61U, 0x63U, 0x68U, 0x65U, 0x64U, 0x00U, 0x6bU,
             0x65U, 0x79U, 0x32U, 0x00U, 0x63U, 0x6fU, 0x6eU, 0x74U, 0x65U,
             0x6eU, 0x74U, 0x32U};
+        HASH_WASM(ns_maxHook);
 
         Env env{*this, features};
 
@@ -8513,10 +11086,11 @@ public:
 
         // install the hook on alice
         env(ripple::test::jtx::hook(
-                alice, {{hso(ns_maxHook, overrideFlag)}}, 0),
+                alice, {{hso(ns_maxHook_wasm, overrideFlag)}}, 0),
             M("set state_foreign_set_max"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(ns_maxHook, 103);
 
         // invoke the hook
         for (uint32_t i = 0; i < 255; ++i)
@@ -8526,19 +11100,13 @@ public:
                 fee(XRP(1)));
         }
 
-        // fixXahauV1
-        bool const fixV1 = env.current()->rules().enabled(fixXahauV1);
-        auto const txResult = fixV1 ? ter(tecHOOK_REJECTED) : ter(tesSUCCESS);
         env(pay(bob, alice, XRP(1)),
             M("test state_foreign_set_max"),
             fee(XRP(1)),
-            ter(txResult));
+            ter(tecHOOK_REJECTED));
         env.close();
 
         // verify hook result
-        // TOO_MANY_NAMESPACES / -45
-        std::string const hookResult = fixV1 ? "800000000000002d" : "9";
-
         Json::Value params;
         params[jss::transaction] =
             env.tx()->getJson(JsonOptions::none)[jss::hash];
@@ -8546,7 +11114,9 @@ public:
         auto const meta = jrr[jss::result][jss::meta];
         auto const executions = meta[sfHookExecutions.jsonName];
         auto const execution = executions[0u][sfHookExecution.jsonName];
-        BEAST_EXPECT(execution[sfHookReturnCode.jsonName] == hookResult);
+        // TOO_MANY_NAMESPACES / -45
+        BEAST_EXPECT(
+            execution[sfHookReturnCode.jsonName] == "800000000000002d");
     }
 
     void
@@ -8694,6 +11264,7 @@ public:
 
             env(json, M("set state_foreign_set"), HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(grantor, 103);
         }
 
         // install the grantee hook on bob
@@ -8703,6 +11274,7 @@ public:
                 bob, {{hso(grantee_wasm, overrideFlag)}}, 0);
             env(json, M("set state_foreign_set 2"), HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(grantee, 234);
         }
 
         auto const aliceid = Account("alice").id();
@@ -8964,6 +11536,7 @@ public:
                 bob, {{hso(exhaustion_wasm, overrideFlag)}}, 0);
             env(json, M("set state_foreign_set 12"), HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(exhaustion, 10582);
         }
 
         // now invoke repeatedly until exhaustion is reached
@@ -9015,6 +11588,587 @@ public:
     }
 
     void
+    test_state_foreign_set_touch(FeatureBitset features)
+    {
+        testcase("Test hook state writes touch the state owner");
+        using namespace jtx;
+
+        if (!features[featureTouch])
+            return;
+
+        for (bool const withFix : {false, true})
+        {
+            Env env{
+                *this,
+                withFix ? features | fix20261005 : features - fix20261005};
+
+            auto const alice = Account{"alice"};  // grantor
+            auto const bob = Account{"bob"};      // strong grantee
+            auto const cho = Account{"cho"};      // invoker
+            auto const dan = Account{"dan"};      // weak grantee
+            auto const eve = Account{"eve"};      // callback grantee
+            env.fund(XRP(10000), alice, bob, cho, dan, eve);
+
+            // Same hooks as test_state_foreign_set: bob's hook writes the
+            // current txn id under key 1, namespace 0, of the account named
+            // in the InvoiceID; alice's hook deletes that key whenever alice
+            // sends a txn.
+            TestHook grantee_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            #define sfInvoiceID ((5U << 16U) + 17U)
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t state_foreign (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            extern int64_t state_foreign_set (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            extern int64_t otxn_id(uint32_t, uint32_t, uint32_t);
+            extern int64_t otxn_field(uint32_t, uint32_t, uint32_t);
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+
+            #define TOO_BIG (-3)
+            #define TOO_SMALL (-4)
+            #define OUT_OF_BOUNDS (-1)
+            #define DOESNT_EXIST (-5)
+            #define INVALID_ARGUMENT (-7)
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+            int64_t hook(uint32_t reserved )
+            {
+                _g(1,1);
+
+                // bounds tests
+                int64_t y;
+                ASSERT((y=state_foreign_set(1111111, 32, 1, 32, 1, 32, 1, 20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 1111111, 1, 32, 1, 32, 1,  20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 32, 1111111, 32, 1, 32, 1, 20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 32, 1, 1111111, 1, 32, 1,  20)) == TOO_BIG);
+                ASSERT((y=state_foreign_set(1, 32, 1, 32, 1111111, 32, 1, 20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 32, 1, 32, 1, 1111111, 1,  20)) == INVALID_ARGUMENT);
+                ASSERT((y=state_foreign_set(1, 32, 1, 32, 1, 32, 1111111, 20)) == OUT_OF_BOUNDS);
+                ASSERT((y=state_foreign_set(1, 32, 1, 32, 1, 32, 1, 1111111)) == INVALID_ARGUMENT);
+
+                // get this transaction id
+                uint8_t txn[32];
+                ASSERT(otxn_id(SBUF(txn), 0) == 32);
+
+                // get the invoice id, which contains the grantor account
+                uint8_t grantor[32];
+                ASSERT(otxn_field(SBUF(grantor), sfInvoiceID) == 32);
+
+                // set the current txn id on the grantor's state under key 1, namespace 0
+                uint8_t one[32]; one[31] = 1U;
+                uint8_t zero[32];
+                ASSERT(state_foreign_set(SBUF(txn), SBUF(one), SBUF(zero), grantor + 12, 20) == 32);
+               
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+            HASH_WASM(grantee);
+
+            TestHook grantor_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t otxn_field (uint32_t, uint32_t, uint32_t);
+            extern int64_t hook_account(uint32_t write_ptr, uint32_t write_len);
+            extern int64_t state_foreign_set (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            #define DOESNT_EXIST (-5)
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+
+            #define BUFFER_EQUAL_20(buf1, buf2)\
+                (\
+                    *(((uint64_t*)(buf1)) + 0) == *(((uint64_t*)(buf2)) + 0) &&\
+                    *(((uint64_t*)(buf1)) + 1) == *(((uint64_t*)(buf2)) + 1) &&\
+                    *(((uint32_t*)(buf1)) + 4) == *(((uint32_t*)(buf2)) + 4))
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+
+            #define sfAccount ((8U << 16U) + 1U)
+            int64_t hook(uint32_t reserved )
+            {
+                _g(1,1);
+                uint8_t otxnacc[20];
+                ASSERT(otxn_field(SBUF(otxnacc), sfAccount) == 20);
+
+                uint8_t hookacc[20];
+                ASSERT(hook_account(SBUF(hookacc)) == 20);
+
+                if (BUFFER_EQUAL_20(otxnacc, hookacc))
+                {
+                    // outgoin txn, delete the state
+                    uint8_t one[32]; one[31] = 1U;
+                    uint8_t zero[32];
+                    // we can use state_foreign_set to do the deletion, a concise way to test this functionality too
+                    int64_t y = state_foreign_set(0,0, SBUF(one), SBUF(zero), SBUF(hookacc));
+                    ASSERT(y == 0 || y == DOESNT_EXIST);
+                }
+                
+
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+            HASH_WASM(grantor);
+
+            // dan's hook writes nothing when executed strongly, it only asks
+            // to be executed again weakly. Then it writes the txn id under key
+            // 2, namespace 0, of the account named in the InvoiceID or, if the
+            // txn carries the parameter D, deletes key 4 there instead.
+            TestHook weak_grantee_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_again (void);
+            extern int64_t otxn_id (uint32_t, uint32_t, uint32_t);
+            extern int64_t otxn_field (uint32_t, uint32_t, uint32_t);
+            extern int64_t otxn_param (uint32_t, uint32_t, uint32_t, uint32_t);
+            extern int64_t state_foreign_set (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            #define sfInvoiceID ((5U << 16U) + 17U)
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+
+            uint8_t ns[32];
+            uint8_t write_key[32] = { [31] = 2U };
+            uint8_t delete_key[32] = { [31] = 4U };
+
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                // strong execution: write nothing, ask to be executed again weakly
+                if (r == 0)
+                {
+                    ASSERT(hook_again() == 1);
+                    return accept(0,0,0);
+                }
+
+                // the grantor is the account in the low 20 bytes of the InvoiceID
+                uint8_t grantor[32];
+                ASSERT(otxn_field(SBUF(grantor), sfInvoiceID) == 32);
+
+                // with otxn parameter D, delete a key the grantor does not have
+                uint8_t d[1];
+                if (otxn_param(SBUF(d), (uint32_t)"D", 1) == 1)
+                {
+                    ASSERT(state_foreign_set(0, 0, SBUF(delete_key), SBUF(ns), (uint32_t)(grantor + 12), 20) == 0);
+                    return accept(0,0,0);
+                }
+
+                // otherwise write the otxn id under key 2
+                uint8_t txn[32];
+                ASSERT(otxn_id(SBUF(txn), 0) == 32);
+                ASSERT(state_foreign_set(SBUF(txn), SBUF(write_key), SBUF(ns), (uint32_t)(grantor + 12), 20) == 32);
+
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+            HASH_WASM(weak_grantee);
+
+            // eve's hook emits an Invoke. Its callback, which runs when that
+            // Invoke is applied, writes the Invoke's id under key 3, namespace
+            // 0, of the account in the hook parameter G.
+            TestHook cbak_grantee_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t emit     (uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr, uint32_t read_len);
+            extern int64_t hook_account (uint32_t write_ptr, uint32_t write_len);
+            extern int64_t hook_param (uint32_t, uint32_t, uint32_t, uint32_t);
+            extern int64_t etxn_reserve (uint32_t);
+            extern int64_t etxn_fee_base (uint32_t read_ptr, uint32_t read_len);
+            extern int64_t etxn_details (uint32_t write_ptr, uint32_t write_len);
+            extern int64_t ledger_seq (void);
+            extern int64_t otxn_id (uint32_t, uint32_t, uint32_t);
+            extern int64_t state_foreign_set (
+                uint32_t, uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t
+            );
+            #define SBUF(x) (uint32_t)(x), sizeof(x)
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+
+            uint8_t ns[32];
+            uint8_t write_key[32] = { [31] = 3U };
+
+            // an Invoke from the hook account, emitted so its callback runs
+            uint8_t txn[229] =
+            {
+                /* size, upto, field name               */
+                /*    3,    0, tt = Invoke              */   0x12U, 0x00U, 0x63U,
+                /*    5,    3, flags                    */   0x22U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    5,    8, sequence                 */   0x24U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    6,   13, firstledgersequence      */   0x20U, 0x1AU, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    6,   19, lastledgersequence       */   0x20U, 0x1BU, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*    9,   25, fee                      */   0x68U, 0x40U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+                /*   35,   34, signingpubkey            */   0x73U, 0x21U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /*   22,   69, account                  */   0x81U, 0x14U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /*  138,   91, emit details             */
+                /*    0,  229,                          */
+            };
+            #define FLS_OUT (txn + 15U)
+            #define LLS_OUT (txn + 21U)
+            #define FEE_OUT (txn + 26U)
+            #define ACCOUNT_OUT (txn + 71U)
+            #define EMIT_OUT (txn + 91U)
+            #define SET_UINT32(ptr, value)\
+                {\
+                    uint32_t v = (value);\
+                    (ptr)[0] = v >> 24U; (ptr)[1] = v >> 16U; (ptr)[2] = v >> 8U; (ptr)[3] = v;\
+                }
+            #define SET_NATIVE_AMOUNT(ptr, amount)\
+                {\
+                    uint64_t a = (amount);\
+                    (ptr)[0] = 0x40U + ((a >> 56U) & 0x3FU);\
+                    (ptr)[1] = a >> 48U; (ptr)[2] = a >> 40U; (ptr)[3] = a >> 32U;\
+                    (ptr)[4] = a >> 24U; (ptr)[5] = a >> 16U; (ptr)[6] = a >> 8U; (ptr)[7] = a;\
+                }
+
+            int64_t cbak(uint32_t r)
+            {
+                _g(1,1);
+
+                // the grantor is the hook parameter G
+                uint8_t grantor[20];
+                ASSERT(hook_param(SBUF(grantor), (uint32_t)"G", 1) == 20);
+
+                // in a callback the otxn is the emitted txn: write its id under key 3
+                uint8_t id[32];
+                ASSERT(otxn_id(SBUF(id), 0) == 32);
+                ASSERT(state_foreign_set(SBUF(id), SBUF(write_key), SBUF(ns), SBUF(grantor)) == 32);
+
+                return accept(0,0,0);
+            }
+
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                ASSERT(etxn_reserve(1) == 1);
+                uint32_t fls = (uint32_t)ledger_seq() + 1;
+                SET_UINT32(FLS_OUT, fls);
+                SET_UINT32(LLS_OUT, fls + 4);
+                ASSERT(hook_account(ACCOUNT_OUT, 20) == 20);
+                ASSERT(etxn_details(EMIT_OUT, 138U) == 138);
+                int64_t fee = etxn_fee_base(SBUF(txn));
+                ASSERT(fee > 0);
+                SET_NATIVE_AMOUNT(FEE_OUT, fee);
+
+                uint8_t emithash[32];
+                ASSERT(emit(SBUF(emithash), SBUF(txn)) == 32);
+
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+            HASH_WASM(cbak_grantee);
+
+            // alice grants each grantee hook the right to write her state
+            {
+                Json::Value grants{Json::arrayValue};
+                auto const grant = [&](std::string const& hash,
+                                       Account const& grantee) {
+                    Json::Value g;
+                    g[jss::HookGrant][jss::HookHash] = hash;
+                    g[jss::HookGrant][jss::Authorize] = grantee.human();
+                    grants.append(g);
+                };
+                grant(grantee_hash_str, bob);
+                grant(weak_grantee_hash_str, dan);
+                grant(cbak_grantee_hash_str, eve);
+
+                Json::Value json = ripple::test::jtx::hook(
+                    alice, {{hso(grantor_wasm, overrideFlag)}}, 0);
+                json[jss::Hooks][0U][jss::Hook][jss::HookGrants] = grants;
+                env(json, M("touch: set grantor"), HSFEE);
+            }
+            env(ripple::test::jtx::hook(
+                    bob, {{hso(grantee_wasm, overrideFlag)}}, 0),
+                M("touch: set grantee"),
+                HSFEE);
+            env(ripple::test::jtx::hook(
+                    dan, {{hso(weak_grantee_wasm, overrideFlag)}}, 0),
+                M("touch: set weak grantee"),
+                HSFEE);
+            {
+                Json::Value params{Json::arrayValue};
+                params[0U][jss::HookParameter][jss::HookParameterName] =
+                    strHex(std::string("G"));
+                params[0U][jss::HookParameter][jss::HookParameterValue] =
+                    strHex(alice.id());
+
+                Json::Value json = ripple::test::jtx::hook(
+                    eve, {{hso(cbak_grantee_wasm, overrideFlag)}}, 0);
+                json[jss::Hooks][0U][jss::Hook][jss::HookParameters] = params;
+                env(json, M("touch: set callback grantee"), HSFEE);
+            }
+            env.close();
+
+            uint256 const ns{beast::zero};
+            auto const aliceState = [&](std::uint8_t n) {
+                uint256 key;
+                key.data()[31] = n;
+                return env.le(keylet::hookState(alice.id(), key, ns));
+            };
+            auto const stateIs = [&](std::uint8_t n, uint256 const& txid) {
+                auto const sle = aliceState(n);
+                return sle &&
+                    sle->getFieldVL(sfHookStateData) ==
+                    Blob(txid.begin(), txid.end());
+            };
+
+            auto const touchCount = [&]() -> std::uint64_t {
+                auto const sle = env.le(alice);
+                return sle->isFieldPresent(sfTouchCount)
+                    ? sle->getFieldU64(sfTouchCount)
+                    : 0;
+            };
+            auto const prevTxnID = [&]() {
+                return env.le(alice)->getFieldH256(sfPreviousTxnID);
+            };
+
+            auto const aliceKey = keylet::account(alice.id()).key;
+            auto const inMeta =
+                [&](std::shared_ptr<STObject const> const& meta) -> bool {
+                if (!meta)
+                    return false;
+                for (auto const& node : meta->getFieldArray(sfAffectedNodes))
+                    if (node.getFieldH256(sfLedgerIndex) == aliceKey)
+                        return true;
+                return false;
+            };
+            // env.meta() closes the ledger, so call it before reading state
+            auto const aliceInMeta = [&]() -> bool {
+                return inMeta(env.meta());
+            };
+
+            std::string const invid = std::string(24, '0') + strHex(alice.id());
+            auto const payTo = [&](Account const& from,
+                                   Account const& to,
+                                   PrettyAmount const& amount) {
+                Json::Value json = pay(from, to, amount);
+                json[jss::InvoiceID] = invid;
+                return json;
+            };
+
+            // 1. strong pass, first write creates key 1: HookStateCount
+            //    changes, so alice's root is modified either way; only the
+            //    fix also touches it
+            {
+                auto const before = touchCount();
+                env(payTo(cho, bob, XRP(1)),
+                    fee(XRP(1)),
+                    M("touch: create"),
+                    ter(tesSUCCESS));
+                auto const txid = env.tx()->getTransactionID();
+                BEAST_EXPECT(aliceInMeta());
+                BEAST_EXPECT(touchCount() == before + (withFix ? 1 : 0));
+                BEAST_EXPECT(stateIs(1, txid));
+            }
+
+            // 2. overwrite of the existing key: alice is not a stakeholder,
+            //    so without the fix her root is untouched and unthreaded
+            {
+                auto const before = touchCount();
+                auto const prev = prevTxnID();
+                env(payTo(cho, bob, XRP(1)),
+                    fee(XRP(1)),
+                    M("touch: overwrite"),
+                    ter(tesSUCCESS));
+                auto const txid = env.tx()->getTransactionID();
+                BEAST_EXPECT(aliceInMeta() == withFix);
+                BEAST_EXPECT(touchCount() == before + (withFix ? 1 : 0));
+                BEAST_EXPECT(prevTxnID() == (withFix ? txid : prev));
+                BEAST_EXPECT(stateIs(1, txid));
+            }
+
+            // 3. alice is also a strong stakeholder (payment destination) and
+            //    bob's outgoing hook writes her state: touched exactly once
+            {
+                auto const before = touchCount();
+                env(payTo(bob, alice, XRP(1)),
+                    fee(XRP(1)),
+                    M("touch: tsh"),
+                    ter(tesSUCCESS));
+                BEAST_EXPECT(aliceInMeta());
+                BEAST_EXPECT(touchCount() == before + 1);
+            }
+
+            // 4. a rejected invocation writes nothing and touches nothing
+            {
+                auto const before = touchCount();
+                Json::Value json = pay(cho, bob, XRP(1));
+                json[jss::InvoiceID] =
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "000001";
+                env(json,
+                    fee(XRP(1)),
+                    M("touch: rejected"),
+                    ter(tecHOOK_REJECTED));
+                BEAST_EXPECT(!aliceInMeta());
+                BEAST_EXPECT(touchCount() == before);
+            }
+
+            // the otxn account is a weak stakeholder under fixHookAPI20251128
+            bool const senderTouched =
+                env.current()->rules().enabled(fixHookAPI20251128);
+
+            // 5. alice sends to bob: bob's strong hook overwrites her key 1
+            //    before the weak pass touches her as the sender. Under the fix
+            //    that write has already touched her, so the weak pass must
+            //    not touch her again.
+            {
+                auto const before = touchCount();
+                env(payTo(alice, bob, XRP(1)),
+                    fee(XRP(1)),
+                    M("touch: foreign write, then weak tsh"),
+                    ter(tesSUCCESS));
+                auto const txid = env.tx()->getTransactionID();
+                BEAST_EXPECT(aliceInMeta());
+                BEAST_EXPECT(
+                    touchCount() ==
+                    before + ((withFix || senderTouched) ? 1 : 0));
+                BEAST_EXPECT(stateIs(1, txid));
+            }
+
+            // 6. as 5, but the payment fails after the strong pass. The reset
+            //    discards the strong pass' state write and touch, so the weak
+            //    pass must touch alice afresh.
+            {
+                auto const before = touchCount();
+                auto const sle = aliceState(1);
+                BEAST_REQUIRE(sle);
+                auto const value = sle->getFieldVL(sfHookStateData);
+                env(payTo(alice, bob, XRP(100000)),
+                    fee(XRP(1)),
+                    M("touch: reset"),
+                    ter(tecUNFUNDED_PAYMENT));
+                BEAST_EXPECT(aliceInMeta());
+                BEAST_EXPECT(touchCount() == before + (senderTouched ? 1 : 0));
+                auto const after = aliceState(1);
+                BEAST_EXPECT(
+                    after && after->getFieldVL(sfHookStateData) == value);
+            }
+
+            // every execution of the last txn's hooks accepted
+            auto const allAccepted =
+                [&](std::shared_ptr<STObject const> const& meta,
+                    std::size_t count) -> bool {
+                if (!meta || !meta->isFieldPresent(sfHookExecutions))
+                    return false;
+                auto const& executions = meta->getFieldArray(sfHookExecutions);
+                if (executions.size() != count)
+                    return false;
+                for (auto const& execution : executions)
+                    if (execution.getFieldU8(sfHookResult) !=
+                        static_cast<std::uint8_t>(hook_api::ExitType::ACCEPT))
+                        return false;
+                return true;
+            };
+
+            // 7. weak pass: dan's hook writes key 2 only when it is executed
+            //    again as weak, after the payment has applied. The first
+            //    write creates the key and so modifies alice's root either
+            //    way; the second only overwrites it.
+            for (bool const create : {true, false})
+            {
+                auto const before = touchCount();
+                auto const prev = prevTxnID();
+                env(payTo(cho, dan, XRP(1)),
+                    fee(XRP(1)),
+                    M(create ? "touch: weak create" : "touch: weak overwrite"),
+                    ter(tesSUCCESS));
+                auto const txid = env.tx()->getTransactionID();
+                auto const meta = env.meta();
+                BEAST_EXPECT(allAccepted(meta, 2));
+                BEAST_EXPECT(inMeta(meta) == (create || withFix));
+                BEAST_EXPECT(touchCount() == before + (withFix ? 1 : 0));
+                BEAST_EXPECT(
+                    prevTxnID() == ((create || withFix) ? txid : prev));
+                BEAST_EXPECT(stateIs(2, txid));
+            }
+
+            // 8. dan's weak execution deletes key 4, which alice never had.
+            //    Nothing of hers changes, so nothing touches her.
+            {
+                auto const before = touchCount();
+                auto const prev = prevTxnID();
+                Json::Value params{Json::arrayValue};
+                params[0U][jss::HookParameter][jss::HookParameterName] =
+                    strHex(std::string("D"));
+                params[0U][jss::HookParameter][jss::HookParameterValue] = "01";
+                Json::Value json = payTo(cho, dan, XRP(1));
+                json[jss::HookParameters] = params;
+                env(json,
+                    fee(XRP(1)),
+                    M("touch: weak delete of a missing key"),
+                    ter(tesSUCCESS));
+                auto const meta = env.meta();
+                BEAST_EXPECT(allAccepted(meta, 2));
+                BEAST_EXPECT(!inMeta(meta));
+                BEAST_EXPECT(touchCount() == before);
+                BEAST_EXPECT(prevTxnID() == prev);
+                BEAST_EXPECT(!aliceState(4));
+            }
+
+            // 9. callback: eve's hook emits an Invoke, whose callback writes
+            //    key 3 when the Invoke is applied in the following ledger.
+            //    Again the first write creates the key, the second overwrites.
+            for (bool const create : {true, false})
+            {
+                auto const before = touchCount();
+                auto const prev = prevTxnID();
+                env(invoke::invoke(eve),
+                    fee(XRP(1)),
+                    M(create ? "touch: callback create"
+                             : "touch: callback overwrite"),
+                    ter(tesSUCCESS));
+                env.close();
+
+                auto const meta = env.meta();
+                BEAST_REQUIRE(meta && meta->isFieldPresent(sfHookEmissions));
+                auto const etxn =
+                    meta->getFieldArray(sfHookEmissions)[0u].getFieldH256(
+                        sfEmittedTxnID);
+
+                // the emitted txn, and with it the callback, applies here
+                env.close();
+                auto const emitted = env.closed()->txRead(etxn);
+                BEAST_REQUIRE(emitted.first && emitted.second);
+                BEAST_EXPECT(allAccepted(emitted.second, 1));
+                BEAST_EXPECT(inMeta(emitted.second) == (create || withFix));
+                BEAST_EXPECT(touchCount() == before + (withFix ? 1 : 0));
+                BEAST_EXPECT(
+                    prevTxnID() == ((create || withFix) ? etxn : prev));
+                BEAST_EXPECT(stateIs(3, etxn));
+            }
+        }
+    }
+
+    void
     test_state_set(FeatureBitset features)
     {
         testcase("Test state_set");
@@ -9028,12 +12182,16 @@ public:
         auto const david = Account{"david"};
         auto const eve = Account{"eve"};      // small balance
         auto const frank = Account{"frank"};  // big balance
+        auto const gary = Account{"gary"};
+        auto const hank = Account{"hank"};
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
         env.fund(XRP(10000), cho);
         env.fund(XRP(1000000), david);
         env.fund(XRP(2600), eve);
         env.fund(XRP(1000000000), frank);
+        env.fund(XRP(10000), gary);
+        env.fund(XRP(10000), hank);
 
         // install a rollback hook on cho
         env(ripple::test::jtx::hook(
@@ -9058,10 +12216,108 @@ public:
             BEAST_EXPECT((*env.le("alice"))[sfOwnerCount] == 0);
         }
 
+        // bounds and buffer size checks
+        {
+            TestHook hook_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t state_set (
+                uint32_t read_ptr,
+                uint32_t read_len,
+                uint32_t kread_ptr,
+                uint32_t kread_len  
+            );
+            extern int64_t otxn_param(uint32_t, uint32_t, uint32_t, uint32_t);
+
+            #define ASSERT(x)\
+                if (!(x))\
+                    rollback((uint32_t)#x, sizeof(#x), __LINE__);
+            #define TOO_SMALL (-4)
+            #define TOO_BIG (-3)
+            #define OUT_OF_BOUNDS (-1)
+
+            int64_t hook(uint32_t reserved)
+            {
+                _g(1,1);
+
+                // bounds and buffer size checks
+                {
+                    // RH NOTE: readptr/len 0/0 = delete entry
+
+                    ASSERT(state_set(0,0,0,0) == TOO_SMALL);
+                    ASSERT(state_set(0,0,0,33) == TOO_BIG);
+                    ASSERT(state_set(0,0,0,1000000) == TOO_BIG);
+                    ASSERT(state_set(0,0,1000000,1) == OUT_OF_BOUNDS);
+
+                    ASSERT(state_set(0,1000000, 0, 32) == OUT_OF_BOUNDS);
+                    ASSERT(state_set(1000000, 0, 0, 32) == OUT_OF_BOUNDS);
+
+                    uint16_t size;
+                    ASSERT(otxn_param(&size, 2, "SIZE", 4) > 0);
+                    ASSERT(state_set(0, size, 0, 32) == TOO_BIG);
+                }
+                accept(0,0,0);
+            }
+            )[test.hook]"];
+            HASH_WASM(hook);
+
+            // install the hook on alice
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+                M("set state_set 1"),
+                HSFEE);
+            env.close();
+            EXPECT_HOOK_FEE(hook, 143);
+
+            BEAST_EXPECT((*env.le("alice"))[sfOwnerCount] == 1);
+
+            // invoke the hook with cho (rollback after alice's hooks have
+            // executed)
+            Json::Value payJv1 = pay(alice, cho, XRP(1));
+            {
+                Json::Value params{Json::arrayValue};
+                params[0U][jss::HookParameter][jss::HookParameterName] =
+                    strHex(std::string("SIZE"));
+                params[0U][jss::HookParameter][jss::HookParameterValue] =
+                    features[featureExtendedHookState] ? "0108" /* 2049 */
+                                                       : "0101" /* 257 */;
+                payJv1[jss::HookParameters] = params;
+            }
+            env(payJv1,
+                M("test state_set 1 rollback"),
+                fee(XRP(1)),
+                ter(tecHOOK_REJECTED));
+
+            BEAST_EXPECT((*env.le("alice"))[sfOwnerCount] == 1);
+
+            auto const nsdir = env.le(nsdirkl);
+            BEAST_EXPECT(!nsdir);
+
+            auto const state1 = env.le(
+                ripple::keylet::hookState(aliceid, beast::zero, beast::zero));
+            BEAST_EXPECT(!state1);
+
+            // invoke the hook from bob to alice, this will work
+            Json::Value payJv2 = pay(bob, alice, XRP(1));
+            {
+                Json::Value params{Json::arrayValue};
+                params[0U][jss::HookParameter][jss::HookParameterName] =
+                    strHex(std::string("SIZE"));
+                params[0U][jss::HookParameter][jss::HookParameterValue] =
+                    features[featureExtendedHookState] ? "0108" /* 2049 */
+                                                       : "0101" /* 257 */;
+                payJv2[jss::HookParameters] = params;
+            }
+            env(payJv2, M("test state_set 1"), fee(XRP(1)));
+            env.close();
+        }
+
         // first hook will set two state objects with different keys and data on
         // alice
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -9094,31 +12350,11 @@ public:
             #define ASSERT(x)\
                 if (!(x))\
                     rollback((uint32_t)#x, sizeof(#x), __LINE__);
-            #define TOO_SMALL (-4)
-            #define TOO_BIG (-3)
-            #define OUT_OF_BOUNDS (-1)
            
             #define SBUF(x) (uint32_t)(x), sizeof(x)
-            int64_t hook(uint32_t reserved )
+            int64_t hook(uint32_t reserved)
             {
                 _g(1,1);
-
-
-                // bounds and buffer size checks
-                {
-                    // RH NOTE: readptr/len 0/0 = delete entry
-
-                    ASSERT(state_set(0,0,0,0) == TOO_SMALL);
-                    ASSERT(state_set(0,0,0,33) == TOO_BIG);
-                    ASSERT(state_set(0,0,0,1000000) == TOO_BIG);
-                    ASSERT(state_set(0,0,1000000,1) == OUT_OF_BOUNDS);
-
-                    ASSERT(state_set(0,1000000, 0, 32) == OUT_OF_BOUNDS); 
-                    ASSERT(state_set(1000000, 0, 0, 32) == OUT_OF_BOUNDS); 
-     
-                    ASSERT(state_set(0, 257, 0, 32) == TOO_BIG);
-                }
-
 
                 // create state 1
                 {
@@ -9130,37 +12366,37 @@ public:
                         0,0,0,0,0,0,0,0
                     };
 
-                    uint8_t data[4] = 
+                    uint8_t data[4] =
                     {
                         0xCAU,0xFEU,0xBAU,0xBEU
                     };
 
-
                     ASSERT(state_set(SBUF(data), SBUF(key)) == sizeof(data));
                 }
 
-                // create state 2                
+                // create state 2
                 {
                     uint8_t key[3] =
                     {
                         1,2,3
                     };
 
-
                     ASSERT(state_set(SBUF(data2), SBUF(key)) == sizeof(data2));
                 }
-
 
                 accept(0,0,0);
 
             }
             )[test.hook]"];
+            HASH_WASM(hook);
 
             // install the hook on alice
-            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
                 M("set state_set 1"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 85);
 
             BEAST_EXPECT((*env.le("alice"))[sfOwnerCount] == 1);
 
@@ -9246,7 +12482,7 @@ public:
         // make amother hook to override an existing state and delete an
         // existing state
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -9301,8 +12537,9 @@ public:
 
             }
             )[test.hook]"];
+            HASH_WASM(hook);
 
-            TestHook hook2 = wasm[R"[test.hook](
+            TestHook hook2_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -9346,14 +12583,21 @@ public:
 
             }
             )[test.hook]"];
+            HASH_WASM(hook2);
+
             // install the hook on alice
             env(ripple::test::jtx::hook(
                     alice,
-                    {{{hso(hook, overrideFlag)}, {}, {}, {hso(hook2, 0)}}},
+                    {{{hso(hook_wasm, overrideFlag)},
+                      {},
+                      {},
+                      {hso(hook2_wasm, 0)}}},
                     0),
                 M("set state_set 2"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 82);
+            EXPECT_HOOK_FEE(hook2, 525);
 
             // two hooks + two state objects = 4
             BEAST_EXPECT((*env.le("alice"))[sfOwnerCount] == 4);
@@ -9362,7 +12606,7 @@ public:
             // updated state is also available on his side. caution must be
             // taken because bob's hooks will execute first if bob's is the
             // otxn. therefore we will flip to a payment from alice to bob here
-            TestHook hook3 = wasm[R"[test.hook](
+            TestHook hook3_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -9422,12 +12666,15 @@ public:
 
             }
             )[test.hook]"];
+            HASH_WASM(hook3);
 
             // install the hook on bob
-            env(ripple::test::jtx::hook(bob, {{hso(hook3, overrideFlag)}}, 0),
+            env(ripple::test::jtx::hook(
+                    bob, {{hso(hook3_wasm, overrideFlag)}}, 0),
                 M("set state_set 3"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook3, 560);
 
             // invoke the hook with cho (rollback after alice's hooks have
             // executed)
@@ -9480,7 +12727,7 @@ public:
         // create a hook state inside the weak side of an execution, while the
         // strong side is rolled back
         {
-            TestHook hook = wasm[R"[test.hook](
+            TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -9524,15 +12771,17 @@ public:
 
             }
             )[test.hook]"];
+            HASH_WASM(hook);
 
             // install the hook on alice, deleting the other hook
             env(ripple::test::jtx::hook(
                     alice,
-                    {{{hso(hook, overrideFlag)}, {}, {}, {hso_delete()}}},
+                    {{{hso(hook_wasm, overrideFlag)}, {}, {}, {hso_delete()}}},
                     0),
                 M("set state_set 4"),
                 HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(hook, 52);
 
             // invoke from alice to cho, this will cause a rollback, however the
             // hook state should still be updated because the hook specified
@@ -9645,6 +12894,7 @@ public:
 
             env(json, M("set state_set 6"), HSFEE);
             env.close();
+            EXPECT_HOOK_FEE(exhaustion, 54114);
         }
 
         // now invoke repeatedly until exhaustion is reached
@@ -9719,6 +12969,214 @@ public:
             BEAST_EXPECT((*env.le("frank"))[sfOwnerCount] == 260);
         }
 
+        if (env.current()->rules().enabled(featureExtendedHookState))
+        {
+            // Test hook with scaled state data
+            TestHook scaled_state_wasm = wasm[
+                R"[test.hook](
+                #include <stdint.h>
+                extern int32_t _g           (uint32_t id, uint32_t maxiter);
+                extern int64_t accept       (uint32_t read_ptr, uint32_t
+                read_len, int64_t error_code); extern int64_t rollback
+                (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                extern int64_t state_set    (uint32_t read_ptr, uint32_t
+                read_len, uint32_t kread_ptr, uint32_t kread_len);
+
+                extern int64_t util_keylet(uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+                extern int64_t slot_set(uint32_t, uint32_t, uint32_t);
+                extern int64_t slot_subfield(uint32_t, uint32_t, uint32_t);
+                extern int64_t slot(uint32_t, uint32_t, uint32_t);
+                extern int64_t hook_account(uint32_t, uint32_t);
+                extern int64_t util_keylet(uint32_t, uint32_t, uint32_t,
+                uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+                #define SBUF(x) x, sizeof(x)
+                #define TOO_BIG -3
+                #define DOESNT_EXIST -5
+                #define KEYLET_ACCOUNT 3
+
+                #define sfHookStateScale ((1U << 16U) + 21U)
+
+                #define ASSERT(x)\
+                    if (!(x))\
+                        rollback((uint32_t)#x,sizeof(#x),__LINE__)
+                int64_t hook(uint32_t reserved )
+                {
+                    _g(1,1);
+
+                    uint8_t hook_acc[20];
+                    ASSERT(hook_account(hook_acc, 20) == 20);
+                    uint8_t account_keylet[34];
+                    ASSERT(util_keylet(account_keylet, 34, KEYLET_ACCOUNT,
+                    hook_acc, 20, 0,0,0,0) == 34);
+
+                    ASSERT(slot_set(account_keylet, 34, 1) == 1);
+                    slot_subfield(1, sfHookStateScale, 2);
+                    int64_t scale = slot(0,0,2);
+
+                    if (scale == DOESNT_EXIST) {
+                        ASSERT(state_set(0, 256, SBUF("test0")) == 256);
+                        ASSERT(state_set(0, 257, SBUF("test")) == TOO_BIG);
+                        accept(0,0,scale);
+                    }
+                    if (scale == 2) {
+                        ASSERT(state_set(0, 256, SBUF("test1")) == 256);
+                        ASSERT(state_set(0, 256*2, SBUF("test2")) == 256*2);
+                        ASSERT(state_set(0, 256*2+1, SBUF("test")) ==
+                        TOO_BIG); accept(0,0,scale);
+                    }
+                    if (scale == 5) {
+                        ASSERT(state_set(0, 256, SBUF("test3")) == 256);
+                        ASSERT(state_set(0, 256*5, SBUF("test4")) == 256*5);
+                        ASSERT(state_set(0, 256*5+1, SBUF("test")) ==
+                        TOO_BIG); accept(0,0,scale);
+                    }
+                    rollback(0,0,scale);
+                }
+            )[test.hook]"];
+
+            HASH_WASM(scaled_state);
+            BEAST_EXPECT(!env.le(gary)->isFieldPresent(sfHookStateCount));
+
+            // Install hook on carol
+            Json::Value jv =
+                ripple::test::jtx::hook(gary, {{hso(scaled_state_wasm)}}, 0);
+            // jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
+            jv[jss::Hooks][0U][jss::Hook][jss::HookOn] =
+                to_string(UINT256_BIT[ttACCOUNT_SET]);
+            env(jv, M("Create scaled state hook"), HSFEE, ter(tesSUCCESS));
+            env.close();
+            EXPECT_HOOK_FEE(scaled_state, 227);
+
+            BEAST_EXPECT((*env.le(gary))[sfOwnerCount] == 1);
+            BEAST_EXPECT(!env.le(gary)->isFieldPresent(sfHookStateCount));
+
+            {
+                // no HookStateScale
+                Json::Value invoke = invoke::invoke(gary);
+                env(invoke, HSFEE);
+                env.close();
+                BEAST_EXPECT((*env.le(gary))[sfOwnerCount] == 2);
+                BEAST_EXPECT((*env.le(gary))[sfHookStateCount] == 1);
+            }
+
+            {
+                // HookStateScale => 2
+                Json::Value jv = noop(gary);
+                jv[sfHookStateScale.fieldName] = 2;
+                env(jv, HSFEE);
+                env.close();
+                BEAST_EXPECT((*env.le(gary))[sfOwnerCount] == 3);
+                BEAST_EXPECT((*env.le(gary))[sfHookStateCount] == 1);
+
+                Json::Value invoke = invoke::invoke(gary);
+                env(invoke, HSFEE);
+                env.close();
+                BEAST_EXPECT((*env.le(gary))[sfOwnerCount] == 7);
+                BEAST_EXPECT((*env.le(gary))[sfHookStateCount] == 3);
+            }
+            {
+                // HookStateScale => 5
+                Json::Value jv = noop(gary);
+                jv[sfHookStateScale.fieldName] = 5;
+                env(jv, HSFEE);
+                env.close();
+                BEAST_EXPECT((*env.le(gary))[sfOwnerCount] == 16);
+                BEAST_EXPECT((*env.le(gary))[sfHookStateCount] == 3);
+
+                Json::Value invoke = invoke::invoke(gary);
+                env(invoke, HSFEE);
+                env.close();
+                BEAST_EXPECT((*env.le(gary))[sfOwnerCount] == 26);
+                BEAST_EXPECT((*env.le(gary))[sfHookStateCount] == 5);
+            }
+        }
+
+        {
+            bool extHookStateEnabled = features[featureExtendedHookState];
+            // tests for set_state_cache
+            if (extHookStateEnabled)
+            {
+                TestHook extended_state_reserve_hook_wasm = wasm[R"[test.hook](
+                    #include <stdint.h>
+                    extern int32_t _g       (uint32_t id, uint32_t maxiter);
+                    extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                    extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                    extern int64_t state_set (
+                        uint32_t read_ptr,
+                        uint32_t read_len,
+                        uint32_t kread_ptr,
+                        uint32_t kread_len
+                    );
+                    extern int64_t state_foreign_set (
+                        uint32_t read_ptr,
+                        uint32_t read_len,
+                        uint32_t kread_ptr,
+                        uint32_t kread_len,
+                        uint32_t nread_ptr,
+                        uint32_t nread_len,
+                        uint32_t aread_ptr,
+                        uint32_t aread_len
+                    );
+                    extern int64_t otxn_param(uint32_t, uint32_t, uint32_t, uint32_t);
+                    #define RESERVE_INSUFFICIENT -38
+                    #define ASSERT(x)\
+                        if (!(x))\
+                            rollback((uint32_t)#x, sizeof(#x), __LINE__);
+                    #define ASSERT_EQUAL(x, y)\
+                        if (!(x == y))\
+                            rollback((uint32_t)#x, sizeof(#x), x);
+                    int64_t hook(uint32_t reserved)
+                    {
+                        _g(1,1);
+                        {
+                            // 1. first account for StateMap
+                            ASSERT_EQUAL(state_set(0, 1, "1", 1), RESERVE_INSUFFICIENT);
+                            // 2. first namespace for StateMap
+                            ASSERT_EQUAL(state_foreign_set(0, 1, "1", 1, "1", 32, 0, 0), RESERVE_INSUFFICIENT);
+                            // 3. first statekey for StateMap
+                            ASSERT_EQUAL(state_set(0, 1, "2", 1), RESERVE_INSUFFICIENT);
+                            // 4. existing statedata
+                            ASSERT_EQUAL(state_set(0, 1, "1", 1), RESERVE_INSUFFICIENT);
+                        }
+                        accept(0,0,0);
+                    }
+                )[test.hook]"];
+                HASH_WASM(extended_state_reserve_hook);
+
+                // install the hook on gary
+                Json::Value jv =
+                    hso(extended_state_reserve_hook_wasm, overrideFlag);
+                jv[jss::HookOn] =
+                    "fffffffffffffffffffffffffffffffffffffff7ffffffffffffffffff"
+                    "bfffff";  // only invoke high
+                env(ripple::test::jtx::hook(hank, {{jv}}, 0), HSFEE);
+                env.close();
+                EXPECT_HOOK_FEE(extended_state_reserve_hook, 95);
+
+                Json::Value jv1 = noop(hank);
+                jv1[sfHookStateScale.fieldName] = 8;
+                env(jv1, HSFEE);
+                env.close();
+
+                auto const caller = Account{"caller"};
+                env.fund(XRP(10000), caller);
+                env.close();
+                auto const payAmount = env.balance(hank) -
+                    (env.current()->fees().accountReserve(1 + 8)) -
+                    drops(1);  // 8 + Hook
+                // reduce hank's balance
+                env(pay(hank, Account{"master"}, payAmount), fee(XRP(1)));
+                env.close();
+
+                // invoke the hook from alice
+                Json::Value invokeJv5 = invoke::invoke(caller, hank, "");
+                env(invokeJv5, M("test state_set 15"), fee(XRP(1)));
+                env.close();
+            }
+        }
+
         // RH TODO:
         // check state can be set on emit callback
         // check namespacing provides for non-collision of same key
@@ -9729,15 +13187,16 @@ public:
     {
         testcase("Test sto_emplace");
         using namespace jtx;
-
-        Env env{*this, features};
-
         auto const bob = Account{"bob"};
         auto const alice = Account{"alice"};
-        env.fund(XRP(10000), alice);
-        env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        {
+            Env env{*this, features};
+
+            env.fund(XRP(10000), alice);
+            env.fund(XRP(10000), bob);
+
+            TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -9907,15 +13366,98 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+            HASH_WASM(hook);
 
-        // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
-            M("set sto_emplace"),
-            HSFEE);
-        env.close();
+            // install the hook on alice
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+                M("set sto_emplace"),
+                HSFEE);
+            env.close();
+            EXPECT_HOOK_FEE(hook, 15024);
 
-        // invoke the hook
-        env(pay(bob, alice, XRP(1)), M("test sto_emplace"), fee(XRP(1)));
+            // invoke the hook
+            env(pay(bob, alice, XRP(1)), M("test sto_emplace"), fee(XRP(1)));
+        }
+
+        {
+            TestHook hook_wasm = wasm[R"[test.hook](
+                #include <stdint.h>
+                extern int32_t _g       (uint32_t id, uint32_t maxiter);
+                #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+                extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                extern int64_t sto_emplace (
+                    uint32_t write_ptr, uint32_t write_len,                                                                            
+                    uint32_t sread_ptr, uint32_t sread_len,                                                                            
+                    uint32_t fread_ptr, uint32_t fread_len, uint32_t field_id );
+                #define PARSE_ERROR -18
+                #define ASSERT(x)\
+                    if (!(x))\
+                        rollback((uint32_t)#x, sizeof(#x), __LINE__);
+                #define sfSequence ((2U << 16U) + 4U)
+                #define sfAmount ((6U << 16U) + 1U)
+                
+                // {"Account": <zero account>}
+                uint8_t sto[] = {0x81U, 0x14U, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+                // {"Sequence": 1}
+                uint8_t ins[] = {0x24U, 0x00U, 0x00U, 0x00U, 0x01U};
+
+                uint8_t buf[1024];
+
+                int64_t hook(uint32_t reserved )
+                {
+                    _g(1,1);
+
+                    // check inject field should be valid sto object and it's field id should
+                    // match the field_id
+                    ASSERT(sto_emplace(buf, sizeof(buf), sto, sizeof(sto), ins, sizeof(ins), sfSequence) > 0);
+                    int64_t result = sto_emplace(buf, sizeof(buf), sto, sizeof(sto), ins, sizeof(ins), sfAmount);
+
+                    accept(0,0,result);
+                }
+            )[test.hook]"];
+            HASH_WASM(hook);
+
+            for (auto f : {features, features - fixHookAPI20251128})
+            {
+                Env env{*this, f};
+                bool const hasFix =
+                    env.current()->rules().enabled(fixHookAPI20251128);
+
+                env.fund(XRP(10000), alice);
+                env.fund(XRP(10000), bob);
+
+                // install the hook on alice
+                env(ripple::test::jtx::hook(
+                        alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+                    M("set sto_emplace"),
+                    HSFEE);
+                env.close();
+                EXPECT_HOOK_FEE(hook, 36);
+
+                // invoke the hook
+                env(pay(bob, alice, XRP(1)),
+                    M("test sto_emplace"),
+                    fee(XRP(1)));
+                env.close();
+                auto meta = env.meta();
+                BEAST_REQUIRE(meta);
+                BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+                auto const hookExecutions =
+                    meta->getFieldArray(sfHookExecutions);
+                BEAST_REQUIRE(hookExecutions.size() == 1);
+
+                if (hasFix)
+                    BEAST_EXPECT(
+                        hookExecutions[0].getFieldU64(sfHookReturnCode) ==
+                        0x8000000000000000ULL + 18);
+                else
+                    BEAST_EXPECT(
+                        hookExecutions[0].getFieldU64(sfHookReturnCode) > 0);
+            }
+        }
     }
 
     void
@@ -9931,7 +13473,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -10044,12 +13586,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set sto_erase"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 10021);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test sto_erase"), fee(XRP(1)));
@@ -10061,14 +13605,15 @@ public:
         testcase("Test sto_subarray");
         using namespace jtx;
 
-        Env env{*this, features};
-
         auto const bob = Account{"bob"};
         auto const alice = Account{"alice"};
-        env.fund(XRP(10000), alice);
-        env.fund(XRP(10000), bob);
+        {
+            Env env{*this, features};
 
-        TestHook hook = wasm[R"[test.hook](
+            env.fund(XRP(10000), alice);
+            env.fund(XRP(10000), bob);
+
+            TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -10118,15 +13663,127 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+            HASH_WASM(hook);
 
-        // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
-            M("set sto_subarray"),
-            HSFEE);
-        env.close();
+            // install the hook on alice
+            env(ripple::test::jtx::hook(
+                    alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+                M("set sto_subarray"),
+                HSFEE);
+            env.close();
+            EXPECT_HOOK_FEE(hook, 95);
 
-        // invoke the hook
-        env(pay(bob, alice, XRP(1)), M("test sto_subarray"), fee(XRP(1)));
+            // invoke the hook
+            env(pay(bob, alice, XRP(1)), M("test sto_subarray"), fee(XRP(1)));
+        }
+
+        {
+            TestHook hook_wasm = wasm[R"[test.hook](
+                #include <stdint.h>
+                extern int32_t _g       (uint32_t id, uint32_t maxiter);
+                #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+                extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                extern int64_t sto_subarray(
+                    uint32_t read_ptr, uint32_t read_len, uint32_t field_id);
+                #define DOESNT_EXIST -5
+                
+                // { Amounts: [{AmountEntry: {Amount: "100"}}] }
+                uint8_t sto[] =
+                {
+                    0xF0U,0x5CU,0xE0U,0x5BU,0x61U,0x40U,0x00U,0x00U,0x00U,0x00U,
+                    0x00U,0x00U,0x64U,0xE1U,0xF1U
+                };
+
+                int64_t hook(uint32_t reserved )
+                {
+                    _g(1,1);
+                    uint8_t hash[32];
+
+                    // should be DOESNT_EXIST after Amendment enabled
+                    int64_t result1 = sto_subarray(sto, sizeof(sto), 1);
+
+                    // should be position 2 length 12
+                    // before Amendment enabled, returns pos 1, len 33
+                    int64_t result2 = sto_subarray(sto, sizeof(sto), 0);
+
+                    accept(0,0,result1+result2);
+                }
+            )[test.hook]"];
+            HASH_WASM(hook);
+
+            for (bool const with20251128 : {true, false})
+            {
+                for (bool const withSType : {true, false})
+                {
+                    auto feats = features - fixHookAPI20251128 - fix20260929;
+                    if (with20251128)
+                        feats = feats | fixHookAPI20251128;
+                    if (withSType)
+                        feats = feats | fix20260929;
+
+                    Env env{*this, feats};
+                    env.fund(XRP(10000), alice, bob);
+                    env.close();
+
+                    // install the hook on alice
+                    env(ripple::test::jtx::hook(
+                            alice, {{hso(hook_wasm, overrideFlag)}}, 0),
+                        M("set sto_subarray"),
+                        HSFEE);
+                    env.close();
+                    EXPECT_HOOK_FEE(hook, 19);
+
+                    // invoke the hook
+                    env(pay(bob, alice, XRP(1)),
+                        M("test sto_subarray"),
+                        fee(XRP(1)));
+                    env.close();
+
+                    auto const meta = env.meta();
+                    BEAST_REQUIRE(meta);
+                    BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+                    auto const hookExecutions =
+                        meta->getFieldArray(sfHookExecutions);
+                    BEAST_REQUIRE(hookExecutions.size() == 1);
+                    auto const hookExecution = hookExecutions[0];
+                    BEAST_REQUIRE(
+                        hookExecution.isFieldPresent(sfHookReturnCode));
+                    auto const returnCode =
+                        hookExecution.getFieldU64(sfHookReturnCode);
+                    auto const doesntExistError = -5;
+                    auto const parseError = -18;
+                    if (with20251128)
+                    {
+                        auto const position = 2;
+                        auto const length = 12;
+                        // unwrapped correctly: 1 element at pos 2, len 12
+                        BEAST_REQUIRE(
+                            returnCode ==
+                            (doesntExistError + ((int64_t)position << 32) +
+                             length));
+                    }
+                    else if (withSType)
+                    {
+                        // legacy unwrap leaves 0x5C as a 32 byte field header,
+                        // which is rejected as out of bounds.
+                        // negative codes are stored as sign bit + magnitude
+                        BEAST_REQUIRE(
+                            returnCode ==
+                            (0x8000'0000'0000'0000ULL |
+                             -(parseError + parseError)));
+                    }
+                    else
+                    {
+                        auto const position = 1;
+                        auto const length = 33;
+                        // legacy: 32 byte field overruns the 13 byte buffer
+                        BEAST_REQUIRE(
+                            returnCode ==
+                            (parseError + ((int64_t)position << 32) + length));
+                    }
+                }
+            }
+        }
     }
 
     void
@@ -10142,7 +13799,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -10202,12 +13859,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set sto_subfield"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 123);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test sto_subfield"), fee(XRP(1)));
@@ -10219,14 +13878,16 @@ public:
         testcase("Test sto_validate");
         using namespace jtx;
 
-        Env env{*this, features};
+        // this hook asserts the pre-fix20261005 TOO_SMALL result for a short
+        // buffer; the amended behaviour is covered by the param hook below
+        Env env{*this, features - fix20261005};
 
         auto const bob = Account{"bob"};
         auto const alice = Account{"alice"};
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -10285,15 +13946,236 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set sto_validate"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 130);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test sto_validate"), fee(XRP(1)));
+
+        {
+            // test STIs
+            TestHook hook = wasm[R"[test.hook](
+                #include <stdint.h>
+                extern int32_t _g       (uint32_t id, uint32_t maxiter);
+                #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+                extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                extern int64_t sto_validate(uint32_t, uint32_t);
+                extern int64_t otxn_param(uint32_t, uint32_t, uint32_t, uint32_t);
+                #define ASSERT(x)\
+                    if (!(x))\
+                        rollback((uint32_t)#x, sizeof(#x), __LINE__);
+                #define SBUF(x) (uint32_t)(x), sizeof(x)
+
+                uint8_t buf[1000];
+                int64_t hook(uint32_t reserved)
+                {
+                    _g(1,1);
+
+                    int64_t size = otxn_param(SBUF(buf), "V", 1);
+                    int64_t result = sto_validate(buf, size);
+
+                    accept(0,0,result);
+                }
+            )[test.hook]"];
+
+            for (auto feature : {
+                     features - featureHookAPISerializedType240,
+                     features | featureHookAPISerializedType240,
+                 })
+            {
+                Env env{*this, feature};
+
+                env.fund(XRP(10000), alice, bob);
+                env.close();
+
+                auto hasEnabled = env.current()->rules().enabled(
+                    featureHookAPISerializedType240);
+
+                // install the hook on alice
+                env(ripple::test::jtx::hook(
+                        alice, {{hso(hook, overrideFlag)}}, 0),
+                    M("set sto_validate"),
+                    HSFEE);
+                env.close();
+
+                // invoke the hook
+                auto buildTx = [&](std::string value) {
+                    auto payJv = pay(bob, alice, XRP(1));
+
+                    Json::Value params{Json::arrayValue};
+                    auto& param = params[0U][jss::HookParameter];
+                    param[jss::HookParameterName] = strHex(std::string("V"));
+                    param[jss::HookParameterValue] = value;
+                    payJv[jss::HookParameters] = params;
+                    return payJv;
+                };
+
+                auto testSTI = [&](std::string value, bool expectedResult) {
+                    auto tx = buildTx(value);
+                    env(tx, M("test STI"), fee(XRP(1)));
+                    env.close();
+
+                    auto const result = env.meta()
+                                            ->getFieldArray(sfHookExecutions)[0]
+                                            .getFieldU64(sfHookReturnCode);
+                    if (expectedResult)
+                        BEAST_EXPECTS(result == 1, value);
+                    else
+                        BEAST_EXPECTS(result == 0, value);
+                };
+
+                // STI_UINT32
+                testSTI("2200000001", true);
+                // STI_UINT64
+                testSTI("301100000000000003E8", true);
+                // STI_UINT128
+                testSTI("4100000000000000000000000000000000", true);
+                // STI_UINT256
+                testSTI(
+                    "5060000000000000000000000000000000000000000000000000000000"
+                    "0000000000",
+                    true);
+                // STI_AMOUNT
+                testSTI("614000000000000064", true);
+                testSTI(
+                    "61D5038D7EA4C680000000000000000000000000005553440000000000"
+                    "AE123A8556F3CF91154711376AFB0F894F832B3D",
+                    true);
+                // STI_VL
+                testSTI("7504DEADBEEF", true);
+                // STI_ACCOUNT
+                testSTI("8114AE123A8556F3CF91154711376AFB0F894F832B3D", true);
+                // STI_NUMBER
+                // testSTI("000400000000000000000000000000000001", true);
+                // STI_OBJECT
+                testSTI("E05C22000000017504DEADBEEFE1", true);
+                // STI_ARRAY
+                testSTI(
+                    "F05CE05B614000000000000064E1E05B61D5038D7EA4C6800000000000"
+                    "00000000000000005553440000000000AE123A8556F3CF91154711376A"
+                    "FB0F894F832B3DE1F1",
+                    true);
+                // STI_UINT8
+                testSTI("00101003", true);
+                // STI_UINT160
+                testSTI("01110000000000000000000000000000000000000000", true);
+                // STI_PATHSET
+                testSTI(
+                    "0112300000000000000000000000005553440000000000AE123A8556F3"
+                    "CF91154711376AFB0F894F832B3D00",
+                    hasEnabled);
+                testSTI(
+                    "0112310A20B3C85F482532A9578DBB3950B85CA06594D1000000000000"
+                    "00000000000042544300000000000A20B3C85F482532A9578DBB3950B8"
+                    "5CA06594D13000000000000000000000000055534400000000000A20B3"
+                    "C85F482532A9578DBB3950B85CA06594D1FF3157180C769B66D942EE69"
+                    "E6DCC940CA48D82337AD00000000000000000000000042544300000000"
+                    "0057180C769B66D942EE69E6DCC940CA48D82337AD1000000000000000"
+                    "0000000000000000000000000030000000000000000000000000555344"
+                    "00000000000A20B3C85F482532A9578DBB3950B85CA06594D100",
+                    hasEnabled);
+                // STI_VECTOR256
+                testSTI(
+                    "0013634000000000000000000000000000000000000000000000000000"
+                    "0000000000000000000000000000000000000000000000000000000000"
+                    "00000000000000000000",
+                    true);
+                // STI_UINT96
+                // testSTI("000400000000000000000000000000000001", true);
+                // STI_UINT192
+                // testSTI("000400000000000000000000000000000001", true);
+                // STI_UINT384
+                // testSTI("000400000000000000000000000000000001", true);
+                // STI_UINT512
+                // testSTI("000400000000000000000000000000000001", true);
+                // STI_ISSUE
+                testSTI(
+                    "03180000000000000000000000005553440000000000AE123A8556F3CF"
+                    "91154711376AFB0F894F832B3D",
+                    hasEnabled);
+                testSTI(
+                    "03180000000000000000000000000000000000000000", hasEnabled);
+                // STI_XCHAIN_BRIDGE
+                /// Native-Native
+                testSTI(
+                    "011914AE123A8556F3CF91154711376AFB0F894F832B3D000000000000"
+                    "000000000000000000000000000014AE123A8556F3CF91154711376AFB"
+                    "0F894F832B3D0000000000000000000000000000000000000000",
+                    hasEnabled);
+                /// IOU-Native
+                testSTI(
+                    "011914AE123A8556F3CF91154711376AFB0F894F832B3D000000000000"
+                    "0000000000005553440000000000AE123A8556F3CF91154711376AFB0F"
+                    "894F832B3D14AE123A8556F3CF91154711376AFB0F894F832B3D000000"
+                    "0000"
+                    "000000000000000000000000000000",
+                    hasEnabled);
+                /// Native-IOU
+                testSTI(
+                    "011914AE123A8556F3CF91154711376AFB0F894F832B3D000000000000"
+                    "0000000000005553440000000000AE123A8556F3CF91154711376AFB0F"
+                    "894F832B3D14AE123A8556F3CF91154711376AFB0F894F832B3D000000"
+                    "0000000000000000000000000000000000",
+                    hasEnabled);
+                /// IOU-IOU
+                testSTI(
+                    "011914AE123A8556F3CF91154711376AFB0F894F832B3D000000000000"
+                    "0000000000005553440000000000AE123A8556F3CF91154711376AFB0F"
+                    "894F832B3D14AE123A8556F3CF91154711376AFB0F894F832B3D000000"
+                    "0000000000000000005553440000000000AE123A8556F3CF9115471137"
+                    "6AFB0F894F832B3D",
+                    hasEnabled);
+                // STI_CURRENCY
+                testSTI(
+                    "011A0000000000000000000000005553440000000000", hasEnabled);
+            }
+
+            // a buffer shorter than two bytes can't be a valid STObject:
+            // fix20261005 returns 0 (invalid) instead of TOO_SMALL
+            for (bool const withFix : {true, false})
+            {
+                Env env{
+                    *this,
+                    withFix ? features | fix20261005 : features - fix20261005};
+
+                env.fund(XRP(10000), alice, bob);
+                env.close();
+
+                // install the hook on alice
+                env(ripple::test::jtx::hook(
+                        alice, {{hso(hook, overrideFlag)}}, 0),
+                    M("set sto_validate"),
+                    HSFEE);
+                env.close();
+
+                auto payJv = pay(bob, alice, XRP(1));
+                Json::Value params{Json::arrayValue};
+                auto& param = params[0U][jss::HookParameter];
+                param[jss::HookParameterName] = strHex(std::string("V"));
+                param[jss::HookParameterValue] = "E1";
+                payJv[jss::HookParameters] = params;
+
+                env(payJv, M("test sto_validate short buffer"), fee(XRP(1)));
+                env.close();
+
+                auto const result =
+                    env.meta()->getFieldArray(sfHookExecutions)[0].getFieldU64(
+                        sfHookReturnCode);
+
+                // negative exit codes are recorded with the MSB set
+                BEAST_EXPECT(
+                    result ==
+                    (withFix ? 0ULL
+                             : 0x8000000000000000ULL + 4ULL /*TOO_SMALL*/));
+            }
+        }
     }
 
     void
@@ -10309,7 +14191,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -10335,12 +14217,14 @@ public:
                 return accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set trace"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 103);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test trace"), fee(XRP(1)));
@@ -10359,7 +14243,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -10379,12 +14263,14 @@ public:
                 return accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set trace_float"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 37);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test trace_float"), fee(XRP(1)));
@@ -10403,7 +14289,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -10423,12 +14309,14 @@ public:
                 return accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set trace_num"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 37);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test trace_num"), fee(XRP(1)));
@@ -10445,7 +14333,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -10691,12 +14579,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set util_accid"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 3101);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_accid"), fee(XRP(1)));
@@ -10715,7 +14605,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -10757,6 +14647,19 @@ public:
             #define KEYLET_PAYCHAN 21
             #define KEYLET_EMITTED_TXN 22
             #define KEYLET_NFT_OFFER 23
+            #define KEYLET_HOOK_DEFINITION 24
+            #define KEYLET_HOOK_STATE_DIR 25
+            #define KEYLET_CRON 26
+            #define KEYLET_AMM 27
+            #define KEYLET_BRIDGE 28
+            #define KEYLET_XCHAIN_OWNED_CLAIM_ID 29
+            #define KEYLET_XCHAIN_OWNED_CREATE_ACCOUNT_CLAIM_ID 30
+            #define KEYLET_DID 31
+            #define KEYLET_ORACLE 32
+            #define KEYLET_MPTOKEN_ISSUANCE 33
+            #define KEYLET_MPTOKEN 34
+            #define KEYLET_CREDENTIAL 35
+            #define KEYLET_PERMISSIONED_DOMAIN 36
             #define ASSERT(x)\
                 if (!(x))\
                     rollback((uint32_t)#x, sizeof(#x), __LINE__);
@@ -10804,6 +14707,22 @@ public:
                 0x3AU,0x51U,0x8AU,0x22U,0x53U,0x81U,0x60U,0x84U,0x1CU,0x14U,0x32U,0xFEU,
                 0x6FU,0x3EU,0x6DU,0x6EU,0x76U,0x29U,0xFBU,0xBAU
             };
+            
+            uint8_t asset1[] = // USD.rB6v18pQ765Z9DH5RQsTFevoQPFmRtBqhT
+            {
+                0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,
+                0x00U,0x00U,0x55U,0x53U,0x44U,0x00U,0x00U,0x00U,0x00U,0x00U,
+                0x75U,0x6EU,0xDEU,0x88U,0xA9U,0x07U,0xD4U,0xCCU,0xF3U,0x8DU,0x6AU,0xDBU,
+                0x9FU,0xC7U,0x94U,0x64U,0x19U,0xF0U,0xC4U,0x1DU
+            };
+            
+            uint8_t asset2[] = // EUR.raKM1bZkGmASBqN5v2swrf2uAPJ32Cd8GV
+            {
+                0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,0x00U,
+                0x00U,0x00U,0x45U,0x48U,0x52U,0x00U,0x00U,0x00U,0x00U,0x00U,
+                0x3AU,0x51U,0x8AU,0x22U,0x53U,0x81U,0x60U,0x84U,0x1CU,0x14U,0x32U,0xFEU,
+                0x6FU,0x3EU,0x6DU,0x6EU,0x76U,0x29U,0xFBU,0xBAU
+            };
 
             int64_t hook(uint32_t reserved )
             {
@@ -10819,6 +14738,9 @@ public:
                 // Test min size
                 ASSERT(util_keylet((uint32_t)buf, 33, KEYLET_SKIP, 0,0,0,0,0,0) == TOO_SMALL);
 
+                // Invalid keylet type
+                ASSERT(util_keylet((uint32_t)buf, 34, 0, 0,0,0,0,0,0) == INVALID_ARGUMENT);
+                ASSERT(util_keylet((uint32_t)buf, 34, 0x99999999, 0,0,0,0,0,0) == INVALID_ARGUMENT);
 
                 // Test one of each type
                 ASSERT(34 == (e=util_keylet(buf, 34, KEYLET_HOOK,
@@ -11255,21 +15177,99 @@ public:
                     0,0
                 )));
 
-
                 ASSERT(34 == (e=util_keylet(buf, 34, KEYLET_NFT_OFFER,
                     SBUF(a), SBUF(ns),
                     0,0
                 )));
+                
+                ASSERT(34 == (e=util_keylet(buf, 34, KEYLET_HOOK_DEFINITION,
+                    SBUF(ns),
+                    0,0,
+                    0,0
+                )));
+                
+                ASSERT(34 == (e=util_keylet(buf, 34, KEYLET_HOOK_STATE_DIR,
+                    SBUF(a), SBUF(ns),
+                    0,0
+                )));
+                
+                ASSERT(INVALID_ARGUMENT == (e=util_keylet(buf, 34, KEYLET_AMM,
+                    SBUF(asset1), SBUF(asset2),
+                    0,0
+                )));
+                
+                ASSERT(INVALID_ARGUMENT == (e=util_keylet(buf, 34, KEYLET_BRIDGE,
+                    SBUF(a), SBUF(b),
+                    0,0
+                )));
+                
+                ASSERT(INVALID_ARGUMENT == (e=util_keylet(buf, 34, KEYLET_XCHAIN_OWNED_CLAIM_ID,
+                    SBUF(a), SBUF(b),
+                    0,0
+                )));
+                
+                ASSERT(INVALID_ARGUMENT == (e=util_keylet(buf, 34, KEYLET_XCHAIN_OWNED_CREATE_ACCOUNT_CLAIM_ID,
+                    SBUF(a), SBUF(b),
+                    0,0
+                )));
+                
+                ASSERT(INVALID_ARGUMENT == (e=util_keylet(buf, 34, KEYLET_DID,
+                    SBUF(a),
+                    0,0,
+                    0,0
+                )));
+                
+                ASSERT(34 == (e=util_keylet(buf, 34, KEYLET_ORACLE,
+                    SBUF(a), 3,
+                    0,
+                    0,0
+                )));
+                
+                ASSERT(INVALID_ARGUMENT == (e=util_keylet(buf, 34, KEYLET_MPTOKEN_ISSUANCE,
+                    SBUF(a),
+                    0,0,
+                    0,0
+                )));
+                
+                ASSERT(INVALID_ARGUMENT == (e=util_keylet(buf, 34, KEYLET_MPTOKEN,
+                    SBUF(a),
+                    0,0,
+                    0,0
+                )));
+                
+                ASSERT(INVALID_ARGUMENT == (e=util_keylet(buf, 34, KEYLET_CREDENTIAL,
+                    SBUF(a), SBUF(b),
+                    0,0
+                )));
+                
+                ASSERT(INVALID_ARGUMENT == (e=util_keylet(buf, 34, KEYLET_PERMISSIONED_DOMAIN,
+                    SBUF(a),
+                    0,0,
+                    0,0
+                )));
 
+                ASSERT(34 == (e=util_keylet(buf, 34, KEYLET_CRON, SBUF(a), 1, 0, 0, 0)));
+                {
+                    uint8_t ans[] =
+                    {
+                        0x00U,0x41U,0xF7U,0xB6U,0x45U,0x43U,0x61U,0x87U,0xCCU,0x61U,
+                        0x00U,0x00U,0x00U,0x01U,0x0AU,0x45U,0x80U,0x75U,0x7CU,0xDAU,
+                        0xD9U,0x16U,0x7EU,0xEEU,0xC1U,0x3CU,0x6CU,0x15U,0xD5U,0x17U,
+                        0xE2U,0x72U,0x9EU,0xC8
+                    };
+                    ASSERT_KL_EQ(ans);
+                }
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set util_keylet"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 1786);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_keylet"), fee(XRP(1)));
@@ -11287,7 +15287,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -11717,12 +15717,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set util_raddr"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 4279);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_raddr"), fee(XRP(1)));
@@ -11740,7 +15742,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -12090,12 +16092,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set util_sha512h"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 2875);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_sha512h"), fee(XRP(1)));
@@ -12113,7 +16117,7 @@ public:
         env.fund(XRP(10000), alice);
         env.fund(XRP(10000), bob);
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g       (uint32_t id, uint32_t maxiter);
             #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
@@ -12204,12 +16208,14 @@ public:
                 accept(0,0,0);
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         // install the hook on alice
-        env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+        env(ripple::test::jtx::hook(alice, {{hso(hook_wasm, overrideFlag)}}, 0),
             M("set util_verify"),
             HSFEE);
         env.close();
+        EXPECT_HOOK_FEE(hook, 230);
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_verify"), fee(XRP(1)));
@@ -12234,7 +16240,7 @@ public:
         env.fund(XRP(10000), hookacc);
         env.close();
 
-        TestHook hook = wasm[R"[test.hook](
+        TestHook hook_wasm = wasm[R"[test.hook](
             #include <stdint.h>
             extern int32_t _g(uint32_t, uint32_t);
             extern int64_t accept (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
@@ -12563,6 +16569,7 @@ public:
                 }
             }
         )[test.hook]"];
+        HASH_WASM(hook);
 
         bool const hasFeature =
             env.current()->rules().enabled(featureHookCanEmit);
@@ -12598,15 +16605,16 @@ public:
 
             if (i == 1)
             {
-                Json::Value h = hso(hook, overrideFlag);
+                Json::Value h = hso(hook_wasm, overrideFlag);
                 env(ripple::test::jtx::hook(hookacc, {{h}}, 0),
                     M("set hookcanemit"),
                     HSFEE);
                 env.close();
+                EXPECT_HOOK_FEE(hook, 755);
             }
             else if (i == 2)
             {
-                Json::Value h = hso(hook, overrideFlag);
+                Json::Value h = hso(hook_wasm, overrideFlag);
                 env(ripple::test::jtx::hook(acc, {{h}}, 0),
                     M("set hookcanemit"),
                     HSFEE);
@@ -12614,7 +16622,7 @@ public:
             }
 
             {
-                Json::Value h = hso(hook, overrideFlag);
+                Json::Value h = hso(hook_wasm, overrideFlag);
                 env(ripple::test::jtx::hook(acc, {{h}}, 0),
                     M("set hookcanemit"),
                     HSFEE);
@@ -12646,7 +16654,7 @@ public:
 
             {
                 // same result with no-HookCanEmit
-                Json::Value h = hso(hook, overrideFlag);
+                Json::Value h = hso(hook_wasm, overrideFlag);
                 h[jss::HookCanEmit] =
                     "0000000000000000000000000000000000000000000000000000000000"
                     "400000";
@@ -12685,7 +16693,7 @@ public:
 
             {
                 // install the hook on acc
-                Json::Value hookCanEmitHook = hso(hook, overrideFlag);
+                Json::Value hookCanEmitHook = hso(hook_wasm, overrideFlag);
                 hookCanEmitHook[jss::HookCanEmit] =
                     "00000000000000000000000000000000000000000000000000"
                     "00000000000000";
@@ -12724,7 +16732,7 @@ public:
 
             {
                 // install the hook on acc
-                Json::Value hookCanEmitHook = hso(hook, overrideFlag);
+                Json::Value hookCanEmitHook = hso(hook_wasm, overrideFlag);
                 hookCanEmitHook[jss::HookCanEmit] =
                     "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
                     "FFFFFFFFFFFFFF";
@@ -12760,6 +16768,268 @@ public:
         }
     }
 
+    // fixNamedHooksAgainAsWeak: a hook that calls hook_again() in its strong
+    // execution is executed again as weak after the transaction has applied.
+    // Only the hook position that made the request may be run again. Before the
+    // fix every position holding the same hook hash was run again, including a
+    // position whose HookName or HookOn kept it from executing at all.
+    // HookOn is active low, bit 0 is ttPAYMENT: this position never fires on
+    // a Payment
+    static constexpr char const* const kNoPaymentHookOn =
+        "0000000000000000000000000000000000000000000000000000000000000001";
+    static constexpr char const* const kHookName = "41424344";  // "ABCD"
+
+    // (strong executions, weak executions) recorded in the meta of the last
+    // transaction; the hook used here calls hook_again() on every strong
+    // execution, so every weak execution in the meta is an again-as-weak one
+    std::pair<std::size_t, std::size_t>
+    againAsWeakExecutions(test::jtx::Env& env)
+    {
+        std::size_t strong = 0;
+        std::size_t weak = 0;
+        auto const meta = env.meta();
+        if (!BEAST_EXPECT(meta) || !meta->isFieldPresent(sfHookExecutions))
+            return {0, 0};
+        for (auto const& e : meta->getFieldArray(sfHookExecutions))
+        {
+            if (e.getFieldU32(sfFlags) & hefSTRONG)
+                ++strong;
+            else
+                ++weak;
+        }
+        return {strong, weak};
+    }
+
+    void
+    installAgainAsWeakHooks(
+        test::jtx::Env& env,
+        test::jtx::Account const& acc,
+        std::vector<Json::Value> const& hooks)
+    {
+        using namespace test::jtx;
+        env(ripple::test::jtx::hook(acc, hooks, 0),
+            fee(100'000'000),
+            memo("install", "", ""));
+        env.close();
+    }
+
+    void
+    testNamedPosition(FeatureBitset features)
+    {
+        testcase("named position is not run again as weak");
+        using namespace test::jtx;
+        bool const fixed = features[fixNamedHooksAgainAsWeak];
+
+        Env env{*this, features};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+
+        TestHook hook_wasm = wasm[
+            R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_again (void);
+            #define PREREQUISITE_NOT_MET	(-9)
+            #define ALREADY_SET (-8)
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                if (r > 0)
+                {
+                    if (hook_again() != PREREQUISITE_NOT_MET)
+                        return rollback(0,0,253);
+
+                    return accept(0,0,1);
+                }
+                
+                if (hook_again() != 1)
+                    return rollback(0,0,254);
+                               
+                if (hook_again() != ALREADY_SET)
+                    return rollback(0,0,255);
+ 
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // position 1 is named, position 2 is the same hook without a name
+        auto named = hso(hook_wasm);
+        named[jss::HookName] = kHookName;
+        auto const plain = hso(hook_wasm);
+        installAgainAsWeakHooks(env, alice, {named, plain});
+
+        // no HookName on the transaction: only position 2 fires, strongly
+        env(invoke::invoke(alice), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 1);
+            // before the fix the named position is run again as weak as well
+            BEAST_EXPECT(weak == (fixed ? 1 : 2));
+        }
+
+        // a different name behaves like no name
+        {
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = "41424345";
+            env(jv, fee(XRP(1)));
+            env.close();
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 1);
+            BEAST_EXPECT(weak == (fixed ? 1 : 2));
+        }
+
+        // the matching name: both positions fire and both ask to be run
+        // again, with or without the fix
+        {
+            auto jv = invoke::invoke(alice);
+            jv[jss::HookName] = kHookName;
+            env(jv, fee(XRP(1)));
+            env.close();
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 2);
+            BEAST_EXPECT(weak == 2);
+        }
+    }
+
+    void
+    testHookOnPosition(FeatureBitset features)
+    {
+        testcase("position excluded by HookOn is not run again as weak");
+        using namespace test::jtx;
+        bool const fixed = features[fixNamedHooksAgainAsWeak];
+
+        Env env{*this, features};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+
+        TestHook hook_wasm = wasm[
+            R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_again (void);
+            #define PREREQUISITE_NOT_MET	(-9)
+            #define ALREADY_SET (-8)
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                if (r > 0)
+                {
+                    if (hook_again() != PREREQUISITE_NOT_MET)
+                        return rollback(0,0,253);
+
+                    return accept(0,0,1);
+                }
+                
+                if (hook_again() != 1)
+                    return rollback(0,0,254);
+                               
+                if (hook_again() != ALREADY_SET)
+                    return rollback(0,0,255);
+ 
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // position 1 does not fire on Payment, position 2 fires on everything
+        auto noPay = hso(hook_wasm);
+        noPay[jss::HookOn] = kNoPaymentHookOn;
+        auto const plain = hso(hook_wasm);
+        installAgainAsWeakHooks(env, alice, {noPay, plain});
+
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 1);
+            // before the fix the excluded position is run again as weak
+            BEAST_EXPECT(weak == (fixed ? 1 : 2));
+        }
+
+        // a transaction type that both positions fire on
+        env(invoke::invoke(alice), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 2);
+            BEAST_EXPECT(weak == 2);
+        }
+    }
+
+    void
+    testNormalAgainAsWeak(FeatureBitset features)
+    {
+        testcase("again as weak still works");
+        using namespace test::jtx;
+
+        Env env{*this, features};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+
+        TestHook hook_wasm = wasm[
+            R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t hook_again (void);
+            #define PREREQUISITE_NOT_MET	(-9)
+            #define ALREADY_SET (-8)
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                if (r > 0)
+                {
+                    if (hook_again() != PREREQUISITE_NOT_MET)
+                        return rollback(0,0,253);
+
+                    return accept(0,0,1);
+                }
+                
+                if (hook_again() != 1)
+                    return rollback(0,0,254);
+                               
+                if (hook_again() != ALREADY_SET)
+                    return rollback(0,0,255);
+ 
+                return accept(0,0,0);
+            }
+        )[test.hook]"];
+
+        // a single hook
+        installAgainAsWeakHooks(env, alice, {hso(hook_wasm)});
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 1);
+            BEAST_EXPECT(weak == 1);
+        }
+
+        // the same hook at two positions, both fire and both ask again
+        installAgainAsWeakHooks(
+            env,
+            alice,
+            {hso(hook_wasm, overrideFlag), hso(hook_wasm, overrideFlag)});
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)));
+        env.close();
+        {
+            auto const [strong, weak] = againAsWeakExecutions(env);
+            BEAST_EXPECT(strong == 2);
+            BEAST_EXPECT(weak == 2);
+        }
+    }
+
     void
     testWithFeatures(FeatureBitset features)
     {
@@ -12783,15 +17053,34 @@ public:
         testNSDeletePartial(features);
         testPageCap(features);
 
+        testHookOnV2((features | featureHookOnV2) - featureHookOnV2_1);
+        testHookOnV2((features | featureHookOnV2_1) - featureHookOnV2);
+        testHookOnV2(features - featureHookOnV2 - featureHookOnV2_1);
+        testHookName(features);
+
+        // fixNamedHooksAgainAsWeak: run with the fix off and on. A HookName
+        // can only be set where NamedHooks is enabled, but HookOn can exclude
+        // a position either way
+        for (auto const& f : {features - fixNamedHooksAgainAsWeak, features})
+        {
+            if (f[featureNamedHooks])
+                testNamedPosition(f);
+            testHookOnPosition(f);
+            testNormalAgainAsWeak(f);
+        }
+
         testFillCopy(features);
 
         testWasm(features);
         test_accept(features);
         test_rollback(features);
+        test_exit_out_of_bounds(features);
 
         testGuards(features);
 
         test_emit(features);  //
+        test_emit_failure_callback(features);
+        test_prepare(features);
         // test_etxn_burden(features);       // tested above
         // test_etxn_generation(features);   // tested above
         // test_otxn_burden(features);       // tested above
@@ -12854,11 +17143,12 @@ public:
         test_slot_subfield(features);  //
         test_slot_type(features);      //
 
-        test_state(features);                  //
-        test_state_foreign(features);          //
-        test_state_foreign_set(features);      //
-        test_state_foreign_set_max(features);  //
-        test_state_set(features);              //
+        test_state(features);                    //
+        test_state_foreign(features);            //
+        test_state_foreign_set(features);        //
+        test_state_foreign_set_max(features);    //
+        test_state_foreign_set_touch(features);  //
+        test_state_set(features);                //
 
         test_sto_emplace(features);   //
         test_sto_erase(features);     //
@@ -12884,14 +17174,12 @@ public:
         using namespace test::jtx;
         static FeatureBitset const all{supported_amendments()};
 
-        static std::array<FeatureBitset, 6> const feats{
+        static std::array<FeatureBitset, 4> const feats{
             all,
-            all - fixXahauV2,
-            all - fixXahauV1 - fixXahauV2,
-            all - fixXahauV1 - fixXahauV2 - fixNSDelete,
-            all - fixXahauV1 - fixXahauV2 - fixNSDelete - fixPageCap,
-            all - fixXahauV1 - fixXahauV2 - fixNSDelete - fixPageCap -
-                featureHookCanEmit};
+            all - featureHookCanEmit,
+            all - featureExtendedHookState,
+            all - featureNamedHooks,
+        };
 
         if (BEAST_EXPECT(instance < feats.size()))
         {
@@ -12906,7 +17194,10 @@ public:
         run(0);
     }
 
-private:
+    // protected rather than private: some of the HASH_WASM_MEMBER names below
+    // are unused, and clang -Wunused-private-field only fires for private
+    // members.
+protected:
     TestHook accept_wasm =  // WASM: 0
         wasm[
             R"[test.hook](
@@ -12920,7 +17211,7 @@ private:
             }
         )[test.hook]"];
 
-    HASH_WASM(accept);
+    HASH_WASM_MEMBER(accept);
 
     TestHook rollback_wasm =  // WASM: 1
         wasm[
@@ -12936,7 +17227,7 @@ private:
             }
         )[test.hook]"];
 
-    HASH_WASM(rollback);
+    HASH_WASM_MEMBER(rollback);
 
     TestHook noguard_wasm =  // WASM: 2
         wasm[
@@ -13025,7 +17316,7 @@ private:
             }
         )[test.hook]"];
 
-    HASH_WASM(makestate);
+    HASH_WASM_MEMBER(makestate);
 
     // this is just used as a second small hook with a unique hash
     TestHook accept2_wasm =  // WASM: 6
@@ -13041,7 +17332,204 @@ private:
             }
         )[test.hook]"];
 
-    HASH_WASM(accept2);
+    HASH_WASM_MEMBER(accept2);
+
+    // This hook is used to test Callback
+    TestHook emit_invoke_wasm =  // WASM: 7
+        wasm[
+            R"[test.hook](
+                #include <stdint.h>
+                extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+                extern int64_t emit     (uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr, uint32_t read_len);
+                extern int64_t hook_account(uint32_t write_ptr, uint32_t write_len);
+                extern int64_t etxn_reserve(uint32_t);
+                extern int64_t etxn_fee_base (uint32_t read_ptr, uint32_t read_len);
+                extern int64_t etxn_details (uint32_t write_ptr, uint32_t write_len);
+                extern int64_t ledger_seq (void);
+
+                #define SBUF(x) (uint32_t)x,sizeof(x)
+                // clang-format off
+                    uint8_t txn[229] =
+                    {
+                        /* size, upto, field name               */
+                        /*    3,    0, tt = Invoke              */   0x12U, 0x00U, 0x63U,
+                        /*    5,    3, flags                    */   0x22U, 0x00U, 0x00U, 0x00U, 0x00U,
+                        /*    5,    8, sequence                 */   0x24U, 0x00U, 0x00U, 0x00U, 0x00U,
+                        /*    6,   13, firstledgersequence      */   0x20U, 0x1AU, 0x00U, 0x00U, 0x00U, 0x00U,
+                        /*    6,   19, lastledgersequence       */   0x20U, 0x1BU, 0x00U, 0x00U, 0x00U, 0x00U,
+                        /*    9,   25, fee                      */   0x68U, 0x40U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+                        /*   35,   34, signingpubkey            */   0x73U, 0x21U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                        /*   22,   69, account                  */   0x81U, 0x14U, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                        /*  116,   91, emit details             */ 
+                        /*    0,  229,                          */ 
+                    };
+                    // clang-format on
+
+                    // TX BUILDER
+                    #define FLAGS_OUT (txn + 4U)
+                    #define FLS_OUT (txn + 15U)
+                    #define LLS_OUT (txn + 21U)
+                    #define FEE_OUT (txn + 26U)
+                    #define ACCOUNT_OUT (txn + 71U)
+                    #define EMIT_OUT (txn + 91U)
+
+                    #define FLIP_ENDIAN_32(value)                                                  \
+                      (uint32_t)(((value & 0xFFU) << 24) | ((value & 0xFF00U) << 8) |              \
+                                  ((value & 0xFF0000U) >> 8) | ((value & 0xFF000000U) >> 24))
+
+                    #define SET_UINT32(ptr, value) *((uint32_t *)(ptr)) = FLIP_ENDIAN_32(value);
+
+                    #define SET_NATIVE_AMOUNT(ptr, amount)                                         \
+                      do {                                                                         \
+                        uint8_t *b = (ptr);                                                        \
+                        *b++ = 0b01000000 + ((amount >> 56) & 0b00111111);                         \
+                        *b++ = (amount >> 48) & 0xFFU;                                             \
+                        *b++ = (amount >> 40) & 0xFFU;                                             \
+                        *b++ = (amount >> 32) & 0xFFU;                                             \
+                        *b++ = (amount >> 24) & 0xFFU;                                             \
+                        *b++ = (amount >> 16) & 0xFFU;                                             \
+                        *b++ = (amount >> 8) & 0xFFU;                                              \
+                        *b++ = (amount >> 0) & 0xFFU;                                              \
+                      } while (0)
+
+                    #define PREPARE_TXN()                                                          \
+                      do {                                                                         \
+                        etxn_reserve(1);                                                           \
+                        uint32_t fls = (uint32_t)ledger_seq() + 1;                                 \
+                        SET_UINT32(FLS_OUT, fls);                                                  \
+                        SET_UINT32(LLS_OUT, fls + 4);                                              \
+                        hook_account(ACCOUNT_OUT, 20);                                             \
+                        etxn_details(EMIT_OUT, 138U);                                              \
+                        int64_t fee = etxn_fee_base(SBUF(txn));                                    \
+                        SET_NATIVE_AMOUNT(FEE_OUT, fee);                                           \
+                      } while (0)
+
+
+                    int64_t cbak(uint32_t r)
+                    {
+                        _g(1,1);
+                        return accept(0,0,0);
+                    }
+
+                    int64_t hook(uint32_t reserved)
+                    {
+                        _g(1,1);
+                        PREPARE_TXN(); 
+                        uint8_t emithash[32]; 
+                        int64_t emit_result = emit(SBUF(emithash), SBUF(txn)); 
+                        if (emit_result < 0)
+                            return rollback(SBUF("Emit failed."), __LINE__);
+                        return accept(SBUF("Emit succeeded."), __LINE__);
+                    }
+        )[test.hook]"];
+
+    HASH_WASM_MEMBER(emit_invoke);
+
+    // This hook is used in HookEmitTxn_test.cpp
+    TestHook emit_tx_wasm = wasm[
+        R"[test.hook](
+          #include <stdint.h>
+          extern int32_t _g(uint32_t id, uint32_t maxiter);
+          extern int64_t accept(uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+          extern int64_t rollback(uint32_t read_ptr, uint32_t read_len,
+                                  int64_t error_code);
+          extern int64_t emit(uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr,
+                              uint32_t read_len);
+          extern int64_t hook_account(uint32_t write_ptr, uint32_t write_len);
+          extern int64_t etxn_reserve(uint32_t);
+          extern int64_t etxn_fee_base(uint32_t read_ptr, uint32_t read_len);
+          extern int64_t etxn_details(uint32_t write_ptr, uint32_t write_len);
+          extern int64_t ledger_seq(void);
+          extern int64_t otxn_field(uint32_t write_ptr, uint32_t write_len,
+                                    uint32_t field_id);
+          extern int64_t trace(uint32_t write_ptr, uint32_t write_len, uint32_t read_ptr,
+                               uint32_t read_len, int32_t as_hex);
+          #define sfBlob ((7U << 16U) + 26U)
+          
+          #define SBUF(x) (uint32_t) x, sizeof(x)
+          
+          uint8_t blob[1000];
+          
+          #define FLIP_ENDIAN_32(value)                                                  \
+            (uint32_t)(((value & 0xFFU) << 24) | ((value & 0xFF00U) << 8) |              \
+                       ((value & 0xFF0000U) >> 8) | ((value & 0xFF000000U) >> 24))
+          
+          #define SET_UINT32(ptr, value) *((uint32_t *)(ptr)) = FLIP_ENDIAN_32(value);
+          
+          #define SET_NATIVE_AMOUNT(ptr, amount)                                         \
+            do {                                                                         \
+              uint8_t *b = (ptr);                                                        \
+              *b++ = 0b01000000 + ((amount >> 56) & 0b00111111);                         \
+              *b++ = (amount >> 48) & 0xFFU;                                             \
+              *b++ = (amount >> 40) & 0xFFU;                                             \
+              *b++ = (amount >> 32) & 0xFFU;                                             \
+              *b++ = (amount >> 24) & 0xFFU;                                             \
+              *b++ = (amount >> 16) & 0xFFU;                                             \
+              *b++ = (amount >> 8) & 0xFFU;                                              \
+              *b++ = (amount >> 0) & 0xFFU;                                              \
+            } while (0)
+          
+          #define PREPARE_TXN(ptr, len)                                                  \
+            do {                                                                         \
+              uint8_t *nextPtr = (uint8_t *)(ptr);                                       \
+              nextPtr += len;                                                            \
+              etxn_reserve(1);                                                           \
+              uint32_t fls = (uint32_t)ledger_seq() + 1;                                 \
+              /** firstledgersequence = ledger_seq + 1 */                                \
+              *nextPtr++ = 0x20U;                                                        \
+              *nextPtr++ = 0x1AU;                                                        \
+              txn_len += 2;                                                              \
+              SET_UINT32((uint32_t)nextPtr, fls);                                        \
+              nextPtr += 4;                                                              \
+              txn_len += 4;                                                              \
+              /** lastledgersequence = ledger_seq + 5 */                                 \
+              *nextPtr++ = 0x20U;                                                        \
+              *nextPtr++ = 0x1BU;                                                        \
+              txn_len += 2;                                                              \
+              SET_UINT32((uint32_t)nextPtr, fls + 4);                                    \
+              nextPtr += 4;                                                              \
+              txn_len += 4;                                                              \
+              /** account = hook_account */                                              \
+              *nextPtr++ = 0x81U;                                                        \
+              *nextPtr++ = 0x14U;                                                        \
+              txn_len += 2;                                                              \
+              hook_account((uint32_t)nextPtr, 20);                                       \
+              nextPtr += 20;                                                             \
+              txn_len += 20;                                                             \
+              /** emit details */                                                        \
+              etxn_details((uint32_t)nextPtr, 116U);                                     \
+              nextPtr += 116;                                                            \
+              txn_len += 116;                                                            \
+              /** fee */                                                                 \
+              *nextPtr++ = 0x68U;                                                        \
+              *nextPtr++ = 0x40U;                                                        \
+              txn_len += 1;                                                              \
+              SET_NATIVE_AMOUNT((uint32_t)--nextPtr, 0);                                 \
+              txn_len += 8;                                                              \
+              int64_t fee = etxn_fee_base((uint32_t)ptr, txn_len);                       \
+              SET_NATIVE_AMOUNT((uint32_t)nextPtr, fee);                                 \
+            } while (0)
+          
+          int64_t hook(uint32_t reserved) {
+            _g(1, 1);
+          
+            int64_t blob_len = otxn_field(SBUF(blob), sfBlob);
+            uint64_t prefix_len = (blob[0] < 193) ? 1 : (blob[0] < 241) ? 2 : 3;
+          
+          #define txn_ptr (blob + prefix_len)
+            uint32_t txn_len = blob_len - prefix_len;
+          
+            PREPARE_TXN(txn_ptr, txn_len);
+            uint8_t emithash[32];
+            int64_t emit_result = emit(SBUF(emithash), txn_ptr, txn_len);
+            if (emit_result < 0)
+              return rollback(SBUF("Emit failed."), __LINE__);
+            return accept(SBUF("Emit succeeded."), __LINE__);
+          }
+        )[test.hook]"];
+
+    HASH_WASM_MEMBER(emit_tx);
 };
 
 #define SETHOOK_TEST(i, last)                      \
@@ -13056,16 +17544,12 @@ private:
 
 SETHOOK_TEST(1, false)
 SETHOOK_TEST(2, false)
-SETHOOK_TEST(3, false)
-SETHOOK_TEST(4, false)
-SETHOOK_TEST(5, true)
+SETHOOK_TEST(3, true)
 
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook0, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook1, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook2, app, ripple, 2);
 BEAST_DEFINE_TESTSUITE_PRIO(SetHook3, app, ripple, 2);
-BEAST_DEFINE_TESTSUITE_PRIO(SetHook4, app, ripple, 2);
-BEAST_DEFINE_TESTSUITE_PRIO(SetHook5, app, ripple, 2);
 }  // namespace test
 }  // namespace ripple
 #undef M

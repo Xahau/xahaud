@@ -17,16 +17,124 @@
 */
 //==============================================================================
 
-#include <ripple/app/ledger/LedgerMaster.h>
-#include <ripple/beast/unit_test.h>
-#include <ripple/protocol/jss.h>
+#include <test/jtx.h>
+#include <xrpld/app/ledger/Ledger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/core/ConfigSections.h>
+#include <xrpld/nodestore/detail/DatabasePinnedImp.h>
+#include <xrpl/beast/unit_test.h>
+#include <xrpl/beast/utility/temp_dir.h>
+#include <xrpl/protocol/jss.h>
 #include <boost/filesystem.hpp>
 #include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
-#include <test/jtx.h>
+#include <grpc/impl/codegen/compression_types.h>
+#include <iterator>
+#include <optional>
 #include <thread>
 
 namespace ripple {
+
+namespace {
+
+// Parameters for polling ledger retrieval
+struct LedgerRetryParams
+{
+    test::jtx::Env& env;
+    std::uint32_t seq = 0;
+    std::chrono::milliseconds pollInterval = std::chrono::milliseconds(500);
+    std::chrono::milliseconds maxWaitTime = std::chrono::milliseconds(10000);
+    bool requireValidated = false;
+};
+
+// Poll for ledger availability with retry logic
+// Returns nullptr if ledger cannot be retrieved within the timeout period
+std::shared_ptr<Ledger const>
+getLedgerWithRetry(const LedgerRetryParams& params)
+{
+    auto start = std::chrono::steady_clock::now();
+
+    while (true)
+    {
+        // First try to get the hash for this sequence
+        auto hash = params.env.app().getLedgerMaster().getHashBySeq(params.seq);
+
+        if (hash.isNonZero())
+        {
+            // Hash found, now try to get the ledger
+            auto ledger =
+                params.env.app().getLedgerMaster().getLedgerByHash(hash);
+
+            if (ledger)
+            {
+                // If we don't require validation, or if it's already validated,
+                // return it
+                if (!params.requireValidated || ledger->info().validated)
+                {
+                    return ledger;
+                }
+                // Otherwise continue polling until it becomes validated
+            }
+        }
+
+        // Check if we've exceeded the timeout
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        if (elapsed >= params.maxWaitTime)
+        {
+            return nullptr;
+        }
+
+        // Wait before next attempt
+        std::this_thread::sleep_for(params.pollInterval);
+    }
+}
+
+// Options for catalogueEnvconfig. Use designated initializers at call sites
+// so each test reads as a small diff against the default — easy to scan and
+// trivially extensible (add fields here, no call-site churn).
+//   catalogueEnvconfig()                              // happy path
+//   catalogueEnvconfig({.withPinnedType = false})     // exercise guard
+struct CatalogueEnvOpts
+{
+    // Set [node_db] pinned_type=rwdb so catalogue_load passes its guard.
+    // false → omit pinned_type entirely (drives the rejection path).
+    bool withPinnedType = true;
+
+    // [node_db] online_delete value (lifetime of rotating store, in ledgers).
+    std::string onlineDelete = "256";
+};
+
+// envconfig with pinned_type set so catalogue_load passes the config guard.
+//
+// envconfig() selects [node_db] type=rwdb, which is the tree-only null node
+// store: SHAMapStore never builds DatabasePinned on it, so catalogue_load
+// would refuse to run. Use the in-memory "memory" store for the hot side
+// instead. It is shared by path within the process, so each config gets its
+// own path (SHAMapStore creates the directory; nothing is written to it).
+// The pinned side uses rwdb, an in-memory persistent backend.
+inline std::unique_ptr<Config>
+catalogueEnvconfig(CatalogueEnvOpts const& opts = {})
+{
+    auto cfg = test::jtx::envconfig();
+    auto& nodeDb = cfg->section(ConfigSection::nodeDatabase());
+    if (opts.withPinnedType)
+    {
+        nodeDb.set("type", "memory");
+        nodeDb.set(
+            "path",
+            (boost::filesystem::temp_directory_path() /
+             boost::filesystem::unique_path("catalogue-test-%%%%-%%%%-%%%%"))
+                .string());
+        nodeDb.set("pinned_type", "rwdb");
+    }
+    nodeDb.set("online_delete", opts.onlineDelete);
+    return cfg;
+}
+
+}  // anonymous namespace
 
 #pragma pack(push, 1)  // pack the struct tightly
 struct TestCATLHeader
@@ -215,7 +323,24 @@ class Catalogue_test : public beast::unit_test::suite
     {
         testcase("catalogue_load: Invalid parameters");
         using namespace test::jtx;
-        Env env{*this, envconfig(), features};
+        Env env{*this, catalogueEnvconfig(), features};
+
+        // Missing [node_db] pinned_type — catalogue_load rejects up front so
+        // loaded data isn't lost on the next rotation. Use a separate Env
+        // because this guard fires before any input_file parsing.
+        {
+            Env envNoPin{
+                *this, catalogueEnvconfig({.withPinnedType = false}), features};
+            Json::Value params{Json::objectValue};
+            params[jss::input_file] = "/tmp/anything.catl";
+            auto const result =
+                envNoPin.client().invoke("catalogue_load", params)[jss::result];
+            BEAST_EXPECT(result[jss::error] == "invalidParams");
+            BEAST_EXPECT(result[jss::status] == "error");
+            BEAST_EXPECT(
+                result[jss::error_message].asString().find("pinned_type") !=
+                std::string::npos);
+        }
 
         // No parameters
         {
@@ -253,6 +378,42 @@ class Catalogue_test : public beast::unit_test::suite
             BEAST_EXPECT(result[jss::error] == "internal");
             BEAST_EXPECT(result[jss::status] == "error");
         }
+
+        // Header has min_ledger > max_ledger
+        {
+            boost::filesystem::path tempDir =
+                boost::filesystem::temp_directory_path() /
+                boost::filesystem::unique_path();
+            boost::filesystem::create_directories(tempDir);
+
+            auto cataloguePath = (tempDir / "invalid-range.catl").string();
+
+            TestCATLHeader header;
+            header.min_ledger = 20;
+            header.max_ledger = 10;
+            header.version = 1;
+            header.network_id = env.app().config().NETWORK_ID;
+            header.filesize = sizeof(TestCATLHeader);
+
+            std::ofstream outfile(
+                cataloguePath.c_str(), std::ios::out | std::ios::binary);
+            BEAST_EXPECT(outfile.good());
+            outfile.write(
+                reinterpret_cast<char const*>(&header), sizeof(header));
+            outfile.close();
+
+            Json::Value params{Json::objectValue};
+            params[jss::input_file] = cataloguePath;
+            auto const result =
+                env.client().invoke("catalogue_load", params)[jss::result];
+            BEAST_EXPECT(result[jss::error] == "invalidParams");
+            BEAST_EXPECT(result[jss::status] == "error");
+            BEAST_EXPECT(
+                result[jss::error_message].asString().find(
+                    "min_ledger must be <= max_ledger") != std::string::npos);
+
+            boost::filesystem::remove_all(tempDir);
+        }
     }
 
     void
@@ -262,8 +423,24 @@ class Catalogue_test : public beast::unit_test::suite
         using namespace test::jtx;
 
         // Create environment and test data
-        Env env{*this, envconfig(), features};
+        Env env{*this, catalogueEnvconfig(), nullptr, beast::severities::kNone};
         prepareLedgerData(env, 5);
+
+        auto noop = [](test::jtx::Env& env,
+                       std::string partition,
+                       std::string severity) {
+            Json::Value params{Json::objectValue};
+            params[jss::severity] = severity;
+            params[jss::partition] = partition;
+            // env.client().invoke("log_level", params);
+        };
+
+        // Create journal for debugging
+        auto j = env.app().logs().journal("Catalogue_test");
+        noop(env, "CatalogueTools", "trace");
+        noop(env, "Catalogue_test", "trace");
+
+        JLOG(j.trace()) << "Test environment created, prepared ledger data";
 
         // Store some key state information before catalogue creation
         auto const sourceLedger = env.closed();
@@ -273,6 +450,9 @@ class Catalogue_test : public beast::unit_test::suite
             Account("charlie").id(),
             Account("bob").id(),
             Currency(to_currency("EUR")));
+
+        JLOG(j.trace()) << "Source ledger seq: " << sourceLedger->info().seq
+                        << " hash: " << sourceLedger->info().hash;
 
         // Get original state entries
         auto const bobAcct = sourceLedger->read(bobKeylet);
@@ -302,6 +482,10 @@ class Catalogue_test : public beast::unit_test::suite
         // First create a catalogue
         uint32_t minLedger = 3;
         uint32_t maxLedger = sourceLedger->info().seq;
+
+        JLOG(j.trace()) << "Creating catalogue from ledger " << minLedger
+                        << " to " << maxLedger;
+
         {
             Json::Value params{Json::objectValue};
             params[jss::min_ledger] = minLedger;
@@ -311,27 +495,43 @@ class Catalogue_test : public beast::unit_test::suite
             auto const result =
                 env.client().invoke("catalogue_create", params)[jss::result];
             BEAST_EXPECT(result[jss::status] == jss::success);
+
+            JLOG(j.trace()) << "Catalogue created: " << result.toStyledString();
         }
 
-        // Create a new environment for loading with unique port
+        // Create a new environment for loading the catalogue
+        // We use a separate environment with incremented ports to avoid
+        // conflicts Note: The default RWDB backend works fine - the key insight
+        // is that pinned ledgers bypass the cache, so we need to poll for
+        // availability as the async publishAcqLedger jobs complete
         Env loadEnv{
             *this,
-            test::jtx::envconfig(test::jtx::port_increment, 3),
+            catalogueEnvconfig(),
             features,
         };
+
+        noop(loadEnv, "CatalogueTools", "trace");
+        noop(loadEnv, "Catalogue_test", "trace");
+
+        // Create journal for load environment
+        auto loadJ = loadEnv.app().logs().journal("Catalogue_test");
 
         // Now load the catalogue
         Json::Value params{Json::objectValue};
         params[jss::input_file] = cataloguePath;
 
+        JLOG(loadJ.trace()) << "Loading catalogue from " << cataloguePath;
+
         auto const result =
             loadEnv.client().invoke("catalogue_load", params)[jss::result];
+
+        JLOG(loadJ.trace())
+            << "Catalogue load result: " << result.toStyledString();
 
         BEAST_EXPECT(result[jss::status] == jss::success);
         BEAST_EXPECT(result[jss::ledger_min] == minLedger);
         BEAST_EXPECT(result[jss::ledger_max] == maxLedger);
         BEAST_EXPECT(result[jss::ledger_count] == (maxLedger - minLedger + 1));
-
         // Verify complete_ledgers reflects loaded ledgers
         auto const newCompleteLedgers =
             loadEnv.app().getLedgerMaster().getCompleteLedgers();
@@ -346,19 +546,35 @@ class Catalogue_test : public beast::unit_test::suite
         // Compare all ledgers from 3 to 16 inclusive
         for (std::uint32_t seq = 3; seq <= 16; ++seq)
         {
-            auto const sourceLedger =
-                env.app().getLedgerMaster().getLedgerByHash(
-                    env.app().getLedgerMaster().getHashBySeq(seq));
+            JLOG(j.trace()) << "Comparing ledger " << seq;
 
-            auto const loadedLedger =
-                loadEnv.app().getLedgerMaster().getLedgerByHash(
-                    loadEnv.app().getLedgerMaster().getHashBySeq(seq));
+            // Get the source ledger (doesn't need to be validated)
+            auto const sourceLedger = getLedgerWithRetry(
+                {.env = env,
+                 .seq = seq,
+                 .pollInterval = std::chrono::milliseconds(100),
+                 .maxWaitTime = std::chrono::milliseconds(5000),
+                 .requireValidated = false});
+
+            // Get the loaded ledger (must be validated)
+            auto const loadedLedger = getLedgerWithRetry(
+                {.env = loadEnv,
+                 .seq = seq,
+                 .pollInterval = std::chrono::milliseconds(500),
+                 .maxWaitTime = std::chrono::milliseconds(30000),
+                 .requireValidated = true});
 
             if (!sourceLedger || !loadedLedger)
             {
+                JLOG(j.trace())
+                    << "Failed to get ledger " << seq
+                    << " source: " << (sourceLedger ? "ok" : "missing")
+                    << " loaded: " << (loadedLedger ? "ok" : "missing");
                 BEAST_EXPECT(false);  // Test failure
                 continue;
             }
+
+            JLOG(j.trace()) << "Got both ledgers for seq " << seq;
 
             // Check basic ledger properties
             BEAST_EXPECT(sourceLedger->info().seq == loadedLedger->info().seq);
@@ -404,6 +620,10 @@ class Catalogue_test : public beast::unit_test::suite
             std::size_t sourceCount = std::ranges::distance(sourceLedger->sles);
             std::size_t loadedCount = std::ranges::distance(loadedLedger->sles);
 
+            JLOG(j.trace())
+                << "Ledger " << seq << " SLE count - source: " << sourceCount
+                << " loaded: " << loadedCount;
+
             BEAST_EXPECT(sourceCount == loadedCount);
 
             // Check existence of imported keylets
@@ -411,6 +631,13 @@ class Catalogue_test : public beast::unit_test::suite
             {
                 auto const key = sle->key();
                 bool exists = loadedLedger->exists(keylet::unchecked(key));
+
+                if (!exists)
+                {
+                    JLOG(j.trace())
+                        << "Ledger " << seq << " missing key: " << key;
+                }
+
                 BEAST_EXPECT(exists);
 
                 // If it exists, check the serialized form matches
@@ -421,6 +648,13 @@ class Catalogue_test : public beast::unit_test::suite
                     sle->add(s1);
                     loadedSle->add(s2);
                     bool serializedEqual = (s1.peekData() == s2.peekData());
+
+                    if (!serializedEqual)
+                    {
+                        JLOG(j.trace())
+                            << "Ledger " << seq << " mismatch for key: " << key;
+                    }
+
                     BEAST_EXPECT(serializedEqual);
                 }
             }
@@ -429,9 +663,19 @@ class Catalogue_test : public beast::unit_test::suite
             for (auto const& sle : loadedLedger->sles)
             {
                 auto const key = sle->key();
-                BEAST_EXPECT(sourceLedger->exists(keylet::unchecked(key)));
+                bool exists = sourceLedger->exists(keylet::unchecked(key));
+
+                if (!exists)
+                {
+                    JLOG(j.trace())
+                        << "Ledger " << seq << " extra key in loaded: " << key;
+                }
+
+                BEAST_EXPECT(exists);
             }
         }
+
+        JLOG(j.trace()) << "Ledger comparison complete";
 
         auto const loadedBobAcct = loadedLedger->read(bobKeylet);
         auto const loadedCharlieAcct = loadedLedger->read(charlieKeylet);
@@ -523,10 +767,11 @@ class Catalogue_test : public beast::unit_test::suite
             // Try to load catalogue in environment with different network ID
             Env env2{
                 *this,
-                envconfig([](std::unique_ptr<Config> cfg) {
+                [&]() {
+                    auto cfg = catalogueEnvconfig();
                     cfg->NETWORK_ID = 456;
                     return cfg;
-                }),
+                }(),
                 features,
             };
 
@@ -553,7 +798,7 @@ class Catalogue_test : public beast::unit_test::suite
         // Create environment and test data
         Env env{
             *this,
-            envconfig(),
+            catalogueEnvconfig(),
             features,
             nullptr,
             beast::severities::kDisabled,
@@ -650,7 +895,7 @@ class Catalogue_test : public beast::unit_test::suite
         // Create environment and test data
         Env env{
             *this,
-            envconfig(),
+            catalogueEnvconfig(),
             features,
             nullptr,
             beast::severities::kDisabled,
@@ -729,7 +974,7 @@ class Catalogue_test : public beast::unit_test::suite
         using namespace test::jtx;
 
         // Create environment and test data
-        Env env{*this, envconfig(), features};
+        Env env{*this, catalogueEnvconfig(), features};
         prepareLedgerData(env, 5);
 
         boost::filesystem::path tempDir =
@@ -818,7 +1063,7 @@ class Catalogue_test : public beast::unit_test::suite
         using namespace test::jtx;
 
         // Create environment
-        Env env{*this, envconfig(), features};
+        Env env{*this, catalogueEnvconfig(), features};
 
         boost::filesystem::path tempDir =
             boost::filesystem::temp_directory_path() /
@@ -842,6 +1087,621 @@ class Catalogue_test : public beast::unit_test::suite
     }
 
 public:
+    // ---- Editing uncompressed catalogues -----------------------------------
+    //
+    // Ledger record: seq, hash, txHash, accountHash, parentHash, drops,
+    // closeFlags, closeTimeResolution, closeTime, parentCloseTime; then the
+    // state map and the tx map, each a run of leaf records ending in
+    // tnTERMINAL. A leaf record is type (1), key (32), and, unless it is a
+    // tnREMOVE, size (4) and data.
+
+    static constexpr std::size_t catLedgerHeaderSize =
+        4 + 32 * 4 + 8 + sizeof(int) + 4 + 8 + 8;
+
+    struct CatLedgerRecord
+    {
+        std::size_t header;  // first byte of the ledger header
+        std::size_t state;   // first byte of the state map
+        std::size_t tx;      // first byte of the tx map
+        std::size_t end;     // one past the tx map's tnTERMINAL
+    };
+
+    // Position just past the map that starts at `pos`.
+    static std::size_t
+    skipCatalogueMap(std::vector<std::uint8_t> const& bytes, std::size_t pos)
+    {
+        while (pos < bytes.size())
+        {
+            auto const type = bytes[pos++];
+            if (type == 255)  // tnTERMINAL
+                return pos;
+            pos += 32;
+            if (type == 254)  // tnREMOVE
+                continue;
+            if (pos + 4 > bytes.size())
+                break;
+            std::uint32_t size = 0;
+            std::memcpy(&size, &bytes[pos], 4);
+            pos += 4 + size;
+        }
+        return bytes.size();
+    }
+
+    // Position of the size field of the first leaf (not a removal) in the
+    // map that starts at `pos`, if the map has one.
+    static std::optional<std::size_t>
+    firstLeafSizeField(std::vector<std::uint8_t> const& bytes, std::size_t pos)
+    {
+        while (pos < bytes.size())
+        {
+            auto const type = bytes[pos];
+            if (type == 255)
+                return std::nullopt;
+            if (type != 254)
+                return pos + 1 + 32;
+            pos += 1 + 32;
+        }
+        return std::nullopt;
+    }
+
+    static std::vector<CatLedgerRecord>
+    indexCatalogue(std::vector<std::uint8_t> const& bytes)
+    {
+        std::vector<CatLedgerRecord> records;
+        std::size_t pos = sizeof(TestCATLHeader);
+        while (pos + catLedgerHeaderSize <= bytes.size())
+        {
+            CatLedgerRecord r;
+            r.header = pos;
+            r.state = pos + catLedgerHeaderSize;
+            r.tx = skipCatalogueMap(bytes, r.state);
+            r.end = skipCatalogueMap(bytes, r.tx);
+            records.push_back(r);
+            pos = r.end;
+        }
+        return records;
+    }
+
+    static std::vector<std::uint8_t>
+    readCatalogue(std::string const& path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        return {
+            std::istreambuf_iterator<char>(in),
+            std::istreambuf_iterator<char>()};
+    }
+
+    static void
+    writeCatalogue(std::string const& path, std::vector<std::uint8_t> const& b)
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<char const*>(b.data()), b.size());
+    }
+
+    static Json::Value
+    loadCatalogue(test::jtx::Env& env, std::string const& path, bool ignoreHash)
+    {
+        Json::Value params{Json::objectValue};
+        params[jss::input_file] = path;
+        if (ignoreHash)
+            params[jss::ignore_hash] = true;
+        return env.client().invoke("catalogue_load", params)[jss::result];
+    }
+
+    static bool
+    errorContains(Json::Value const& result, std::string const& what)
+    {
+        return result[jss::status] == "error" &&
+            result[jss::error_message].asString().find(what) !=
+            std::string::npos;
+    }
+
+    void
+    testCatalogueLoadFailures(FeatureBitset features)
+    {
+        testcase("catalogue_load: failures part way through a file");
+        using namespace test::jtx;
+        using beast::severities::kDisabled;
+
+        boost::filesystem::path tempDir =
+            boost::filesystem::temp_directory_path() /
+            boost::filesystem::unique_path();
+        boost::filesystem::create_directories(tempDir);
+        auto const goodPath = (tempDir / "good.catl").string();
+
+        // An uncompressed catalogue of ledgers 3-6, so records can be edited.
+        {
+            Env env{*this, catalogueEnvconfig(), features, nullptr, kDisabled};
+            prepareLedgerData(env, 3);
+
+            Json::Value params{Json::objectValue};
+            params[jss::min_ledger] = 3;
+            params[jss::max_ledger] = 6;
+            params[jss::output_file] = goodPath;
+            params[jss::compression_level] = 0;
+            auto const result =
+                env.client().invoke("catalogue_create", params)[jss::result];
+            BEAST_EXPECT(result[jss::status] == jss::success);
+        }
+
+        auto const good = readCatalogue(goodPath);
+        auto const records = indexCatalogue(good);
+        if (!BEAST_EXPECT(
+                records.size() == 4 && records.back().end == good.size()))
+            return;
+
+        // Write `bytes` to a new file, load it into a fresh server, and hand
+        // the result and the resulting pinned set to `check`.
+        int fileNo = 0;
+        auto loadEdited = [&](std::vector<std::uint8_t> const& bytes,
+                              bool ignoreHash,
+                              auto&& check) {
+            auto const path =
+                (tempDir / ("edited" + std::to_string(++fileNo) + ".catl"))
+                    .string();
+            writeCatalogue(path, bytes);
+            Env env{*this, catalogueEnvconfig(), features, nullptr, kDisabled};
+            auto const result = loadCatalogue(env, path, ignoreHash);
+            check(
+                result, env.app().getLedgerMaster().getPinnedLedgersRangeSet());
+        };
+
+        auto const hashField = offsetof(TestCATLHeader, hash);
+        auto const maxLedgerField = offsetof(TestCATLHeader, max_ledger);
+        // Offsets within a ledger header record.
+        constexpr std::size_t accountHashAt = 4 + 32 * 2;
+        constexpr std::size_t dropsAt = 4 + 32 * 4;
+
+        // The stored checksum is wrong but every ledger is intact: all four
+        // load, then the whole-file check fails and the run is rolled back.
+        {
+            auto bytes = good;
+            bytes[hashField] ^= 0xff;
+            loadEdited(
+                bytes, false, [&](auto const& result, auto const& pinned) {
+                    BEAST_EXPECT(errorContains(
+                        result, "catalogue hash verification failed"));
+                    BEAST_EXPECT(pinned.empty());
+                });
+        }
+
+        // A ledger part way through is corrupt. The load stops there, the
+        // rest of the file is still hashed, the checksum fails, and the
+        // ledgers loaded before it are rolled back too.
+        {
+            auto bytes = good;
+            bytes[records[2].header + dropsAt] ^= 0x01;
+            loadEdited(
+                bytes, false, [&](auto const& result, auto const& pinned) {
+                    BEAST_EXPECT(errorContains(
+                        result, "catalogue hash verification failed"));
+                    BEAST_EXPECT(pinned.empty());
+                });
+        }
+
+        // A checksum failure only rolls back what this run added: ledgers
+        // that were already pinned stay pinned.
+        {
+            auto bytes = good;
+            bytes[hashField] ^= 0xff;
+            auto const badPath = (tempDir / "badsum.catl").string();
+            writeCatalogue(badPath, bytes);
+
+            Env env{*this, catalogueEnvconfig(), features, nullptr, kDisabled};
+            BEAST_EXPECT(
+                loadCatalogue(env, goodPath, false)[jss::status] ==
+                jss::success);
+            BEAST_EXPECT(errorContains(
+                loadCatalogue(env, badPath, false),
+                "catalogue hash verification failed"));
+            auto& lm = env.app().getLedgerMaster();
+            BEAST_EXPECT(to_string(lm.getPinnedLedgersRangeSet()) == "3-6");
+
+            // The pinned store: an empty batch is a no-op, an in-memory
+            // backend is durable on demand, and a fetch made for
+            // online_delete's copy pass (duplicate == true) finds nodes
+            // that exist only in the pinned store.
+            auto* const pinnedDb = dynamic_cast<NodeStore::DatabasePinnedImp*>(
+                &env.app().getNodeStore());
+            if (BEAST_EXPECT(pinnedDb))
+            {
+                pinnedDb->storePinnedBatch({});
+                BEAST_EXPECT(pinnedDb->syncPinned());
+                auto const stateRoot =
+                    uint256::fromVoid(&good[records[0].header + accountHashAt]);
+                BEAST_EXPECT(env.app().getNodeStore().fetchNodeObject(
+                    stateRoot, 0, NodeStore::FetchType::synchronous, true));
+            }
+        }
+
+        // Out of sequence: ledger 4's record claims to be ledger 9.
+        {
+            auto bytes = good;
+            std::uint32_t const nine = 9;
+            std::memcpy(&bytes[records[1].header], &nine, 4);
+            loadEdited(
+                bytes, true, [&](auto const& result, auto const& pinned) {
+                    BEAST_EXPECT(errorContains(result, "out of sequence"));
+                    BEAST_EXPECT(boost::icl::contains(pinned, 3u));
+                    BEAST_EXPECT(!boost::icl::contains(pinned, 4u));
+                });
+        }
+
+        // The header promises a ledger 7 the file does not contain. Ledgers
+        // 3-6 load (hash checks are off) before the file runs out.
+        {
+            auto bytes = good;
+            std::uint32_t const seven = 7;
+            std::memcpy(&bytes[maxLedgerField], &seven, 4);
+            loadEdited(
+                bytes, true, [&](auto const& result, auto const& pinned) {
+                    BEAST_EXPECT(errorContains(
+                        result, "Unexpected end of catalogue file"));
+                    BEAST_EXPECT(to_string(pinned) == "3-6");
+                });
+        }
+
+        // An absurd leaf size in each kind of map is rejected while parsing.
+        auto withHugeLeaf = [&](std::size_t sizeField) {
+            auto bytes = good;
+            std::uint32_t const huge = 0xFFFFFFFF;
+            std::memcpy(&bytes[sizeField], &huge, 4);
+            return bytes;
+        };
+
+        // ... in the base ledger's state map.
+        if (auto const field = firstLeafSizeField(good, records[0].state);
+            BEAST_EXPECT(field))
+        {
+            loadEdited(
+                withHugeLeaf(*field),
+                true,
+                [&](auto const& result, auto const& pinned) {
+                    BEAST_EXPECT(errorContains(
+                        result, "Failed to load base ledger state"));
+                    BEAST_EXPECT(pinned.empty());
+                });
+        }
+
+        // ... in a later ledger's state delta.
+        {
+            std::optional<std::size_t> index;
+            std::optional<std::size_t> field;
+            for (std::size_t i = 1; i < records.size() && !field; ++i)
+                if ((field = firstLeafSizeField(good, records[i].state)))
+                    index = i;
+            if (BEAST_EXPECT(field))
+            {
+                std::uint32_t const seq = 3 + *index;
+                loadEdited(
+                    withHugeLeaf(*field),
+                    true,
+                    [&](auto const& result, auto const& pinned) {
+                        BEAST_EXPECT(errorContains(
+                            result, "Failed to apply ledger delta"));
+                        BEAST_EXPECT(boost::icl::contains(pinned, seq - 1));
+                        BEAST_EXPECT(!boost::icl::contains(pinned, seq));
+                    });
+            }
+        }
+
+        // ... in a ledger's transaction map.
+        {
+            std::optional<std::size_t> index;
+            std::optional<std::size_t> field;
+            for (std::size_t i = 0; i < records.size() && !field; ++i)
+                if ((field = firstLeafSizeField(good, records[i].tx)))
+                    index = i;
+            if (BEAST_EXPECT(field))
+            {
+                std::uint32_t const seq = 3 + *index;
+                loadEdited(
+                    withHugeLeaf(*field),
+                    true,
+                    [&](auto const& result, auto const& pinned) {
+                        BEAST_EXPECT(errorContains(
+                            result, "Failed to apply ledger delta"));
+                        BEAST_EXPECT(!boost::icl::contains(pinned, seq));
+                    });
+            }
+        }
+
+        boost::filesystem::remove_all(tempDir);
+    }
+
+    void
+    testCataloguePinnedStoreRequired(FeatureBitset features)
+    {
+        testcase("catalogue_load / catalogue_unpin: pinned store required");
+        using namespace test::jtx;
+        using beast::severities::kDisabled;
+
+        // pinned_type is set, but [node_db] type=rwdb is the null node
+        // store, on which SHAMapStore never builds the pinned store.
+        {
+            auto cfg = test::jtx::envconfig();
+            auto& nodeDb = cfg->section(ConfigSection::nodeDatabase());
+            nodeDb.set("pinned_type", "rwdb");
+            nodeDb.set("online_delete", "256");
+            Env env{*this, std::move(cfg), features, nullptr, kDisabled};
+
+            Json::Value params{Json::objectValue};
+            params[jss::input_file] = "/nonexistent.catl";
+            auto const result =
+                env.client().invoke("catalogue_load", params)[jss::result];
+            BEAST_EXPECT(
+                errorContains(result, "requires the pinned node store"));
+        }
+
+        // catalogue_unpin needs pinned_type configured at all.
+        {
+            Env env{
+                *this,
+                catalogueEnvconfig({.withPinnedType = false}),
+                features,
+                nullptr,
+                kDisabled};
+
+            Json::Value params{Json::objectValue};
+            params[jss::ledger_index_min] = 1;
+            params[jss::ledger_index_max] = 2;
+            auto const result =
+                env.client().invoke("catalogue_unpin", params)[jss::result];
+            BEAST_EXPECT(errorContains(result, "pinned_type"));
+        }
+    }
+
+    void
+    testCatalogueChainLinkage(FeatureBitset features)
+    {
+        testcase("catalogue_load: Ledgers must chain");
+        using namespace test::jtx;
+
+        Env env{
+            *this,
+            catalogueEnvconfig(),
+            features,
+            nullptr,
+            beast::severities::kDisabled,
+        };
+        prepareLedgerData(env, 3);
+
+        boost::filesystem::path tempDir =
+            boost::filesystem::temp_directory_path() /
+            boost::filesystem::unique_path();
+        boost::filesystem::create_directories(tempDir);
+        auto cataloguePath = (tempDir / "test.catl").string();
+
+        // Uncompressed, so ledger records can be located and edited.
+        {
+            Json::Value params{Json::objectValue};
+            params[jss::min_ledger] = 3;
+            params[jss::max_ledger] = 6;
+            params[jss::output_file] = cataloguePath;
+            params[jss::compression_level] = 0;
+            auto const result =
+                env.client().invoke("catalogue_create", params)[jss::result];
+            BEAST_EXPECT(result[jss::status] == jss::success);
+        }
+
+        std::vector<std::uint8_t> bytes;
+        {
+            std::ifstream in(cataloguePath, std::ios::binary);
+            bytes.assign(
+                std::istreambuf_iterator<char>(in),
+                std::istreambuf_iterator<char>());
+        }
+
+        // Ledger record: seq, hash, txHash, accountHash, parentHash, drops,
+        // closeFlags, closeTimeResolution, closeTime, parentCloseTime; then
+        // the state map and tx map as leaf records ending in tnTERMINAL.
+        constexpr std::size_t ledgerHeaderSize =
+            4 + 32 * 4 + 8 + sizeof(int) + 4 + 8 + 8;
+        auto skipMap = [&](std::size_t pos) -> std::size_t {
+            while (pos < bytes.size())
+            {
+                auto const type = bytes[pos++];
+                if (type == 255)  // tnTERMINAL
+                    return pos;
+                pos += 32;
+                if (type == 254)  // tnREMOVE
+                    continue;
+                if (pos + 4 > bytes.size())
+                    break;
+                std::uint32_t size = 0;
+                std::memcpy(&size, &bytes[pos], 4);
+                pos += 4 + size;
+            }
+            return bytes.size();
+        };
+
+        // Skip the base ledger (3) to reach ledger 4.
+        std::size_t pos = sizeof(TestCATLHeader) + ledgerHeaderSize;
+        pos = skipMap(skipMap(pos));
+        if (!BEAST_EXPECT(pos + ledgerHeaderSize <= bytes.size()))
+            return;
+
+        LedgerInfo info;
+        std::size_t p = pos;
+        auto take = [&](void* dst, std::size_t n) {
+            std::memcpy(dst, &bytes[p], n);
+            p += n;
+        };
+        std::uint64_t drops = 0, closeTime = 0, parentCloseTime = 0;
+        std::uint32_t resolution = 0;
+        take(&info.seq, 4);
+        std::size_t const hashOffset = p;
+        take(info.hash.data(), 32);
+        take(info.txHash.data(), 32);
+        take(info.accountHash.data(), 32);
+        std::size_t const parentOffset = p;
+        take(info.parentHash.data(), 32);
+        take(&drops, 8);
+        take(&info.closeFlags, sizeof(info.closeFlags));
+        take(&resolution, 4);
+        take(&closeTime, 8);
+        take(&parentCloseTime, 8);
+        info.drops = drops;
+        info.closeTime = NetClock::time_point{NetClock::duration{closeTime}};
+        info.parentCloseTime =
+            NetClock::time_point{NetClock::duration{parentCloseTime}};
+        info.closeTimeResolution = NetClock::duration{resolution};
+
+        BEAST_EXPECT(info.seq == 4);
+        // Sanity: the record parses to a ledger whose hash checks out.
+        BEAST_EXPECT(calculateLedgerHash(info) == info.hash);
+
+        // Re-parent ledger 4 and fix up its hash, so the file stays
+        // internally consistent ledger by ledger; only the chain check can
+        // catch it.
+        info.parentHash = ~info.parentHash;
+        info.hash = calculateLedgerHash(info);
+        std::memcpy(&bytes[parentOffset], info.parentHash.data(), 32);
+        std::memcpy(&bytes[hashOffset], info.hash.data(), 32);
+        {
+            std::ofstream out(
+                cataloguePath, std::ios::binary | std::ios::trunc);
+            out.write(
+                reinterpret_cast<char const*>(bytes.data()), bytes.size());
+        }
+
+        Env loadEnv{
+            *this,
+            catalogueEnvconfig(),
+            features,
+            nullptr,
+            beast::severities::kDisabled,
+        };
+
+        Json::Value params{Json::objectValue};
+        params[jss::input_file] = cataloguePath;
+        params[jss::ignore_hash] = true;  // the file was edited
+        auto const result =
+            loadEnv.client().invoke("catalogue_load", params)[jss::result];
+        BEAST_EXPECT(result[jss::status] == "error");
+        BEAST_EXPECT(
+            result[jss::error_message].asString().find(
+                "does not chain to its predecessor") != std::string::npos);
+
+        // The base ledger verified and stays pinned; nothing after it does.
+        auto const pinned =
+            loadEnv.app().getLedgerMaster().getPinnedLedgersRangeSet();
+        BEAST_EXPECT(boost::icl::contains(pinned, 3u));
+        BEAST_EXPECT(!boost::icl::contains(pinned, 4u));
+
+        boost::filesystem::remove_all(tempDir);
+    }
+
+    void
+    testCatalogueUnpin(FeatureBitset features)
+    {
+        testcase("catalogue_unpin");
+        using namespace test::jtx;
+
+        Env env{
+            *this,
+            catalogueEnvconfig(),
+            features,
+            nullptr,
+            beast::severities::kDisabled,
+        };
+        prepareLedgerData(env, 5);
+
+        boost::filesystem::path tempDir =
+            boost::filesystem::temp_directory_path() /
+            boost::filesystem::unique_path();
+        boost::filesystem::create_directories(tempDir);
+        auto cataloguePath = (tempDir / "test.catl").string();
+
+        {
+            Json::Value params{Json::objectValue};
+            params[jss::min_ledger] = 3;
+            params[jss::max_ledger] = 8;
+            params[jss::output_file] = cataloguePath;
+            auto const result =
+                env.client().invoke("catalogue_create", params)[jss::result];
+            BEAST_EXPECT(result[jss::status] == jss::success);
+        }
+        {
+            Json::Value params{Json::objectValue};
+            params[jss::input_file] = cataloguePath;
+            auto const result =
+                env.client().invoke("catalogue_load", params)[jss::result];
+            BEAST_EXPECT(result[jss::status] == jss::success);
+        }
+
+        auto& lm = env.app().getLedgerMaster();
+        BEAST_EXPECT(to_string(lm.getPinnedLedgersRangeSet()) == "3-8");
+
+        auto unpin = [&](std::optional<Json::Value> min,
+                         std::optional<Json::Value> max) {
+            Json::Value params{Json::objectValue};
+            if (min)
+                params[jss::ledger_index_min] = *min;
+            if (max)
+                params[jss::ledger_index_max] = *max;
+            return env.client().invoke("catalogue_unpin", params)[jss::result];
+        };
+
+        // Bad parameters
+        BEAST_EXPECT(unpin({}, {})[jss::status] == "error");
+        BEAST_EXPECT(unpin(5, {})[jss::status] == "error");
+        BEAST_EXPECT(unpin(6, 5)[jss::status] == "error");
+        BEAST_EXPECT(unpin(-1, 5)[jss::status] == "error");
+        BEAST_EXPECT(unpin("x", 5)[jss::status] == "error");
+        BEAST_EXPECT(to_string(lm.getPinnedLedgersRangeSet()) == "3-8");
+
+        // Cut a hole
+        {
+            auto const result = unpin(5, 6);
+            BEAST_EXPECT(result[jss::status] == jss::success);
+            BEAST_EXPECT(result[jss::unpinned] == "5-6");
+            BEAST_EXPECT(result[jss::complete_ledgers_pinned] == "3-4,7-8");
+            BEAST_EXPECT(lm.isPinned(4) && lm.isPinned(7));
+            BEAST_EXPECT(!lm.isPinned(5) && !lm.isPinned(6));
+        }
+
+        // A range only partly pinned unpins just the pinned part
+        {
+            auto const result = unpin(1, 4);
+            BEAST_EXPECT(result[jss::status] == jss::success);
+            BEAST_EXPECT(result[jss::unpinned] == "3-4");
+            BEAST_EXPECT(result[jss::complete_ledgers_pinned] == "7-8");
+        }
+
+        // Nothing pinned in range: success, nothing unpinned. (Unsigned
+        // JSON values are accepted as well as non-negative signed ones.)
+        {
+            auto const result = unpin(Json::UInt(5), Json::UInt(6));
+            BEAST_EXPECT(result[jss::status] == jss::success);
+            BEAST_EXPECT(result[jss::unpinned] == "empty");
+            BEAST_EXPECT(result[jss::complete_ledgers_pinned] == "7-8");
+        }
+
+        // Unpinning the rest leaves nothing pinned. (state.db then records
+        // an empty set, which must not stop the next start; see
+        // SHAMapStore_test.)
+        {
+            auto const result = unpin(1, 100);
+            BEAST_EXPECT(result[jss::status] == jss::success);
+            BEAST_EXPECT(result[jss::unpinned] == "7-8");
+            BEAST_EXPECT(result[jss::complete_ledgers_pinned] == "empty");
+            BEAST_EXPECT(lm.getPinnedLedgersRangeSet().empty());
+        }
+
+        // Re-loading the file pins it again
+        {
+            Json::Value params{Json::objectValue};
+            params[jss::input_file] = cataloguePath;
+            auto const result =
+                env.client().invoke("catalogue_load", params)[jss::result];
+            BEAST_EXPECT(result[jss::status] == jss::success);
+            BEAST_EXPECT(to_string(lm.getPinnedLedgersRangeSet()) == "3-8");
+        }
+
+        boost::filesystem::remove_all(tempDir);
+    }
+
     void
     run() override
     {
@@ -856,6 +1716,10 @@ public:
         testCatalogueFileSize(all);
         testCatalogueCompression(all);
         testCatalogueStatus(all);
+        testCatalogueChainLinkage(all);
+        testCatalogueUnpin(all);
+        testCatalogueLoadFailures(all);
+        testCataloguePinnedStoreRequired(all);
     }
 };
 

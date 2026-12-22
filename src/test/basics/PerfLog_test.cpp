@@ -17,18 +17,22 @@
 */
 //==============================================================================
 
-#include <ripple/basics/PerfLog.h>
-#include <ripple/basics/random.h>
-#include <ripple/beast/unit_test.h>
-#include <ripple/beast/utility/Journal.h>
-#include <ripple/json/json_reader.h>
-#include <ripple/protocol/jss.h>
-#include <ripple/rpc/impl/Handler.h>
 #include <test/jtx/Env.h>
+#include <test/jtx/TestHelpers.h>
+#include <xrpld/perflog/PerfLog.h>
+#include <xrpld/rpc/detail/Handler.h>
+#include <xrpl/basics/random.h>
+#include <xrpl/beast/unit_test.h>
+#include <xrpl/beast/utility/Journal.h>
+#include <xrpl/json/json_reader.h>
+#include <xrpl/protocol/jss.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <thread>
@@ -112,9 +116,13 @@ class PerfLog_test : public beast::unit_test::suite
                 setup, app_, j_, [this]() { return signalStop(); });
         }
 
-        // Block until the log file has grown in size, indicating that the
-        // PerfLog has written new values to the file and _should_ have the
-        // latest update.
+        // Block until the PerfLog has written two more complete lines to the
+        // file.  The first of them may have been in progress, and so hold an
+        // old snapshot, when we arrived.  The second one was sampled after
+        // this call started, so it has the latest update.
+        //
+        // Count lines, not bytes: one report reaches the file in several
+        // writes, so the file can grow more than once per report.
         void
         wait() const
         {
@@ -124,20 +132,17 @@ class PerfLog_test : public beast::unit_test::suite
             if (!exists(path))
                 return;
 
-            // We wait for the file to change size twice.  The first file size
-            // change may have been in process while we arrived.
-            std::uintmax_t const firstSize{file_size(path)};
-            std::uintmax_t secondSize{firstSize};
-            do
-            {
-                std::this_thread::sleep_for(logInterval());
-                secondSize = file_size(path);
-            } while (firstSize >= secondSize);
+            auto const lines = [&path] {
+                std::ifstream stream(path.c_str());
+                return std::count(
+                    std::istreambuf_iterator<char>(stream),
+                    std::istreambuf_iterator<char>(),
+                    '\n');
+            };
 
-            do
-            {
+            auto const target = lines() + 2;
+            while (lines() < target)
                 std::this_thread::sleep_for(logInterval());
-            } while (secondSize >= file_size(path));
         }
     };
 
@@ -309,7 +314,8 @@ public:
 
         // Get the all the labels we can use for RPC interfaces without
         // causing an assert.
-        std::vector<char const*> labels{ripple::RPC::getHandlerNames()};
+        std::vector<char const*> labels =
+            test::jtx::make_vector(ripple::RPC::getHandlerNames());
         std::shuffle(labels.begin(), labels.end(), default_prng());
 
         // Get two IDs to associate with each label.  Errors tend to happen at
@@ -527,11 +533,10 @@ public:
 
         std::vector<JobName> jobs;
         {
-            auto const& jobTypes = JobTypes::instance();
             jobs.reserve(jobTypes.size());
             for (auto const& job : jobTypes)
             {
-                jobs.emplace_back(job.first, job.second.name());
+                jobs.emplace_back(job.type, std::string(job.name));
             }
         }
         std::shuffle(jobs.begin(), jobs.end(), default_prng());
@@ -863,14 +868,10 @@ public:
         JobType jobType;
         std::string jobTypeName;
         {
-            auto const& jobTypes = JobTypes::instance();
+            auto index = rand_int<std::size_t>(0, jobTypes.size() - 1);
 
-            std::uniform_int_distribution<> dis(0, jobTypes.size() - 1);
-            auto iter{jobTypes.begin()};
-            std::advance(iter, dis(default_prng()));
-
-            jobType = iter->second.type();
-            jobTypeName = iter->second.name();
+            jobType = jobTypes[index].type;
+            jobTypeName = jobTypes[index].name;
         }
 
         // Say there's one worker thread.

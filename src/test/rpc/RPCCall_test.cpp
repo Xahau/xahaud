@@ -15,14 +15,17 @@
 */
 //==============================================================================
 
-#include <ripple/beast/unit_test.h>
-#include <ripple/json/json_reader.h>
-#include <ripple/net/RPCCall.h>
-#include <ripple/protocol/ErrorCodes.h>
-#include <ripple/rpc/impl/RPCHelpers.h>
 #include <test/jtx.h>
+#include <test/jtx/utility.h>
+#include <xrpld/net/RPCCall.h>
+#include <xrpld/rpc/detail/RPCHelpers.h>
+#include <xrpl/beast/unit_test.h>
+#include <xrpl/json/json_reader.h>
+#include <xrpl/protocol/ErrorCodes.h>
 
 #include <boost/algorithm/string.hpp>
+
+#include <functional>
 #include <initializer_list>
 #include <vector>
 
@@ -41,7 +44,7 @@ struct RPCCallTestData
     Exception const throwsWhat;
 
     // Expected JSON response.
-    char const* const exp;
+    std::vector<char const*> exp;
 
     RPCCallTestData(
         char const* description_,
@@ -49,6 +52,20 @@ struct RPCCallTestData
         std::initializer_list<char const*> const& args_,
         Exception throwsWhat_,
         char const* exp_)
+        : description(description_)
+        , line(line_)
+        , args(args_)
+        , throwsWhat(throwsWhat_)
+        , exp(1, exp_)
+    {
+    }
+
+    RPCCallTestData(
+        char const* description_,
+        int line_,
+        std::initializer_list<char const*> const& args_,
+        Exception throwsWhat_,
+        std::initializer_list<char const*> exp_)
         : description(description_)
         , line(line_)
         , args(args_)
@@ -77,7 +94,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_channels",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
       }
     ]
@@ -92,7 +109,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_channels",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "destination_account" : "rD5MbavGfiSC5m7mkxy1FANuT7s3HxqpoF"
       }
@@ -108,7 +125,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_channels",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "destination_account" : "r9emE59aTWb85t64dAebKrxYMBTpzK5yR7"
       }
@@ -124,7 +141,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_channels",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "destination_account" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA"
       }
@@ -141,7 +158,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_channels",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "destination_account" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
          "ledger_hash" : "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
@@ -159,7 +176,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_channels",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "destination_account" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
          "ledger_index" : 90210
@@ -228,7 +245,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_currencies",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
       }
     ]
@@ -241,7 +258,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_currencies",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "racb4o3DrdYxuCfyVa6vsLb7vgju9RFbBr"
       }
     ]
@@ -254,7 +271,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_currencies",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 42
       }
@@ -268,7 +285,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_currencies",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "validated"
       }
@@ -283,7 +300,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "params" : [
       {
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : "current"
       }
     ]
@@ -330,7 +347,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_currencies",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 0
       }
@@ -366,7 +383,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
       }
     ]
@@ -379,7 +396,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 77777
       }
@@ -393,7 +410,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "closed"
       }
@@ -409,7 +426,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_hash" : "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
       }
@@ -424,7 +441,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "params" : [
       {
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : "validated"
       }
     ]
@@ -493,7 +510,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_lines",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
       }
     ]
@@ -508,7 +525,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_lines",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "peer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA"
       }
@@ -525,7 +542,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_lines",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 888888888,
          "peer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA"
@@ -543,7 +560,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_lines",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "closed",
          "peer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA"
@@ -561,7 +578,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_lines",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_hash" : "FFFFEEEEDDDDCCCCBBBBAAAA9999888877776666555544443333222211110000",
          "peer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA"
@@ -597,7 +614,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_lines",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 12345678,
          "peer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA"
@@ -618,7 +635,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_lines",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 12345678,
          "peer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA"
@@ -677,7 +694,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_lines",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
        }
     ]
@@ -695,7 +712,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_lines",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 0,
          "peer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA"
@@ -714,7 +731,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_objects",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
       }
     ]
@@ -727,7 +744,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_objects",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 77777
       }
@@ -741,7 +758,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_objects",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "closed"
       }
@@ -757,7 +774,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_objects",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_hash" : "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
       }
@@ -771,7 +788,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_objects",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "validated"
       }
@@ -808,7 +825,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_objects",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
       }
     ]
@@ -829,7 +846,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_objects",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
       }
     ]
@@ -886,7 +903,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_objects",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 0
        }
@@ -904,7 +921,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_objects",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 0
        }
@@ -922,7 +939,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
       }
     ]
@@ -935,7 +952,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 987654321
       }
@@ -949,7 +966,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "validated"
       }
@@ -965,7 +982,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_hash" : "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
       }
@@ -979,7 +996,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "validated"
       }
@@ -1013,7 +1030,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
       }
     ]
@@ -1069,7 +1086,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_offers",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 0
        }
@@ -1087,7 +1104,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_offers",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 0
        }
@@ -1105,7 +1122,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
       }
     ]
@@ -1118,7 +1135,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 444
       }
@@ -1137,7 +1154,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "count" : true,
          "binary" : true,
@@ -1154,7 +1171,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index_max" : -1,
          "ledger_index_min" : -1
@@ -1175,7 +1192,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "binary" : true,
          "count" : true,
@@ -1193,7 +1210,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index_max" : -1,
          "ledger_index_min" : 247,
@@ -1216,7 +1233,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "binary" : true,
          "count" : true,
@@ -1240,7 +1257,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index_max" : 590,
          "ledger_index_min" : 589,
@@ -1264,7 +1281,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "count" : true,
          "descending" : true,
@@ -1340,7 +1357,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "account_tx",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 0
        }
@@ -1352,8 +1369,8 @@ static RPCCallTestData const rpcCallTestArray[] = {
         __LINE__,
         {"account_tx", "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "580", "579"},
         RPCCallTestData::no_exception,
-        RPC::apiMaximumSupportedVersion == 1 ?
-                                             R"({
+        {
+            R"({
     "method" : "account_tx",
     "params" : [
        {
@@ -1362,9 +1379,8 @@ static RPCCallTestData const rpcCallTestArray[] = {
          "error_message" : "Ledger indexes invalid."
        }
     ]
-    })"
-                                             :
-                                             R"({
+    })",
+            R"({
     "method" : "account_tx",
     "params" : [
        {
@@ -1373,7 +1389,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
          "error_message" : "Not synced to the network."
        }
     ]
-    })",
+    })"},
     },
     {
         // Note: this really shouldn't throw, but does at the moment.
@@ -1444,7 +1460,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "taker_gets" : {
             "currency" : "EUR"
          },
@@ -1466,7 +1482,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "taker_gets" : {
             "currency" : "EUR",
             "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA"
@@ -1488,7 +1504,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
          "taker_gets" : {
             "currency" : "EUR"
@@ -1511,7 +1527,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
          "ledger_index" : 666,
          "taker_gets" : {
@@ -1536,7 +1552,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
          "ledger_index" : "current",
          "taker_gets" : {
@@ -1561,7 +1577,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
          "ledger_hash" : "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
          "taker_gets" : {
@@ -1592,7 +1608,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
          "ledger_hash" : "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
          "limit" : 200,
@@ -1624,7 +1640,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
          "ledger_hash" : "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
          "limit" : 200,
@@ -1724,7 +1740,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "issuer" : "not_a_valid_issuer",
          "taker_gets" : {
             "currency" : "EUR"
@@ -1747,7 +1763,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "book_offers",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
          "ledger_index" : 0,
          "taker_gets" : {
@@ -1788,7 +1804,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "can_delete",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -1803,7 +1819,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "can_delete",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "can_delete" : 4294967295
       }
     ]
@@ -1819,7 +1835,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "can_delete",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "can_delete" : "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
       }
     ]
@@ -1835,7 +1851,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "can_delete",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "can_delete" : "always"
       }
     ]
@@ -1851,7 +1867,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "can_delete",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "can_delete" : "never"
       }
     ]
@@ -1867,7 +1883,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "can_delete",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "can_delete" : "now"
       }
     ]
@@ -1894,7 +1910,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "can_delete",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "can_delete" : "invalid"
       }
     ]
@@ -1918,6 +1934,56 @@ static RPCCallTestData const rpcCallTestArray[] = {
      RPCCallTestData::bad_cast,
      R"()"},
 
+    // catalogue_unpin
+    // ------------------------------------------------------------
+    {"catalogue_unpin: minimal.",
+     __LINE__,
+     {"catalogue_unpin", "5000001", "6000000"},
+     RPCCallTestData::no_exception,
+     R"({
+    "method" : "catalogue_unpin",
+    "params" : [
+      {
+         "api_version" : %API_VER%,
+         "ledger_index_max" : 6000000,
+         "ledger_index_min" : 5000001
+      }
+    ]
+    })"},
+    {"catalogue_unpin: too few arguments.",
+     __LINE__,
+     {"catalogue_unpin", "5000001"},
+     RPCCallTestData::no_exception,
+     R"({
+    "method" : "catalogue_unpin",
+    "params" : [
+      {
+         "error" : "badSyntax",
+         "error_code" : 1,
+         "error_message" : "Syntax error."
+      }
+    ]
+    })"},
+    {"catalogue_unpin: too many arguments.",
+     __LINE__,
+     {"catalogue_unpin", "1", "2", "3"},
+     RPCCallTestData::no_exception,
+     R"({
+    "method" : "catalogue_unpin",
+    "params" : [
+      {
+         "error" : "badSyntax",
+         "error_code" : 1,
+         "error_message" : "Syntax error."
+      }
+    ]
+    })"},
+    {"catalogue_unpin: non-integer bound.",
+     __LINE__,
+     {"catalogue_unpin", "first", "6000000"},
+     RPCCallTestData::bad_cast,
+     R"()"},
+
     // channel_authorize
     // -----------------------------------------------------------
     {"channel_authorize: minimal.",
@@ -1931,7 +1997,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "channel_authorize",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "amount" : "18446744073709551615",
          "channel_id" : "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
          "secret" : "secret_can_be_anything"
@@ -1949,7 +2015,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "channel_authorize",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "amount" : {
             "currency" : "USD",
             "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
@@ -2115,7 +2181,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "channel_verify",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "amount" : "0",
          "channel_id" : "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
          "public_key" : "aB4BXXLuPu8DpVuyq1DBiu3SrPdtK9AYZisKhu8mvkoiUD8J9Gov",
@@ -2135,7 +2201,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "channel_verify",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "amount" : {
             "currency" : "USD",
             "issuer" : "rnUy2SHTrB9DubsPmkJZUXTf5FcNDGrYEA",
@@ -2159,7 +2225,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "channel_verify",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "amount" : "18446744073709551615",
          "channel_id" : "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
          "public_key" : "021D93E21C44160A1B3B66DA1F37B86BE39FFEA3FC4B95FAA2063F82EE823599F6",
@@ -2322,7 +2388,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "channel_verify",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "amount" : "40000000",
          "channel_id" : "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
          "public_key" : "aB4BXXLuPu8DpVuyq1DBiu3SrPdtK9AYZisKhu8mvkoiUD8J9Gov",
@@ -2344,7 +2410,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "connect",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ip" : "ThereIsNoCheckingOnTheIPFormat"
       }
     ]
@@ -2357,7 +2423,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "connect",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ip" : "ThereIsNoCheckingOnTheIPFormat",
          "port" : 6561
       }
@@ -2426,7 +2492,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "consensus_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%
+         "api_version" : %API_VER%
       }
     ]
     })"},
@@ -2459,7 +2525,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "deposit_authorized",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "destination_account" : "destination_account_NotValidated",
          "source_account" : "source_account_NotValidated"
       }
@@ -2476,7 +2542,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "deposit_authorized",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "destination_account" : "destination_account_NotValidated",
          "ledger_index" : "validated",
          "source_account" : "source_account_NotValidated"
@@ -2488,16 +2554,25 @@ static RPCCallTestData const rpcCallTestArray[] = {
      {"deposit_authorized",
       "source_account_NotValidated",
       "destination_account_NotValidated",
-      "4294967295"},
+      "4294967295",
+      "cred1",
+      "cred2",
+      "cred3",
+      "cred4",
+      "cred5",
+      "cred6",
+      "cred7",
+      "cred8"},
      RPCCallTestData::no_exception,
      R"({
     "method" : "deposit_authorized",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "destination_account" : "destination_account_NotValidated",
          "ledger_index" : 4294967295,
-         "source_account" : "source_account_NotValidated"
+         "source_account" : "source_account_NotValidated",
+         "credentials": ["cred1", "cred2", "cred3", "cred4", "cred5", "cred6", "cred7", "cred8"]
       }
     ]
     })"},
@@ -2512,7 +2587,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "deposit_authorized",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "destination_account" : "destination_account_NotValidated",
          "ledger_hash" : "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
          "source_account" : "source_account_NotValidated"
@@ -2542,7 +2617,15 @@ static RPCCallTestData const rpcCallTestArray[] = {
       "source_account_NotValidated",
       "destination_account_NotValidated",
       "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
-      "spare"},
+      "cred1",
+      "cred2",
+      "cred3",
+      "cred4",
+      "cred5",
+      "cred6",
+      "cred7",
+      "cred8",
+      "too_much"},
      RPCCallTestData::no_exception,
      R"({
     "method" : "deposit_authorized",
@@ -2567,238 +2650,13 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "deposit_authorized",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "destination_account" : "destination_account_NotValidated",
          "ledger_index" : 0,
          "source_account" : "source_account_NotValidated"
       }
     ]
     })"},
-
-    // download_shard
-    // --------------------------------------------------------------
-    {"download_shard: minimal.",
-     __LINE__,
-     {
-         "download_shard",
-         "20",
-         "url_NotValidated",
-     },
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "download_shard",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "shards" : [
-            {
-               "index" : 20,
-               "url" : "url_NotValidated"
-            }
-         ]
-      }
-    ]
-    })"},
-    {"download_shard:",
-     __LINE__,
-     {
-         "download_shard",
-         "20",
-         "url_NotValidated",
-     },
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "download_shard",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "shards" : [
-            {
-               "index" : 20,
-               "url" : "url_NotValidated"
-            }
-         ]
-      }
-    ]
-    })"},
-    {"download_shard: many shards.",
-     __LINE__,
-     {
-         "download_shard",
-         "200000000",
-         "url_NotValidated0",
-         "199999999",
-         "url_NotValidated1",
-         "199999998",
-         "url_NotValidated2",
-         "199999997",
-         "url_NotValidated3",
-     },
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "download_shard",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "shards" : [
-            {
-               "index" : 200000000,
-               "url" : "url_NotValidated0"
-            },
-            {
-               "index" : 199999999,
-               "url" : "url_NotValidated1"
-            },
-            {
-               "index" : 199999998,
-               "url" : "url_NotValidated2"
-            },
-            {
-               "index" : 199999997,
-               "url" : "url_NotValidated3"
-            }
-         ]
-      }
-    ]
-    })"},
-    {"download_shard: many shards.",
-     __LINE__,
-     {
-         "download_shard",
-         "2000000",
-         "url_NotValidated0",
-         "2000001",
-         "url_NotValidated1",
-         "2000002",
-         "url_NotValidated2",
-         "2000003",
-         "url_NotValidated3",
-         "2000004",
-         "url_NotValidated4",
-     },
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "download_shard",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "shards" : [
-            {
-               "index" : 2000000,
-               "url" : "url_NotValidated0"
-            },
-            {
-               "index" : 2000001,
-               "url" : "url_NotValidated1"
-            },
-            {
-               "index" : 2000002,
-               "url" : "url_NotValidated2"
-            },
-            {
-               "index" : 2000003,
-               "url" : "url_NotValidated3"
-            },
-            {
-               "index" : 2000004,
-               "url" : "url_NotValidated4"
-            }
-         ]
-      }
-    ]
-    })"},
-    {"download_shard: too few arguments.",
-     __LINE__,
-     {"download_shard", "20"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "download_shard",
-    "params" : [
-      {
-         "error" : "badSyntax",
-         "error_code" : 1,
-         "error_message" : "Syntax error."
-      }
-    ]
-    })"},
-    {// Note: this should return an error but not throw.
-     "download_shard: novalidate too few arguments.",
-     __LINE__,
-     {"download_shard", "novalidate", "20"},
-     RPCCallTestData::bad_cast,
-     R"()"},
-    {"download_shard: novalidate at end.",
-     __LINE__,
-     {
-         "download_shard",
-         "20",
-         "url_NotValidated",
-         "novalidate",
-     },
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "download_shard",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "shards" : [
-            {
-               "index" : 20,
-               "url" : "url_NotValidated"
-            }
-         ]
-      }
-    ]
-    })"},
-    {"download_shard: novalidate in middle.",
-     __LINE__,
-     {
-         "download_shard",
-         "20",
-         "url_NotValidated20",
-         "novalidate",
-         "200",
-         "url_NotValidated200",
-     },
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "download_shard",
-    "params" : [
-      {
-         "error" : "invalidParams",
-         "error_code" : 31,
-         "error_message" : "Invalid parameters."
-      }
-    ]
-    })"},
-    {// Note: this should return an error but not throw.
-     "download_shard: arguments swapped.",
-     __LINE__,
-     {
-         "download_shard",
-         "url_NotValidated",
-         "20",
-     },
-     RPCCallTestData::bad_cast,
-     R"()"},
-    {"download_shard: index too small.",
-     __LINE__,
-     {
-         "download_shard",
-         "-1",
-         "url_NotValidated",
-     },
-     RPCCallTestData::bad_cast,
-     R"()"},
-    {"download_shard: index too big.",
-     __LINE__,
-     {
-         "download_shard",
-         "4294967296",
-         "url_NotValidated",
-     },
-     RPCCallTestData::bad_cast,
-     R"()"},
 
     // feature
     // ---------------------------------------------------------------------
@@ -2812,7 +2670,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "feature",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -2824,7 +2682,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "feature",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "feature" : "featureNameOrHexIsNotValidated"
       }
     ]
@@ -2840,7 +2698,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "feature",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "feature" : "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210",
          "vetoed" : false
       }
@@ -2854,7 +2712,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "feature",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "feature" : "0",
          "vetoed" : true
       }
@@ -2905,7 +2763,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "fetch_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -2917,7 +2775,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "fetch_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "clear" : true
       }
     ]
@@ -2944,7 +2802,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "fetch_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "too" : true
       }
     ]
@@ -2960,7 +2818,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "gateway_balances",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
       }
     ]
@@ -2973,7 +2831,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "gateway_balances",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "890765"
       }
@@ -2987,7 +2845,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "gateway_balances",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "current"
       }
@@ -3003,7 +2861,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "gateway_balances",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_hash" : "0123456789ABCDEFGHIJKLMNOPQRSTUV0123456789ABCDEFGHIJKLMNOPQRSTUV"
       }
@@ -3019,7 +2877,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "gateway_balances",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "hotwallet" : [ "hotwallet_is_not_validated" ]
       }
@@ -3040,7 +2898,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "gateway_balances",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "hotwallet" : [
             "hotwallet_is_not_validated_1",
@@ -3145,7 +3003,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "get_counts",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -3157,7 +3015,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "get_counts",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "min_count" : 100
       }
     ]
@@ -3190,6 +3048,50 @@ static RPCCallTestData const rpcCallTestArray[] = {
      RPCCallTestData::bad_cast,
      R"()"},
 
+    // hook_validate
+    // ------------------------------------------------------------------------
+    {"hook_validate: minimal.",
+     __LINE__,
+     {"hook_validate", "0061736D01000000"},
+     RPCCallTestData::no_exception,
+     R"({
+    "method" : "hook_validate",
+    "params" : [
+      {
+         "api_version" : %API_VER%,
+         "code" : "0061736D01000000"
+      }
+    ]
+    })"},
+    {"hook_validate: too few arguments.",
+     __LINE__,
+     {"hook_validate"},
+     RPCCallTestData::no_exception,
+     R"({
+    "method" : "hook_validate",
+    "params" : [
+      {
+         "error" : "badSyntax",
+         "error_code" : 1,
+         "error_message" : "Syntax error."
+      }
+    ]
+    })"},
+    {"hook_validate: too many arguments.",
+     __LINE__,
+     {"hook_validate", "00", "00"},
+     RPCCallTestData::no_exception,
+     R"({
+    "method" : "hook_validate",
+    "params" : [
+      {
+         "error" : "badSyntax",
+         "error_code" : 1,
+         "error_message" : "Syntax error."
+      }
+    ]
+    })"},
+
     // json
     // ------------------------------------------------------------------------
     {"json: minimal.",
@@ -3204,7 +3106,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "command",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "json_argument" : true,
          "method" : "command"
       }
@@ -3222,7 +3124,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "command",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "method" : "command"
       }
     ]
@@ -3307,7 +3209,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "call_1",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "id" : "A1",
          "jsonrpc" : "2.0",
          "method" : "call_1",
@@ -3335,7 +3237,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "call_1",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "0" : {
             "inner_arg" : "yup"
          },
@@ -3359,7 +3261,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "params" : [
       [
          {
-            "api_version" : %MAX_API_VER%,
+            "api_version" : %API_VER%,
             "id" : "A1",
             "jsonrpc" : "2.0",
             "method" : "call_1",
@@ -3386,7 +3288,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
    "params" : [
       [
          {
-            "api_version" : %MAX_API_VER%,
+            "api_version" : %API_VER%,
             "0" : {
                "inner_arg" : "yup"
             },
@@ -3681,7 +3583,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -3693,7 +3595,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 4294967295
       }
     ]
@@ -3706,7 +3608,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : "validated"
       }
     ]
@@ -3720,7 +3622,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_hash" : "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
       }
     ]
@@ -3733,7 +3635,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "full" : true,
          "ledger_index" : "current"
       }
@@ -3747,7 +3649,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "expand" : true,
          "ledger_index" : "closed",
          "transactions" : true
@@ -3762,7 +3664,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 4294967295
       }
     ]
@@ -3775,7 +3677,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
       }
     ]
@@ -3788,7 +3690,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
       }
     ]
@@ -3801,7 +3703,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
       }
     ]
@@ -3814,7 +3716,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : "current"
       }
     ]
@@ -3830,7 +3732,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_closed",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -3859,7 +3761,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_current",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -3888,7 +3790,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_header",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 4294967295
       }
     ]
@@ -3902,7 +3804,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_header",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_hash" : "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
       }
     ]
@@ -3945,7 +3847,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_header",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
       }
     ]
@@ -3958,7 +3860,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_header",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
       }
     ]
@@ -3971,7 +3873,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_header",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
       }
     ]
@@ -3987,7 +3889,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_request",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 4294967295
       }
     ]
@@ -4001,7 +3903,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_request",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_hash" : "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
       }
     ]
@@ -4044,7 +3946,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_request",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
       }
     ]
@@ -4057,7 +3959,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_request",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
       }
     ]
@@ -4070,7 +3972,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ledger_request",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
       }
     ]
@@ -4088,7 +3990,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -4100,7 +4002,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "severity" : "fatal"
       }
     ]
@@ -4113,7 +4015,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "severity" : "error"
       }
     ]
@@ -4126,7 +4028,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "severity" : "warn"
       }
     ]
@@ -4139,7 +4041,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "severity" : "debug"
       }
     ]
@@ -4152,7 +4054,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "severity" : "trace"
       }
     ]
@@ -4165,7 +4067,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "partition" : "base",
          "severity" : "trace"
       }
@@ -4179,7 +4081,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "partition" : "partition_name",
          "severity" : "fatal"
       }
@@ -4207,7 +4109,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "severity" : "err"
       }
     ]
@@ -4224,7 +4126,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "log_level",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "partition" : "fatal",
          "severity" : "partition_name"
       }
@@ -4243,7 +4145,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "logrotate",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -4262,75 +4164,6 @@ static RPCCallTestData const rpcCallTestArray[] = {
     ]
     })"},
 
-    // node_to_shard
-    // -------------------------------------------------------------------
-    {"node_to_shard: status.",
-     __LINE__,
-     {"node_to_shard", "status"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "node_to_shard",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "action" : "status"
-      }
-    ]
-    })"},
-    {"node_to_shard: start.",
-     __LINE__,
-     {"node_to_shard", "start"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "node_to_shard",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "action" : "start"
-      }
-    ]
-    })"},
-    {"node_to_shard: stop.",
-     __LINE__,
-     {"node_to_shard", "stop"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "node_to_shard",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "action" : "stop"
-      }
-    ]
-    })"},
-    {"node_to_shard: too many arguments.",
-     __LINE__,
-     {"node_to_shard", "start", "stop"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "node_to_shard",
-    "params" : [
-      {
-         "error" : "badSyntax",
-         "error_code" : 1,
-         "error_message" : "Syntax error."
-      }
-    ]
-    })"},
-    {"node_to_shard: invalid argument.",
-     __LINE__,
-     {"node_to_shard", "invalid"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "node_to_shard",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "action" : "invalid"
-      }
-    ]
-    })"},
-
     // owner_info
     // ------------------------------------------------------------------
     {"owner_info: minimal.",
@@ -4341,7 +4174,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "owner_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
       }
     ]
@@ -4354,7 +4187,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "owner_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 987654321
       }
@@ -4368,7 +4201,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "owner_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : "validated"
       }
@@ -4384,7 +4217,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "owner_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_hash" : "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
       }
@@ -4399,7 +4232,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "params" : [
       {
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : "validated"
       }
     ]
@@ -4470,7 +4303,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "owner_info",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "ledger_index" : 0
        }
@@ -4489,7 +4322,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "params" : [
        {
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 0
        }
     ]
@@ -4508,7 +4341,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "peers",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
        }
     ]
     })"},
@@ -4537,7 +4370,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "peer_reservations_add",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "public_key" : "public_key_string"
        }
     ]
@@ -4550,7 +4383,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "peer_reservations_add",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "description" : "public_key_description",
          "public_key" : "public_key_string"
        }
@@ -4598,7 +4431,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "peer_reservations_del",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "public_key" : "public_key_string"
        }
     ]
@@ -4647,7 +4480,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ping",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
        }
     ]
     })"},
@@ -4678,7 +4511,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "print",
     "params" : [
        {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
        }
     ]
     })"},
@@ -4691,7 +4524,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "print",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "params" : [ "extra" ]
       }
     ]
@@ -4723,7 +4556,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "random",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -4755,7 +4588,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ripple_path_find",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "json_argument" : true
       }
     ]
@@ -4768,7 +4601,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ripple_path_find",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "json_argument" : true,
          "ledger_index" : 4294967295
       }
@@ -4782,7 +4615,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ripple_path_find",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "json_argument" : true,
          "ledger_index" : "closed"
       }
@@ -4798,7 +4631,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ripple_path_find",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "json_argument" : true,
          "ledger_hash" : "0123456789ABCDEFGHIJKLMNOPQRSTUV0123456789ABCDEFGHIJKLMNOPQRSTUV"
       }
@@ -4860,7 +4693,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ripple_path_find",
     "params" : [
       {
-        "api_version" : %MAX_API_VER%,
+        "api_version" : %API_VER%,
         "json_argument" : true,
          "ledger_index" : 0
       }
@@ -4874,7 +4707,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ripple_path_find",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "json_argument" : true,
          "ledger_index" : 0
       }
@@ -4888,7 +4721,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "ripple_path_find",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "json_argument" : true,
          "ledger_index" : 0
       }
@@ -4909,7 +4742,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "sign",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "secret" : "my_secret",
          "tx_json" : {
             "json_argument" : true
@@ -4925,7 +4758,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "sign",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "offline" : true,
          "secret" : "my_secret",
          "tx_json" : {
@@ -5010,7 +4843,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "sign_for",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "secret" : "my_secret",
          "tx_json" : {
@@ -5031,7 +4864,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "sign_for",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
          "offline" : true,
          "secret" : "my_secret",
@@ -5126,7 +4959,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "submit",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "tx_blob" : "the blob is unvalidated and may be any length..."
       }
     ]
@@ -5143,7 +4976,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "submit",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "secret" : "my_secret",
          "tx_json" : {
             "json_argument" : true
@@ -5176,7 +5009,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "submit",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "offline" : true,
          "secret" : "my_secret",
          "tx_json" : {
@@ -5245,7 +5078,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "submit_multisigned",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "tx_json" : {
             "json_argument" : true
          }
@@ -5313,7 +5146,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "server_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -5325,7 +5158,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "server_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "counters" : true
       }
     ]
@@ -5352,7 +5185,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "server_info",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -5369,7 +5202,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "server_state",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -5381,7 +5214,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "server_state",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "counters" : true
       }
     ]
@@ -5408,7 +5241,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "server_state",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -5425,7 +5258,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "stop",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -5456,7 +5289,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "transaction_entry",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : 4294967295,
          "tx_hash" : "0123456789ABCDEFGHIJKLMNOPQRSTUV0123456789ABCDEFGHIJKLMNOPQRSTUV"
       }
@@ -5472,7 +5305,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "transaction_entry",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_index" : "current",
          "tx_hash" : "0123456789ABCDEFGHIJKLMNOPQRSTUV0123456789ABCDEFGHIJKLMNOPQRSTUV"
       }
@@ -5488,7 +5321,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "transaction_entry",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "ledger_hash" : "VUTSRQPONMLKJIHGFEDCBA9876543210VUTSRQPONMLKJIHGFEDCBA9876543210",
          "tx_hash" : "0123456789ABCDEFGHIJKLMNOPQRSTUV0123456789ABCDEFGHIJKLMNOPQRSTUV"
       }
@@ -5647,7 +5480,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
 			"ctid" : "FFFFFFFFFFFFFFFF",
 			"max_ledger" : "2",
 			"min_ledger" : "1"
@@ -5662,7 +5495,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "binary" : true,
 			"ctid" : "FFFFFFFFFFFFFFFF",
 			"max_ledger" : "2",
@@ -5678,7 +5511,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "transaction" : "transaction_hash_is_not_validated"
       }
     ]
@@ -5691,7 +5524,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "binary" : true,
          "transaction" : "transaction_hash_is_not_validated"
       }
@@ -5735,312 +5568,11 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "tx",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "transaction" : "transaction_hash_is_not_validated"
       }
     ]
     })"},
-
-    // tx_account
-    // ------------------------------------------------------------------
-    {"tx_account: minimal.",
-     __LINE__,
-     {"tx_account", "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "tx_account",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-      }
-    ]
-    })"},
-    {"tx_account: ledger_index .",
-     __LINE__,
-     {"tx_account", "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "4294967295"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "tx_account",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "ledger_index" : 4294967295
-      }
-    ]
-    })"},
-    {"tx_account: ledger_index plus trailing params.",
-     __LINE__,
-     {"tx_account",
-      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-      "707",
-      "forward",
-      "binary",
-      "count"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "tx_account",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "binary" : true,
-         "count" : true,
-         "forward" : true,
-         "ledger_index" : 707
-      }
-    ]
-    })"},
-    {"tx_account: ledger_index_min and _max.",
-     __LINE__,
-     {"tx_account",
-      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-      "2147483647",
-      "2147483647"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "tx_account",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "ledger_index_max" : 2147483647,
-         "ledger_index_min" : 2147483647
-      }
-    ]
-    })"},
-    {"tx_account: ledger_index_min and _max plus trailing params.",
-     __LINE__,
-     {"tx_account",
-      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-      "33333",
-      "2147483647",
-      "binary",
-      "count",
-      "forward"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "tx_account",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "binary" : true,
-         "count" : true,
-         "forward" : true,
-         "ledger_index_max" : 2147483647,
-         "ledger_index_min" : 33333
-      }
-    ]
-    })"},
-    {"tx_account: ledger_index_min and _max plus limit.",
-     __LINE__,
-     {"tx_account",
-      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-      "-1",
-      "2147483647",
-      "2147483647"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "tx_account",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "ledger_index_max" : 2147483647,
-         "ledger_index_min" : -1,
-         "limit" : 2147483647
-      }
-    ]
-    })"},
-    {"tx_account: ledger_index_min and _max, limit, trailing args.",
-     __LINE__,
-     {"tx_account",
-      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-      "1",
-      "1",
-      "-1",
-      "count",
-      "forward",
-      "binary"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "tx_account",
-    "params" : [
-      {
-         "api_version" : %MAX_API_VER%,
-         "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "binary" : true,
-         "count" : true,
-         "forward" : true,
-         "ledger_index_max" : 1,
-         "ledger_index_min" : 1,
-         "limit" : -1
-      }
-    ]
-    })"},
-    {"tx_account: too few arguments.",
-     __LINE__,
-     {
-         "tx_account",
-     },
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "tx_account",
-    "params" : [
-      {
-         "error" : "badSyntax",
-         "error_code" : 1,
-         "error_message" : "Syntax error."
-      }
-    ]
-    })"},
-    {"tx_account: too many arguments.",
-     __LINE__,
-     {"tx_account",
-      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-      "589",
-      "590",
-      "67",
-      "extra",
-      "descending",
-      "count",
-      "binary"},
-     RPCCallTestData::no_exception,
-     R"({
-    "method" : "tx_account",
-    "params" : [
-      {
-         "error" : "badSyntax",
-         "error_code" : 1,
-         "error_message" : "Syntax error."
-      }
-    ]
-    })"},
-    {
-        "tx_account: invalid accountID.",
-        __LINE__,
-        {"tx_account", "rHb9CJAWyB4rj9!VRWn96DkukG4bwdtyTh"},
-        RPCCallTestData::no_exception,
-        R"({
-    "method" : "tx_account",
-    "params" : [
-       {
-          "error" : "actMalformed",
-          "error_code" : 35,
-          "error_message" : "Account malformed."
-       }
-    ]
-    })",
-    },
-    {
-        // Note: not currently detected as bad input.
-        "tx_account: invalid ledger.",
-        __LINE__,
-        {"tx_account", "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "-478.7"},
-        RPCCallTestData::no_exception,
-        R"({
-    "method" : "tx_account",
-    "params" : [
-       {
-         "api_version" : %MAX_API_VER%,
-         "account" : "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "ledger_index" : 0
-       }
-    ]
-    })",
-    },
-    {
-        "tx_account: max less than min.",
-        __LINE__,
-        {"tx_account", "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "580", "579"},
-        RPCCallTestData::no_exception,
-        RPC::apiMaximumSupportedVersion == 1 ?
-                                             R"({
-    "method" : "tx_account",
-    "params" : [
-       {
-         "error" : "lgrIdxsInvalid",
-         "error_code" : 55,
-         "error_message" : "Ledger indexes invalid."
-       }
-    ]
-    })"
-                                             :
-                                             R"({
-    "method" : "tx_account",
-    "params" : [
-       {
-         "error" : "notSynced",
-         "error_code" : 55,
-         "error_message" : "Not synced to the network."
-       }
-    ]
-    })",
-    },
-    {
-        // Note: this really shouldn't throw, but does at the moment.
-        "tx_account: min large but still valid.",
-        __LINE__,
-        {"tx_account",
-         "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "2147483648",
-         "2147483648"},
-        RPCCallTestData::bad_cast,
-        R"()",
-    },
-    {
-        // Note: this really shouldn't throw, but does at the moment.
-        "tx_account: max large but still valid.",
-        __LINE__,
-        {"tx_account",
-         "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "2147483647",
-         "2147483648"},
-        RPCCallTestData::bad_cast,
-        R"()",
-    },
-    {
-        // Note: this really shouldn't throw, but does at the moment.
-        "tx_account: large limit.",
-        __LINE__,
-        {"tx_account",
-         "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "-1",
-         "-1",
-         "2147483648"},
-        RPCCallTestData::bad_cast,
-        R"()",
-    },
-    {
-        // Note: this really shouldn't throw, but does at the moment.
-        "tx_account: non-integer min.",
-        __LINE__,
-        {"tx_account", "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Binary", "-1"},
-        RPCCallTestData::bad_cast,
-        R"()",
-    },
-    {
-        // Note: this really shouldn't throw, but does at the moment.
-        "tx_account: non-integer max.",
-        __LINE__,
-        {"tx_account", "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "-1", "counts"},
-        RPCCallTestData::bad_cast,
-        R"()",
-    },
-    {
-        // Note: this really shouldn't throw, but does at the moment.
-        "tx_account: non-integer limit.",
-        __LINE__,
-        {"tx_account",
-         "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
-         "-1",
-         "-1",
-         "decending"},
-        RPCCallTestData::bad_cast,
-        R"()",
-    },
 
     // tx_history
     // ------------------------------------------------------------------
@@ -6052,7 +5584,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "tx_history",
     "params" : [
       {
-        "api_version" : %MAX_API_VER%,
+        "api_version" : %API_VER%,
         "start" : 0
       }
     ]
@@ -6124,7 +5656,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "unl_list",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -6155,7 +5687,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "validation_create",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -6167,7 +5699,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "validation_create",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "secret" : "the form of the secret is not validated"
       }
     ]
@@ -6199,7 +5731,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "version",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -6230,7 +5762,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "wallet_propose",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -6242,7 +5774,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "wallet_propose",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "passphrase" : "the form of the passphrase is not validated"
       }
     ]
@@ -6272,7 +5804,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "internal",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "internal_command" : "command_name",
          "params" : []
       }
@@ -6292,7 +5824,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "internal",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "internal_command" : "command_name",
          "params" : [ "string_arg", "1", "-1", "4294967296", "3.14159" ]
       }
@@ -6426,7 +5958,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "unknown_command",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
       }
     ]
     })"},
@@ -6438,7 +5970,7 @@ static RPCCallTestData const rpcCallTestArray[] = {
     "method" : "unknown_command",
     "params" : [
       {
-         "api_version" : %MAX_API_VER%,
+         "api_version" : %API_VER%,
          "params" : [ "string_arg", "1", "-1", "4294967296", "3.14159" ]
       }
     ]
@@ -6446,11 +5978,10 @@ static RPCCallTestData const rpcCallTestArray[] = {
 };
 
 std::string
-updateAPIVersionString(const char* const req)
+updateAPIVersionString(const char* const req, unsigned apiVersion)
 {
-    static std::string version_str =
-        std::to_string(RPC::apiMaximumSupportedVersion);
-    static auto place_holder = "%MAX_API_VER%";
+    std::string const version_str = std::to_string(apiVersion);
+    static auto const place_holder = "%API_VER%";
     std::string jr(req);
     boost::replace_all(jr, place_holder, version_str);
     return jr;
@@ -6470,9 +6001,13 @@ class RPCCall_test : public beast::unit_test::suite
 {
 public:
     void
-    testRPCCall()
+    testRPCCall(unsigned apiVersion)
     {
-        testcase << "RPCCall";
+        testcase << "RPCCall API version " << apiVersion;
+        if (!BEAST_EXPECT(
+                apiVersion >= RPC::apiMinimumSupportedVersion &&
+                apiVersion <= RPC::apiMaximumValidVersion))
+            return;
 
         test::jtx::Env env(
             *this, makeNetworkConfig(11111));  // Used only for its Journal.
@@ -6480,20 +6015,29 @@ public:
         // For each RPCCall test.
         for (RPCCallTestData const& rpcCallTest : rpcCallTestArray)
         {
+            if (!BEAST_EXPECT(!rpcCallTest.exp.empty()))
+                break;
+
             std::vector<std::string> const args{
                 rpcCallTest.args.begin(), rpcCallTest.args.end()};
+
+            const char* const expVersioned =
+                (apiVersion - RPC::apiMinimumSupportedVersion) <
+                    rpcCallTest.exp.size()
+                ? rpcCallTest.exp[apiVersion - RPC::apiMinimumSupportedVersion]
+                : rpcCallTest.exp.back();
 
             // Note that, over the long term, none of these tests should
             // throw.  But, for the moment, some of them do.  So handle it.
             Json::Value got;
             try
             {
-                got = cmdLineToJSONRPC(args, env.journal);
+                got = jtx::cmdToJSONRPC(args, env.journal, apiVersion);
             }
             catch (std::bad_cast const&)
             {
                 if ((rpcCallTest.throwsWhat == RPCCallTestData::bad_cast) &&
-                    (std::strlen(rpcCallTest.exp) == 0))
+                    (std::strlen(expVersioned) == 0))
                 {
                     pass();
                 }
@@ -6506,7 +6050,8 @@ public:
             }
 
             Json::Value exp;
-            Json::Reader{}.parse(updateAPIVersionString(rpcCallTest.exp), exp);
+            Json::Reader{}.parse(
+                updateAPIVersionString(expVersioned, apiVersion), exp);
 
             // Lambda to remove the "params[0u]:error_code" field if present.
             // Error codes are not expected to be stable between releases.
@@ -6529,6 +6074,8 @@ public:
             }
             else
             {
+                printf("got: %s\n", got.toStyledString().c_str());
+                printf("exp: %s\n", exp.toStyledString().c_str());
                 fail(rpcCallTest.description, __FILE__, rpcCallTest.line);
             }
         }
@@ -6537,7 +6084,7 @@ public:
     void
     run() override
     {
-        testRPCCall();
+        forAllApiVersions(std::bind_front(&RPCCall_test::testRPCCall, this));
     }
 };
 

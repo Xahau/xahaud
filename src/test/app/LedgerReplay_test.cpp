@@ -17,19 +17,19 @@
 */
 //==============================================================================
 
-#include <ripple/app/ledger/BuildLedger.h>
-#include <ripple/app/ledger/LedgerMaster.h>
-#include <ripple/app/ledger/LedgerReplay.h>
-#include <ripple/app/ledger/LedgerReplayTask.h>
-#include <ripple/app/ledger/LedgerReplayer.h>
-#include <ripple/app/ledger/impl/LedgerDeltaAcquire.h>
-#include <ripple/app/ledger/impl/LedgerReplayMsgHandler.h>
-#include <ripple/app/ledger/impl/SkipListAcquire.h>
-#include <ripple/basics/Slice.h>
-#include <ripple/overlay/PeerSet.h>
-#include <ripple/overlay/impl/PeerImp.h>
 #include <test/jtx.h>
 #include <test/jtx/envconfig.h>
+#include <xrpld/app/ledger/BuildLedger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
+#include <xrpld/app/ledger/LedgerReplay.h>
+#include <xrpld/app/ledger/LedgerReplayTask.h>
+#include <xrpld/app/ledger/LedgerReplayer.h>
+#include <xrpld/app/ledger/detail/LedgerDeltaAcquire.h>
+#include <xrpld/app/ledger/detail/LedgerReplayMsgHandler.h>
+#include <xrpld/app/ledger/detail/SkipListAcquire.h>
+#include <xrpld/overlay/PeerSet.h>
+#include <xrpld/overlay/detail/PeerImp.h>
+#include <xrpl/basics/Slice.h>
 
 #include <chrono>
 #include <thread>
@@ -187,6 +187,12 @@ public:
     {
     }
 
+    virtual size_t
+    cacheSize() override
+    {
+        return 0;
+    }
+
     LedgerMaster& ledgerSource;
     LedgerMaster& ledgerSink;
     InboundLedgersBehavior bhvr;
@@ -205,7 +211,9 @@ enum class PeerFeature {
 class TestPeer : public Peer
 {
 public:
-    TestPeer(bool enableLedgerReplay) : ledgerReplayEnabled_(enableLedgerReplay)
+    TestPeer(bool enableLedgerReplay)
+        : ledgerReplayEnabled_(enableLedgerReplay)
+        , nodePublicKey_(derivePublicKey(KeyType::ed25519, randomSecretKey()))
     {
     }
 
@@ -219,7 +227,8 @@ public:
         return {};
     }
     void
-    charge(Resource::Charge const& fee) override
+    charge(Resource::Charge const& fee, std::string const& context = {})
+        override
     {
     }
     id_t
@@ -245,8 +254,7 @@ public:
     PublicKey const&
     getNodePublic() const override
     {
-        static PublicKey key{};
-        return key;
+        return nodePublicKey_;
     }
     Json::Value
     json() override
@@ -322,6 +330,7 @@ public:
     }
 
     bool ledgerReplayEnabled_;
+    PublicKey nodePublicKey_;
 };
 
 enum class PeerSetBehavior {
@@ -581,10 +590,7 @@ public:
         PeerSetBehavior behavior = PeerSetBehavior::Good,
         InboundLedgersBehavior inboundBhvr = InboundLedgersBehavior::Good,
         PeerFeature peerFeature = PeerFeature::LedgerReplayEnabled)
-        : env(suite,
-              jtx::envconfig(jtx::port_increment, 3),
-              nullptr,
-              beast::severities::kDisabled)
+        : env(suite, jtx::envconfig(), nullptr, beast::severities::kDisabled)
         , app(env.app())
         , ledgerMaster(env.app().getLedgerMaster())
         , inboundLedgers(
@@ -710,6 +716,31 @@ public:
         return replayer.tasks_.size() == tasks &&
             replayer.skipLists_.size() == skipLists &&
             replayer.deltas_.size() == deltas;
+    }
+
+    /**
+     * Sweep finished tasks and wait until all sub-tasks are gone.
+     *
+     * A finished task can still be briefly referenced by a JobQueue worker
+     * (e.g. the timer job that delivered the final reply is still unwinding
+     * and holds a locked shared_ptr to the sub-task). The replayer only
+     * tracks sub-tasks by weak_ptr, so a single sweep racing with that
+     * worker can leave an entry behind until the next sweep. Production
+     * sweeps periodically, so retry here instead of asserting on one sweep.
+     */
+    bool
+    sweepAndWaitForEmpty()
+    {
+        int totalRound = 100;
+        for (int i = 0; i < totalRound; ++i)
+        {
+            replayer.sweep();
+            if (countsAsExpected(0, 0, 0))
+                return true;
+            if (i < totalRound - 1)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return false;
     }
 
     std::shared_ptr<SkipListAcquire>
@@ -1105,7 +1136,7 @@ struct LedgerReplayer_test : public beast::unit_test::suite
                 return false;
 
             beast::IP::Address addr =
-                boost::asio::ip::address::from_string("172.1.1.100");
+                boost::asio::ip::make_address("172.1.1.100");
             jtx::Env serverEnv(*this);
             serverEnv.app().config().LEDGER_REPLAY = server;
             auto http_resp = ripple::makeResponse(
@@ -1169,8 +1200,7 @@ struct LedgerReplayer_test : public beast::unit_test::suite
             deltaStatuses));
 
         // sweep
-        net.client.replayer.sweep();
-        BEAST_EXPECT(net.client.countsAsExpected(0, 0, 0));
+        BEAST_EXPECT(net.client.sweepAndWaitForEmpty());
     }
 
     void
@@ -1199,8 +1229,7 @@ struct LedgerReplayer_test : public beast::unit_test::suite
             deltaStatuses));
 
         // sweep
-        net.client.replayer.sweep();
-        BEAST_EXPECT(net.client.countsAsExpected(0, 0, 0));
+        BEAST_EXPECT(net.client.sweepAndWaitForEmpty());
     }
 
     void
@@ -1251,8 +1280,7 @@ struct LedgerReplayer_test : public beast::unit_test::suite
         BEAST_EXPECT(net.client.waitForLedgers(finalHash, totalReplay));
 
         // sweep
-        net.client.replayer.sweep();
-        BEAST_EXPECT(net.client.countsAsExpected(0, 0, 0));
+        BEAST_EXPECT(net.client.sweepAndWaitForEmpty());
     }
 
     void
@@ -1447,8 +1475,7 @@ struct LedgerReplayer_test : public beast::unit_test::suite
         BEAST_EXPECT(net.client.countsAsExpected(5, 3, totalReplay * 3 - 1));
 
         // sweep
-        net.client.replayer.sweep();
-        BEAST_EXPECT(net.client.countsAsExpected(0, 0, 0));
+        BEAST_EXPECT(net.client.sweepAndWaitForEmpty());
     }
 
     void
@@ -1503,8 +1530,7 @@ struct LedgerReplayerTimeout_test : public beast::unit_test::suite
 
         // sweep
         BEAST_EXPECT(net.client.countsAsExpected(1, 1, 0));
-        net.client.replayer.sweep();
-        BEAST_EXPECT(net.client.countsAsExpected(0, 0, 0));
+        BEAST_EXPECT(net.client.sweepAndWaitForEmpty());
     }
 
     void
@@ -1537,8 +1563,7 @@ struct LedgerReplayerTimeout_test : public beast::unit_test::suite
 
         // sweep
         BEAST_EXPECT(net.client.countsAsExpected(1, 1, totalReplay - 1));
-        net.client.replayer.sweep();
-        BEAST_EXPECT(net.client.countsAsExpected(0, 0, 0));
+        BEAST_EXPECT(net.client.sweepAndWaitForEmpty());
     }
 
     void
@@ -1601,8 +1626,7 @@ struct LedgerReplayerLong_test : public beast::unit_test::suite
             rounds, rounds, rounds * (totalReplay - 1)));
 
         // sweep
-        net.client.replayer.sweep();
-        BEAST_EXPECT(net.client.countsAsExpected(0, 0, 0));
+        BEAST_EXPECT(net.client.sweepAndWaitForEmpty());
     }
 };
 

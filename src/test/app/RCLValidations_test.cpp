@@ -17,14 +17,14 @@
 */
 //==============================================================================
 
-#include <ripple/app/consensus/RCLValidations.h>
-#include <ripple/app/ledger/Ledger.h>
-#include <ripple/basics/Log.h>
-#include <ripple/basics/StringUtilities.h>
-#include <ripple/basics/base_uint.h>
-#include <ripple/beast/unit_test.h>
-#include <ripple/ledger/View.h>
 #include <test/jtx.h>
+#include <xrpld/app/consensus/RCLValidations.h>
+#include <xrpld/app/ledger/Ledger.h>
+#include <xrpld/ledger/View.h>
+#include <xrpl/basics/Log.h>
+#include <xrpl/basics/StringUtilities.h>
+#include <xrpl/basics/base_uint.h>
+#include <xrpl/beast/unit_test.h>
 
 namespace ripple {
 namespace test {
@@ -53,6 +53,32 @@ class RCLValidations_test : public beast::unit_test::suite
         BEAST_EXPECT(rcv.trusted());
         rcv.setUntrusted();
         BEAST_EXPECT(!rcv.trusted());
+    }
+
+    void
+    testUnlistedSignerNotTracked()
+    {
+        testcase("Validation from an unlisted signer is not tracked");
+        using namespace jtx;
+        Env env(*this);
+        auto& validations = env.app().getValidations();
+
+        auto const keys = randomKeyPair(KeyType::secp256k1);
+        auto v = std::make_shared<STValidation>(
+            env.app().timeKeeper().now(),
+            keys.first,
+            keys.second,
+            calcNodeID(keys.first),
+            [&](STValidation& v) {
+                v.setFieldU32(sfLedgerSequence, 123456);
+                v.setFieldH256(sfLedgerHash, uint256{1});
+            });
+        v->setUntrusted();
+
+        BEAST_EXPECT(!handleNewValidation(env.app(), v, "test"));
+        BEAST_EXPECT(!v->isTrusted());
+        BEAST_EXPECT(validations.getCurrentNodeIDs().empty());
+        BEAST_EXPECT(validations.sizeOfSeqEnforcersCache() == 0);
     }
 
     void
@@ -324,6 +350,7 @@ public:
     run() override
     {
         testChangeTrusted();
+        testUnlistedSignerNotTracked();
         testRCLValidatedLedger();
         testLedgerTrieRCLValidatedLedger();
     }

@@ -17,13 +17,14 @@
 */
 //==============================================================================
 
-#include <ripple/basics/StringUtilities.h>
-#include <ripple/protocol/AmountConversions.h>
-#include <ripple/protocol/Feature.h>
-#include <ripple/protocol/Quality.h>
-#include <ripple/protocol/Rate.h>
-#include <ripple/protocol/jss.h>
 #include <test/jtx.h>
+#include <xrpld/app/tx/apply.h>
+#include <xrpl/basics/StringUtilities.h>
+#include <xrpl/protocol/AmountConversions.h>
+#include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/Quality.h>
+#include <xrpl/protocol/Rate.h>
+#include <xrpl/protocol/jss.h>
 
 namespace ripple {
 
@@ -41,7 +42,7 @@ public:
         env.fund(XRP(10000), noripple(alice));
         // ask for the ledger entry - account root, to check its flags
         auto const jrr = env.le(alice);
-        BEAST_EXPECT((*env.le(alice))[sfFlags] == 0u);
+        BEAST_EXPECT(jrr && jrr->at(sfFlags) == 0u);
     }
 
     void
@@ -544,6 +545,8 @@ public:
     void
     testTicket()
     {
+        testcase("Ticket");
+
         using namespace test::jtx;
         Env env(*this);
         Account const alice("alice");
@@ -575,6 +578,130 @@ public:
     }
 
     void
+    testHookStateScale()
+    {
+        testcase("HookStateScale");
+
+        using namespace test::jtx;
+        Env env(*this, supported_amendments() - featureExtendedHookState);
+        Account const alice("alice");
+
+        env.fund(XRP(10000), alice);
+        env.close();
+
+        // disabled
+        auto jt = noop(alice);
+        jt[sfHookStateScale.fieldName] = 1;
+        env(jt, ter(temMALFORMED));
+        env.close();
+
+        env.enableFeature(featureExtendedHookState);
+        env.close();
+
+        // set invalid HookStateScale (0 or > 16)
+        for (uint16_t scale : {0, 17})
+        {
+            jt[sfHookStateScale.fieldName] = scale;
+            env(jt, ter(temMALFORMED));
+        }
+
+        // set HookStateScale to 1
+        jt[sfHookStateScale.fieldName] = 1;
+        env(jt);
+        env.close();
+        BEAST_EXPECT(!env.le(alice)->isFieldPresent(sfHookStateScale));
+
+        // increase HookStateScale to 16
+        jt[sfHookStateScale.fieldName] = 16;
+        env(jt);
+        env.close();
+        BEAST_EXPECT(env.le(alice)->getFieldU16(sfHookStateScale) == 16);
+
+        // decrease HookStateScale to 8
+        jt[sfHookStateScale.fieldName] = 8;
+        env(jt);
+        env.close();
+        BEAST_EXPECT(env.le(alice)->getFieldU16(sfHookStateScale) == 8);
+
+        // reset HookStateScale
+        jt[sfHookStateScale.fieldName] = 1;
+        env(jt);
+        env.close();
+        BEAST_EXPECT(!env.le(alice)->isFieldPresent(sfHookStateScale));
+
+        // test OwnerCount
+        // This prevents an exception for sfMintedNFTokens when the AccountRoot
+        // template is applied.
+        {
+            uint256 const nftId0{token::getNextID(env, alice, 0u)};
+            env(token::mint(alice, 0u));
+            env(token::burn(alice, nftId0));
+            env.close();
+        }
+        auto applyCount = [&](uint16_t scale,
+                              uint32_t stateCount,
+                              uint32_t ownerCount) {
+            return env.app().openLedger().modify(
+                [&](OpenView& view, beast::Journal j) -> bool {
+                    auto const sle = view.read(keylet::account(alice.id()));
+                    if (!sle)
+                        return false;
+                    auto replacement = std::make_shared<SLE>(*sle, sle->key());
+                    (*replacement)[sfHookStateScale] = scale;
+                    (*replacement)[sfHookStateCount] = stateCount;
+                    (*replacement)[sfOwnerCount] = ownerCount;
+                    view.rawReplace(replacement);
+                    return true;
+                });
+        };
+        applyCount(5, 10, 100);
+
+        // remove, but HookStateCount exists
+        jt[sfHookStateScale.fieldName] = 1;
+        env(jt, ter(tecHAS_HOOK_STATE));
+        // decrease, but HookStateCount exists
+        jt[sfHookStateScale.fieldName] = 4;
+        env(jt, ter(tecHAS_HOOK_STATE));
+        // increase
+        jt[sfHookStateScale.fieldName] = 6;
+        env(jt, ter(tesSUCCESS));
+        BEAST_EXPECT(env.le(alice)->getFieldU16(sfHookStateScale) == 6);
+        BEAST_EXPECT(env.le(alice)->getFieldU32(sfHookStateCount) == 10);
+        BEAST_EXPECT(env.le(alice)->getFieldU32(sfOwnerCount) == 110);
+
+        // check InsufficientReserve
+        applyCount(1, 100, 200);
+        jt[sfHookStateScale.fieldName] = 16;
+        env(jt, ter(tecINSUFFICIENT_RESERVE));
+    }
+
+    void
+    testBadSigningKey()
+    {
+        using namespace test::jtx;
+        testcase("Bad signing key");
+        Env env(*this);
+        Account const alice("alice");
+
+        env.fund(XRP(10000), alice);
+        env.close();
+
+        auto jtx = env.jt(noop("alice"), ter(temBAD_SIGNATURE));
+        if (!BEAST_EXPECT(jtx.stx))
+            return;
+        auto stx = std::make_shared<STTx>(*jtx.stx);
+        stx->at(sfSigningPubKey) = makeSlice(std::string("badkey"));
+
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal j) {
+            auto const result =
+                ripple::apply(env.app(), view, *stx, tapNONE, j);
+            BEAST_EXPECT(result.ter == temBAD_SIGNATURE);
+            BEAST_EXPECT(!result.applied);
+            return result.applied;
+        });
+    }
+
+    void
     run() override
     {
         testNullAccountSet();
@@ -590,6 +717,8 @@ public:
         testRequireAuthWithDir();
         testTransferRate();
         testTicket();
+        testHookStateScale();
+        testBadSigningKey();
     }
 };
 

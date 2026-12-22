@@ -17,13 +17,13 @@
 */
 //==============================================================================
 
-#include <ripple/basics/tagged_integer.h>
-#include <ripple/beast/clock/manual_clock.h>
-#include <ripple/beast/unit_test.h>
-#include <ripple/consensus/Validations.h>
-#include <memory>
 #include <test/csf/Validation.h>
 #include <test/unit_test/SuiteJournal.h>
+#include <xrpld/consensus/Validations.h>
+#include <xrpl/basics/tagged_integer.h>
+#include <xrpl/beast/clock/manual_clock.h>
+#include <xrpl/beast/unit_test.h>
+#include <memory>
 #include <tuple>
 #include <type_traits>
 #include <vector>
@@ -753,6 +753,17 @@ class Validations_test : public beast::unit_test::suite
         harness.clock().advance(harness.parms().validationSET_EXPIRES);
         harness.vals().expire(j);
         BEAST_EXPECT(harness.vals().numTrustedForLedger(ledgerC.id()) == 0);
+
+        // Expiring also releases the sequence state of nodes whose largest
+        // sequence has expired
+        harness.clock().advance(harness.parms().validationSET_EXPIRES);
+        harness.vals().expire(j);
+        BEAST_EXPECT(harness.vals().sizeOfSeqEnforcersCache() == 0);
+        BEAST_EXPECT(ValStatus::current == harness.add(a.validate(ledgerC)));
+        BEAST_EXPECT(harness.vals().sizeOfSeqEnforcersCache() == 1);
+        harness.clock().advance(harness.parms().validationSET_EXPIRES / 2);
+        harness.vals().expire(j);
+        BEAST_EXPECT(harness.vals().sizeOfSeqEnforcersCache() == 1);
     }
 
     void
