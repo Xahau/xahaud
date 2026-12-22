@@ -31,6 +31,8 @@
 
 #include <boost/algorithm/string/predicate.hpp>
 
+#include <optional>
+
 namespace ripple {
 
 class Invariants_test : public beast::unit_test::suite
@@ -76,11 +78,13 @@ class Invariants_test : public beast::unit_test::suite
         STTx tx = STTx{ttACCOUNT_SET, [](STObject&) {}},
         std::initializer_list<TER> ters =
             {tecINVARIANT_FAILED, tefINVARIANT_FAILED},
-        Preclose const& preclose = {})
+        Preclose const& preclose = {},
+        std::optional<FeatureBitset> features = std::nullopt)
     {
         using namespace test::jtx;
-        FeatureBitset amendments =
-            supported_amendments() | featureInvariantsV1_1 | featureAMM;
+        FeatureBitset amendments = features
+            ? *features
+            : supported_amendments() | featureInvariantsV1_1 | featureAMM;
         Env env{*this, amendments};
 
         Account const A1{"A1"};
@@ -132,7 +136,12 @@ class Invariants_test : public beast::unit_test::suite
                 msg.starts_with("Transaction caused an exception");
 #endif
 
-            BEAST_EXPECT(hasExpectedPrefix);
+            // A passing check must not log an invariant failure.
+            if (terExpect != tesSUCCESS)
+                BEAST_EXPECT(hasExpectedPrefix);
+            else
+                BEAST_EXPECT(
+                    msg.find("Invariant failed:") == std::string::npos);
             for (auto const& m : expect_logs)
             {
                 if (sink.messages().str().find(m) == std::string::npos)
@@ -511,6 +520,108 @@ class Invariants_test : public beast::unit_test::suite
                 ac.view().insert(sleNew);
                 return true;
             });
+    }
+
+    // Regression for the DeepFreeze invariant keeping only the last visited
+    // trust line. Insert two new trust lines in hash order, with the "bad"
+    // one (deep frozen without being frozen) on the lower key so that it is
+    // visited first, followed by a good one.
+    void
+    testDeepFreezeInvariantMultipleLines(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        bool const fixEnabled = features[fixDeepFreezeInvariant];
+        testcase << "deep freeze invariant, bad line visited first"
+                 << (fixEnabled ? " (fix enabled)" : " (fix disabled)");
+
+        auto const insertPair = [](ApplyContext& ac,
+                                   Account const& A1,
+                                   Account const& A2,
+                                   Account const& A3,
+                                   std::uint32_t badFlags,
+                                   std::uint32_t goodFlags,
+                                   bool badLast = false) {
+            auto const kUSD = keylet::line(A1, A2, A1["USD"].currency);
+            auto const kEUR = keylet::line(A1, A3, A1["EUR"].currency);
+            bool const usdFirst = kUSD.key < kEUR.key;
+            bool const badIsUSD = badLast ? !usdFirst : usdFirst;
+
+            auto const sleUSD = std::make_shared<SLE>(kUSD);
+            sleUSD->setFieldAmount(sfLowLimit, A1["USD"](0));
+            sleUSD->setFieldAmount(sfHighLimit, A2["USD"](0));
+            sleUSD->setFieldU32(sfFlags, badIsUSD ? badFlags : goodFlags);
+            ac.view().insert(sleUSD);
+
+            auto const sleEUR = std::make_shared<SLE>(kEUR);
+            sleEUR->setFieldAmount(sfLowLimit, A1["EUR"](0));
+            sleEUR->setFieldAmount(sfHighLimit, A3["EUR"](0));
+            sleEUR->setFieldU32(sfFlags, badIsUSD ? goodFlags : badFlags);
+            ac.view().insert(sleEUR);
+            return true;
+        };
+
+        std::initializer_list<TER> const failTers = {
+            tecINVARIANT_FAILED, tefINVARIANT_FAILED};
+        std::initializer_list<TER> const passTers = {tesSUCCESS, tesSUCCESS};
+        std::vector<std::string> const failLog = {
+            "a trust line with deep freeze flag without normal freeze was "
+            "created"};
+        std::vector<std::string> const noLog = {};
+
+        // Bad line first, good line last. Missed before the fix, caught after.
+        for (auto const& [badFlags, goodFlags] :
+             std::vector<std::pair<std::uint32_t, std::uint32_t>>{
+                 {lsfLowDeepFreeze, 0u},
+                 {lsfHighDeepFreeze, 0u},
+                 {lsfLowDeepFreeze | lsfHighDeepFreeze, lsfLowFreeze},
+                 {lsfLowDeepFreeze | lsfHighFreeze, lsfHighFreeze}})
+        {
+            doInvariantCheck(
+                fixEnabled ? failLog : noLog,
+                [&, bad = badFlags, good = goodFlags](
+                    Account const& A1, Account const& A2, ApplyContext& ac) {
+                    Account const A3{"A3"};
+                    return insertPair(ac, A1, A2, A3, bad, good);
+                },
+                XRPAmount{},
+                STTx{ttACCOUNT_SET, [](STObject&) {}},
+                fixEnabled ? failTers : passTers,
+                {},
+                features);
+        }
+
+        // Bad line visited last: caught with or without the fix.
+        doInvariantCheck(
+            failLog,
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Account const A3{"A3"};
+                return insertPair(ac, A1, A2, A3, lsfHighDeepFreeze, 0u, true);
+            },
+            XRPAmount{},
+            STTx{ttACCOUNT_SET, [](STObject&) {}},
+            failTers,
+            {},
+            features);
+
+        // Two good lines, one of them properly frozen and deep frozen:
+        // accepted with or without the fix.
+        doInvariantCheck(
+            noLog,
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                Account const A3{"A3"};
+                return insertPair(
+                    ac,
+                    A1,
+                    A2,
+                    A3,
+                    lsfLowFreeze | lsfLowDeepFreeze,
+                    lsfHighFreeze | lsfHighDeepFreeze);
+            },
+            XRPAmount{},
+            STTx{ttACCOUNT_SET, [](STObject&) {}},
+            passTers,
+            {},
+            features);
     }
 
     void
@@ -1497,6 +1608,13 @@ public:
         testTypesMatch();
         testNoXRPTrustLine();
         testNoDeepFreezeTrustLinesWithoutFreeze();
+        {
+            using namespace test::jtx;
+            FeatureBitset const all =
+                supported_amendments() | featureInvariantsV1_1 | featureAMM;
+            testDeepFreezeInvariantMultipleLines(all - fixDeepFreezeInvariant);
+            testDeepFreezeInvariantMultipleLines(all | fixDeepFreezeInvariant);
+        }
         testTransfersNotFrozen();
         testXRPBalanceCheck();
         testTransactionFeeCheck();
