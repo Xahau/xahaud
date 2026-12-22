@@ -25,6 +25,7 @@
 #include <xrpld/app/tx/detail/Transactor.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/protocol/InnerObjectFormats.h>
+#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STLedgerEntry.h>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -989,7 +990,8 @@ class Invariants_test : public beast::unit_test::suite
         doInvariantCheck(
             {{"permissioned domain with no rules."}},
             [](Account const& A1, Account const&, ApplyContext& ac) {
-                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                Keylet const pdKeylet =
+                    keylet::permissionedDomain(A1.id(), uint32_t(10));
                 auto slePd = std::make_shared<SLE>(pdKeylet);
                 slePd->setAccountID(sfOwner, A1);
                 slePd->setFieldU32(sfSequence, 10);
@@ -1008,7 +1010,8 @@ class Invariants_test : public beast::unit_test::suite
             {{"permissioned domain bad credentials size " +
               std::to_string(tooBig)}},
             [](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                Keylet const pdKeylet =
+                    keylet::permissionedDomain(A1.id(), uint32_t(10));
                 auto slePd = std::make_shared<SLE>(pdKeylet);
                 slePd->setAccountID(sfOwner, A1);
                 slePd->setFieldU32(sfSequence, 10);
@@ -1037,7 +1040,8 @@ class Invariants_test : public beast::unit_test::suite
         doInvariantCheck(
             {{"permissioned domain credentials aren't sorted"}},
             [](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                Keylet const pdKeylet =
+                    keylet::permissionedDomain(A1.id(), uint32_t(10));
                 auto slePd = std::make_shared<SLE>(pdKeylet);
                 slePd->setAccountID(sfOwner, A1);
                 slePd->setFieldU32(sfSequence, 10);
@@ -1066,7 +1070,8 @@ class Invariants_test : public beast::unit_test::suite
         doInvariantCheck(
             {{"permissioned domain credentials aren't unique"}},
             [](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                Keylet const pdKeylet =
+                    keylet::permissionedDomain(A1.id(), uint32_t(10));
                 auto slePd = std::make_shared<SLE>(pdKeylet);
                 slePd->setAccountID(sfOwner, A1);
                 slePd->setFieldU32(sfSequence, 10);
@@ -1112,7 +1117,8 @@ class Invariants_test : public beast::unit_test::suite
         doInvariantCheck(
             {{"permissioned domain with no rules."}},
             [createPD](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                Keylet const pdKeylet =
+                    keylet::permissionedDomain(A1.id(), uint32_t(10));
                 auto slePd = std::make_shared<SLE>(pdKeylet);
 
                 // create PD
@@ -1136,7 +1142,8 @@ class Invariants_test : public beast::unit_test::suite
             {{"permissioned domain bad credentials size " +
               std::to_string(tooBig)}},
             [createPD](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                Keylet const pdKeylet =
+                    keylet::permissionedDomain(A1.id(), uint32_t(10));
                 auto slePd = std::make_shared<SLE>(pdKeylet);
 
                 // create PD
@@ -1171,7 +1178,8 @@ class Invariants_test : public beast::unit_test::suite
         doInvariantCheck(
             {{"permissioned domain credentials aren't sorted"}},
             [createPD](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                Keylet const pdKeylet =
+                    keylet::permissionedDomain(A1.id(), uint32_t(10));
                 auto slePd = std::make_shared<SLE>(pdKeylet);
 
                 // create PD
@@ -1206,7 +1214,8 @@ class Invariants_test : public beast::unit_test::suite
         doInvariantCheck(
             {{"permissioned domain credentials aren't unique"}},
             [createPD](Account const& A1, Account const& A2, ApplyContext& ac) {
-                Keylet const pdKeylet = keylet::permissionedDomain(A1.id(), 10);
+                Keylet const pdKeylet =
+                    keylet::permissionedDomain(A1.id(), uint32_t(10));
                 auto slePd = std::make_shared<SLE>(pdKeylet);
 
                 // create PD
@@ -1232,6 +1241,90 @@ class Invariants_test : public beast::unit_test::suite
             XRPAmount{},
             STTx{ttPERMISSIONED_DOMAIN_SET, [](STObject& tx) {}},
             {tecINVARIANT_FAILED, tecINVARIANT_FAILED});
+    }
+
+    void
+    testAppLoader()
+    {
+        using namespace test::jtx;
+        static std::string const good = "<html></html>";
+
+        auto insert = [](ApplyContext& ac,
+                         AccountID const& owner,
+                         uint256 const& key,
+                         std::string const& blob,
+                         std::uint32_t seq) {
+            auto sle = std::make_shared<SLE>(Keylet{ltAPP_LOADER, key});
+            sle->setAccountID(sfOwner, owner);
+            sle->setFieldVL(sfAppLoader, Slice(blob.data(), blob.size()));
+            sle->setFieldU32(sfAppLoaderSequence, seq);
+            ac.view().insert(sle);
+            auto root = ac.view().peek(keylet::account(owner));
+            root->setFieldU32(sfAppLoaderSequence, seq);
+            ac.view().update(root);
+            return true;
+        };
+        Preclose publish = [](Account const& A1, Account const&, Env& env) {
+            auto jt = noop(A1);
+            jt[sfAppLoader.fieldName] = strHex(good);
+            env(jt, fee(XRP(1)));
+            return bool(env.le(keylet::appLoader(A1.id())));
+        };
+        auto bad = [&](char const* log,
+                       Precheck const& pre,
+                       std::uint16_t txType = ttACCOUNT_SET,
+                       Preclose const& preclose = {}) {
+            doInvariantCheck(
+                {{log}},
+                pre,
+                XRPAmount{},
+                STTx{TxType(txType), [](STObject&) {}},
+                {tecINVARIANT_FAILED, tefINVARIANT_FAILED},
+                preclose);
+        };
+
+        testcase << "AppLoader at the wrong key";
+        bad("AppLoader is not keyed at its owner's keylet",
+            [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                return insert(ac, A1, keylet::appLoader(A2).key, good, 1);
+            });
+        testcase << "AppLoader with invalid blob";
+        bad("AppLoader blob does not validate",
+            [&](Account const& A1, Account const&, ApplyContext& ac) {
+                return insert(ac, A1, keylet::appLoader(A1).key, "nope", 1);
+            });
+        testcase << "AppLoader blob over the size limit";
+        bad("AppLoader blob does not validate",
+            [&](Account const& A1, Account const&, ApplyContext& ac) {
+                return insert(
+                    ac,
+                    A1,
+                    keylet::appLoader(A1).key,
+                    "<html>" + std::string(maxAppLoaderLength, 'x') + "</html>",
+                    1);
+            });
+        testcase << "AppLoader sequence differs from its owner's";
+        bad(
+            "AppLoader sequence does not match its owner's",
+            [&](Account const& A1, Account const&, ApplyContext& ac) {
+                auto sle = ac.view().peek(keylet::appLoader(A1));
+                sle->setFieldU32(sfAppLoaderSequence, 7);
+                ac.view().update(sle);
+                return true;
+            },
+            ttACCOUNT_SET,
+            publish);
+        testcase << "AppLoader changed by the wrong transaction type";
+        bad(
+            "AppLoader changed by a transaction other than AccountSet or "
+            "AccountDelete",
+            [&](Account const& A1, Account const&, ApplyContext& ac) {
+                auto sle = ac.view().peek(keylet::appLoader(A1));
+                ac.view().erase(sle);
+                return true;
+            },
+            ttPAYMENT,
+            publish);
     }
 
     void
@@ -1289,6 +1382,7 @@ public:
         testNFTokenPageInvariants();
         testPermissionedDomainInvariants();
         testLockedBalance();
+        testAppLoader();
     }
 };
 

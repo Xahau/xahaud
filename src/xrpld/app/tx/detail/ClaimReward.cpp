@@ -30,28 +30,35 @@
 
 namespace ripple {
 
-TxConsequences
-ClaimReward::makeTxConsequences(PreflightContext const& ctx)
+uint32_t
+ClaimReward::getFlagsMask(PreflightContext const& ctx)
 {
-    return TxConsequences{ctx.tx, TxConsequences::normal};
+    if (ctx.rules.enabled(fixRewardClaimFlags))
+        return tfClaimRewardMask;
+    return 0;
+}
+
+bool
+ClaimReward::checkExtraFeatures(PreflightContext const& ctx)
+{
+    // IOU RewardClaim
+    return ctx.rules.enabled(featureIOURewardClaim) ||
+        !ctx.tx.isFieldPresent(sfClaimCurrency);
 }
 
 NotTEC
 ClaimReward::preflight(PreflightContext const& ctx)
 {
-    if (!ctx.rules.enabled(featureBalanceRewards))
-        return temDISABLED;
-
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
     // can have flag 1 set to opt-out of rewards
-    auto const invalidFlags = ctx.rules.enabled(fixRewardClaimFlags)
-        ? (ctx.tx.getFlags() & tfClaimRewardMask)
-        : (ctx.tx.isFieldPresent(sfFlags) &&
-           ctx.tx.getFieldU32(sfFlags) > tfOptOut);
-    if (invalidFlags)
-        return temINVALID_FLAG;
+    if (!ctx.rules.enabled(fixRewardClaimFlags))
+    {
+        if ((ctx.tx.isFieldPresent(sfFlags) &&
+             ctx.tx.getFieldU32(sfFlags) > tfOptOut))
+        {
+            JLOG(ctx.j.warn()) << "ClaimReward: Invalid flags set.";
+            return temINVALID_FLAG;
+        }
+    }
 
     if (ctx.tx.isFieldPresent(sfIssuer) &&
         ctx.tx.getAccountID(sfIssuer) == ctx.tx.getAccountID(sfAccount))
@@ -64,9 +71,6 @@ ClaimReward::preflight(PreflightContext const& ctx)
     if (ctx.tx.isFieldPresent(sfClaimCurrency))
     {
         // IOU RewardClaim
-        if (!ctx.rules.enabled(featureIOURewardClaim))
-            return temDISABLED;
-
         auto const claimAsset = ctx.tx[sfClaimCurrency];
         bool const isMPT = claimAsset.holds<MPTIssue>();
 
@@ -112,25 +116,26 @@ ClaimReward::preflight(PreflightContext const& ctx)
             }
         }
     }
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
 ClaimReward::preclaim(PreclaimContext const& ctx)
 {
-    if (!ctx.view.rules().enabled(featureBalanceRewards))
-        return temDISABLED;
-
     auto const id = ctx.tx[sfAccount];
 
     auto const sle = ctx.view.read(keylet::account(id));
     if (!sle)
         return terNO_ACCOUNT;
 
-    std::optional<uint32_t> flags = ctx.tx[~sfFlags];
+    auto const flags = ctx.tx.getFlags();
     std::optional<AccountID const> issuer = ctx.tx[~sfIssuer];
 
-    bool isOptOut = flags && *flags == tfOptOut;
+    // fixClaimRewardOptOutFlags: tfOptOut is a bit, so other (valid) flags such
+    // as tfFullyCanonicalSig must not hide it.
+    bool const isOptOut = ctx.view.rules().enabled(fixClaimRewardOptOutFlags)
+        ? (flags & tfOptOut) != 0
+        : flags == tfOptOut;
     if ((issuer && isOptOut) || (!issuer && !isOptOut))
         return temMALFORMED;
 
@@ -164,7 +169,11 @@ ClaimReward::preclaim(PreclaimContext const& ctx)
 
                 auto const& hookOn =
                     hook::getHookOn(hook, sleDef, sfHookOnIncoming);
-                if (hook::canHook(ttCLAIM_REWARD, hookOn))
+                auto const hookName = ctx.view.rules().enabled(fix20260929) &&
+                        hook.isFieldPresent(sfHookName)
+                    ? std::optional<Blob>(hook.getFieldVL(sfHookName))
+                    : std::nullopt;
+                if (hook::canHook(ctx.tx, hookOn, hookName))
                 {
                     hasClaimRewardHook = true;
                     break;
@@ -199,9 +208,11 @@ ClaimReward::doApply()
     if (!sle)
         return tefINTERNAL;
 
-    std::optional<uint32_t> flags = ctx_.tx[~sfFlags];
+    auto const flags = ctx_.tx.getFlags();
 
-    bool isOptOut = flags && *flags == tfOptOut;
+    bool const isOptOut = view().rules().enabled(fixClaimRewardOptOutFlags)
+        ? (flags & tfOptOut) != 0
+        : flags == tfOptOut;
 
     uint32_t lgrCur = view().seq();
     uint32_t lgrFirst = lgrCur;

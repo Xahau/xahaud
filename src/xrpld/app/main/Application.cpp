@@ -86,7 +86,6 @@
 #include <limits>
 #include <mutex>
 #include <optional>
-#include <sstream>
 #include <utility>
 #include <variant>
 
@@ -112,7 +111,7 @@ private:
             beast::insight::Event ev,
             beast::Journal journal,
             std::chrono::milliseconds interval,
-            boost::asio::io_service& ios)
+            boost::asio::io_context& ios)
             : m_event(ev)
             , m_journal(journal)
             , m_probe(interval, ios)
@@ -140,7 +139,7 @@ private:
             if (lastSample >= 500ms)
             {
                 JLOG(m_journal.warn())
-                    << "io_service latency = " << lastSample.count();
+                    << "io_context latency = " << lastSample.count();
             }
         }
 
@@ -229,11 +228,14 @@ public:
 
     boost::asio::signal_set m_signals;
 
-    // Once we get C++20, we could use `std::atomic_flag` for `isTimeToStop`
-    // and eliminate the need for the condition variable and the mutex.
-    std::condition_variable stoppingCondition_;
-    mutable std::mutex stoppingMutex_;
-    std::atomic<bool> isTimeToStop = false;
+    // Shutdown signalling. isTimeToStop is polled lock-free via isStopping();
+    // the main thread blocks on stopCond_ in run(). Do not replace this with
+    // std::atomic::wait: libstdc++ 11.2 (gcc-toolset-11, used by the release
+    // builder) can spin forever in atomic::wait when an unrelated atomic that
+    // hashes to the same waiter-pool bucket is notified.
+    std::atomic<bool> isTimeToStop{false};
+    std::mutex stopMutex_;
+    std::condition_variable stopCond_;
 
     std::atomic<bool> checkSigs_;
 
@@ -411,7 +413,7 @@ public:
               *m_jobQueue,
               *m_ledgerMaster,
               validatorKeys_,
-              get_io_service(),
+              get_io_context(),
               logs_->journal("NetworkOPs"),
               m_collectorManager->collector()))
 
@@ -438,7 +440,7 @@ public:
 
         , serverHandler_(make_ServerHandler(
               *this,
-              get_io_service(),
+              get_io_context(),
               *m_jobQueue,
               *m_networkOPs,
               *m_resourceManager,
@@ -462,22 +464,22 @@ public:
         , txQ_(
               std::make_unique<TxQ>(setup_TxQ(*config_), logs_->journal("TxQ")))
 
-        , sweepTimer_(get_io_service())
+        , sweepTimer_(get_io_context())
 
-        , entropyTimer_(get_io_service())
+        , entropyTimer_(get_io_context())
 
-        , m_signals(get_io_service())
+        , m_signals(get_io_context())
 
         , checkSigs_(true)
 
         , m_resolver(
-              ResolverAsio::New(get_io_service(), logs_->journal("Resolver")))
+              ResolverAsio::New(get_io_context(), logs_->journal("Resolver")))
 
         , m_io_latency_sampler(
               m_collectorManager->collector()->make_event("ios_latency"),
               logs_->journal("Application"),
               std::chrono::milliseconds(100),
-              get_io_service())
+              get_io_context())
         , grpcServer_(std::make_unique<GRPCServer>(*this))
     {
         initAccountIdCache(config_->getValueFor(SizedItem::accountIdCacheSize));
@@ -600,10 +602,10 @@ public:
         return *serverHandler_;
     }
 
-    boost::asio::io_service&
-    getIOService() override
+    boost::asio::io_context&
+    getIOContext() override
     {
-        return get_io_service();
+        return get_io_context();
     }
 
     std::chrono::milliseconds
@@ -941,9 +943,8 @@ public:
                 }))
         {
             using namespace std::chrono;
-            sweepTimer_.expires_from_now(
-                seconds{config_->SWEEP_INTERVAL.value_or(
-                    config_->getValueFor(SizedItem::sweepInterval))});
+            sweepTimer_.expires_after(seconds{config_->SWEEP_INTERVAL.value_or(
+                config_->getValueFor(SizedItem::sweepInterval))});
             sweepTimer_.async_wait(std::move(*optionalCountedHandler));
         }
     }
@@ -972,7 +973,7 @@ public:
                 }))
         {
             using namespace std::chrono_literals;
-            entropyTimer_.expires_from_now(5min);
+            entropyTimer_.expires_after(5min);
             entropyTimer_.async_wait(std::move(*optionalCountedHandler));
         }
     }
@@ -1266,13 +1267,29 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
 
         Section const& upVoted = config_->section(SECTION_AMENDMENTS);
 
+        Section const& ignored = config_->section(SECTION_IGNORE_AMENDMENTS);
+
+        // [ignore_amendments] exists to keep long-lived test networks syncable
+        // after an amendment they activated is removed from the codebase. It
+        // must never be usable on a production network.
+        if (!ignored.lines().empty() &&
+            (config_->NETWORK_ID == 0 || config_->NETWORK_ID == 21337))
+        {
+            JLOG(m_journal.fatal()) << "[" SECTION_IGNORE_AMENDMENTS
+                                       "] is not permitted on "
+                                       "network_id "
+                                    << config_->NETWORK_ID;
+            return false;
+        }
+
         m_amendmentTable = make_AmendmentTable(
             *this,
             config().AMENDMENT_MAJORITY_TIME,
             supported,
             upVoted,
             downVoted,
-            logs_->journal("Amendments"));
+            logs_->journal("Amendments"),
+            ignored);
     }
 
     Pathfinder::initPathTable();
@@ -1416,7 +1433,7 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
         *serverHandler_,
         *m_resourceManager,
         *m_resolver,
-        get_io_service(),
+        get_io_context(),
         *config_,
         m_collectorManager->collector());
     add(*overlay_);  // add to PropertyStream
@@ -1434,6 +1451,8 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
         {
             auto setup = setup_ServerHandler(
                 *config_, beast::logstream{m_journal.error()});
+            setup_PWAPolicy(
+                *config_, setup, beast::logstream{m_journal.error()});
             setup.makeContexts();
             serverHandler_->setup(setup, m_journal);
             fixConfigPorts(*config_, serverHandler_->endpoints());
@@ -1588,8 +1607,8 @@ ApplicationImp::run()
     }
 
     {
-        std::unique_lock<std::mutex> lk{stoppingMutex_};
-        stoppingCondition_.wait(lk, [this] { return isTimeToStop.load(); });
+        std::unique_lock lock(stopMutex_);
+        stopCond_.wait(lock, [this] { return isTimeToStop.load(); });
     }
 
     JLOG(m_journal.debug()) << "Application stopping";
@@ -1597,11 +1616,11 @@ ApplicationImp::run()
     m_io_latency_sampler.cancel_async();
 
     // VFALCO Enormous hack, we have to force the probe to cancel
-    //        before we stop the io_service queue or else it never
+    //        before we stop the io_context queue or else it never
     //        unblocks in its destructor. The fix is to make all
     //        io_objects gracefully handle exit so that we can
-    //        naturally return from io_service::run() instead of
-    //        forcing a call to io_service::stop()
+    //        naturally return from io_context::run() instead of
+    //        forcing a call to io_context::stop()
     m_io_latency_sampler.cancel();
 
     m_resolver->stop_async();
@@ -1612,20 +1631,24 @@ ApplicationImp::run()
     m_resolver->stop();
 
     {
-        boost::system::error_code ec;
-        sweepTimer_.cancel(ec);
-        if (ec)
+        try
+        {
+            sweepTimer_.cancel();
+        }
+        catch (boost::system::system_error const& e)
         {
             JLOG(m_journal.error())
-                << "Application: sweepTimer cancel error: " << ec.message();
+                << "Application: sweepTimer cancel error: " << e.what();
         }
 
-        ec.clear();
-        entropyTimer_.cancel(ec);
-        if (ec)
+        try
+        {
+            entropyTimer_.cancel();
+        }
+        catch (boost::system::system_error const& e)
         {
             JLOG(m_journal.error())
-                << "Application: entropyTimer cancel error: " << ec.message();
+                << "Application: entropyTimer cancel error: " << e.what();
         }
     }
 
@@ -1673,15 +1696,18 @@ ApplicationImp::run()
 void
 ApplicationImp::signalStop(std::string msg)
 {
-    if (!isTimeToStop.exchange(true))
     {
-        if (msg.empty())
-            JLOG(m_journal.warn()) << "Server stopping";
-        else
-            JLOG(m_journal.warn()) << "Server stopping: " << msg;
-
-        stoppingCondition_.notify_all();
+        std::lock_guard lock(stopMutex_);
+        if (isTimeToStop.exchange(true))
+            return;
     }
+
+    if (msg.empty())
+        JLOG(m_journal.warn()) << "Server stopping";
+    else
+        JLOG(m_journal.warn()) << "Server stopping: " << msg;
+
+    stopCond_.notify_all();
 }
 
 bool
@@ -1699,7 +1725,7 @@ ApplicationImp::checkSigs(bool check)
 bool
 ApplicationImp::isStopping() const
 {
-    return isTimeToStop.load();
+    return isTimeToStop.load(std::memory_order_relaxed);
 }
 
 int

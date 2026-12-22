@@ -24,21 +24,15 @@
 
 namespace ripple {
 
+bool
+CancelOffer::checkExtraFeatures(PreflightContext const& ctx)
+{
+    return ctx.rules.enabled(featureHooks) || !ctx.tx.isFieldPresent(sfOfferID);
+}
+
 NotTEC
 CancelOffer::preflight(PreflightContext const& ctx)
 {
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
-    auto const uTxFlags = ctx.tx.getFlags();
-
-    if (uTxFlags & tfUniversalMask)
-    {
-        JLOG(ctx.j.trace())
-            << "Malformed transaction: " << "Invalid flags set.";
-        return temINVALID_FLAG;
-    }
-
     if ((!ctx.tx.isFieldPresent(sfOfferSequence) &&
          !ctx.tx.isFieldPresent(sfOfferID)) ||
         (ctx.tx.isFieldPresent(sfOfferSequence) &&
@@ -49,7 +43,7 @@ CancelOffer::preflight(PreflightContext const& ctx)
         return temBAD_SEQUENCE;
     }
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 //------------------------------------------------------------------------------
@@ -64,12 +58,33 @@ CancelOffer::preclaim(PreclaimContext const& ctx)
         return terNO_ACCOUNT;
 
     auto const offerSequence = ctx.tx[~sfOfferSequence];
+    auto const offerID = ctx.tx[~sfOfferID];
 
     if (offerSequence && (*sle)[sfSequence] <= *offerSequence)
     {
         JLOG(ctx.j.trace()) << "Malformed transaction: "
                             << "Sequence " << *offerSequence << " is invalid.";
         return temBAD_SEQUENCE;
+    }
+
+    if (offerID)
+    {
+        auto const offerkeylet = keylet::unchecked(*offerID);
+        if (auto const sleCancel = ctx.view.read(offerkeylet))
+        {
+            if (sleCancel->getFieldU16(sfLedgerEntryType) != ltOFFER)
+            {
+                JLOG(ctx.j.debug())
+                    << "OfferCancel specified non-offer ledger object";
+                return tecNO_PERMISSION;
+            }
+            else if (sleCancel->getAccountID(sfAccount) != id)
+            {
+                JLOG(ctx.j.debug())
+                    << "OfferCancel specified offer not owned by sender";
+                return tecNO_PERMISSION;
+            }
+        }
     }
 
     return tesSUCCESS;
@@ -100,6 +115,7 @@ CancelOffer::doApply()
         else
             JLOG(j_.debug()) << "Trying to cancel offer #" << *offerSequence;
 
+        // checked in preclaim
         if (sleOffer->getFieldU16(sfLedgerEntryType) != ltOFFER)
         {
             JLOG(j_.debug()) << "OfferCancel specified non-offer ledger object";

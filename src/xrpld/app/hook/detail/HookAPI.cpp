@@ -4,7 +4,11 @@
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/tx/detail/Import.h>
+#include <xrpld/ledger/ApplyViewImpl.h>
+#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STParsedJSON.h>
+#include <algorithm>
+#include <limits>
 
 namespace hook {
 
@@ -31,7 +35,7 @@ Expected<Bytes, HookReturnCode>
 HookAPI::util_accid(std::string raddress) const
 {
     auto const result = decodeBase58Token(raddress, TokenType::AccountID);
-    if (result.empty())
+    if (result.size() != AccountID::bytes)
         return Unexpected(INVALID_ARGUMENT);
     return Bytes(result.data(), result.data() + result.size());
 }
@@ -69,7 +73,13 @@ Expected<bool, HookReturnCode>
 HookAPI::sto_validate(Bytes const& data) const
 {
     if (data.size() < 2)
+    {
+        // fix20261005: a buffer this short can never hold a valid STObject,
+        // so report it as invalid (0) as documented, rather than TOO_SMALL
+        if (hookCtx.applyCtx.view().rules().enabled(fix20261005))
+            return false;
         return Unexpected(TOO_SMALL);
+    }
 
     unsigned char* start = const_cast<unsigned char*>(data.data());
     unsigned char* upto = start;
@@ -100,6 +110,14 @@ HookAPI::sto_subfield(Bytes const& data, uint32_t field_id) const
 {
     if (data.size() < 2)
         return Unexpected(TOO_SMALL);
+
+    if (hookCtx.applyCtx.view().rules().enabled(fix20260929))
+    {
+        // validate the data
+        auto const valid = sto_validate(data);
+        if (!valid || !valid.value())
+            return Unexpected(PARSE_ERROR);
+    }
 
     unsigned char* start = const_cast<unsigned char*>(data.data());
     unsigned char* upto = start;
@@ -164,6 +182,18 @@ HookAPI::sto_subarray(Bytes const& data, uint32_t index_id) const
     unsigned char* start = const_cast<unsigned char*>(data.data());
     unsigned char* upto = start;
     unsigned char* end = start + data.size();
+
+    if (hookCtx.applyCtx.view().rules().enabled(fix20260929))
+    {
+        // check if the array has valid trailing data
+        if ((*upto & 0xF0U) == 0xF0U && *(end - 1) != 0xF1U)
+            return Unexpected(PARSE_ERROR);
+
+        // validate the array
+        auto const valid = sto_validate(data);
+        if (!valid || !valid.value())
+            return Unexpected(PARSE_ERROR);
+    }
 
     // unwrap the array if it is wrapped,
     // by removing a byte from the start and end
@@ -259,6 +289,13 @@ HookAPI::sto_emplace(
             return Unexpected(TOO_SMALL);
     }
 
+    if (hookCtx.applyCtx.view().rules().enabled(fix20260929))
+    {
+        auto const source_valid = sto_validate(source_object);
+        if (!source_valid || !source_valid.value())
+            return Unexpected(PARSE_ERROR);
+    }
+
     if (field_object.has_value() &&
         hookCtx.applyCtx.view().rules().enabled(fixHookAPI20251128))
     {
@@ -278,6 +315,9 @@ HookAPI::sto_emplace(
             hookCtx.applyCtx.view().rules(),
             0);
         if (!length)
+            return Unexpected(PARSE_ERROR);
+        if (hookCtx.applyCtx.view().rules().enabled(fix20260929) &&
+            length.value() != field_object->size())
             return Unexpected(PARSE_ERROR);
         if ((type << 16) + field != field_id)
         {
@@ -381,8 +421,8 @@ HookAPI::sto_emplace(
 Expected<Bytes, HookReturnCode>
 HookAPI::prepare(Slice const& txBlob) const
 {
-    auto& applyCtx = hookCtx.applyCtx;
-    auto j = applyCtx.app.journal("View");
+    auto const& applyCtx = hookCtx.applyCtx;
+    auto const& j = hookCtx.j;
 
     if (hookCtx.expected_etxn_count < 0)
         return Unexpected(PREREQUISITE_NOT_MET);
@@ -428,7 +468,7 @@ HookAPI::prepare(Slice const& txBlob) const
     uint8_t details[512];
     if (!json.isMember(jss::EmitDetails))
     {
-        auto ret = etxn_details(details);
+        auto const ret = etxn_details(details);
         if (!ret || ret.value() < 2)
             return Unexpected(INTERNAL_ERROR);
 
@@ -441,7 +481,7 @@ HookAPI::prepare(Slice const& txBlob) const
         try
         {
             SerialIter sit{s};
-            STObject st{sit, sfEmitDetails};
+            STObject const st{sit, sfEmitDetails};
             json[jss::EmitDetails] = st.getJson(JsonOptions::none);
         }
         catch (std::exception const& ex)
@@ -472,7 +512,7 @@ HookAPI::prepare(Slice const& txBlob) const
     }
 
     // run it through the fee estimate, this doubles as a txn sanity check
-    auto fee = etxn_fee_base(Slice(tx_blob.data(), tx_blob.size()));
+    auto const fee = etxn_fee_base(Slice(tx_blob.data(), tx_blob.size()));
     if (!fee)
         return Unexpected(INVALID_ARGUMENT);
 
@@ -497,15 +537,17 @@ HookAPI::prepare(Slice const& txBlob) const
 Expected<std::shared_ptr<Transaction>, HookReturnCode>
 HookAPI::emit(Slice const& txBlob) const
 {
-    auto& applyCtx = hookCtx.applyCtx;
-    auto j = applyCtx.app.journal("View");
-    auto& view = applyCtx.view();
+    auto const& applyCtx = hookCtx.applyCtx;
+    auto const& j = hookCtx.j;
+    auto const& view = applyCtx.view();
 
     if (hookCtx.expected_etxn_count < 0)
         return Unexpected(PREREQUISITE_NOT_MET);
 
     if (hookCtx.result.emittedTxn.size() >= hookCtx.expected_etxn_count)
         return Unexpected(TOO_MANY_EMITTED_TXN);
+
+    auto const s = j.trace();
 
     std::shared_ptr<STTx const> stpTrans;
     try
@@ -515,24 +557,30 @@ HookAPI::emit(Slice const& txBlob) const
     }
     catch (std::exception const& e)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC() << "]: Failed " << e.what();
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: Failed " << e.what();
+        return Unexpected(EMISSION_FAILURE);
+    }
+
+    if (!roundTripsSerialization(*stpTrans))
+    {
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: Emitted txn does not round-trip its serialization.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (isPseudoTx(*stpTrans))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Attempted to emit pseudo txn.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: Attempted to emit pseudo txn.";
         return Unexpected(EMISSION_FAILURE);
     }
 
-    ripple::TxType txType = stpTrans->getTxnType();
+    ripple::TxType const& txType = stpTrans->getTxnType();
 
     ripple::uint256 const& hookCanEmit = hookCtx.result.hookCanEmit;
     if (!hook::canEmit(txType, hookCanEmit))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Hook cannot emit this txn.";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: Hook cannot emit this txn.";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -554,8 +602,8 @@ HookAPI::emit(Slice const& txBlob) const
     if (!stpTrans->isFieldPresent(sfAccount) ||
         stpTrans->getAccountID(sfAccount) != hookCtx.result.account)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfAccount does not match hook account";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfAccount does not match hook account";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -563,64 +611,62 @@ HookAPI::emit(Slice const& txBlob) const
     if (!stpTrans->isFieldPresent(sfSequence) ||
         stpTrans->getFieldU32(sfSequence) != 0)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfSequence missing or non-zero";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfSequence missing or non-zero";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 2: sfSigningPubKey must be present and 00...00
     if (!stpTrans->isFieldPresent(sfSigningPubKey))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfSigningPubKey missing";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: sfSigningPubKey missing";
         return Unexpected(EMISSION_FAILURE);
     }
 
     auto const pk = stpTrans->getSigningPubKey();
     if (pk.size() != 33 && pk.size() != 0)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfSigningPubKey present but wrong size";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfSigningPubKey present but wrong size";
         return Unexpected(EMISSION_FAILURE);
     }
 
     for (int i = 0; i < pk.size(); ++i)
         if (pk[i] != 0)
         {
-            JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                            << "]: sfSigningPubKey present but non-zero.";
+            JLOG(s) << "HookEmit[" << HC_ACC()
+                    << "]: sfSigningPubKey present but non-zero.";
             return Unexpected(EMISSION_FAILURE);
         }
 
     // rule 2.a: no signers
     if (stpTrans->isFieldPresent(sfSigners))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfSigners not allowed in emitted txns.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfSigners not allowed in emitted txns.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 2.b: ticketseq cannot be used
     if (stpTrans->isFieldPresent(sfTicketSequence))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfTicketSequence not allowed in emitted txns.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfTicketSequence not allowed in emitted txns.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 2.c sfAccountTxnID not allowed
     if (stpTrans->isFieldPresent(sfAccountTxnID))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfAccountTxnID not allowed in emitted txns.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfAccountTxnID not allowed in emitted txns.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 3: sfEmitDetails must be present and valid
     if (!stpTrans->isFieldPresent(sfEmitDetails))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitDetails missing.";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: sfEmitDetails missing.";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -634,16 +680,15 @@ HookAPI::emit(Slice const& txBlob) const
         !emitDetails.isFieldPresent(sfEmitNonce) ||
         !emitDetails.isFieldPresent(sfEmitHookHash))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitDetails malformed.";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: sfEmitDetails malformed.";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 8: emit generation cannot exceed 10
     if (emitDetails.getFieldU32(sfEmitGeneration) >= 10)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitGeneration was 10 or more.";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitGeneration was 10 or more.";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -662,68 +707,65 @@ HookAPI::emit(Slice const& txBlob) const
 
     if (gen != gen_proper)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitGeneration provided in EmitDetails "
-                        << "not correct (" << gen << ") "
-                        << "should be " << gen_proper;
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitGeneration provided in EmitDetails "
+                << "not correct (" << gen << ") " << "should be " << gen_proper;
         return Unexpected(EMISSION_FAILURE);
     }
 
     uint64_t bur_proper = static_cast<uint64_t>(etxn_burden().value());
     if (bur != bur_proper)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitBurden provided in EmitDetails "
-                        << "was not correct (" << bur << ") "
-                        << "should be " << bur_proper;
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitBurden provided in EmitDetails "
+                << "was not correct (" << bur << ") " << "should be "
+                << bur_proper;
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (pTxnID != applyCtx.tx.getTransactionID())
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitParentTxnID provided in EmitDetails"
-                        << "was not correct";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitParentTxnID provided in EmitDetails"
+                << "was not correct";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (hookCtx.nonce_used.find(nonce) == hookCtx.nonce_used.end())
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitNonce provided in EmitDetails was not "
-                           "generated by nonce api";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitNonce provided in EmitDetails was not "
+                   "generated by nonce api";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (callback && *callback != hookCtx.result.account)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfEmitCallback account must be the account of "
-                           "the emitting hook";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitCallback account must be the account of "
+                   "the emitting hook";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (hash != hookCtx.result.hookHash)
     {
-        JLOG(j.trace())
-            << "HookEmit[" << HC_ACC()
-            << "]: sfEmitHookHash must be the hash of the emitting hook";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfEmitHookHash must be the hash of the emitting hook";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 4: sfTxnSignature must be absent
     if (stpTrans->isFieldPresent(sfTxnSignature))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfTxnSignature is present but should not be";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfTxnSignature is present but should not be";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 5: LastLedgerSeq must be present and after current ledger
     if (!stpTrans->isFieldPresent(sfLastLedgerSequence))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfLastLedgerSequence missing";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: sfLastLedgerSequence missing";
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -731,15 +773,14 @@ HookAPI::emit(Slice const& txBlob) const
     uint32_t ledgerSeq = view.info().seq;
     if (tx_lls < ledgerSeq + 1)
     {
-        JLOG(j.trace())
-            << "HookEmit[" << HC_ACC()
-            << "]: sfLastLedgerSequence invalid (less than next ledger)";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfLastLedgerSequence invalid (less than next ledger)";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (tx_lls > ledgerSeq + 5)
     {
-        JLOG(j.trace())
+        JLOG(s)
             << "HookEmit[" << HC_ACC()
             << "]: sfLastLedgerSequence cannot be greater than current seq + 5";
         return Unexpected(EMISSION_FAILURE);
@@ -749,49 +790,46 @@ HookAPI::emit(Slice const& txBlob) const
     if (!stpTrans->isFieldPresent(sfFirstLedgerSequence) ||
         stpTrans->getFieldU32(sfFirstLedgerSequence) > tx_lls)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: sfFirstLedgerSequence must be present and <= "
-                           "LastLedgerSequence";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: sfFirstLedgerSequence must be present and <= "
+                   "LastLedgerSequence";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // rule 7 check the emitted txn pays the appropriate fee
-    int64_t minfee = etxn_fee_base(txBlob).value();
+    int64_t minfee = etxn_fee_base_impl(*stpTrans).value();
 
     if (minfee < 0)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Fee could not be calculated";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: Fee could not be calculated";
         return Unexpected(EMISSION_FAILURE);
     }
 
     if (!stpTrans->isFieldPresent(sfFee))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Fee missing from emitted tx";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: Fee missing from emitted tx";
         return Unexpected(EMISSION_FAILURE);
     }
 
     int64_t fee = stpTrans->getFieldAmount(sfFee).xrp().drops();
     if (fee < minfee)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Fee less than minimum required";
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: Fee less than minimum required";
         return Unexpected(EMISSION_FAILURE);
     }
 
     std::string reason;
-    auto tpTrans =
+    auto const tpTrans =
         std::make_shared<Transaction>(stpTrans, reason, applyCtx.app);
     if (tpTrans->getStatus() != NEW)
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: tpTrans->getStatus() != NEW";
+        JLOG(s) << "HookEmit[" << HC_ACC() << "]: tpTrans->getStatus() != NEW";
         return Unexpected(EMISSION_FAILURE);
     }
 
     // preflight the transaction
-    auto preflightResult = ripple::preflight(
+    auto const preflightResult = ripple::preflight(
         applyCtx.app,
         view.rules(),
         *stpTrans,
@@ -800,9 +838,9 @@ HookAPI::emit(Slice const& txBlob) const
 
     if (!isTesSuccess(preflightResult.ter))
     {
-        JLOG(j.trace()) << "HookEmit[" << HC_ACC()
-                        << "]: Transaction preflight failure: "
-                        << transHuman(preflightResult.ter);
+        JLOG(s) << "HookEmit[" << HC_ACC()
+                << "]: Transaction preflight failure: "
+                << transHuman(preflightResult.ter);
         return Unexpected(EMISSION_FAILURE);
     }
 
@@ -816,18 +854,22 @@ HookAPI::etxn_burden() const
         return Unexpected(PREREQUISITE_NOT_MET);
 
     uint64_t last_burden = static_cast<uint64_t>(otxn_burden());
-    uint64_t burden =
-        last_burden * static_cast<uint64_t>(hookCtx.expected_etxn_count);
-    if (burden < last_burden)
+    uint64_t const count = static_cast<uint64_t>(hookCtx.expected_etxn_count);
+
+    // Comparing the product with one of its factors does not detect every
+    // overflow. Divide instead, and keep the result within the 63 bits
+    // otxn_burden reports, so that a burden reads the same wherever it is
+    // used.
+    uint64_t const maxBurden = (1ULL << 63) - 1;
+    if (count == 0 || last_burden > maxBurden / count)
         return Unexpected(FEE_TOO_LARGE);
-    return burden;
+    return last_burden * count;
 }
 
 Expected<uint64_t, HookReturnCode>
 HookAPI::etxn_fee_base(ripple::Slice const& txBlob) const
 {
-    auto& applyCtx = hookCtx.applyCtx;
-    auto j = applyCtx.app.journal("View");
+    auto const& j = hookCtx.j;
 
     if (hookCtx.expected_etxn_count <= -1)
         return Unexpected(PREREQUISITE_NOT_MET);
@@ -835,17 +877,43 @@ HookAPI::etxn_fee_base(ripple::Slice const& txBlob) const
     try
     {
         SerialIter sitTrans(txBlob);
-        std::unique_ptr<STTx const> stpTrans =
-            std::make_unique<STTx const>(std::ref(sitTrans));
+        STTx const stpTrans(sitTrans);
+        return etxn_fee_base_impl(stpTrans);
+    }
+    catch (std::exception const& e)
+    {
+        JLOG(j.trace()) << "HookInfo[" << HC_ACC()
+                        << "]: etxn_fee_base exception: " << e.what();
+        return Unexpected(INVALID_TXN);
+    }
+}
+
+// etxn_fee_base() for an already parsed txn; the caller has checked that
+// emission was reserved.
+Expected<uint64_t, HookReturnCode>
+HookAPI::etxn_fee_base_impl(STTx const& stpTrans) const
+{
+    auto const& applyCtx = hookCtx.applyCtx;
+    auto const& j = hookCtx.j;
+
+    try
+    {
+        // fix20260929: the minimum fee decides whether emit() accepts the
+        // txn, which is consensus-visible. Compute it against the view being
+        // applied, not the node-local open ledger (whose hook definitions can
+        // differ between nodes).
+        std::shared_ptr<ReadView const> hold;
+        ReadView const* feeView = &applyCtx.view();
+        if (!applyCtx.view().rules().enabled(fix20260929))
+        {
+            hold = applyCtx.app.openLedger().current();
+            feeView = hold.get();
+        }
 
         if (!hookCtx.applyCtx.view().rules().enabled(fixHookAPI20251128))
-            return Transactor::calculateBaseFee(
-                       *(applyCtx.app.openLedger().current()), *stpTrans)
-                .drops();
+            return Transactor::calculateBaseFee(*feeView, stpTrans).drops();
 
-        return invoke_calculateBaseFee(
-                   *(applyCtx.app.openLedger().current()), *stpTrans)
-            .drops();
+        return invoke_calculateBaseFee(*feeView, stpTrans).drops();
     }
     catch (std::exception const& e)
     {
@@ -861,7 +929,7 @@ HookAPI::etxn_details(uint8_t* out_ptr) const
     if (hookCtx.expected_etxn_count <= -1)
         return Unexpected(PREREQUISITE_NOT_MET);
 
-    uint32_t generation = etxn_generation();
+    uint32_t const generation = etxn_generation();
 
     auto const burden_result = etxn_burden();
 
@@ -899,7 +967,7 @@ HookAPI::etxn_details(uint8_t* out_ptr) const
     *out++ = 0x5CU;  // sfEmitNonce                                     /* upto
                      // =  49 | size = 33 */
 
-    auto hash = etxn_nonce();
+    auto const hash = etxn_nonce();
     if (!hash.has_value())
         return Unexpected(INTERNAL_ERROR);
 
@@ -965,7 +1033,7 @@ HookAPI::etxn_nonce() const
     flags |= hookCtx.result.isCallback ? 0b01U : 0;
     flags |= (hookCtx.result.hookChainPosition << 2U);
 
-    auto hash = ripple::sha512Half(
+    auto const hash = ripple::sha512Half(
         ripple::HashPrefix::emitTxnNonce,
         hookCtx.applyCtx.tx.getTransactionID(),
         hookCtx.emit_nonce_counter++,
@@ -991,15 +1059,21 @@ HookAPI::float_set(int32_t exponent, int64_t mantissa) const
     auto normalized = hook_float::normalize_xfl(mantissa, exponent);
 
     // the above function will underflow into a canonical 0
-    // but this api must report that underflow
+    // but this api must report that underflow.
+    // The range check is on the exponent *after* the mantissa is normalized
+    // to 16 digits. fix20261005: report overflow / underflow as
+    // EXPONENT_OVERSIZED / EXPONENT_UNDERSIZED; before the fix both were
+    // reported as INVALID_FLOAT.
+    bool const fixExpCodes =
+        hookCtx.applyCtx.view().rules().enabled(fix20261005);
     if (!normalized)
     {
         if (normalized.error() == XFL_OVERFLOW)
-            return Unexpected(INVALID_FLOAT);
+            return Unexpected(fixExpCodes ? EXPONENT_OVERSIZED : INVALID_FLOAT);
         return Unexpected(normalized.error());
     }
     if (normalized.value() == 0)
-        return Unexpected(INVALID_FLOAT);
+        return Unexpected(fixExpCodes ? EXPONENT_UNDERSIZED : INVALID_FLOAT);
 
     return normalized;
 }
@@ -1466,8 +1540,8 @@ HookAPI::float_root(uint64_t float1, uint32_t n) const
 uint64_t
 HookAPI::otxn_burden() const
 {
-    auto& applyCtx = hookCtx.applyCtx;
-    auto j = applyCtx.app.journal("View");
+    auto const& applyCtx = hookCtx.applyCtx;
+    auto const& j = hookCtx.j;
 
     if (hookCtx.burden)
         return hookCtx.burden;
@@ -1497,8 +1571,8 @@ HookAPI::otxn_burden() const
 uint32_t
 HookAPI::otxn_generation() const
 {
-    auto& applyCtx = hookCtx.applyCtx;
-    auto j = applyCtx.app.journal("View");
+    auto const& applyCtx = hookCtx.applyCtx;
+    auto const& j = hookCtx.j;
 
     if (hookCtx.generation)
         return hookCtx.generation;
@@ -1530,6 +1604,18 @@ HookAPI::otxn_field(uint32_t field_id) const
 
     if (fieldType == sfInvalid)
         return Unexpected(INVALID_FIELD);
+
+    // fix20261005: on an emit failure callback the field is read from the
+    // original emitted transaction, so check presence there rather than on
+    // the ttEMIT_FAILURE pseudo (which carries sfLedgerSequence and
+    // sfTransactionHash the emitted txn lacks, and lacks most of its fields).
+    if (hookCtx.emitFailure &&
+        hookCtx.applyCtx.view().rules().enabled(fix20261005))
+    {
+        if (!hookCtx.emitFailure->isFieldPresent(fieldType))
+            return Unexpected(DOESNT_EXIST);
+        return &hookCtx.emitFailure->getField(fieldType);
+    }
 
     if (!hookCtx.applyCtx.tx.isFieldPresent(fieldType))
         return Unexpected(DOESNT_EXIST);
@@ -1639,8 +1725,8 @@ HookAPI::hook_hash(int32_t hook_no) const
     if (hook_no == -1)
         return hookCtx.result.hookHash;
 
-    std::shared_ptr<SLE> hookSLE =
-        hookCtx.applyCtx.view().peek(hookCtx.result.hookKeylet);
+    auto const& hookSLE =
+        hookCtx.applyCtx.view().read(hookCtx.result.hookKeylet);
     if (!hookSLE || !hookSLE->isFieldPresent(sfHooks))
         return Unexpected(INTERNAL_ERROR);
 
@@ -1718,10 +1804,10 @@ HookAPI::hook_param_set(
     if (paramName.size() < 1)
         return Unexpected(TOO_SMALL);
 
-    if (paramName.size() > hook::maxHookParameterKeySize())
+    if (paramName.size() > maxHookParameterKeySize)
         return Unexpected(TOO_BIG);
 
-    if (paramValue.size() > hook::maxHookParameterValueSize())
+    if (paramValue.size() > maxHookParameterValueSize)
         return Unexpected(TOO_BIG);
 
     if (hookCtx.result.overrideCount >= hook_api::max_params)
@@ -1829,7 +1915,7 @@ HookAPI::ledger_last_time() const
 Expected<uint256, HookReturnCode>
 HookAPI::ledger_nonce() const
 {
-    auto& view = hookCtx.applyCtx.view();
+    auto const& view = hookCtx.applyCtx.view();
     if (hookCtx.ledger_nonce_counter > hook_api::max_nonce)
         return Unexpected(TOO_MANY_NONCES);
 
@@ -1845,6 +1931,147 @@ HookAPI::ledger_nonce() const
     return hash;
 }
 
+// featureRNG
+//
+// The ledger's RNG state lives in the Random object. The ttENTROPY
+// transactions applied at the start of the ledger seed it from validator
+// reveals; after that every draw from any Hook replaces it with
+// H(step, state). So the state iterates between API calls, between Hook
+// executions and between transactions, including transactions that end in a
+// tec: ApplyContext::discard keeps the advance, so a rollback cannot preserve
+// an RNG state for whatever executes next.
+//
+// No Hook can read the state, so none can work out what a later draw will
+// return, even one that ran earlier in the same transaction: slot_set and
+// ledger_keylet refuse the Random object, slot_set refuses ttENTROPY
+// transactions, the object is left out of provisional metadata (meta_slot),
+// and its state and commitment fields are never written to any metadata.
+//
+// Each draw returns H(output, state, txid, hook account, hook hash, chain
+// position, strong, callback, wasm param). Those extra inputs keep outputs
+// distinct for different executions even if they somehow saw the same state.
+//
+// The state the transaction's first draw saw is written to the transaction's
+// final metadata (sfRandomData), never its provisional metadata.
+Expected<uint256, HookReturnCode>
+HookAPI::rng_next() const
+{
+    static constexpr std::uint32_t rngOutputTag = 0x524E474F;  // 'RNGO'
+    static constexpr std::uint32_t rngStepTag = 0x524E4749;    // 'RNGI'
+
+    auto& applyCtx = hookCtx.applyCtx;
+    auto& view = applyCtx.view();
+
+    if (!view.rules().enabled(featureRNG))
+        return Unexpected(TOO_LITTLE_ENTROPY);
+
+    if (hookCtx.rng_draws >= hook_api::max_rng_draws)
+        return Unexpected(TOO_MANY_NONCES);
+
+    auto sle = view.peek(keylet::random());
+    if (!sle)
+        return Unexpected(TOO_LITTLE_ENTROPY);
+
+    // A closed ledger may only draw on its own seed. Open ledger application
+    // is a preview, so it may run on the last closed ledger's state; the
+    // final result is decided when the ledger closes.
+    auto const seq = view.seq();
+    auto const seededFor = sle->getFieldU32(sfLedgerSequence);
+    if (seededFor != seq && !(view.open() && seededFor + 1 == seq))
+        return Unexpected(TOO_LITTLE_ENTROPY);
+
+    // At least 80% of the UNLReport must have contributed (at least one
+    // validator if there is no UNLReport). Both fields are 16 bits on the
+    // ledger; they are widened here so the scaled comparison cannot overflow.
+    std::uint32_t const count = sle->getFieldU16(sfEntropyCount);
+    std::uint32_t const denominator = sle->getFieldU16(sfEntropyDenominator);
+    if (count == 0 || count * 5 < denominator * 4)
+        return Unexpected(TOO_LITTLE_ENTROPY);
+
+    uint256 const state = sle->getFieldH256(sfRandomData);
+
+    if (auto* avi = dynamic_cast<ApplyViewImpl*>(&view))
+        avi->setRandomData(state);
+
+    auto const& hr = hookCtx.result;
+    uint256 const out = ripple::sha512Half(
+        rngOutputTag,
+        state,
+        applyCtx.tx.getTransactionID(),
+        hr.account,
+        hr.hookHash,
+        static_cast<std::uint8_t>(hr.hookChainPosition),
+        static_cast<std::uint8_t>(hr.isStrong ? 1 : 0),
+        static_cast<std::uint8_t>(hr.isCallback ? 1 : 0),
+        hr.wasmParam);
+
+    sle->setFieldH256(sfRandomData, ripple::sha512Half(rngStepTag, state));
+    view.update(sle);
+
+    ++hookCtx.rng_draws;
+    return out;
+}
+
+Expected<uint64_t, HookReturnCode>
+HookAPI::dice(uint32_t sides) const
+{
+    if (sides == 0)
+        return Unexpected(INVALID_ARGUMENT);
+
+    auto const block = rng_next();
+    if (!block)
+        return Unexpected(block.error());
+
+    // Rejection sampling over big-endian 64-bit words, so every side is
+    // exactly equally likely. A word is rejected with probability below
+    // 2^-32, so the bound on blocks is never reached in practice; it only
+    // keeps the loop finite.
+    std::uint64_t const max = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t const excess = (max % sides + 1) % sides;  // 2^64 mod sides
+    std::uint64_t word = 0;
+    uint256 b = *block;
+    for (int i = 0; i < 16; ++i)
+    {
+        for (std::size_t w = 0; w < 4; ++w)
+        {
+            word = 0;
+            for (std::size_t k = 0; k < 8; ++k)
+                word = (word << 8) | b.data()[w * 8 + k];
+            if (word <= max - excess)
+                return word % sides;
+        }
+        b = ripple::sha512Half(b);
+    }
+    return word % sides;
+}
+
+Expected<Bytes, HookReturnCode>
+HookAPI::util_random(uint32_t len) const
+{
+    if (len == 0)
+        return Unexpected(TOO_SMALL);
+
+    if (len > 512)
+        return Unexpected(TOO_BIG);
+
+    auto block = rng_next();
+    if (!block)
+        return Unexpected(block.error());
+
+    Bytes out;
+    out.reserve(len);
+    uint256 b = *block;
+    while (true)
+    {
+        auto const n = std::min<std::size_t>(32, len - out.size());
+        out.insert(out.end(), b.data(), b.data() + n);
+        if (out.size() >= len)
+            break;
+        b = ripple::sha512Half(b);
+    }
+    return out;
+}
+
 Expected<Keylet, HookReturnCode>
 HookAPI::ledger_keylet(Keylet const& klLo, Keylet const& klHi) const
 {
@@ -1854,6 +2081,10 @@ HookAPI::ledger_keylet(Keylet const& klLo, Keylet const& klHi) const
 
     std::optional<ripple::uint256> found =
         hookCtx.applyCtx.view().succ(klLo.key, klHi.key.next());
+
+    // featureRNG: the RNG object is invisible to Hooks, even by key.
+    if (found && *found == keylet::random().key)
+        found = hookCtx.applyCtx.view().succ(*found, klHi.key.next());
 
     if (!found)
         return Unexpected(DOESNT_EXIST);
@@ -1874,7 +2105,7 @@ HookAPI::state_foreign(
     AccountID const& account) const
 {
     // first check if the requested state was previously cached this session
-    auto cacheEntryLookup = lookup_state_cache(account, ns, key);
+    auto const cacheEntryLookup = lookup_state_cache(account, ns, key);
     if (cacheEntryLookup)
     {
         auto const& cacheEntry = cacheEntryLookup->get();
@@ -1882,8 +2113,8 @@ HookAPI::state_foreign(
         return cacheEntry.second;
     }
 
-    auto hsSLE =
-        hookCtx.applyCtx.view().peek(keylet::hookState(account, key, ns));
+    auto const& hsSLE =
+        hookCtx.applyCtx.view().read(keylet::hookState(account, key, ns));
 
     if (!hsSLE)
         return Unexpected(DOESNT_EXIST);
@@ -1925,7 +2156,7 @@ HookAPI::state_foreign_set(
     if (!hasFix)
     {
         // first check if we've already modified this state
-        auto cacheEntry = lookup_state_cache(account, ns, key);
+        auto const cacheEntry = lookup_state_cache(account, ns, key);
         if (cacheEntry && cacheEntry->get().first)
         {
             // if a cache entry already exists and it has already been modified
@@ -2099,6 +2330,12 @@ HookAPI::slot_set(Bytes const& data, uint32_t slot_no) const
         if (kl->key == beast::zero)
             return Unexpected(DOESNT_EXIST);
 
+        // featureRNG: the RNG state must never be readable by a Hook, or an
+        // earlier Hook could compute what later draws will return. Matched on
+        // the key because a Hook-supplied keylet type can be ltANY.
+        if (kl->key == keylet::random().key)
+            return Unexpected(DOESNT_EXIST);
+
         auto const sle = hookCtx.applyCtx.view().read(*kl);
         if (!sle)
             return Unexpected(DOESNT_EXIST);
@@ -2107,6 +2344,9 @@ HookAPI::slot_set(Bytes const& data, uint32_t slot_no) const
     }
     else if (data.size() == 32)
     {
+        if (hookCtx.applyCtx.view().rules().enabled(fix20261005))
+            return Unexpected(INVALID_ARGUMENT);
+
         uint256 hash = uint256::fromVoid(data.data());
 
         ripple::error_code_i ec{ripple::error_code_i::rpcUNKNOWN};
@@ -2118,6 +2358,11 @@ HookAPI::slot_set(Bytes const& data, uint32_t slot_no) const
                 std::shared_ptr<ripple::TxMeta>>>(&hTx))
             slot_value = p->first->getSTransaction();
         else
+            return Unexpected(DOESNT_EXIST);
+
+        // featureRNG: validator reveals are never readable by Hooks.
+        if (*slot_value &&
+            (*slot_value)->getFieldU16(sfTransactionType) == ttENTROPY)
             return Unexpected(DOESNT_EXIST);
     }
     else
@@ -2179,7 +2424,7 @@ HookAPI::slot_subarray(
     bool copied = false;
     try
     {
-        ripple::STArray& parent_obj =
+        ripple::STArray const& parent_obj =
             const_cast<ripple::STBase&>(*hookCtx.slot[parent_slot].entry)
                 .downcast<ripple::STArray>();
 
@@ -2289,7 +2534,7 @@ HookAPI::slot_type(uint32_t slot_no, uint32_t flags) const
         return Unexpected(INTERNAL_ERROR);
     try
     {
-        ripple::STBase& obj = const_cast<ripple::STBase&>(
+        ripple::STBase const& obj = const_cast<ripple::STBase&>(
             *hookCtx.slot[slot_no].entry);  //.downcast<ripple::STBase>();
         if (flags == 0)
             return obj;
@@ -2323,7 +2568,7 @@ HookAPI::slot_float(uint32_t slot_no) const
 
     try
     {
-        ripple::STAmount& st_amt =
+        ripple::STAmount const& st_amt =
             const_cast<ripple::STBase&>(*hookCtx.slot[slot_no].entry)
                 .downcast<ripple::STAmount>();
 
@@ -2514,12 +2759,13 @@ HookAPI::float_multiply_internal_parts(
     int32_t exp2,
     bool neg2) const
 {
-    using namespace boost::multiprecision;
-    cpp_int mult = cpp_int(man1) * cpp_int(man2);
+    // man1 * man2 < 2^128, so the product and its truncating division are
+    // exact; the result is oversized iff it does not fit in uint64_t.
+    unsigned __int128 mult = static_cast<unsigned __int128>(man1) * man2;
     mult /= power_of_ten[15];
-    uint64_t man_out = static_cast<uint64_t>(mult);
-    if (mult > man_out)
+    if (mult > std::numeric_limits<uint64_t>::max())
         return Unexpected(XFL_OVERFLOW);
+    uint64_t man_out = static_cast<uint64_t>(mult);
 
     int32_t exp_out = exp1 + exp2 + 15;
     bool neg_out = (neg1 && !neg2) || (!neg1 && neg2);
@@ -2562,7 +2808,6 @@ HookAPI::mulratio_internal(
 inline Expected<uint64_t, HookReturnCode>
 HookAPI::float_divide_internal(uint64_t float1, uint64_t float2) const
 {
-    bool const hasFix = hookCtx.applyCtx.view().rules().enabled(fixFloatDivide);
     if (float2 == 0)
         return Unexpected(DIVISION_BY_ZERO);
     if (float1 == 0)
@@ -2612,16 +2857,9 @@ HookAPI::float_divide_internal(uint64_t float1, uint64_t float2) const
     while (man2 > 0)
     {
         int i = 0;
-        if (hasFix)
-        {
-            for (; man1 >= man2; man1 -= man2, ++i)
-                ;
-        }
-        else
-        {
-            for (; man1 > man2; man1 -= man2, ++i)
-                ;
-        }
+
+        for (; man1 >= man2; man1 -= man2, ++i)
+            ;
 
         man3 *= 10;
         man3 += i;
@@ -2710,15 +2948,15 @@ HookAPI::lookup_state_cache(
     uint256 const& ns,
     uint256 const& key) const
 {
-    auto& stateMap = hookCtx.result.stateMap;
+    auto const& stateMap = hookCtx.result.stateMap;
     if (stateMap.find(acc) == stateMap.end())
         return std::nullopt;
 
-    auto& stateMapAcc = std::get<3>(stateMap[acc]);
+    auto const& stateMapAcc = std::get<3>(stateMap.at(acc));
     if (stateMapAcc.find(ns) == stateMapAcc.end())
         return std::nullopt;
 
-    auto& stateMapNs = stateMapAcc[ns];
+    auto const& stateMapNs = stateMapAcc.at(ns);
 
     auto const& ret = stateMapNs.find(key);
 
@@ -2743,7 +2981,11 @@ HookAPI::set_state_cache(
     if (modified && stateMap.modified_entry_count >= max_state_modifications)
         return Unexpected(TOO_MANY_STATE_MODIFICATIONS);
 
-    bool const createNamespace = !view.exists(keylet::hookStateDir(acc, ns));
+    // only the two branches that may create a namespace need this, and the
+    // view is not modified between here and those points
+    auto const createNamespace = [&] {
+        return !view.exists(keylet::hookStateDir(acc, ns));
+    };
 
     if (stateMap.find(acc) == stateMap.end())
     {
@@ -2775,11 +3017,19 @@ HookAPI::set_state_cache(
         if (availableForReserves < hookStateScale && modified)
             return Unexpected(RESERVE_INSUFFICIENT);
 
+        // Prior to fix20261005 the first-account branch charged write
+        // resources (a state modification, a reserve slot and, if needed, a
+        // namespace slot) even when the entry was only being read into the
+        // cache (modified == false). Every other branch only charges for
+        // writes. With the fix, reads into the cache are free; a later write
+        // of the same key is charged by the existing-key branch below.
+        bool const chargeWrite = modified || !view.rules().enabled(fix20261005);
+
         int64_t namespaceCount = accSLE->isFieldPresent(sfHookNamespaces)
             ? accSLE->getFieldV256(sfHookNamespaces).size()
             : 0;
 
-        if (createNamespace)
+        if (chargeWrite && createNamespace())
         {
             // overflow should never ever happen but check anyway
             if (namespaceCount + 1 < namespaceCount)
@@ -2789,15 +3039,20 @@ HookAPI::set_state_cache(
                 return Unexpected(TOO_MANY_NAMESPACES);
         }
 
-        stateMap.modified_entry_count++;
+        if (chargeWrite)
+        {
+            stateMap.modified_entry_count++;
 
-        // sanity check
-        if (view.rules().enabled(featureExtendedHookState) &&
-            availableForReserves < hookStateScale)
-            return Unexpected(INTERNAL_ERROR);
+            // sanity check
+            if (view.rules().enabled(featureExtendedHookState) &&
+                availableForReserves < hookStateScale)
+                return Unexpected(INTERNAL_ERROR);
+
+            availableForReserves -= hookStateScale;
+        }
 
         stateMap[acc] = {
-            availableForReserves - hookStateScale,
+            availableForReserves,
             namespaceCount,
             hookStateScale,
             {{ns, {{key, {modified, data}}}}}};
@@ -2806,7 +3061,7 @@ HookAPI::set_state_cache(
 
     auto& availableForReserves = std::get<0>(stateMap[acc]);
     auto& namespaceCount = std::get<1>(stateMap[acc]);
-    auto& hookStateScale = std::get<2>(stateMap[acc]);
+    auto const& hookStateScale = std::get<2>(stateMap[acc]);
     auto& stateMapAcc = std::get<3>(stateMap[acc]);
     bool const canReserveNew = availableForReserves >= hookStateScale;
 
@@ -2817,7 +3072,7 @@ HookAPI::set_state_cache(
             if (!canReserveNew)
                 return Unexpected(RESERVE_INSUFFICIENT);
 
-            if (createNamespace)
+            if (createNamespace())
             {
                 // overflow should never ever happen but check anyway
                 if (namespaceCount + 1 < namespaceCount)
@@ -2992,7 +3247,7 @@ HookAPI::get_stobject_length(
             if (upto > end)
                 return Unexpected(pe_unexpected_end);
         }
-        else
+        else if (length > 240 && length < 255)
         {
             int b2 = *upto++;
             if (upto >= end)
@@ -3002,6 +3257,13 @@ HookAPI::get_stobject_length(
             length += 12481 + (b2 * 256) + *upto++;
             if (upto >= end)
                 return Unexpected(pe_unexpected_end);
+            // the encoder never writes a longer VL; match SerialIter
+            if (length > Serializer::kMaxValueOfLengthFor3ByteHeader)
+                return Unexpected(pe_unexpected_end);
+        }
+        else
+        {
+            return Unexpected(pe_unexpected_end);
         }
     }
     else if (
@@ -3040,7 +3302,18 @@ HookAPI::get_stobject_length(
     }
     else if (type == STI_AMOUNT) /* AMOUNT */
     {
-        length = (*upto >> 6 == 1) ? 8 : 48;
+        // The top bit marks an issued currency amount (48 bytes). With it
+        // clear the amount is native (8 bytes) whatever its sign, unless the
+        // MPT bit is set (1 byte of flags, 8 of value, 24 of issuance id).
+        // Testing for "positive and native" alone sized a negative native
+        // amount, and any MPT amount, as 48 bytes.
+        uint8_t const lead = *upto;
+        if (lead & 0x80U)
+            length = 48;
+        else if (lead & 0x20U)
+            length = 33;
+        else
+            length = 8;
         if (upto >= end)
             return Unexpected(pe_unexpected_end);
     }
@@ -3048,71 +3321,106 @@ HookAPI::get_stobject_length(
         type == STI_PATHSET && rules.enabled(featureHookAPISerializedType240))
     {
         length = 0;
+        bool terminated = false;
         while (upto + length < end)
         {
             // iterate Path step
-            while (*(upto + length) & 0x01 || *(upto + length) & 0x10 ||
-                   *(upto + length) & 0x20)
+            while (*(upto + length) & STPathElement::typeAccount ||
+                   *(upto + length) & STPathElement::typeCurrency ||
+                   *(upto + length) & STPathElement::typeIssuer)
             {
                 int flag = *(upto + length++);
                 // flag shoud be 0x01 or 0x10 or 0x20 or those union
-                if (flag == 0 || flag & ~(0x01 | 0x10 | 0x20))
+                if (flag == 0 ||
+                    flag &
+                        ~(STPathElement::typeAccount |
+                          STPathElement::typeCurrency |
+                          STPathElement::typeIssuer))
                     return Unexpected(pe_unexpected_end);
-                if (flag & 0x01)  // account
+                if (flag & STPathElement::typeAccount)  // account
                     length += 20;
-                if (flag & 0x10)  // currency
+                if (flag & STPathElement::typeCurrency)  // currency
                     length += 20;
-                if (flag & 0x20)  // issuer
+                if (flag & STPathElement::typeIssuer)  // issuer
                     length += 20;
 
+                if (rules.enabled(fix20260929) && upto + length >= end)
+                    return Unexpected(pe_unexpected_end);
+
                 int next_flag = *(upto + length);
-                if (next_flag == 0x00 || next_flag == 0xff)
+                if (next_flag == STPathElement::typeNone ||
+                    next_flag == STPathElement::typeBoundary)
                     // end of Path step
                     break;
             }
 
             // continue or end of Paths
             int lastflag = *(upto + length++);
-            if (lastflag == 0xff)
+            if (lastflag == STPathElement::typeBoundary)
                 continue;  // continue byte
-            else if (lastflag == 0x00)
+            else if (lastflag == STPathElement::typeNone)
+            {
+                terminated = true;
                 break;  // end byte
+            }
             else
                 return Unexpected(pe_unexpected_end);
         }
         if (upto >= end)
             return Unexpected(pe_unexpected_end);
+        if (rules.enabled(fix20260929) && !terminated)
+            return Unexpected(pe_unexpected_end);
     }
     else if (type == STI_ISSUE)
     {
+        bool const fix = rules.enabled(fix20260929);
         auto zero20 = std::array<char, 20>{0};
         // if first 20 byte is all zeros return 20
         // else return 40
+        if (fix && end - upto < 20)
+            return Unexpected(pe_unexpected_end);
         if (memcmp(upto, zero20.data(), 20) == 0)
             length = 20;
+        // MPT is not supported yet
+        // else if (
+        //     fix && end - upto >= 40 &&
+        //     memcmp(upto + 20, noAccount().data(), 20) == 0)
+        //     length = 44;  // MPT: Issuer + noAccount + Sequence
         else
             length = 40;
     }
     else if (type == STI_XCHAIN_BRIDGE)
     {
+        bool const fix = rules.enabled(fix20260929);
         auto zero20 = std::array<char, 20>{0};
-        // Lock Chain
-        length = 1;    // Door Account1 prefix length
-        length += 20;  // Door Account1 length
-        // Door Issue1
-        if (memcmp(upto + length, zero20.data(), 20) == 0)
-            length += 20;  // only Currency
-        else
-            length += 40;  // Currency and Issue
+        length = 0;
+        for (int i = 0; i < 2; ++i)  // Locking Chain, Issuing Chain
+        {
+            // Door Account
+            if (!fix)
+                length += 21;
+            else if (end - upto <= length)
+                return Unexpected(pe_unexpected_end);
+            else if (upto[length] == 0)
+                length += 1;  // default (empty) account
+            else if (upto[length] == 20)
+                length += 21;
+            else
+                return Unexpected(pe_unexpected_end);
 
-        // Issuing Chain
-        length += 1;   // Door Account2 prefix length
-        length += 20;  // Door Account2 length
-        // Door Issue2
-        if (memcmp(upto + length, zero20.data(), 20) == 0)
-            length += 20;  // only Currency
-        else
-            length += 40;  // Currency and Issue
+            // Door Issue
+            if (fix && end - upto < length + 20)
+                return Unexpected(pe_unexpected_end);
+            if (memcmp(upto + length, zero20.data(), 20) == 0)
+                length += 20;  // only Currency
+            // MPT is not supported yet
+            // else if (
+            //     fix && end - upto >= length + 40 &&
+            //     memcmp(upto + length + 20, noAccount().data(), 20) == 0)
+            //     length += 44;  // MPT: Issuer + noAccount + Sequence
+            else
+                length += 40;  // Currency and Issuer
+        }
     }
 
     if (length > -1)
@@ -3129,6 +3437,10 @@ HookAPI::get_stobject_length(
             length,
             payload_start,
             payload_length);
+
+        if (rules.enabled(fix20260929) && length > end - upto)
+            return Unexpected(pe_unexpected_end);
+
         return length + (upto - start);
     }
 
@@ -3163,8 +3475,10 @@ HookAPI::get_stobject_length(
             if (upto >= end)
                 return Unexpected(pe_unexpected_end);
 
-            if ((*upto == 0xE1U && type == 0xEU) ||  // STI_OBJECT Maker
-                (*upto == 0xF1U && type == 0xFU))    // STI_ARRAY Maker
+            if ((type == STI_OBJECT &&
+                 *upto == (STI_OBJECT << 4 | 0x1U)) ||  // STI_OBJECT End Maker
+                (type == STI_ARRAY &&
+                 *upto == (STI_ARRAY << 4 | 0x1U)))  // STI_ARRAY EndMaker
             {
                 payload_length = upto - start - payload_start;
                 upto++;

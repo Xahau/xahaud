@@ -3,6 +3,9 @@
 
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpl/hook/Enum.h>
+#include <xrpl/protocol/IOUAmount.h>
+#include <xrpl/protocol/Keylet.h>
+#include <xrpl/protocol/STTx.h>
 #include <cfenv>
 
 namespace hook {
@@ -357,6 +360,10 @@ public:
     Expected<uint64_t, HookReturnCode>
     etxn_fee_base(Slice const& txBlob) const;
 
+    // etxn_fee_base() for a txn that is already parsed
+    Expected<uint64_t, HookReturnCode>
+    etxn_fee_base_impl(STTx const& stpTrans) const;
+
     Expected<uint64_t, HookReturnCode>
     etxn_details(uint8_t* out_ptr) const;
 
@@ -490,6 +497,16 @@ public:
 
     Expected<uint256, HookReturnCode>
     ledger_nonce() const;
+
+    /// RNG APIs (featureRNG)
+
+    // A uniform integer in [0, sides).
+    Expected<uint64_t, HookReturnCode>
+    dice(uint32_t sides) const;
+
+    // len (1 to 512) random bytes.
+    Expected<Bytes, HookReturnCode>
+    util_random(uint32_t len) const;
 
     Expected<Keylet, HookReturnCode>
     ledger_keylet(Keylet const& klLo, Keylet const& klHi) const;
@@ -630,6 +647,10 @@ private:
         Rules const& rules,
         int recursion_depth = 0)  // used internally
         const;
+
+    // featureRNG: advance the ledger's RNG state and return one output block.
+    Expected<uint256, HookReturnCode>
+    rng_next() const;
 };
 
 }  // namespace hook

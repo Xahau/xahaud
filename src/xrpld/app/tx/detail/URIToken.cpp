@@ -20,6 +20,7 @@
 #include <xrpld/app/ledger/Ledger.h>
 #include <xrpld/app/tx/detail/URIToken.h>
 #include <xrpl/basics/Log.h>
+#include <xrpl/basics/UTF8.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Quality.h>
@@ -29,17 +30,19 @@
 
 namespace ripple {
 
+std::uint32_t
+URIToken::getFlagsMask(PreflightContext const& ctx)
+{
+    auto const tt = ctx.tx.getTxnType();
+    if (tt == ttURITOKEN_MINT)
+        return tfURITokenMintMask;
+
+    return tfURITokenNonMintMask;
+}
+
 NotTEC
 URIToken::preflight(PreflightContext const& ctx)
 {
-    if (!ctx.rules.enabled(featureURIToken))
-        return temDISABLED;
-
-    NotTEC const ret{preflight1(ctx)};
-    if (!isTesSuccess(ret))
-        return ret;
-
-    uint32_t flags = ctx.tx.getFlags();
     auto const tt = ctx.tx.getTxnType();
 
     // the validation for amount is the same regardless of which txn is appears
@@ -50,14 +53,14 @@ URIToken::preflight(PreflightContext const& ctx)
 
         if (!isLegalNet(amt) || amt.signum() < 0)
         {
-            JLOG(ctx.j.warn()) << "Malformed transaction. Negative or "
-                                  "invalid amount/currency specified.";
+            JLOG(ctx.j.trace()) << "Malformed transaction. Negative or "
+                                   "invalid amount/currency specified.";
             return temBAD_AMOUNT;
         }
 
         if (isBadCurrency(amt.getCurrency()))
         {
-            JLOG(ctx.j.warn()) << "Malformed transaction. Bad currency.";
+            JLOG(ctx.j.trace()) << "Malformed transaction. Bad currency.";
             return temBAD_CURRENCY;
         }
 
@@ -70,9 +73,9 @@ URIToken::preflight(PreflightContext const& ctx)
             }
             else
             {
-                JLOG(ctx.j.warn()) << "Malformed transaction. "
-                                   << "If no sell-to destination is specified "
-                                      "then a non-zero price must be set.";
+                JLOG(ctx.j.trace()) << "Malformed transaction. "
+                                    << "If no sell-to destination is specified "
+                                       "then a non-zero price must be set.";
                 return temMALFORMED;
             }
         }
@@ -90,42 +93,20 @@ URIToken::preflight(PreflightContext const& ctx)
     {
         auto const uri = ctx.tx.getFieldVL(sfURI);
 
-        if (uri.size() < 1 || uri.size() > 256)
+        if (uri.size() < 1 || uri.size() > maxURITokenURILength)
         {
-            JLOG(ctx.j.warn())
+            JLOG(ctx.j.trace())
                 << "Malformed transaction. URI must be at least 1 "
                    "character and no more than 256 characters.";
             return temMALFORMED;
         }
 
-        if (!validateUTF8(uri))
+        if (!isValidUTF8(makeSlice(uri)))
         {
-            JLOG(ctx.j.warn()) << "Malformed transaction. URI must be a "
-                                  "valid utf-8 string.";
+            JLOG(ctx.j.trace()) << "Malformed transaction. URI must be a "
+                                   "valid utf-8 string.";
             return temMALFORMED;
         }
-    }
-
-    switch (tt)
-    {
-        case ttURITOKEN_MINT: {
-            if (flags & tfURITokenMintMask)
-                return temINVALID_FLAG;
-            break;
-        }
-
-        case ttURITOKEN_CANCEL_SELL_OFFER:
-        case ttURITOKEN_BURN:
-        case ttURITOKEN_BUY:
-        case ttURITOKEN_CREATE_SELL_OFFER: {
-            if (flags & tfURITokenNonMintMask)
-                return temINVALID_FLAG;
-
-            break;
-        }
-
-        default:
-            return tefINTERNAL;
     }
 
     // specifying self as a destination is always an error
@@ -133,7 +114,7 @@ URIToken::preflight(PreflightContext const& ctx)
         ctx.tx.getAccountID(sfAccount) == ctx.tx.getAccountID(sfDestination))
         return temREDUNDANT;
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER
@@ -166,8 +147,9 @@ URIToken::preclaim(PreclaimContext const& ctx)
         sleOwner = ctx.view.read(keylet::account(*owner));
         if (!sleOwner)
         {
-            JLOG(ctx.j.warn()) << "Malformed transaction: owner of URIToken is "
-                                  "not in the ledger.";
+            JLOG(ctx.j.trace())
+                << "Malformed transaction: owner of URIToken is "
+                   "not in the ledger.";
             return tecNO_ENTRY;
         }
     }
@@ -355,8 +337,9 @@ URIToken::doApply()
 
         if (!sleOwner)
         {
-            JLOG(j.warn()) << "Malformed transaction: owner of URIToken is not "
-                              "in the ledger.";
+            JLOG(j.trace())
+                << "Malformed transaction: owner of URIToken is not "
+                   "in the ledger.";
             return tecNO_ENTRY;
         }
     }
@@ -559,7 +542,7 @@ URIToken::doApply()
             // happens they should top up their account before selling!
             if (!hasSufficientReserve(sleOwner))
             {
-                JLOG(j.warn())
+                JLOG(j.trace())
                     << "URIToken: seller " << *owner
                     << " has insufficient reserve to allow purchase!";
                 return tecINSUF_RESERVE_SELLER;
