@@ -9,6 +9,7 @@
 #include <xrpl/protocol/STParsedJSON.h>
 #include <algorithm>
 #include <limits>
+#include <map>
 
 namespace hook {
 
@@ -419,13 +420,24 @@ HookAPI::sto_emplace(
 
 /// etxn APIs
 Expected<Bytes, HookReturnCode>
-HookAPI::prepare(Slice const& txBlob) const
+HookAPI::prepare(Slice const& txBlob, uint32_t write_len) const
 {
     auto const& applyCtx = hookCtx.applyCtx;
     auto const& j = hookCtx.j;
 
     if (hookCtx.expected_etxn_count < 0)
         return Unexpected(PREREQUISITE_NOT_MET);
+
+    bool const fixWriteLen =
+        applyCtx.view().rules().enabled(fixHookPrepareWriteLen);
+
+    // prepare() allocates an emit nonce when the input has no EmitDetails.
+    // Remember the nonce state so a TOO_SMALL return below can undo it and
+    // the hook can retry with a larger buffer.
+    auto const savedNonceCounter = hookCtx.emit_nonce_counter;
+    std::map<ripple::uint256, bool> savedNonceUsed;
+    if (fixWriteLen)
+        savedNonceUsed = hookCtx.nonce_used;
 
     Json::Value json;
 
@@ -529,6 +541,16 @@ HookAPI::prepare(Slice const& txBlob) const
         Serializer s;
         obj.add(s);
         tx_blob = s.getData();
+    }
+
+    // fixHookPrepareWriteLen: don't write past the end of the caller's
+    // buffer. Without the fix, write_len is ignored and the whole prepared
+    // blob is returned.
+    if (fixWriteLen && tx_blob.size() > write_len)
+    {
+        hookCtx.emit_nonce_counter = savedNonceCounter;
+        hookCtx.nonce_used = std::move(savedNonceUsed);
+        return Unexpected(TOO_SMALL);
     }
 
     return tx_blob;
