@@ -507,6 +507,7 @@ public:
             "account_lines",
             R"({"account": ")" + alice.human() + R"(", "limit": 1})");
         BEAST_EXPECT(!aliceLines[jss::result].isMember(jss::error_message));
+        foundLines += aliceLines[jss::result][jss::lines].size();
         while (aliceLines[jss::result].isMember(jss::marker))
         {
             std::string const marker =
