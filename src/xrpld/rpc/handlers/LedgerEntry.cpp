@@ -774,10 +774,52 @@ parseURIToken(Json::Value const& params, Json::StaticString const fieldName)
         return LedgerEntryHelpers::invalidFieldError(
             "malformedRequest", jss::uri, "string");
 
-    auto const strUri = params[jss::uri].asString();
-    Blob raw = Blob(strUri.begin(), strUri.end());
+    // "<uri>#seq-<n>" names a member of a sequential series; an explicit
+    // seq field may also be given, but they must agree
+    auto [raw, seq] = RPC::splitURITokenURI(params[jss::uri].asString());
+    if (params.isMember(jss::seq))
+    {
+        auto const explicitSeq = LedgerEntryHelpers::requiredUInt32(
+            params, jss::seq, "malformedRequest");
+        if (!explicitSeq)
+            return Unexpected(explicitSeq.error());
 
-    return keylet::uritoken(*id, raw).key;
+        if (seq != 0 && *explicitSeq != seq)
+            return LedgerEntryHelpers::malformedError(
+                "malformedRequest", "seq does not match uri #seq-<n> suffix");
+
+        seq = *explicitSeq;
+    }
+
+    return keylet::uritoken(*id, raw, seq).key;
+}
+
+static Expected<uint256, Json::Value>
+parseURITokenSeries(
+    Json::Value const& params,
+    Json::StaticString const fieldName)
+{
+    if (!params.isObject())
+    {
+        return parseObjectID(params, fieldName);
+    }
+
+    auto const id = LedgerEntryHelpers::requiredAccountID(
+        params, jss::account, "malformedAddress");
+    if (!id)
+        return Unexpected(id.error());
+
+    if (!params.isMember(jss::uri) || params[jss::uri].isNull())
+        return LedgerEntryHelpers::missingFieldError(jss::uri);
+
+    if (!params[jss::uri].isString())
+        return LedgerEntryHelpers::invalidFieldError(
+            "malformedRequest", jss::uri, "string");
+
+    // a "#seq-<n>" fragment is ignored: the header is the same for all
+    auto const raw = RPC::splitURITokenURI(params[jss::uri].asString()).first;
+
+    return keylet::uritokenSeries(*id, raw).key;
 }
 
 static Expected<uint256, Json::Value>
@@ -949,7 +991,31 @@ doLedgerEntry(RPC::JsonContext& context)
         return RPC::make_error(rpcENTRY_NOT_FOUND);
     }
 
-    auto const sleNode = lpLedger->read(keylet::unchecked(uNodeIndex));
+    auto sleNode = lpLedger->read(keylet::unchecked(uNodeIndex));
+
+    // a uri ending in "#seq-<n>" was read as sequence notation; if no such
+    // member exists, fall back to a legacy token (minted before the
+    // amendment reserved the suffix) whose literal URI is that string
+    if (!sleNode && expectedType == ltURI_TOKEN)
+    {
+        auto const& p = context.params[jss::uri_token];
+        if (p.isObject() && p.isMember(jss::account) && p.isMember(jss::uri) &&
+            p[jss::uri].isString())
+        {
+            auto const uri = p[jss::uri].asString();
+            auto const id = parseBase58<AccountID>(p[jss::account].asString());
+            if (id && hasURITokenSeqSuffix(makeSlice(uri)))
+            {
+                Blob const raw(uri.begin(), uri.end());
+                auto const literal = keylet::uritoken(*id, raw);
+                if (auto const sle = lpLedger->read(literal))
+                {
+                    uNodeIndex = literal.key;
+                    sleNode = sle;
+                }
+            }
+        }
+    }
 
     bool bNodeBinary = false;
     if (context.params.isMember(jss::binary))
