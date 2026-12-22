@@ -157,9 +157,13 @@ enum error_code_i {
     // Simulate
     rpcTX_SIGNED = 97,
 
+    // ledger_entry
+    rpcENTRY_NOT_FOUND = 98,
+    rpcUNEXPECTED_LEDGER_TYPE = 99,
+
     // Lite mode: the object is not among the watched keys, so this node
     // does not hold it
-    rpcLITE_NOT_WATCHED = 98,
+    rpcLITE_NOT_WATCHED = 100,
 
     rpcLAST = rpcLITE_NOT_WATCHED  // rpcLAST should always equal the last code.
 };
