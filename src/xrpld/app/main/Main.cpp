@@ -18,6 +18,7 @@
 //==============================================================================
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/main/DBInit.h>
+#include <xrpld/app/misc/HotPatchManager.h>
 #include <xrpld/app/rdb/Vacuum.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/core/ConfigSections.h>
@@ -60,6 +61,8 @@
 #if BOOST_OS_WINDOWS
 #include <sys/timeb.h>
 #include <sys/types.h>
+#else
+#include <unistd.h>
 #endif
 
 // Do we know the platform we're compiling on? If you're adding new platforms
@@ -155,6 +158,7 @@ printHelp(const po::options_description& desc)
            "     deposit_authorized <source_account> <destination_account> "
            "[<ledger> [<credentials>, ...]]\n"
            "     feature [<feature> [accept|reject]]\n"
+           "     hotpatch [accept|reject <patchid>]\n"
            "     fetch_info [clear]\n"
            "     gateway_balances [<ledger>] <issuer_account> [ <hotwallet> [ "
            "<hotwallet> ]]\n"
@@ -880,6 +884,18 @@ run(int argc, char** argv)
 
         // Block until we get a stop RPC.
         app->run();
+
+        if (HotPatchManager::restartRequested())
+        {
+            // A hot patch could not be applied to the running process. A
+            // starting process applies it before anything else, so become
+            // one: same binary, same arguments, same pid.
+            app.reset();
+#if !BOOST_OS_WINDOWS
+            ::execv("/proc/self/exe", argv);
+#endif
+            // Still here: carry on and exit, the supervisor can restart us.
+        }
 
         return 0;
     }

@@ -53,6 +53,7 @@ class PerfLog;
 
 // VFALCO TODO Fix forward declares required for header dependency loops
 class AmendmentTable;
+class HotPatchManager;
 
 template <
     class Key,
@@ -180,6 +181,8 @@ public:
     cachedSLEs() = 0;
     virtual AmendmentTable&
     getAmendmentTable() = 0;
+    virtual HotPatchManager&
+    getHotPatchManager() = 0;
     virtual HashRouter&
     getHashRouter() = 0;
     virtual LoadFeeTrack&

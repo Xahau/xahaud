@@ -31,6 +31,7 @@
 #include <xrpl/hook/Enum.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/HotPatch.h>
 #include <xrpl/protocol/PayChan.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Sign.h>
@@ -8510,6 +8511,131 @@ private:
 
             testTSHStrongWeak(env, txHash, tshNONE, __LINE__);
         }
+    }
+
+    // A HotPatchPropose for one image whose blob is 20000 bytes of zeroes:
+    // more than one page, so that storing the first page does not complete
+    // the blob and nothing has to match its digest.
+    static Json::Value
+    hotPatchPropose(jtx::Account const& account, uint256& patchID)
+    {
+        uint256 const imageID{1u};
+        uint256 const digest{2u};
+        std::uint32_t const size = 20000;
+        patchID =
+            hotpatch::patchID(std::nullopt, {}, {{imageID, digest, size}});
+
+        Json::Value image;
+        image[sfImageID.jsonName] = to_string(imageID);
+        image[sfDigest.jsonName] = to_string(digest);
+        image[sfHotPatchSize.jsonName] = size;
+        Json::Value entry;
+        entry[sfHotPatchImage.jsonName] = image;
+
+        Json::Value jv;
+        jv[jss::TransactionType] = jss::HotPatchPropose;
+        jv[jss::Account] = account.human();
+        jv[sfHotPatchImages.jsonName] = Json::arrayValue;
+        jv[sfHotPatchImages.jsonName].append(entry);
+        return jv;
+    }
+
+    void
+    testHotPatchProposeTSH(FeatureBitset features)
+    {
+        testcase("hot patch propose tsh");
+
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        // otxn: account
+        // tsh account
+        // w/s: strong
+        for (bool const testStrong : {true, false})
+        {
+            test::jtx::Env env{
+                *this,
+                network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+                features};
+
+            auto const account = Account("alice");
+            env.fund(XRP(1000), account);
+            env.close();
+
+            if (!testStrong)
+                addWeakTSH(env, account);
+
+            // set tsh hook
+            setTSHHook(env, account, testStrong);
+
+            // propose
+            uint256 patchID;
+            env(hotPatchPropose(account, patchID),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
+            env.close();
+
+            // verify tsh hook triggered
+            testTSHStrongWeak(env, tshSTRONG, __LINE__);
+        }
+    }
+
+    void
+    testHotPatchDataTSH(FeatureBitset features)
+    {
+        testcase("hot patch data tsh");
+
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        // otxn: account
+        // tsh account
+        // w/s: strong
+        for (bool const testStrong : {true, false})
+        {
+            test::jtx::Env env{
+                *this,
+                network::makeNetworkConfig(21337, "10", "1000000", "200000"),
+                features};
+
+            auto const account = Account("alice");
+            env.fund(XRP(1000), account);
+            env.close();
+
+            uint256 patchID;
+            env(hotPatchPropose(account, patchID),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
+            env.close();
+
+            if (!testStrong)
+                addWeakTSH(env, account);
+
+            // set tsh hook
+            setTSHHook(env, account, testStrong);
+
+            // the first page of the blob
+            Json::Value jv;
+            jv[jss::TransactionType] = jss::HotPatchData;
+            jv[jss::Account] = account.human();
+            jv[sfHotPatchID.jsonName] = to_string(patchID);
+            jv[sfImageID.jsonName] = to_string(uint256{1u});
+            jv[sfBlob.jsonName] = std::string(2 * hotpatch::dataPageSize, '0');
+            env(jv, fee(XRP(1)), ter(tesSUCCESS));
+            env.close();
+
+            // verify tsh hook triggered
+            testTSHStrongWeak(env, tshSTRONG, __LINE__);
+        }
+    }
+
+    void
+    testEnableHotPatchTSH(FeatureBitset features)
+    {
+        testcase("enable hot patch tsh");
+
+        // pseudo transaction
+        pass();
     }
 
     void

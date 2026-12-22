@@ -504,6 +504,9 @@ public:
     bool
     isSupported(uint256 const& amendment) const override;
 
+    void
+    markHotPatched(uint256 const& amendment, std::string const& name) override;
+
     bool
     hasUnsupportedEnabled() const override;
 
@@ -868,6 +871,30 @@ AmendmentTableImpl::isSupported(uint256 const& amendment) const
     std::lock_guard lock(mutex_);
     AmendmentState const* s = get(amendment, lock);
     return s && s->supported;
+}
+
+void
+AmendmentTableImpl::markHotPatched(
+    uint256 const& amendment,
+    std::string const& name)
+{
+    std::lock_guard lock(mutex_);
+    AmendmentState& s = add(amendment, lock);
+    if (s.supported)
+        return;
+
+    s.supported = true;
+    if (s.name.empty())
+        s.name = name;
+
+    JLOG(j_.warn()) << "Amendment " << amendment << " is now supported through "
+                    << name;
+
+    // It may have been the only thing this server lacked.
+    unsupportedEnabled_ = std::any_of(
+        amendmentMap_.begin(), amendmentMap_.end(), [](auto const& e) {
+            return e.second.enabled && !e.second.supported;
+        });
 }
 
 bool

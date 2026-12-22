@@ -122,6 +122,21 @@ UNLReport() noexcept;
 Keylet const&
 random() noexcept;
 
+/** The (fixed) index of the object listing the voted hot patches. */
+Keylet const&
+hotPatches() noexcept;
+
+/** A hot patch. */
+Keylet
+hotPatch(uint256 const& patchID) noexcept;
+
+/** One page of the blob a hot patch carries for an image. */
+Keylet
+hotPatchPage(
+    uint256 const& patchID,
+    uint256 const& imageID,
+    std::uint32_t page) noexcept;
+
 /** The beginning of an order book */
 struct book_t
 {

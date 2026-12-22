@@ -463,6 +463,70 @@ parseHookState(Json::Value const& params, Json::StaticString const fieldName)
     return keylet::hookState(*account, *key, *namespaceId).key;
 }
 
+// featureHotPatch: a patch is selected by its PatchID.
+static Expected<uint256, Json::Value>
+parseHotPatch(Json::Value const& params, Json::StaticString const fieldName)
+{
+    if (!params.isObject())
+    {
+        return parseObjectID(params, fieldName);
+    }
+
+    auto const id = LedgerEntryHelpers::requiredUInt256(
+        params, jss::patch_id, "malformedRequest");
+    if (!id)
+        return Unexpected(id.error());
+
+    return keylet::hotPatch(*id).key;
+}
+
+// featureHotPatch: a page of a blob is selected by the PatchID, the ImageID
+// the blob is for, and the page number.
+static Expected<uint256, Json::Value>
+parseHotPatchPage(Json::Value const& params, Json::StaticString const fieldName)
+{
+    if (!params.isObject())
+    {
+        return parseObjectID(params, fieldName);
+    }
+
+    auto const id = LedgerEntryHelpers::requiredUInt256(
+        params, jss::patch_id, "malformedRequest");
+    if (!id)
+        return Unexpected(id.error());
+
+    auto const image = LedgerEntryHelpers::requiredUInt256(
+        params, jss::image_id, "malformedRequest");
+    if (!image)
+        return Unexpected(image.error());
+
+    auto const page = LedgerEntryHelpers::requiredUInt32(
+        params, jss::page, "malformedRequest");
+    if (!page)
+        return Unexpected(page.error());
+
+    return keylet::hotPatchPage(*id, *image, *page).key;
+}
+
+// featureHotPatch: the HotPatches object is a singleton, so
+// `"hot_patches": true` selects it.
+static Expected<uint256, Json::Value>
+parseHotPatches(Json::Value const& params, Json::StaticString const fieldName)
+{
+    if (params.isBool() && params.asBool())
+    {
+        return keylet::hotPatches().key;
+    }
+
+    if (params.isString())
+    {
+        return parseObjectID(params, fieldName, "hex string");
+    }
+
+    return LedgerEntryHelpers::invalidFieldError(
+        "malformedRequest", fieldName, "hex string or true");
+}
+
 static Expected<uint256, Json::Value>
 parseImportVLSequence(
     Json::Value const& params,

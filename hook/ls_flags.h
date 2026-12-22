@@ -71,5 +71,9 @@ enum ltMPTOKEN {
 enum ltCREDENTIAL {
     lsfAccepted = 0x00010000,
 };
+enum ltHOT_PATCH {
+    lsfHotPatchArmed = 0x00010000,
+    lsfHotPatchActive = 0x00020000,
+};
 
 #endif // HOOKLSFLAGS_INCLUDED

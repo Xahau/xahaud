@@ -763,6 +763,33 @@ TRANSACTION(ttPERMISSIONED_DOMAIN_DELETE, 72, PermissionedDomainDelete,
     {sfDomainID, soeREQUIRED},
 }))
 
+/** featureHotPatch: store the next page of one image's blob. */
+#if TRANSACTION_INCLUDE
+#   include <xrpld/app/tx/detail/HotPatch.h>
+#endif
+TRANSACTION(ttHOT_PATCH_DATA, 86, HotPatchData,
+    featureHotPatch,
+    ({
+    {sfHotPatchID, soeREQUIRED},
+    {sfImageID, soeREQUIRED},
+    {sfBlob, soeREQUIRED},
+}))
+
+/** featureHotPatch: propose a hot patch, or with tfHotPatchWithdraw remove
+    a proposal. */
+#if TRANSACTION_INCLUDE
+#   include <xrpld/app/tx/detail/HotPatch.h>
+#endif
+TRANSACTION(ttHOT_PATCH_PROPOSE, 87, HotPatchPropose,
+    featureHotPatch,
+    ({
+    {sfHotPatchID, soeOPTIONAL},
+    {sfAmendment, soeOPTIONAL},
+    {sfAmendments, soeOPTIONAL},
+    {sfURI, soeOPTIONAL},
+    {sfHotPatchImages, soeOPTIONAL},
+}))
+
 /** featureRNG: a validator's entropy contribution for one ledger.
 
     Each proposing UNLReport validator places exactly one of these in its own
@@ -950,4 +977,16 @@ TRANSACTION(ttUNL_REPORT, 104, UNLReport,
     {sfLedgerSequence, soeREQUIRED},
     {sfActiveValidator, soeOPTIONAL},
     {sfImportVLKey, soeOPTIONAL},
+}))
+
+/** featureHotPatch: this system-generated transaction type records the
+    outcome of the validators' vote on a hot patch. Exactly one of
+    tfGotMajority, tfLostMajority, tfHotPatchArm and tfHotPatchActivate is
+    set.
+ */
+TRANSACTION(ttHOT_PATCH_ENABLE, 105, EnableHotPatch,
+    featureHotPatch,
+    ({
+    {sfLedgerSequence, soeREQUIRED},
+    {sfHotPatchID, soeREQUIRED},
 }))

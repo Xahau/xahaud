@@ -76,6 +76,14 @@ private:
 
     TER
     applyEntropy();
+
+    TER
+    applyHotPatch();
+
+    // Add `amendment` to the ledger's enabled amendments. Returns false if
+    // it was already there.
+    bool
+    enableAmendment(uint256 const& amendment);
 };
 
 using EnableAmendment = Change;
@@ -84,6 +92,7 @@ using UNLModify = Change;
 using EmitFailure = Change;
 using UNLReport = Change;
 using Entropy = Change;
+using EnableHotPatch = Change;
 
 }  // namespace ripple
 

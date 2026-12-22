@@ -67,6 +67,9 @@ STValidation::validationFormat()
         {sfBaseFeeDrops,          soeOPTIONAL},
         {sfReserveBaseDrops,      soeOPTIONAL},
         {sfReserveIncrementDrops, soeOPTIONAL},
+        // featureHotPatch
+        {sfImageID,             soeOPTIONAL},
+        {sfHotPatches,          soeOPTIONAL},
     };
     // clang-format on
 

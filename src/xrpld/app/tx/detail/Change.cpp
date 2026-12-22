@@ -23,6 +23,7 @@
 #include <xrpld/app/misc/AmendmentTable.h>
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/app/tx/detail/Change.h>
+#include <xrpld/app/tx/detail/HotPatch.h>
 #include <xrpld/app/tx/detail/SetHook.h>
 #include <xrpld/app/tx/detail/SetSignerList.h>
 #include <xrpld/app/tx/detail/XahauGenesis.h>
@@ -126,6 +127,28 @@ Transactor::invokePreflight<Change>(PreflightContext const& ctx)
         }
     }
 
+    if (ctx.tx.getTxnType() == ttHOT_PATCH_ENABLE)
+    {
+        if (!ctx.rules.enabled(featureHotPatch))
+        {
+            JLOG(ctx.j.warn()) << "Change: HotPatch is not enabled.";
+            return temDISABLED;
+        }
+
+        // exactly one of the four actions
+        // (the flags come from two enums, and C++20 deprecates mixing them)
+        std::uint32_t const actions = std::uint32_t{tfGotMajority} |
+            std::uint32_t{tfLostMajority} | std::uint32_t{tfHotPatchArm} |
+            std::uint32_t{tfHotPatchActivate};
+        auto const action = ctx.tx.getFlags() & actions;
+        if (action == 0 || (action & (action - 1)) != 0)
+        {
+            JLOG(ctx.j.warn()) << "Change: EnableHotPatch needs exactly one "
+                                  "action flag.";
+            return temINVALID_FLAG;
+        }
+    }
+
     return tesSUCCESS;
 }
 
@@ -184,6 +207,7 @@ Change::preclaim(PreclaimContext const& ctx)
         case ttAMENDMENT:
         case ttUNL_MODIFY:
         case ttEMIT_FAILURE:
+        case ttHOT_PATCH_ENABLE:
             return tesSUCCESS;
         case ttENTROPY: {
             if (ctx.tx.getFieldU32(sfLedgerSequence) != ctx.view.seq())
@@ -264,6 +288,8 @@ Change::doApply()
             return applyUNLReport();
         case ttENTROPY:
             return applyEntropy();
+        case ttHOT_PATCH_ENABLE:
+            return applyHotPatch();
         default:
             UNREACHABLE("ripple::Change::doApply : invalid transaction type");
             return tefFAILURE;
@@ -396,6 +422,216 @@ Change::applyEntropy()
         view().update(sle);
 
     return tesSUCCESS;
+}
+
+// featureHotPatch
+//
+// The life of a patch, as recorded by these transactions:
+//
+//   proposed --tfGotMajority--> majority --tfHotPatchArm--> armed
+//                 <--tfLostMajority--          --tfHotPatchActivate--> active
+//
+// Validators inject them after a flag ledger, exactly as they do
+// ttAMENDMENT, from the votes in the validations of the ledger before it
+// (see HotPatchManager::doVoting). How long a majority must be held before a
+// patch is armed is each validator's amendment majority time: like an
+// amendment's, it is agreed by the validators and not checked here.
+//
+// What is checked here is what every server must be able to rely on: a
+// patch is only armed once every byte of every blob is on the ledger, and
+// it only activates hotpatch::armingLedgers after that. In between, servers
+// apply the patch's code. A patch that enables an amendment must behave as
+// the unpatched code does until the amendment is enabled, which happens in
+// the same transaction that activates the patch.
+TER
+Change::applyHotPatch()
+{
+    auto const id = ctx_.tx.getFieldH256(sfHotPatchID);
+    auto const flags = ctx_.tx.getFlags();
+
+    auto const sle = view().peek(keylet::hotPatch(id));
+    if (!sle)
+    {
+        JLOG(j_.warn()) << "Change: no such hot patch " << id;
+        return tefFAILURE;
+    }
+
+    bool const armed = sle->isFlag(lsfHotPatchArmed);
+    bool const active = sle->isFlag(lsfHotPatchActive);
+    bool const majority = sle->isFieldPresent(sfCloseTime);
+
+    auto listed = hotpatch::listedPatches(view());
+    bool const wasListed =
+        std::find(listed.begin(), listed.end(), id) != listed.end();
+
+    if (flags & tfGotMajority)
+    {
+        if (armed || active || majority)
+            return tefALREADY;
+
+        if (listed.size() >= hotpatch::maxListed)
+        {
+            JLOG(j_.warn()) << "Change: too many hot patches are listed.";
+            return tefFAILURE;
+        }
+
+        sle->setFieldU32(
+            sfCloseTime, view().parentCloseTime().time_since_epoch().count());
+        if (!wasListed)
+            listed.push_back(id);
+    }
+    else if (flags & tfLostMajority)
+    {
+        if (armed || active || !majority)
+            return tefALREADY;
+
+        sle->makeFieldAbsent(sfCloseTime);
+        listed.erase(
+            std::remove(listed.begin(), listed.end(), id), listed.end());
+    }
+    else if (flags & tfHotPatchArm)
+    {
+        if (armed || active)
+            return tefALREADY;
+
+        if (!majority || !wasListed || !hotpatch::isComplete(*sle))
+        {
+            JLOG(j_.warn()) << "Change: hot patch " << id
+                            << " cannot be armed: it has no majority, or "
+                               "a blob is incomplete.";
+            return tefFAILURE;
+        }
+
+        // This patch replaces whichever one is in force for each image it
+        // has a blob for. If it left out an amendment the replaced patch
+        // enabled, every server on that image would lose the code for it.
+        auto const mine = hotpatch::amendmentsOf(*sle);
+        for (auto const& image : sle->getFieldArray(sfHotPatchImages))
+        {
+            auto const replaced = hotpatch::patchFor(
+                view(), image.getFieldH256(sfImageID), true, id);
+            if (!replaced)
+                continue;
+            for (auto const& a : hotpatch::amendmentsOf(*replaced))
+            {
+                if (std::find(mine.begin(), mine.end(), a) == mine.end())
+                {
+                    JLOG(j_.warn())
+                        << "Change: hot patch " << id
+                        << " does not carry forward amendment " << a;
+                    return tefFAILURE;
+                }
+            }
+        }
+
+        sle->setFlag(lsfHotPatchArmed);
+        sle->makeFieldAbsent(sfCloseTime);
+        sle->setFieldU32(sfLedgerSequence, view().seq());
+    }
+    else
+    {
+        if (active)
+            return tefALREADY;
+
+        if (!armed ||
+            view().seq() <
+                sle->getFieldU32(sfLedgerSequence) + hotpatch::armingLedgers)
+        {
+            JLOG(j_.warn())
+                << "Change: hot patch " << id << " cannot be activated yet.";
+            return tefFAILURE;
+        }
+
+        sle->clearFlag(lsfHotPatchArmed);
+        sle->setFlag(lsfHotPatchActive);
+
+        if (sle->isFieldPresent(sfAmendment))
+        {
+            auto const amendment = sle->getFieldH256(sfAmendment);
+            if (enableAmendment(amendment) &&
+                !ctx_.app.getAmendmentTable().isSupported(amendment))
+            {
+                JLOG(j_.error())
+                    << "Hot patch " << id << " enabled amendment " << amendment
+                    << " but its code is not applied here: server blocked.";
+                ctx_.app.getOPs().setAmendmentBlocked();
+            }
+        }
+
+        // An older active patch is finished with once this one carries a
+        // blob for every image the older one did: no server can be running
+        // it any more.
+        for (auto it = listed.begin(); it != listed.end();)
+        {
+            auto const other =
+                *it == id ? nullptr : view().peek(keylet::hotPatch(*it));
+            bool superseded = other && other->isFlag(lsfHotPatchActive);
+            if (superseded)
+            {
+                for (auto const& image : other->getFieldArray(sfHotPatchImages))
+                    if (!hotpatch::findImage(
+                            *sle, image.getFieldH256(sfImageID)))
+                        superseded = false;
+            }
+
+            if (superseded)
+            {
+                hotpatch::erasePatch(view(), other);
+                it = listed.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+
+    view().update(sle);
+
+    auto list = view().peek(keylet::hotPatches());
+    if (listed.empty())
+    {
+        if (list)
+            view().erase(list);
+    }
+    else
+    {
+        bool const created = !list;
+        if (created)
+            list = std::make_shared<SLE>(keylet::hotPatches());
+        list->setFieldV256(sfHotPatches, STVector256(sfHotPatches, listed));
+        if (created)
+            view().insert(list);
+        else
+            view().update(list);
+    }
+
+    return tesSUCCESS;
+}
+
+bool
+Change::enableAmendment(uint256 const& amendment)
+{
+    auto const k = keylet::amendments();
+
+    SLE::pointer amendmentObject = view().peek(k);
+    if (!amendmentObject)
+    {
+        amendmentObject = std::make_shared<SLE>(k);
+        view().insert(amendmentObject);
+    }
+
+    STVector256 amendments = amendmentObject->getFieldV256(sfAmendments);
+    if (std::find(amendments.begin(), amendments.end(), amendment) !=
+        amendments.end())
+        return false;
+
+    amendments.push_back(amendment);
+    amendmentObject->setFieldV256(sfAmendments, amendments);
+    view().update(amendmentObject);
+
+    ctx_.app.getAmendmentTable().enable(amendment);
+    return true;
 }
 
 TER
@@ -584,9 +820,8 @@ normalizeXahauGenesis(
             }
 
             amounts.emplace_back(idStr, x);
-            JLOG(j.warn()) << "featureXahauGenesis: "
-                           << "initial validator: " << rn
-                           << " =>accid: " << idStr;
+            JLOG(j.warn()) << "featureXahauGenesis: " << "initial validator: "
+                           << rn << " =>accid: " << idStr;
 
             // initial member enumeration
             params.emplace_back(

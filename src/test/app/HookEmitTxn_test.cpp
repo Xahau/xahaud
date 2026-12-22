@@ -284,6 +284,31 @@ private:
             BEAST_EXPECT(hasNode(*meta, sfModifiedNode, ltHOOK));
     }
 
+    // The hot patch entries are created by HotPatchPropose, HotPatchData and
+    // the EnableHotPatch pseudo-transaction. HotPatch_test covers them;
+    // creating them from an emitted txn is not exercised here yet.
+    void
+    testHotPatch(FeatureBitset const& features)
+    {
+        testcase("HotPatch");
+        pass();
+    }
+
+    void
+    testHotPatchPage(FeatureBitset const& features)
+    {
+        testcase("HotPatchPage");
+        pass();
+    }
+
+    void
+    testHotPatches(FeatureBitset const& features)
+    {
+        testcase("HotPatches");
+        // pseudo-transaction only
+        pass();
+    }
+
     void
     testImportVLSequence(FeatureBitset const& features)
     {

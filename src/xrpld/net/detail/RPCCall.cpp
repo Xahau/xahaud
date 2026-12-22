@@ -476,6 +476,30 @@ private:
     }
 
     // feature [<feature>] [accept|reject]
+    // hotpatch [accept|reject <PatchID>]
+    Json::Value
+    parseHotPatch(Json::Value const& jvParams)
+    {
+        Json::Value jvRequest(Json::objectValue);
+
+        if (jvParams.size() == 0)
+            return jvRequest;
+
+        if (jvParams.size() != 2)
+            return rpcError(rpcINVALID_PARAMS);
+
+        auto const action = jvParams[0u].asString();
+        if (boost::iequals(action, "accept"))
+            jvRequest["accept"] = true;
+        else if (boost::iequals(action, "reject"))
+            jvRequest["accept"] = false;
+        else
+            return rpcError(rpcINVALID_PARAMS);
+
+        jvRequest["patch"] = jvParams[1u].asString();
+        return jvRequest;
+    }
+
     Json::Value
     parseFeature(Json::Value const& jvParams)
     {
@@ -1527,6 +1551,7 @@ public:
             {"gateway_balances", &RPCParser::parseGatewayBalances, 1, -1},
             {"get_counts", &RPCParser::parseGetCounts, 0, 1},
             {"hook_validate", &RPCParser::parseHookValidate, 1, 1},
+            {"hotpatch", &RPCParser::parseHotPatch, 0, 2},
             {"json", &RPCParser::parseJson, 2, 2},
             {"json2", &RPCParser::parseJson2, 1, 1},
             {"ledger", &RPCParser::parseLedger, 0, 2},

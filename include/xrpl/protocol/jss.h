@@ -374,6 +374,7 @@ JSS(ident);                 // in: AccountCurrencies, AccountInfo,
                             //     OwnerInfo
 JSS(ignore_default);        // in: AccountLines
 JSS(ignore_hash);
+JSS(image_id);      // in: LedgerEntry
 JSS(imported);      // out: catalogue
 JSS(inLedger);      // out: tx/Transaction
 JSS(in_queue);
@@ -548,6 +549,7 @@ JSS(oracles);                 // in: get_aggregate_price
 JSS(oracle_document_id);      // in: get_aggregate_price
 JSS(owner);                   // in: LedgerEntry, out: NetworkOPs
 JSS(owner_funds);             // in/out: Ledger, NetworkOPs, AcceptedLedgerTx
+JSS(page);                // in: LedgerEntry
 JSS(page_index);
 JSS(params);             // RPC
 JSS(parent_close_time);  // out: LedgerToJson
@@ -555,6 +557,7 @@ JSS(parent_hash);        // out: LedgerToJson
 JSS(partition);          // in: LogLevel
 JSS(passphrase);         // in: WalletPropose
 JSS(password);           // in: Subscribe
+JSS(patch_id);           // in: LedgerEntry
 JSS(paths);              // in: RipplePathFind
 JSS(paths_canonical);    // out: RipplePathFind
 JSS(paths_computed);     // out: PathRequest, RipplePathFind

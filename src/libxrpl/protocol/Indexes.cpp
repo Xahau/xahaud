@@ -94,7 +94,10 @@ enum class LedgerNameSpace : std::uint16_t {
     MANIFEST_DIR = LEDGER_NAMESPACE2(0x01, 'M'),
     CREDENTIAL = LEDGER_NAMESPACE2(0x01, 'D'),
     PERMISSIONED_DOMAIN = 'm',
-    RANDOM = 0x526E,  // Rn
+    RANDOM = 0x526E,          // Rn
+    HOT_PATCH = 0x4850,       // HP
+    HOT_PATCH_PAGE = 0x4847,  // HG
+    HOT_PATCHES = 0x4853,     // HS
 
     // No longer used or supported. Left here to reserve the space
     // to avoid accidental reuse.
@@ -284,6 +287,31 @@ random() noexcept
 {
     static Keylet const ret{ltRANDOM, indexHash(LedgerNameSpace::RANDOM)};
     return ret;
+}
+
+Keylet const&
+hotPatches() noexcept
+{
+    static Keylet const ret{
+        ltHOT_PATCHES, indexHash(LedgerNameSpace::HOT_PATCHES)};
+    return ret;
+}
+
+Keylet
+hotPatch(uint256 const& patchID) noexcept
+{
+    return {ltHOT_PATCH, indexHash(LedgerNameSpace::HOT_PATCH, patchID)};
+}
+
+Keylet
+hotPatchPage(
+    uint256 const& patchID,
+    uint256 const& imageID,
+    std::uint32_t page) noexcept
+{
+    return {
+        ltHOT_PATCH_PAGE,
+        indexHash(LedgerNameSpace::HOT_PATCH_PAGE, patchID, imageID, page)};
 }
 
 Keylet
