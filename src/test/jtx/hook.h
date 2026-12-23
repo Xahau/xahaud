@@ -73,9 +73,7 @@ struct StubHookResult
     int64_t exitCode{-1};
     uint64_t instructionCount{0};
     bool hasCallback = false;
-    bool isCallback = false;
-    bool isStrong = false;
-    uint32_t wasmParam = 0;
+    hook::ExecutionMode mode = hook::ExecutionMode::Weak;
     uint32_t overrideCount = 0;
     uint8_t hookChainPosition = 0;
     bool foreignStateSetDisabled = false;

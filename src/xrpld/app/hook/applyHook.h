@@ -217,10 +217,7 @@ struct HookResult
     int64_t exitCode{-1};
     uint64_t instructionCount{0};
     bool hasCallback = false;  // true iff this hook wasm has a cbak function
-    bool isCallback =
-        false;  // true iff this hook execution is a callback in action
-    bool isStrong = false;
-    uint32_t wasmParam = 0;
+    ExecutionMode mode = ExecutionMode::Weak;
     uint32_t overrideCount = 0;
     uint8_t hookChainPosition = 0;
     bool foreignStateSetDisabled = false;

@@ -1088,9 +1088,7 @@ hook::apply(
              .exitReason = std::string(""),
              .exitCode = -1,
              .hasCallback = hasCallback,
-             .isCallback = isCallback(mode),
-             .isStrong = isStrong(mode),
-             .wasmParam = wasmParam(mode),
+             .mode = mode,
              .hookChainPosition = hookChainPosition,
              .foreignStateSetDisabled = false,
              .provisionalMeta = provisionalMeta,
@@ -1633,9 +1631,9 @@ hook::finalizeHookResult(
         meta.setFieldH256(sfHookHash, hookResult.hookHash);
 
         uint32_t flags = 0;
-        if (hookResult.isStrong)
+        if (isStrong(hookResult.mode))
             flags |= hefSTRONG;
-        if (hookResult.isCallback)
+        if (isCallback(hookResult.mode))
             flags |= hefCALLBACK;
         if (hookResult.executeAgainAsWeak)
             flags |= hefDOAAW;

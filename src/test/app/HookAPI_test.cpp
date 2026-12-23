@@ -1045,20 +1045,20 @@ public:
             BEAST_EXPECT(result.has_value());
         }
 
+        // Flags and cache tracking
+        for (auto const& [mode, modeFlags] :
+             {std::pair{hook::ExecutionMode::Strong, 0b10U},
+              std::pair{hook::ExecutionMode::Callback, 0b01U}})
         {
-            // Flags and cache tracking
             StubHookContext stubCtx{
                 .nonce_used = {},
-                .result =
-                    {.isCallback = true,
-                     .isStrong = true,
-                     .hookChainPosition = 2},
+                .result = {.mode = mode, .hookChainPosition = 2},
             };
             auto hookCtxNonce =
                 makeStubHookContext(applyCtx, alice.id(), alice.id(), stubCtx);
             hook::HookAPI api(hookCtxNonce);
             auto const expectedFlags =
-                static_cast<uint32_t>(0b11U | (2U << 2U));
+                static_cast<uint32_t>(modeFlags | (2U << 2U));
             auto const expected = ripple::sha512Half(
                 ripple::HashPrefix::emitTxnNonce,
                 hookCtxNonce.applyCtx.tx.getTransactionID(),
@@ -2257,7 +2257,7 @@ public:
         {
             // Strong hook requests weak re-exec
             StubHookContext stubCtx{};
-            stubCtx.result.isStrong = true;
+            stubCtx.result.mode = hook::ExecutionMode::Strong;
             auto hookCtx =
                 makeStubHookContext(applyCtx, alice.id(), alice.id(), stubCtx);
             auto& api = hookCtx.api();

@@ -1029,8 +1029,8 @@ HookAPI::etxn_nonce() const
     // in some cases the same hook might execute multiple times
     // on one txn, therefore we need to pass this information to the nonce
     uint32_t flags = 0;
-    flags |= hookCtx.result.isStrong ? 0b10U : 0;
-    flags |= hookCtx.result.isCallback ? 0b01U : 0;
+    flags |= isStrong(hookCtx.result.mode) ? 0b10U : 0;
+    flags |= isCallback(hookCtx.result.mode) ? 0b01U : 0;
     flags |= (hookCtx.result.hookChainPosition << 2U);
 
     auto const hash = ripple::sha512Half(
@@ -1747,7 +1747,7 @@ HookAPI::hook_again() const
     if (hookCtx.result.executeAgainAsWeak)
         return Unexpected(ALREADY_SET);
 
-    if (hookCtx.result.isStrong)
+    if (isStrong(hookCtx.result.mode))
     {
         hookCtx.result.executeAgainAsWeak = true;
         return 1ULL;
@@ -2001,9 +2001,9 @@ HookAPI::rng_next() const
         hr.account,
         hr.hookHash,
         static_cast<std::uint8_t>(hr.hookChainPosition),
-        static_cast<std::uint8_t>(hr.isStrong ? 1 : 0),
-        static_cast<std::uint8_t>(hr.isCallback ? 1 : 0),
-        hr.wasmParam);
+        static_cast<std::uint8_t>(isStrong(hr.mode) ? 1 : 0),
+        static_cast<std::uint8_t>(isCallback(hr.mode) ? 1 : 0),
+        wasmParam(hr.mode));
 
     sle->setFieldH256(sfRandomData, ripple::sha512Half(rngStepTag, state));
     view.update(sle);
