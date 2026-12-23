@@ -1655,13 +1655,7 @@ Transactor::executeHookChain(
                  : hookDef->getFieldH256(sfHookNamespace));
 
         // gather parameters
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>> parameters;
-        if (hook::gatherHookParameters(hookDef, hookObj, parameters, j_))
-        {
-            JLOG(j_.warn())
-                << "HookError[]: Failure: gatherHookParameters failed)";
-            return tecINTERNAL;
-        }
+        auto parameters = hook::gatherHookParameters(hookDef, hookObj);
 
         bool hasCallback = hookDef->isFieldPresent(sfHookCallbackFee);
 
@@ -1683,7 +1677,7 @@ Transactor::executeHookChain(
                 hookCanEmit,
                 ns,
                 (*hookDef)[sfCreateCode],
-                parameters,
+                std::move(parameters),
                 std::move(hookParamOverrides),
                 stateMap,
                 ctx_,
@@ -1830,13 +1824,7 @@ Transactor::doHookCallback(
                  ? hookObj.getFieldH256(sfHookNamespace)
                  : hookDef->getFieldH256(sfHookNamespace));
 
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>> parameters;
-        if (hook::gatherHookParameters(hookDef, hookObj, parameters, j_))
-        {
-            JLOG(j_.warn())
-                << "HookError[]: Failure: gatherHookParameters failed)";
-            return;
-        }
+        auto parameters = hook::gatherHookParameters(hookDef, hookObj);
 
         found = true;
 
@@ -1851,7 +1839,7 @@ Transactor::doHookCallback(
                 hookCanEmit,
                 ns,
                 (*hookDef)[sfCreateCode],
-                parameters,
+                std::move(parameters),
                 {},
                 stateMap,
                 ctx_,
@@ -2160,13 +2148,7 @@ Transactor::doAgainAsWeak(
                  ? hookObj.getFieldH256(sfHookNamespace)
                  : hookDef->getFieldH256(sfHookNamespace));
 
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>> parameters;
-        if (hook::gatherHookParameters(hookDef, hookObj, parameters, j_))
-        {
-            JLOG(j_.warn())
-                << "HookError[]: Failure: gatherHookParameters failed)";
-            return;
-        }
+        auto parameters = hook::gatherHookParameters(hookDef, hookObj);
 
         // as for a weak execution in executeHookChain: put the state map
         // back if this execution does not end in accept
@@ -2174,13 +2156,13 @@ Transactor::doAgainAsWeak(
 
         try
         {
-            hook::HookResult aawResult = hook::apply(
+            hook::HookResult& aawResult = results.emplace_back(hook::apply(
                 hookDef->getFieldH256(sfHookSetTxnID),
                 hookHash,
                 hookCanEmit,
                 ns,
                 (*hookDef)[sfCreateCode],
-                parameters,
+                std::move(parameters),
                 {},
                 stateMap,
                 ctx_,
@@ -2188,11 +2170,9 @@ Transactor::doAgainAsWeak(
                 hookDef->isFieldPresent(sfHookCallbackFee),
                 hook::ExecutionMode::AgainAsWeak,
                 hook_no - 1,
-                provisionalMeta);
+                provisionalMeta));
 
             executedHookCount_++;
-
-            results.push_back(aawResult);
 
             JLOG(j_.trace()) << "HookInfo[" << hookAccountID << "-"
                              << ctx_.tx.getAccountID(sfAccount)

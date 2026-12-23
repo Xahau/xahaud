@@ -65,8 +65,7 @@ struct StubHookResult
             >>
         hookParamOverrides = {};
 
-    std::optional<std::map<std::vector<uint8_t>, std::vector<uint8_t>>>
-        hookParams = std::nullopt;
+    std::map<ripple::Blob, ripple::Blob> hookParams = {};
     std::set<ripple::uint256> hookSkips = {};
     hook_api::ExitType exitType = hook_api::ExitType::ROLLBACK;
     std::string exitReason{""};

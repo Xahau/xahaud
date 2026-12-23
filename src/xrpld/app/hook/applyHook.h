@@ -159,13 +159,12 @@ apply(
     ripple::uint256 const& hookNamespace,
     ripple::Slice wasm,
     std::map<
-        std::vector<uint8_t>, /* param name  */
-        std::vector<uint8_t>  /* param value */
-        > const& hookParams,
+        ripple::Blob, /* param name  */
+        ripple::Blob  /* param value */
+        > hookParams,
     std::map<
         ripple::uint256, /* hook hash */
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>>>
-        hookParamOverrides,
+        std::map<ripple::Blob, ripple::Blob>> hookParamOverrides,
     HookStateMap& stateMap,
     ripple::ApplyContext& applyCtx,
     ripple::AccountID const& account, /* the account the hook is INSTALLED ON
@@ -205,12 +204,12 @@ struct HookResult
     std::map<
         ripple::uint256,  // hook hash
         std::map<
-            std::vector<uint8_t>,  // hook param name
-            std::vector<uint8_t>   // hook param value
+            ripple::Blob,  // hook param name
+            ripple::Blob   // hook param value
             >>
         hookParamOverrides;
 
-    std::map<std::vector<uint8_t>, std::vector<uint8_t>> const& hookParams;
+    std::map<ripple::Blob, ripple::Blob> hookParams;
     std::set<ripple::uint256> hookSkips;
     hook_api::ExitType exitType = hook_api::ExitType::ROLLBACK;
     std::string exitReason{""};
@@ -326,12 +325,12 @@ finalizeHookState(
 ripple::TER
 removeEmissionEntry(ripple::ApplyContext& applyCtx);
 
-bool /* retval of true means an error */
+// the hook's parameters: the definition's defaults overlaid with the ones
+// set on the hook object
+std::map<ripple::Blob, ripple::Blob>
 gatherHookParameters(
     std::shared_ptr<ripple::STLedgerEntry const> const& hookDef,
-    ripple::STObject const& hookObj,
-    std::map<std::vector<uint8_t>, std::vector<uint8_t>>& parameters,
-    beast::Journal const& j_);
+    ripple::STObject const& hookObj);
 
 // RH TODO: call destruct for these on rippled shutdown
 #define ADD_HOOK_FUNCTION(F, ctx)                          \

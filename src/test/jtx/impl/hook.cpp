@@ -101,13 +101,6 @@ makeStubHookContext(
     hook::HookStateMap& stateMap)
 {
     auto& result = stubHookContext.result;
-    // HookResult::hookParams is a const& that must outlive the returned
-    // context, so a function-local copy would dangle. Same thread_local
-    // workaround as stateMap below: each call resets it.
-    thread_local std::map<std::vector<uint8_t>, std::vector<uint8_t>>
-        hookParams;
-    hookParams = result.hookParams.value_or(
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>>{});
     return hook::HookContext{
         .applyCtx = applyCtx,
         .slot = stubHookContext.slot,
@@ -134,7 +127,7 @@ makeStubHookContext(
                 .stateMap = stateMap,
                 .changedStateCount = result.changedStateCount,
                 .hookParamOverrides = result.hookParamOverrides,
-                .hookParams = hookParams,
+                .hookParams = result.hookParams,
                 .hookSkips = result.hookSkips,
                 .exitType = result.exitType,
                 .exitReason = result.exitReason,

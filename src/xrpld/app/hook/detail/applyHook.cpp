@@ -1027,13 +1027,12 @@ hook::apply(
     ripple::uint256 const& hookNamespace,
     ripple::Slice wasm,
     std::map<
-        std::vector<uint8_t>, /* param name  */
-        std::vector<uint8_t>  /* param value */
-        > const& hookParams,
+        ripple::Blob, /* param name  */
+        ripple::Blob  /* param value */
+        > hookParams,
     std::map<
         ripple::uint256, /* hook hash */
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>>>
-        hookParamOverrides,
+        std::map<ripple::Blob, ripple::Blob>> hookParamOverrides,
     HookStateMap& stateMap,
     ApplyContext& applyCtx,
     ripple::AccountID const& account, /* the account the hook is INSTALLED ON
@@ -1079,7 +1078,7 @@ hook::apply(
              .stateMap = stateMap,
              .changedStateCount = 0,
              .hookParamOverrides = std::move(hookParamOverrides),
-             .hookParams = hookParams,
+             .hookParams = std::move(hookParams),
              .hookSkips = {},
              .exitType = applyCtx.view().rules().enabled(fixXahauV3)
                  ? hook_api::ExitType::UNSET
@@ -1111,7 +1110,7 @@ hook::apply(
                     << " RS: '" << hookCtx.result.exitReason.c_str()
                     << "' RC: " << hookCtx.result.exitCode;
 
-    return hookCtx.result;
+    return std::move(hookCtx.result);
 }
 
 /* If XRPLD is running with trace log level hooks may produce debugging output
@@ -1448,21 +1447,14 @@ hook::finalizeHookState(
     return tesSUCCESS;
 }
 
-bool /* retval of true means an error */
+std::map<ripple::Blob, ripple::Blob>
 hook::gatherHookParameters(
     std::shared_ptr<ripple::STLedgerEntry const> const& hookDef,
-    ripple::STObject const& hookObj,
-    std::map<std::vector<uint8_t>, std::vector<uint8_t>>& parameters,
-    beast::Journal const& j_)
+    ripple::STObject const& hookObj)
 {
-    if (!hookDef->isFieldPresent(sfHookParameters))
-    {
-        JLOG(j_.fatal())
-            << "HookError[]: Failure: hook def missing parameters (send)";
-        return true;
-    }
+    std::map<ripple::Blob, ripple::Blob> parameters;
 
-    // first defaults
+    // first defaults: sfHookParameters is a required field of the definition
     auto const& defaultParameters = hookDef->getFieldArray(sfHookParameters);
     for (auto const& hookParameterObj : defaultParameters)
     {
@@ -1480,7 +1472,7 @@ hook::gatherHookParameters(
                 hookParameterObj.getFieldVL(sfHookParameterValue);
         }
     }
-    return false;
+    return parameters;
 }
 
 ripple::TER
