@@ -745,6 +745,10 @@ public:
         {
             testNodeStore("nudb", true, seedValue);
 
+#if defined(__linux__) || defined(__APPLE__)
+            testNodeStore("mmap", true, seedValue);
+#endif
+
 #if RIPPLE_ROCKSDB_AVAILABLE
             testNodeStore("rocksdb", true, seedValue);
 #endif
@@ -753,6 +757,12 @@ public:
         // Import tests
         {
             testImport("nudb", "nudb", seedValue);
+
+#if defined(__linux__) || defined(__APPLE__)
+            testImport("mmap", "mmap", seedValue);
+            testImport("nudb", "mmap", seedValue);
+            testImport("mmap", "nudb", seedValue);
+#endif
 
 #if RIPPLE_ROCKSDB_AVAILABLE
             testImport("rocksdb", "rocksdb", seedValue);
