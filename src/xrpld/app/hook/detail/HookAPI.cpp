@@ -1815,14 +1815,7 @@ HookAPI::hook_param_set(
 
     hookCtx.result.overrideCount++;
 
-    auto& overrides = hookCtx.result.hookParamOverrides;
-    if (overrides.find(hash) == overrides.end())
-    {
-        overrides[hash] = std::map<Bytes, Bytes>{
-            {std::move(paramName), std::move(paramValue)}};
-    }
-    else
-        overrides[hash][std::move(paramName)] = std::move(paramValue);
+    hookCtx.result.hookParamOverrides[hash][paramName] = paramValue;
 
     return paramValue.size();
 }
