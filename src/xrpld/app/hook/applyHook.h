@@ -4,6 +4,7 @@
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/tx/detail/ApplyContext.h>
 #include <xrpl/basics/Blob.h>
+#include <xrpl/basics/Slice.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/hook/Enum.h>
 #include <xrpl/hook/Macro.h>
@@ -104,6 +105,50 @@ getHookOn(
 
 struct HookResult;
 
+// What a hook is being run for. Decides whether hook() or cbak() is called
+// and the argument it receives.
+enum class ExecutionMode {
+    Strong,               // hook(0), before the otxn is applied
+    Weak,                 // hook(1), after the otxn is applied
+    AgainAsWeak,          // hook(2), requested with hook_again
+    Callback,             // cbak(0), the emitted txn was applied
+    CallbackEmitFailure,  // cbak(1), the emitted txn could not be applied
+};
+
+constexpr bool
+isCallback(ExecutionMode mode)
+{
+    return mode == ExecutionMode::Callback ||
+        mode == ExecutionMode::CallbackEmitFailure;
+}
+
+constexpr bool
+isStrong(ExecutionMode mode)
+{
+    return mode == ExecutionMode::Strong;
+}
+
+// the argument hook() or cbak() is called with
+constexpr uint32_t
+wasmParam(ExecutionMode mode)
+{
+    // no default, so the compiler reports a mode that is missing here
+    switch (mode)
+    {
+        case ExecutionMode::Strong:
+        case ExecutionMode::Callback:
+            return 0;
+        case ExecutionMode::Weak:
+        case ExecutionMode::CallbackEmitFailure:
+            return 1;
+        case ExecutionMode::AgainAsWeak:
+            return 2;
+    }
+
+    UNREACHABLE("wasmParam: invalid execution mode");
+    return 0;
+}
+
 HookResult
 apply(
     ripple::uint256 const& hookSetTxnID, /* this is the txid of the sethook,
@@ -112,7 +157,7 @@ apply(
         hookHash, /* hash of the actual hook byte code, used for metadata */
     ripple::uint256 const& hookCanEmit,
     ripple::uint256 const& hookNamespace,
-    ripple::Blob const& wasm,
+    ripple::Slice wasm,
     std::map<
         std::vector<uint8_t>, /* param name  */
         std::vector<uint8_t>  /* param value */
@@ -126,9 +171,7 @@ apply(
     ripple::AccountID const& account, /* the account the hook is INSTALLED ON
                                          not always the otxn account */
     bool hasCallback,
-    bool isCallback,
-    bool isStrongTSH,
-    uint32_t wasmParam,
+    ExecutionMode mode,
     uint8_t hookChainPosition,
     // result of apply() if this is weak exec
     std::shared_ptr<STObject const> const& provisionalMeta,

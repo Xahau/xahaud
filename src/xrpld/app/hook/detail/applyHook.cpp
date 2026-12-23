@@ -1025,7 +1025,7 @@ hook::apply(
         hookHash, /* hash of the actual hook byte code, used for metadata */
     ripple::uint256 const& hookCanEmit,
     ripple::uint256 const& hookNamespace,
-    ripple::Blob const& wasm,
+    ripple::Slice wasm,
     std::map<
         std::vector<uint8_t>, /* param name  */
         std::vector<uint8_t>  /* param value */
@@ -1039,15 +1039,13 @@ hook::apply(
     ripple::AccountID const& account, /* the account the hook is INSTALLED ON
                                          not always the otxn account */
     bool hasCallback,
-    bool isCallback,
-    bool isStrong,
-    uint32_t wasmParam,
+    ExecutionMode mode,
     uint8_t hookChainPosition,
     std::shared_ptr<STObject const> const& provisionalMeta,
     std::optional<ripple::STObject> const& emitFailureTxn)
 {
     std::optional<ripple::STObject> emitFailure;
-    if (isCallback && (wasmParam & 1))
+    if (mode == ExecutionMode::CallbackEmitFailure)
     {
         if (applyCtx.view().rules().enabled(fix20261005))
         {
@@ -1090,9 +1088,9 @@ hook::apply(
              .exitReason = std::string(""),
              .exitCode = -1,
              .hasCallback = hasCallback,
-             .isCallback = isCallback,
-             .isStrong = isStrong,
-             .wasmParam = wasmParam,
+             .isCallback = isCallback(mode),
+             .isStrong = isStrong(mode),
+             .wasmParam = wasmParam(mode),
              .hookChainPosition = hookChainPosition,
              .foreignStateSetDisabled = false,
              .provisionalMeta = provisionalMeta,
@@ -1106,7 +1104,7 @@ hook::apply(
     HookExecutor executor{hookCtx};
 
     executor.executeWasm(
-        wasm.data(), (size_t)wasm.size(), isCallback, wasmParam, j);
+        wasm.data(), (size_t)wasm.size(), isCallback(mode), wasmParam(mode), j);
 
     JLOG(j.trace()) << "HookInfo[" << HC_ACC() << "]: "
                     << (hookCtx.result.exitType == hook_api::ExitType::ROLLBACK

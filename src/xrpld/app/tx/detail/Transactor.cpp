@@ -1682,16 +1682,15 @@ Transactor::executeHookChain(
                 hookHash,
                 hookCanEmit,
                 ns,
-                hookDef->getFieldVL(sfCreateCode),
+                (*hookDef)[sfCreateCode],
                 parameters,
                 hookParamOverrides,
                 stateMap,
                 ctx_,
                 account,
                 hasCallback,
-                false,
-                strong,
-                (strong ? 0 : 1UL),  // 0 = strong, 1 = weak
+                strong ? hook::ExecutionMode::Strong
+                       : hook::ExecutionMode::Weak,
                 hook_no - 1,
                 provisionalMeta));
 
@@ -1859,16 +1858,15 @@ Transactor::doHookCallback(
                 callbackHookHash,
                 hookCanEmit,
                 ns,
-                hookDef->getFieldVL(sfCreateCode),
+                (*hookDef)[sfCreateCode],
                 parameters,
                 {},
                 stateMap,
                 ctx_,
                 callbackAccountID,
                 true,
-                true,
-                false,
-                isEmitFailure ? 1UL : 0UL,
+                isEmitFailure ? hook::ExecutionMode::CallbackEmitFailure
+                              : hook::ExecutionMode::Callback,
                 hook_no - 1,
                 provisionalMeta,
                 emitFailureTxn_);
@@ -2189,16 +2187,14 @@ Transactor::doAgainAsWeak(
                 hookHash,
                 hookCanEmit,
                 ns,
-                hookDef->getFieldVL(sfCreateCode),
+                (*hookDef)[sfCreateCode],
                 parameters,
                 {},
                 stateMap,
                 ctx_,
                 hookAccountID,
                 hookDef->isFieldPresent(sfHookCallbackFee),
-                false,
-                false,
-                2UL,  // param 2 = aaw
+                hook::ExecutionMode::AgainAsWeak,
                 hook_no - 1,
                 provisionalMeta);
 
