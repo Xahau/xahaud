@@ -3907,7 +3907,8 @@ public:
                 stateMap.modified_entry_count ==
                 max_state_modifications - (hasFix ? 1 : 0));
             BEAST_EXPECT(
-                std::get<0>(stateMap[alice.id()]) == slots - (hasFix ? 0 : 1));
+                stateMap[alice.id()].availableForReserves ==
+                slots - (hasFix ? 0 : 1));
 
             auto const write =
                 api.state_foreign_set(writeKey, ns, alice.id(), writeData);
@@ -3935,14 +3936,15 @@ public:
 
             auto const read = api.state_foreign(readKey, ns, bob.id());
             BEAST_EXPECT(read.has_value() && read.value() == existingData);
-            BEAST_EXPECT(std::get<0>(stateMap[bob.id()]) == (hasFix ? 1 : 0));
+            BEAST_EXPECT(
+                stateMap[bob.id()].availableForReserves == (hasFix ? 1 : 0));
 
             auto const write =
                 api.state_foreign_set(writeKey, ns, bob.id(), writeData);
             if (hasFix)
             {
                 BEAST_EXPECT(write.has_value());
-                BEAST_EXPECT(std::get<0>(stateMap[bob.id()]) == 0);
+                BEAST_EXPECT(stateMap[bob.id()].availableForReserves == 0);
             }
             else
             {
@@ -4129,7 +4131,7 @@ public:
             BEAST_EXPECT(result.has_value());
             BEAST_EXPECT(result.value() == testData.size());
             auto const stateMapAcc =
-                std::get<3>(hookCtx.result.stateMap[alice.id()]);
+                hookCtx.result.stateMap[alice.id()].namespaces;
             auto const stateMapNs = stateMapAcc.find(testNs);
             BEAST_EXPECT(stateMapNs != stateMapAcc.end());
             auto const stateMapKey = stateMapNs->second.find(testKey);
@@ -4159,7 +4161,7 @@ public:
             BEAST_EXPECT(deleteResult.has_value());
             BEAST_EXPECT(deleteResult.value() == 0);
             auto const stateMapAcc =
-                std::get<3>(hookCtx.result.stateMap[alice.id()]);
+                hookCtx.result.stateMap[alice.id()].namespaces;
             auto const stateMapNs = stateMapAcc.find(testNs);
             BEAST_EXPECT(stateMapNs != stateMapAcc.end());
             auto const stateMapKey = stateMapNs->second.find(testKey);
@@ -4272,19 +4274,19 @@ public:
 
             // the name space?
             BEAST_EXPECT(
-                std::get<3>(hookCtx2.result.stateMap[aliceid]).find(testNs) !=
-                std::get<3>(hookCtx2.result.stateMap[aliceid]).end());
+                hookCtx2.result.stateMap[aliceid].namespaces.find(testNs) !=
+                hookCtx2.result.stateMap[aliceid].namespaces.end());
 
             // the key entry?
             BEAST_EXPECT(
-                std::get<3>(hookCtx2.result.stateMap[aliceid])[testNs].find(
+                hookCtx2.result.stateMap[aliceid].namespaces[testNs].find(
                     testKey) !=
-                std::get<3>(hookCtx2.result.stateMap[aliceid])[testNs].end());
+                hookCtx2.result.stateMap[aliceid].namespaces[testNs].end());
 
             // is the entry marked as modified?
-            BEAST_EXPECT(
-                std::get<3>(hookCtx2.result.stateMap[aliceid])[testNs][testKey]
-                    .first);
+            BEAST_EXPECT(hookCtx2.result.stateMap[aliceid]
+                             .namespaces[testNs][testKey]
+                             .first);
 
             auto& api2 = hookCtx2.api();
             Bytes newData{0x04, 0x05};

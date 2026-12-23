@@ -2945,7 +2945,7 @@ HookAPI::lookup_state_cache(
     if (stateMap.find(acc) == stateMap.end())
         return std::nullopt;
 
-    auto const& stateMapAcc = std::get<3>(stateMap.at(acc));
+    auto const& stateMapAcc = stateMap.at(acc).namespaces;
     if (stateMapAcc.find(ns) == stateMapAcc.end())
         return std::nullopt;
 
@@ -3052,10 +3052,10 @@ HookAPI::set_state_cache(
         return 1;
     }
 
-    auto& availableForReserves = std::get<0>(stateMap[acc]);
-    auto& namespaceCount = std::get<1>(stateMap[acc]);
-    auto const& hookStateScale = std::get<2>(stateMap[acc]);
-    auto& stateMapAcc = std::get<3>(stateMap[acc]);
+    auto& availableForReserves = stateMap[acc].availableForReserves;
+    auto& namespaceCount = stateMap[acc].namespaceCount;
+    auto const& hookStateScale = stateMap[acc].hookStateScale;
+    auto& stateMapAcc = stateMap[acc].namespaces;
     bool const canReserveNew = availableForReserves >= hookStateScale;
 
     if (stateMapAcc.find(ns) == stateMapAcc.end())

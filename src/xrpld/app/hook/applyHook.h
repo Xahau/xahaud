@@ -27,23 +27,29 @@ struct HookResult;
 bool
 isEmittedTxn(ripple::STTx const& tx);
 
+// One account's entry in the HookStateMap.
+struct HookStateMapEntry
+{
+    int64_t availableForReserves;  // remaining available ownercount
+    int64_t namespaceCount;        // total namespace count
+    uint16_t hookStateScale;       // hook state scale
+    std::map<
+        ripple::uint256,  // namespace
+        std::map<
+            ripple::uint256,  // key
+            std::pair<
+                bool,            // is modified from ledger value
+                ripple::Blob>>>  // the value
+        namespaces;
+};
+
 // This map type acts as both a read and write cache for hook execution
 // and is preserved across the execution of the set of hook chains
 // being executed in the current transaction. It is committed to lgr
 // only upon tesSuccess for the otxn.
 class HookStateMap : public std::map<
                          ripple::AccountID,  // account that owns the state
-                         std::tuple<
-                             int64_t,   // remaining available ownercount
-                             int64_t,   // total namespace count
-                             uint16_t,  // hook state scale
-                             std::map<
-                                 ripple::uint256,  // namespace
-                                 std::map<
-                                     ripple::uint256,  // key
-                                     std::pair<
-                                         bool,  // is modified from ledger value
-                                         ripple::Blob>>>>>  // the value
+                         HookStateMapEntry>
 {
 public:
     uint32_t modified_entry_count = 0;  // track the number of total modified

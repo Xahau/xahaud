@@ -1396,7 +1396,7 @@ hook::finalizeHookState(
     for (const auto& accEntry : stateMap)
     {
         const auto& acc = accEntry.first;
-        for (const auto& nsEntry : std::get<3>(accEntry.second))
+        for (const auto& nsEntry : accEntry.second.namespaces)
         {
             const auto& ns = nsEntry.first;
             for (const auto& cacheEntry : nsEntry.second)
