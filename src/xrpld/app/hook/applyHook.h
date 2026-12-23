@@ -149,6 +149,26 @@ wasmParam(ExecutionMode mode)
     return 0;
 }
 
+// Whose hook chain is being run, or charged for, and with what standing.
+enum class ChainRole {
+    Originator,  // the otxn account: HookOnOutgoing, can roll back
+    StrongTSH,   // a stakeholder that can roll back: HookOnIncoming
+    WeakTSH,     // a stakeholder that cannot: HookOnIncoming, and only its
+                 // hooks with hsfCOLLECT
+};
+
+constexpr bool
+isOutgoing(ChainRole role)
+{
+    return role == ChainRole::Originator;
+}
+
+constexpr bool
+isStrong(ChainRole role)
+{
+    return role != ChainRole::WeakTSH;
+}
+
 HookResult
 apply(
     ripple::uint256 const& hookSetTxnID, /* this is the txid of the sethook,

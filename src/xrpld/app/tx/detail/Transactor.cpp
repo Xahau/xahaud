@@ -336,8 +336,7 @@ Transactor::calculateHookChainFee(
     ReadView const& view,
     STTx const& tx,
     Keylet const& hookKeylet,
-    bool isOutgoing,
-    bool collectCallsOnly)
+    hook::ChainRole role)
 {
     std::shared_ptr<SLE const> hookSLE = view.read(hookKeylet);
     if (!hookSLE)
@@ -379,10 +378,12 @@ Transactor::calculateHookChainFee(
 
         // check if the hook can fire
         uint256 hookOn = hook::getHookOn(
-            hookObj, hookDef, isOutgoing ? sfHookOnOutgoing : sfHookOnIncoming);
+            hookObj,
+            hookDef,
+            hook::isOutgoing(role) ? sfHookOnOutgoing : sfHookOnIncoming);
 
         if (hook::canHook(tx, hookOn, hookName) &&
-            (!collectCallsOnly || (flags & hook::hsfCOLLECT)))
+            (hook::isStrong(role) || (flags & hook::hsfCOLLECT)))
         {
             XRPAmount const toAdd{hookDef->getFieldAmount(sfFee).xrp().drops()};
 
@@ -488,7 +489,10 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
         }
         else
             hookExecutionFee += calculateHookChainFee(
-                view, tx, keylet::hook(tx.getAccountID(sfAccount)), true);
+                view,
+                tx,
+                keylet::hook(tx.getAccountID(sfAccount)),
+                hook::ChainRole::Originator);
 
         // find any additional stakeholders whose hooks will be executed and
         // charged to this transaction
@@ -498,7 +502,7 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
         for (auto& [tshAcc, canRollback] : tsh)
             if (canRollback)
                 hookExecutionFee += calculateHookChainFee(
-                    view, tx, keylet::hook(tshAcc), false);
+                    view, tx, keylet::hook(tshAcc), hook::ChainRole::StrongTSH);
     }
 
     XRPAmount accumulator = baseFee;
@@ -1583,10 +1587,11 @@ Transactor::executeHookChain(
     hook::HookStateMap& stateMap,
     std::vector<hook::HookResult>& results,
     ripple::AccountID const& account,
-    bool strong,
-    bool isOutgoing,
+    hook::ChainRole role,
     std::shared_ptr<STObject const> const& provisionalMeta)
 {
+    bool const strongTSH = hook::isStrong(role);
+
     std::set<uint256> hookSkips;
     std::map<uint256, std::map<std::vector<uint8_t>, std::vector<uint8_t>>>
         hookParamOverrides{};
@@ -1628,7 +1633,9 @@ Transactor::executeHookChain(
 
         // check if the hook can fire
         uint256 hookOn = hook::getHookOn(
-            hookObj, hookDef, isOutgoing ? sfHookOnOutgoing : sfHookOnIncoming);
+            hookObj,
+            hookDef,
+            hook::isOutgoing(role) ? sfHookOnOutgoing : sfHookOnIncoming);
 
         if (!hook::canHook(ctx_.tx, hookOn, hookName))
             continue;  // skip if it can't
@@ -1640,11 +1647,11 @@ Transactor::executeHookChain(
                                              : hookDef->getFieldU32(sfFlags));
 
         JLOG(j_.trace()) << "HookChainExecution: " << hookHash
-                         << " strong:" << strong
+                         << " strong:" << strongTSH
                          << " flags&hsfCOLLECT: " << (flags & hsfCOLLECT);
 
         // skip weakly executed hooks that lack a collect flag
-        if (!strong && !(flags & hsfCOLLECT))
+        if (!strongTSH && !(flags & hsfCOLLECT))
             continue;
 
         // fetch the namespace either from the hook object of, if absent,
@@ -1666,7 +1673,7 @@ Transactor::executeHookChain(
         // if this execution does not end in accept. A strong execution that
         // fails needs none: it fails the transaction and the map is dropped.
         std::optional<hook::HookStateMap> weakSnapshot;
-        if (!strong)
+        if (!strongTSH)
             weakSnapshot.emplace(stateMap);
 
         try
@@ -1683,8 +1690,8 @@ Transactor::executeHookChain(
                 ctx_,
                 account,
                 hasCallback,
-                strong ? hook::ExecutionMode::Strong
-                       : hook::ExecutionMode::Weak,
+                strongTSH ? hook::ExecutionMode::Strong
+                          : hook::ExecutionMode::Weak,
                 hook_no - 1,
                 provisionalMeta));
 
@@ -1917,13 +1924,18 @@ Transactor::addWeakTSHFromBalanceChanges(detail::ApplyViewBase const& pv)
 
 TER
 Transactor::doTSH(
-    bool strong,  // only strong iff true, only weak iff false
+    hook::ChainRole role,  // StrongTSH or WeakTSH: which ones to run
     std::vector<std::pair<AccountID, bool>> tsh,
     hook::HookStateMap& stateMap,
     std::vector<hook::HookResult>& results,
     std::shared_ptr<STObject const> const& provisionalMeta)
 {
+    XRPL_ASSERT(
+        role != hook::ChainRole::Originator,
+        "Transactor::doTSH : role is a stakeholder role");
+
     auto& view = ctx_.view();
+    bool const strong = hook::isStrong(role);
 
     // add the extra TSH marked out by the specific transactor (if applicable)
     if (!strong)
@@ -2002,8 +2014,8 @@ Transactor::doTSH(
                 continue;
 
             // compute and deduct fees for the TSH if applicable
-            XRPAmount tshFeeDrops = calculateHookChainFee(
-                view, ctx_.tx, klTshHook, false, !canRollback);
+            XRPAmount tshFeeDrops =
+                calculateHookChainFee(view, ctx_.tx, klTshHook, role);
 
             // no hooks to execute, skip tsh
             if (tshFeeDrops == 0)
@@ -2068,13 +2080,7 @@ Transactor::doTSH(
 
         // execution to here means we can run the TSH's hook chain
         TER tshResult = executeHookChain(
-            tshHook,
-            stateMap,
-            results,
-            tshAccountID,
-            strong,
-            false,
-            provisionalMeta);
+            tshHook, stateMap, results, tshAccountID, role, provisionalMeta);
 
         if (canRollback && (!isTesSuccess(tshResult)))
             return tshResult;
@@ -2280,8 +2286,7 @@ Transactor::operator()()
                 stateMap,
                 hookResults,
                 accountID,
-                true,
-                true,
+                hook::ChainRole::Originator,
                 {});
 
         if (isTesSuccess(result))
@@ -2291,7 +2296,8 @@ Transactor::operator()()
             // (who have the right to rollback the txn), any weak TSH will be
             // executed after doApply has been successful (callback as well)
 
-            result = doTSH(true, tsh, stateMap, hookResults, {});
+            result = doTSH(
+                hook::ChainRole::StrongTSH, tsh, stateMap, hookResults, {});
         }
 
         // write state if all chains executed successfully
@@ -2749,7 +2755,7 @@ Transactor::finishApply(
             tsh = hook::getTransactionalStakeHolders(ctx_.tx, ctx_.view());
         }
 
-        doTSH(false, tsh, stateMap, weakResults, proMeta);
+        doTSH(hook::ChainRole::WeakTSH, tsh, stateMap, weakResults, proMeta);
 
         // execute any hooks that nominated for 'again as weak'
         for (auto const& [accID, requests] : aawMap)
