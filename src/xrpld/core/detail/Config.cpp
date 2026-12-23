@@ -1090,14 +1090,15 @@ Config::loadFromString(std::string const& fileContents)
                 "type must be specified when using pinned_type");
         }
 
-        // type=rwdb is the tree-only null node store. SHAMapStore never
-        // builds DatabasePinned for it, so pinned (and catalogue) data
-        // would be accepted and then silently dropped.
+        // type=rwdb and type=flat keep state trees in memory only.
+        // SHAMapStore never builds DatabasePinned for them, so pinned (and
+        // catalogue) data would be accepted and then silently dropped.
         if (nullBackend())
         {
             Throw<std::runtime_error>(
-                "pinned_type is not supported with [node_db] type=rwdb "
-                "(the rwdb node store does not persist nodes)");
+                "pinned_type is not supported with [node_db] type=" +
+                get(db_section, "type") +
+                " (this node store does not persist tree nodes)");
         }
 
         // Ensure pinned_path is specified for filesystem-backed types.

@@ -21,6 +21,7 @@
 
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/misc/NetworkOPs.h>
+#include <xrpld/app/misc/detail/DatabaseFlatImp.h>
 #include <xrpld/app/misc/detail/OnlineDeleteRanges.h>
 #include <xrpld/app/rdb/State.h>
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
@@ -140,6 +141,7 @@ SHAMapStoreImp::SHAMapStoreImp(
     if (onlineDeleteConfigured)
         get_if_exists(section, "online_delete", deleteInterval_);
     isNullBackend_ = config.nullBackend();
+    isFlatBackend_ = config.flatBackend();
 
     if (isNullBackend_)
     {
@@ -152,9 +154,18 @@ SHAMapStoreImp::SHAMapStoreImp(
             Throw<std::runtime_error>(
                 "RWDB null mode requires a finite ledger_history > 0");
         }
-        JLOG(journal_.info())
-            << "RWDB null mode: node store is ephemeral, " << "retaining "
-            << config.LEDGER_HISTORY << " ledgers in memory";
+        if (isFlatBackend_)
+        {
+            JLOG(journal_.info())
+                << "flat mode: state persisted as flat entries, retaining "
+                << config.LEDGER_HISTORY << " ledgers in memory";
+        }
+        else
+        {
+            JLOG(journal_.info())
+                << "RWDB null mode: node store is ephemeral, " << "retaining "
+                << config.LEDGER_HISTORY << " ledgers in memory";
+        }
     }
 
     // For RWDB, default online_delete to ledger_history only when the
@@ -232,7 +243,20 @@ SHAMapStoreImp::makeNodeStore(int readThreads)
 
     std::unique_ptr<NodeStore::Database> db;
 
-    if (isNullBackend_)
+    if (isFlatBackend_)
+    {
+        // Resident state trees, persisted as flat entries plus history
+        // segments. No rotation and no object cache.
+        auto dbf = std::make_unique<NodeStore::DatabaseFlatImp>(
+            scheduler_,
+            readThreads,
+            nscfg,
+            app_.logs().journal(nodeStoreName_));
+        fdRequired_ += dbf->fdRequired();
+        dbFlat_ = dbf.get();
+        db = std::move(dbf);
+    }
+    else if (isNullBackend_)
     {
         // Tree-only: use the existing NullFactory (type=none). No
         // DatabaseRotatingImp, no rotation thread, no object cache.
@@ -336,6 +360,10 @@ SHAMapStoreImp::makeNodeStore(int readThreads)
 void
 SHAMapStoreImp::onLedgerClosed(std::shared_ptr<Ledger const> const& ledger)
 {
+    // The flat store persists the newest noted ledger when the node store
+    // stops, which is after every producer of validated ledgers has.
+    if (dbFlat_)
+        dbFlat_->noteValidated(ledger);
     {
         std::lock_guard lock(mutex_);
         newLedger_ = ledger;
@@ -492,18 +520,35 @@ SHAMapStoreImp::run()
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            working_ = false;
-            rendezvous_.notify_all();
+            // type=flat: a ledger noted while the last one was being
+            // persisted is handled now rather than after the next close.
+            // Other backends keep their established rotation timing.
+            bool const queued = dbFlat_ && newLedger_;
+            if (!queued || stop_)
+            {
+                working_ = false;
+                rendezvous_.notify_all();
+            }
             if (stop_)
             {
                 return;
             }
-            cond_.wait(lock);
+            if (dbFlat_)
+                cond_.wait(lock, [this] { return stop_ || newLedger_; });
+            else
+                cond_.wait(lock);
             if (newLedger_)
             {
                 validatedLedger = std::move(newLedger_);
             }
             else
+                continue;
+        }
+
+        if (dbFlat_)
+        {
+            persistFlat(validatedLedger);
+            if (!deleteInterval_)
                 continue;
         }
 
@@ -538,7 +583,15 @@ SHAMapStoreImp::run()
             {
                 // Null node store: nothing to copy or rotate. Resident
                 // trees are kept alive by LedgerMaster's retained window,
-                // so only the SQL cleanup above applies.
+                // so only the SQL cleanup above applies. The flat store
+                // drops its history by unlinking whole segment files.
+                if (dbFlat_)
+                {
+                    auto const removed = dbFlat_->expireHistory(lastRotated);
+                    JLOG(journal_.info())
+                        << "flat: unlinked " << removed
+                        << " history segments before " << lastRotated;
+                }
                 lastRotated = validatedSeq;
                 state_db_.setLastRotated(lastRotated);
                 JLOG(journal_.info())
@@ -912,6 +965,20 @@ SHAMapStoreImp::clearPrior(LedgerIndex lastRotated)
         return;
 }
 
+void
+SHAMapStoreImp::persistFlat(std::shared_ptr<Ledger const> const& ledger)
+{
+    try
+    {
+        dbFlat_->onLedgerValidated(ledger);
+    }
+    catch (std::exception const& e)
+    {
+        JLOG(journal_.fatal()) << "flat node store: cannot persist ledger "
+                               << ledger->info().seq << ": " << e.what();
+    }
+}
+
 SHAMapStoreImp::HealthResult
 SHAMapStoreImp::healthWait()
 {
@@ -920,7 +987,14 @@ SHAMapStoreImp::healthWait()
     std::unique_lock lock(mutex_);
     while (!stop_ && (mode != OperatingMode::FULL || age > ageThreshold_))
     {
+        // type=flat: online_delete waits for a healthy node, but ledgers
+        // validated meanwhile are still persisted.
+        std::shared_ptr<Ledger const> pending;
+        if (dbFlat_)
+            pending = std::move(newLedger_);
         lock.unlock();
+        if (pending)
+            persistFlat(pending);
         JLOG(journal_.warn()) << "Waiting " << recoveryWaitTime_.count()
                               << "s for node to stabilize. state: "
                               << app_.getOPs().strOperatingMode(mode, false)
@@ -946,6 +1020,9 @@ SHAMapStoreImp::stop()
         }
         thread_.join();
     }
+    // type=flat: the final flush of the newest validated ledger happens in
+    // the node store's stop(), after the job queue (whose accept jobs
+    // validate ledgers) has stopped.
 }
 
 std::optional<LedgerIndex>
