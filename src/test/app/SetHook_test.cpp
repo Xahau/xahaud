@@ -5077,6 +5077,155 @@ public:
     }
 
     void
+    test_prepare_write_len(FeatureBitset features)
+    {
+        testcase("Test prepare write_len");
+        using namespace jtx;
+
+        // prepare() with a short, exact-size and large write buffer, with
+        // fixHookPrepareWriteLen on and off. With the fix, a short buffer
+        // returns TOO_SMALL and writes nothing.
+        TestHook hook = wasm[R"[test.hook](
+        #include <stdint.h>
+        extern int32_t _g(uint32_t, uint32_t);
+        extern int64_t accept (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+        extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+        extern int64_t etxn_reserve(uint32_t);
+        extern int64_t etxn_nonce(uint32_t, uint32_t);
+        extern int64_t otxn_param(uint32_t, uint32_t, uint32_t, uint32_t);
+        extern int64_t prepare(uint32_t, uint32_t, uint32_t, uint32_t);
+        #define GUARD(maxiter) _g((1ULL << 31U) + __LINE__, (maxiter)+1)
+        #define SBUF(x) (uint32_t)x,sizeof(x)
+        #define INTERNAL_ERROR (-2)
+        #define TOO_SMALL (-4)
+        #define TOO_MANY_NONCES (-12)
+        #define ASSERT(x)\
+            if (!(x))\
+                rollback((uint32_t)#x,sizeof(#x),__LINE__)
+
+        int64_t hook(uint32_t r)
+        {
+            _g(1,1);
+
+            ASSERT(etxn_reserve(1) == 1);
+
+            // fix[0] is 1 when fixHookPrepareWriteLen is enabled
+            uint8_t fix[1];
+            ASSERT(otxn_param(SBUF(fix), "fix", 3) == 1);
+
+            // unprepared payment: TransactionType, Flags, Amount, Destination
+            uint8_t txn[39];
+            txn[0] = 0x12U;
+            txn[1] = 0x00U;
+            txn[2] = 0x00U;
+            txn[3] = 0x22U;
+            txn[4] = 0x80U;
+            txn[5] = 0x00U;
+            txn[6] = 0x00U;
+            txn[7] = 0x00U;
+            txn[8] = 0x61U;
+            txn[9] = 0x40U;
+            txn[10] = 0x00U;
+            txn[11] = 0x00U;
+            txn[12] = 0x00U;
+            txn[13] = 0x00U;
+            txn[14] = 0x00U;
+            txn[15] = 0x03U;
+            txn[16] = 0xE8U;
+            txn[17] = 0x83U;
+            txn[18] = 0x14U;
+            ASSERT(otxn_param(txn + 19, 20, "bob", 3) == 20);
+
+            // a large buffer gives the prepared length
+            uint8_t out[512];
+            int64_t len = prepare(SBUF(out), SBUF(txn));
+            ASSERT(len > 0 && len < 400);
+            ASSERT(out[len - 1] != 0);
+
+            // one byte short
+            uint8_t shortbuf[512];
+            shortbuf[len - 1] = 0;
+            int64_t res = prepare((uint32_t)shortbuf, len - 1, SBUF(txn));
+            if (fix[0])
+            {
+                // nothing written past write_len
+                ASSERT(res == TOO_SMALL);
+                ASSERT(shortbuf[len - 1] == 0);
+            }
+            else
+            {
+                // old behaviour: write_len is ignored
+                ASSERT(res == len);
+                ASSERT(shortbuf[len - 1] == out[len - 1]);
+            }
+
+            // exact size
+            uint8_t exact[512];
+            ASSERT(prepare((uint32_t)exact, len, SBUF(txn)) == len);
+            ASSERT(exact[len - 1] == out[len - 1]);
+
+            // 3 nonces used so far (large, short and exact), so 253 are left.
+            // A TOO_SMALL prepare still consumes the nonce.
+            uint8_t nonce[32];
+            int count = 0;
+            for (int i = 0; GUARD(256), i < 256; ++i)
+                if (etxn_nonce(SBUF(nonce)) == 32)
+                    count++;
+            ASSERT(count == 253);
+
+            return accept(0,0,0);
+        }
+        )[test.hook]"];
+
+        for (bool const withFix : {true, false})
+        {
+            Env env{
+                *this,
+                withFix ? features | fixHookPrepareWriteLen
+                        : features - fixHookPrepareWriteLen};
+
+            auto const alice = Account{"alice"};
+            auto const bob = Account{"bob"};
+            env.fund(XRP(10000), alice);
+            env.fund(XRP(10000), bob);
+
+            env(ripple::test::jtx::hook(alice, {{hso(hook, overrideFlag)}}, 0),
+                M("set prepare write_len"),
+                HSFEE);
+            env.close();
+
+            Json::Value invoke;
+            invoke[jss::TransactionType] = "Invoke";
+            invoke[jss::Account] = alice.human();
+
+            Json::Value params{Json::arrayValue};
+            params[0U][jss::HookParameter][jss::HookParameterName] =
+                strHex(std::string("fix"));
+            params[0U][jss::HookParameter][jss::HookParameterValue] =
+                withFix ? "01" : "00";
+            params[1U][jss::HookParameter][jss::HookParameterName] =
+                strHex(std::string("bob"));
+            params[1U][jss::HookParameter][jss::HookParameterValue] =
+                strHex(bob.id());
+            invoke[jss::HookParameters] = params;
+
+            env(invoke,
+                M("test prepare write_len"),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
+
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta);
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+            auto const hookExecutions = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(hookExecutions.size() == 1);
+            BEAST_EXPECT(hookExecutions[0].getFieldU8(sfHookResult) == 3);
+            BEAST_EXPECT(hookExecutions[0].getFieldU64(sfHookReturnCode) == 0);
+            BEAST_EXPECT(hookExecutions[0].getFieldU16(sfHookEmitCount) == 0);
+        }
+    }
+
+    void
     test_emit_failure_callback(FeatureBitset features)
     {
         testcase("Test emit failure callback");
@@ -17081,6 +17230,7 @@ public:
         test_emit(features);  //
         test_emit_failure_callback(features);
         test_prepare(features);
+        test_prepare_write_len(features);
         // test_etxn_burden(features);       // tested above
         // test_etxn_generation(features);   // tested above
         // test_otxn_burden(features);       // tested above

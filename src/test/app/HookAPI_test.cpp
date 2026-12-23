@@ -105,7 +105,7 @@ public:
             auto tx = emitInvokeTx;
             Serializer s = tx.getSerializer();
             s.add8(0);  // invalid value
-            auto const result = api.prepare(s.slice());
+            auto const result = api.prepare(s.slice(), 1024);
             BEAST_EXPECT(result.error() == PREREQUISITE_NOT_MET);
         }
 
@@ -122,7 +122,7 @@ public:
             auto tx = emitInvokeTx;
             Serializer s = tx.getSerializer();
             s.add8(0);  // invalid value
-            auto const result = api.prepare(s.slice());
+            auto const result = api.prepare(s.slice(), 1024);
             BEAST_EXPECT(result.error() == INVALID_ARGUMENT);
         }
 
@@ -138,7 +138,7 @@ public:
             auto& api = hookCtx.api();
             auto tx = emitInvokeTx;
             Serializer s = tx.getSerializer();
-            auto const result = api.prepare(s.slice());
+            auto const result = api.prepare(s.slice(), 1024);
             BEAST_EXPECT(result.has_value());
 
             SerialIter sit(Slice(result.value().data(), result.value().size()));
@@ -154,6 +154,12 @@ public:
             auto const result2 =
                 api.emit(Slice(result.value().data(), result.value().size()));
             BEAST_EXPECT(result2.has_value());
+
+            auto const tooSmall = api.prepare(s.slice(), 1);
+            if (features[fixHookPrepareWriteLen])
+                BEAST_EXPECT(!tooSmall && tooSmall.error() == TOO_SMALL);
+            else
+                BEAST_EXPECT(tooSmall.has_value());
         }
     }
 

@@ -2697,7 +2697,7 @@ DEFINE_HOOK_FUNCTION(
     ripple::Slice txBlob{
         reinterpret_cast<const void*>(memory + read_ptr), read_len};
 
-    auto const res = api.prepare(txBlob);
+    auto const res = api.prepare(txBlob, write_len);
     if (!res)
         return res.error();
 
