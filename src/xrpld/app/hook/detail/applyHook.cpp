@@ -1032,7 +1032,7 @@ hook::apply(
         > const& hookParams,
     std::map<
         ripple::uint256, /* hook hash */
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>>> const&
+        std::map<std::vector<uint8_t>, std::vector<uint8_t>>>
         hookParamOverrides,
     HookStateMap& stateMap,
     ApplyContext& applyCtx,
@@ -1078,7 +1078,7 @@ hook::apply(
              .hookNamespace = hookNamespace,
              .stateMap = stateMap,
              .changedStateCount = 0,
-             .hookParamOverrides = hookParamOverrides,
+             .hookParamOverrides = std::move(hookParamOverrides),
              .hookParams = hookParams,
              .hookSkips = {},
              .exitType = applyCtx.view().rules().enabled(fixXahauV3)

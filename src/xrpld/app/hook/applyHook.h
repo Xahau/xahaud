@@ -164,7 +164,7 @@ apply(
         > const& hookParams,
     std::map<
         ripple::uint256, /* hook hash */
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>>> const&
+        std::map<std::vector<uint8_t>, std::vector<uint8_t>>>
         hookParamOverrides,
     HookStateMap& stateMap,
     ripple::ApplyContext& applyCtx,

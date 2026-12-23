@@ -1684,7 +1684,7 @@ Transactor::executeHookChain(
                 ns,
                 (*hookDef)[sfCreateCode],
                 parameters,
-                hookParamOverrides,
+                std::move(hookParamOverrides),
                 stateMap,
                 ctx_,
                 account,
@@ -1725,17 +1725,9 @@ Transactor::executeHookChain(
                 if (hookSkips.find(hash) == hookSkips.end())
                     hookSkips.emplace(hash);
 
-            // gather overrides
-            auto const& resultOverrides = hookResult.hookParamOverrides;
-            for (auto const& [hash, params] : resultOverrides)
-            {
-                if (hookParamOverrides.find(hash) == hookParamOverrides.end())
-                    hookParamOverrides[hash] = {};
-
-                auto& overrides = hookParamOverrides[hash];
-                for (auto const& [k, v] : params)
-                    overrides[k] = v;
-            }
+            // take the overrides back: the hook was handed every override
+            // set so far and can only add to or replace them
+            hookParamOverrides = std::move(hookResult.hookParamOverrides);
         }
         catch (std::exception& e)
         {
