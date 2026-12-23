@@ -428,17 +428,6 @@ HookAPI::prepare(Slice const& txBlob, uint32_t write_len) const
     if (hookCtx.expected_etxn_count < 0)
         return Unexpected(PREREQUISITE_NOT_MET);
 
-    bool const fixWriteLen =
-        applyCtx.view().rules().enabled(fixHookPrepareWriteLen);
-
-    // prepare() allocates an emit nonce when the input has no EmitDetails.
-    // Remember the nonce state so a TOO_SMALL return below can undo it and
-    // the hook can retry with a larger buffer.
-    auto const savedNonceCounter = hookCtx.emit_nonce_counter;
-    std::map<ripple::uint256, bool> savedNonceUsed;
-    if (fixWriteLen)
-        savedNonceUsed = hookCtx.nonce_used;
-
     Json::Value json;
 
     // std::shared_ptr<STObject const> stpTrans;
@@ -523,6 +512,14 @@ HookAPI::prepare(Slice const& txBlob, uint32_t write_len) const
         tx_blob = s.getData();
     }
 
+    // fixHookPrepareWriteLen: don't write past the end of the caller's
+    // buffer. Without the fix, write_len is ignored. Fee is a native XRP
+    // amount and always serializes to 8 bytes, so the size here is the
+    // same as after etxn_fee_base fills in the real fee.
+    if (applyCtx.view().rules().enabled(fixHookPrepareWriteLen) &&
+        tx_blob.size() > write_len)
+        return Unexpected(TOO_SMALL);
+
     // run it through the fee estimate, this doubles as a txn sanity check
     auto const fee = etxn_fee_base(Slice(tx_blob.data(), tx_blob.size()));
     if (!fee)
@@ -541,16 +538,6 @@ HookAPI::prepare(Slice const& txBlob, uint32_t write_len) const
         Serializer s;
         obj.add(s);
         tx_blob = s.getData();
-    }
-
-    // fixHookPrepareWriteLen: don't write past the end of the caller's
-    // buffer. Without the fix, write_len is ignored and the whole prepared
-    // blob is returned.
-    if (fixWriteLen && tx_blob.size() > write_len)
-    {
-        hookCtx.emit_nonce_counter = savedNonceCounter;
-        hookCtx.nonce_used = std::move(savedNonceUsed);
-        return Unexpected(TOO_SMALL);
     }
 
     return tx_blob;

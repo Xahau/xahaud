@@ -5084,8 +5084,7 @@ public:
 
         // prepare() with a short, exact-size and large write buffer, with
         // fixHookPrepareWriteLen on and off. With the fix, a short buffer
-        // returns TOO_SMALL, writes nothing and gives back the emit nonce,
-        // so a retry on the last nonce still succeeds.
+        // returns TOO_SMALL and writes nothing.
         TestHook hook = wasm[R"[test.hook](
         #include <stdint.h>
         extern int32_t _g(uint32_t, uint32_t);
@@ -5165,33 +5164,14 @@ public:
             ASSERT(prepare((uint32_t)exact, len, SBUF(txn)) == len);
             ASSERT(exact[len - 1] == out[len - 1]);
 
+            // 3 nonces used so far (large, short and exact), so 253 are left.
+            // A TOO_SMALL prepare still consumes the nonce.
             uint8_t nonce[32];
-            if (fix[0])
-            {
-                // 2 nonces used so far: the short call gave its nonce back.
-                // Use all but the last of the 256 nonces.
-                for (int i = 0; GUARD(253), i < 253; ++i)
-                    ASSERT(etxn_nonce(SBUF(nonce)) == 32);
-
-                // a short buffer on the last nonce must not use it up
-                ASSERT(prepare((uint32_t)shortbuf, len - 1, SBUF(txn)) == TOO_SMALL);
-
-                // so the retry with a big enough buffer still succeeds
-                ASSERT(prepare(SBUF(out), SBUF(txn)) == len);
-
-                // and now the nonces are gone
-                ASSERT(etxn_nonce(SBUF(nonce)) == TOO_MANY_NONCES);
-                ASSERT(prepare(SBUF(out), SBUF(txn)) == INTERNAL_ERROR);
-            }
-            else
-            {
-                // 3 nonces used so far, so 253 are left
-                int count = 0;
-                for (int i = 0; GUARD(256), i < 256; ++i)
-                    if (etxn_nonce(SBUF(nonce)) == 32)
-                        count++;
-                ASSERT(count == 253);
-            }
+            int count = 0;
+            for (int i = 0; GUARD(256), i < 256; ++i)
+                if (etxn_nonce(SBUF(nonce)) == 32)
+                    count++;
+            ASSERT(count == 253);
 
             return accept(0,0,0);
         }

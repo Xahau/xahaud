@@ -154,6 +154,12 @@ public:
             auto const result2 =
                 api.emit(Slice(result.value().data(), result.value().size()));
             BEAST_EXPECT(result2.has_value());
+
+            auto const tooSmall = api.prepare(s.slice(), 1);
+            if (features[fixHookPrepareWriteLen])
+                BEAST_EXPECT(!tooSmall && tooSmall.error() == TOO_SMALL);
+            else
+                BEAST_EXPECT(tooSmall.has_value());
         }
     }
 
