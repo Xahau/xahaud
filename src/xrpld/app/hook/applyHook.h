@@ -448,15 +448,15 @@ public:
      * Validate that a web assembly blob can be loaded by wasmedge
      */
     static std::optional<std::string>
-    validateWasm(const void* wasm, size_t len)
+    validateWasm(ripple::Slice wasm)
     {
         WasmEdgeVM vm;
 
         if (!vm.sane())
             return "Could not create WASMEDGE instance";
 
-        WasmEdge_Result res = WasmEdge_VMLoadWasmFromBuffer(
-            vm.ctx, reinterpret_cast<const uint8_t*>(wasm), len);
+        WasmEdge_Result res =
+            WasmEdge_VMLoadWasmFromBuffer(vm.ctx, wasm.data(), wasm.size());
 
         if (auto err = getWasmError("VMLoadWasmFromBuffer failed", res); err)
             return *err;
@@ -476,13 +476,11 @@ public:
      * into hookCtx
      */
     void
-    executeWasm(
-        const void* wasm,
-        size_t len,
-        bool callback,
-        uint32_t wasmParam,
-        beast::Journal const& j)
+    executeWasm(ripple::Slice wasm)
     {
+        auto const& j = hookCtx.j;
+        auto const mode = hookCtx.result.mode;
+
         // HookExecutor can only execute once
         XRPL_ASSERT(
             !spent,
@@ -516,14 +514,15 @@ public:
             return;
         }
 
-        WasmEdge_Value params[1] = {WasmEdge_ValueGenI32((int64_t)wasmParam)};
+        WasmEdge_Value params[1] = {
+            WasmEdge_ValueGenI32((int64_t)wasmParam(mode))};
         WasmEdge_Value returns[1];
 
         res = WasmEdge_VMRunWasmFromBuffer(
             vm.ctx,
-            reinterpret_cast<const uint8_t*>(wasm),
-            len,
-            callback ? cbakFunctionName : hookFunctionName,
+            wasm.data(),
+            wasm.size(),
+            isCallback(mode) ? cbakFunctionName : hookFunctionName,
             params,
             1,
             returns,

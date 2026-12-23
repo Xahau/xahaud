@@ -96,7 +96,7 @@ doHookValidate(RPC::JsonContext& context)
         jvResult[jss::instruction_count_cbak] = std::to_string(result->second);
 
         if (auto const vmError =
-                hook::HookExecutor::validateWasm(blob->data(), blob->size()))
+                hook::HookExecutor::validateWasm(makeSlice(*blob)))
         {
             jvResult[jss::valid] = false;
             jvResult[jss::vm_error] = *vmError;

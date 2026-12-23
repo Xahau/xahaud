@@ -370,7 +370,7 @@ validateWasmCode(SetHookCtx& ctx, STObject const& hookSetObj)
                         << "size = " << hook.size();
 
     std::optional<std::string> result2 =
-        hook::HookExecutor::validateWasm(hook.data(), (size_t)hook.size());
+        hook::HookExecutor::validateWasm(makeSlice(hook));
 
     if (result2)
     {
@@ -1836,8 +1836,7 @@ SetHook::setHook()
                     return tecINTERNAL;
                 }
 
-                createHookHash = ripple::sha512Half_s(
-                    ripple::Slice(wasmBytes.data(), wasmBytes.size()));
+                createHookHash = ripple::sha512Half_s(makeSlice(wasmBytes));
 
                 auto keylet = ripple::keylet::hookDefinition(*createHookHash);
 

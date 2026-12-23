@@ -1096,12 +1096,11 @@ hook::apply(
         .module = nullptr,
         .api_ = nullptr};
 
-    auto const& j = applyCtx.app.journal("View");
+    auto const& j = hookCtx.j;
 
     HookExecutor executor{hookCtx};
 
-    executor.executeWasm(
-        wasm.data(), (size_t)wasm.size(), isCallback(mode), wasmParam(mode), j);
+    executor.executeWasm(wasm);
 
     JLOG(j.trace()) << "HookInfo[" << HC_ACC() << "]: "
                     << (hookCtx.result.exitType == hook_api::ExitType::ROLLBACK
