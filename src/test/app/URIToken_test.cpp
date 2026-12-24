@@ -1502,7 +1502,7 @@ struct URIToken_test : public beast::unit_test::suite
         std::string const hexid{strHex(tid)};
 
         {
-            Env env{*this, features};
+            Env env{*this, features | featureDeletableAccounts};
             env.fund(XRP(1000), alice, bob, carol, gw);
             env.close();
             env.trust(USD(100000), alice, bob, carol);

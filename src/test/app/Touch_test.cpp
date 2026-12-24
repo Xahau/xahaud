@@ -89,7 +89,8 @@ private:
         using namespace std::literals;
         testcase("account delete");
 
-        test::jtx::Env env{*this, envconfig(), features};
+        test::jtx::Env env{
+            *this, envconfig(), features | featureDeletableAccounts};
 
         auto const alice = Account("alice");
         auto const bob = Account("bob");

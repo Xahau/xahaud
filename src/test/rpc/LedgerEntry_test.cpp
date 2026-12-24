@@ -557,7 +557,8 @@ class LedgerEntry_test : public beast::unit_test::suite
         using namespace test::jtx;
         Env env{
             *this,
-            supported_amendments() - featureXahauGenesis - fixHookAPI20251128};
+            (supported_amendments() | featureDeletableAccounts) -
+                featureXahauGenesis - fixHookAPI20251128};
 
         Account const alice{"alice"};
         env.fund(XRP(10000), alice);

@@ -214,7 +214,7 @@ struct Credentials_test : public beast::unit_test::suite
         Account const subject{"subject"};
         Account const other{"other"};
 
-        Env env{*this, features};
+        Env env{*this, features | featureDeletableAccounts};
 
         // fund subject and issuer
         env.fund(XRP(5000), issuer, subject, other);
@@ -757,7 +757,7 @@ struct Credentials_test : public beast::unit_test::suite
 
         {
             using namespace jtx;
-            Env env{*this, features};
+            Env env{*this, features | featureDeletableAccounts};
 
             env.fund(XRP(5000), issuer, subject, other);
             env.close();

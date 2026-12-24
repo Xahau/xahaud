@@ -152,8 +152,8 @@ class TransactionEntry_test : public beast::unit_test::suite
         using namespace test::jtx;
         Env env{
             *this,
-            supported_amendments() - featureXahauGenesis - featureTouch -
-                fixHookAPI20251128,
+            (supported_amendments() | featureDeletableAccounts) -
+                featureXahauGenesis - featureTouch - fixHookAPI20251128,
         };
 
         auto check_tx = [this, &env, apiVersion](

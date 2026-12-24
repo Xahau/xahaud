@@ -191,7 +191,8 @@ AMMTest::pathTestEnv()
             cfg->PATH_SEARCH_MAX = 10;
             return cfg;
         }),
-        (supported_amendments() | featureAMM | featureAMMClawback) -
+        (supported_amendments() | featureAMM | featureAMMClawback |
+         featureDeletableAccounts) -
             featureXahauGenesis - featureTouch);
 }
 
