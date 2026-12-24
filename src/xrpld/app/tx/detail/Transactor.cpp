@@ -1640,8 +1640,6 @@ Transactor::executeHookChain(
         if (!hook::canHook(ctx_.tx, hookOn, hookName))
             continue;  // skip if it can't
 
-        uint256 hookCanEmit = hook::getHookCanEmit(hookObj, hookDef);
-
         uint32_t flags =
             (hookObj.isFieldPresent(sfFlags) ? hookObj.getFieldU32(sfFlags)
                                              : hookDef->getFieldU32(sfFlags));
@@ -1653,18 +1651,6 @@ Transactor::executeHookChain(
         // skip weakly executed hooks that lack a collect flag
         if (!strongTSH && !(flags & hsfCOLLECT))
             continue;
-
-        // fetch the namespace either from the hook object of, if absent,
-        // the hook def
-        uint256 const& ns =
-            (hookObj.isFieldPresent(sfHookNamespace)
-                 ? hookObj.getFieldH256(sfHookNamespace)
-                 : hookDef->getFieldH256(sfHookNamespace));
-
-        // gather parameters
-        auto parameters = hook::gatherHookParameters(hookDef, hookObj);
-
-        bool hasCallback = hookDef->isFieldPresent(sfHookCallbackFee);
 
         // A weakly executed hook cannot reject the transaction,
         // so nothing downstream looks at how it exited, and whatever it wrote
@@ -1679,17 +1665,12 @@ Transactor::executeHookChain(
         try
         {
             results.push_back(hook::apply(
-                hookDef->getFieldH256(sfHookSetTxnID),
-                hookHash,
-                hookCanEmit,
-                ns,
-                (*hookDef)[sfCreateCode],
-                std::move(parameters),
+                hookDef,
+                hookObj,
                 std::move(hookParamOverrides),
                 stateMap,
                 ctx_,
                 account,
-                hasCallback,
                 strongTSH ? hook::ExecutionMode::Strong
                           : hook::ExecutionMode::Weak,
                 hook_no - 1,
@@ -1822,17 +1803,6 @@ Transactor::doHookCallback(
         if (hookObj.getFieldH256(sfHookHash) != callbackHookHash)
             continue;
 
-        uint256 hookCanEmit = hook::getHookCanEmit(hookObj, hookDef);
-
-        // fetch the namespace either from the hook object of, if absent, the
-        // hook def
-        uint256 const& ns =
-            (hookObj.isFieldPresent(sfHookNamespace)
-                 ? hookObj.getFieldH256(sfHookNamespace)
-                 : hookDef->getFieldH256(sfHookNamespace));
-
-        auto parameters = hook::gatherHookParameters(hookDef, hookObj);
-
         found = true;
 
         // this call will clean up ltEMITTED_NODE as well
@@ -1841,17 +1811,12 @@ Transactor::doHookCallback(
             hook::HookStateMap stateMap;
 
             hook::HookResult callbackResult = hook::apply(
-                hookDef->getFieldH256(sfHookSetTxnID),
-                callbackHookHash,
-                hookCanEmit,
-                ns,
-                (*hookDef)[sfCreateCode],
-                std::move(parameters),
+                hookDef,
+                hookObj,
                 {},
                 stateMap,
                 ctx_,
                 callbackAccountID,
-                true,
                 isEmitFailure ? hook::ExecutionMode::CallbackEmitFailure
                               : hook::ExecutionMode::Callback,
                 hook_no - 1,
@@ -2145,17 +2110,6 @@ Transactor::doAgainAsWeak(
             continue;
         }
 
-        uint256 hookCanEmit = hook::getHookCanEmit(hookObj, hookDef);
-
-        // fetch the namespace either from the hook object of, if absent, the
-        // hook def
-        uint256 const& ns =
-            (hookObj.isFieldPresent(sfHookNamespace)
-                 ? hookObj.getFieldH256(sfHookNamespace)
-                 : hookDef->getFieldH256(sfHookNamespace));
-
-        auto parameters = hook::gatherHookParameters(hookDef, hookObj);
-
         // as for a weak execution in executeHookChain: put the state map
         // back if this execution does not end in accept
         hook::HookStateMap weakSnapshot = stateMap;
@@ -2163,17 +2117,12 @@ Transactor::doAgainAsWeak(
         try
         {
             hook::HookResult& aawResult = results.emplace_back(hook::apply(
-                hookDef->getFieldH256(sfHookSetTxnID),
-                hookHash,
-                hookCanEmit,
-                ns,
-                (*hookDef)[sfCreateCode],
-                std::move(parameters),
+                hookDef,
+                hookObj,
                 {},
                 stateMap,
                 ctx_,
                 hookAccountID,
-                hookDef->isFieldPresent(sfHookCallbackFee),
                 hook::ExecutionMode::AgainAsWeak,
                 hook_no - 1,
                 provisionalMeta));

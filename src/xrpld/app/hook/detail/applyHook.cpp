@@ -1019,17 +1019,8 @@ hook::setHookState(
 
 hook::HookResult
 hook::apply(
-    ripple::uint256 const& hookSetTxnID, /* this is the txid of the sethook,
-                                            used for caching (one day) */
-    ripple::uint256 const&
-        hookHash, /* hash of the actual hook byte code, used for metadata */
-    ripple::uint256 const& hookCanEmit,
-    ripple::uint256 const& hookNamespace,
-    ripple::Slice wasm,
-    std::map<
-        ripple::Blob, /* param name  */
-        ripple::Blob  /* param value */
-        > hookParams,
+    std::shared_ptr<SLE const> const& hookDef,
+    ripple::STObject const& hookObj,
     std::map<
         ripple::uint256, /* hook hash */
         std::map<ripple::Blob, ripple::Blob>> hookParamOverrides,
@@ -1037,7 +1028,6 @@ hook::apply(
     ApplyContext& applyCtx,
     ripple::AccountID const& account, /* the account the hook is INSTALLED ON
                                          not always the otxn account */
-    bool hasCallback,
     ExecutionMode mode,
     uint8_t hookChainPosition,
     std::shared_ptr<STObject const> const& provisionalMeta,
@@ -1067,18 +1057,23 @@ hook::apply(
         .applyCtx = applyCtx,
         // we will return this context object (RVO / move constructed)
         .result =
-            {.hookSetTxnID = hookSetTxnID,
-             .hookHash = hookHash,
-             .hookCanEmit = hookCanEmit,
+            {.hookSetTxnID = hookDef->getFieldH256(sfHookSetTxnID),
+             // hash of the actual hook byte code, used for metadata
+             .hookHash = hookObj.getFieldH256(sfHookHash),
+             .hookCanEmit = getHookCanEmit(hookObj, hookDef),
              .accountKeylet = keylet::account(account),
              .hookKeylet = keylet::hook(account),
              .account = account,
              .otxnAccount = applyCtx.tx.getAccountID(sfAccount),
-             .hookNamespace = hookNamespace,
+             // the namespace is the hook object's or, if it has none, the
+             // definition's
+             .hookNamespace = hookObj.isFieldPresent(sfHookNamespace)
+                 ? hookObj.getFieldH256(sfHookNamespace)
+                 : hookDef->getFieldH256(sfHookNamespace),
              .stateMap = stateMap,
              .changedStateCount = 0,
              .hookParamOverrides = std::move(hookParamOverrides),
-             .hookParams = std::move(hookParams),
+             .hookParams = gatherHookParameters(hookDef, hookObj),
              .hookSkips = {},
              .exitType = applyCtx.view().rules().enabled(fixXahauV3)
                  ? hook_api::ExitType::UNSET
@@ -1086,7 +1081,7 @@ hook::apply(
                                                   // unless hook calls accept()
              .exitReason = std::string(""),
              .exitCode = -1,
-             .hasCallback = hasCallback,
+             .hasCallback = hookDef->isFieldPresent(sfHookCallbackFee),
              .mode = mode,
              .hookChainPosition = hookChainPosition,
              .foreignStateSetDisabled = false,
@@ -1100,7 +1095,7 @@ hook::apply(
 
     HookExecutor executor{hookCtx};
 
-    executor.executeWasm(wasm);
+    executor.executeWasm((*hookDef)[sfCreateCode]);
 
     JLOG(j.trace()) << "HookInfo[" << HC_ACC() << "]: "
                     << (hookCtx.result.exitType == hook_api::ExitType::ROLLBACK

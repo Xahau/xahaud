@@ -175,19 +175,14 @@ isStrong(ChainRole role)
     return role != ChainRole::WeakTSH;
 }
 
+// Run one hook. What is installed is given as it is in the ledger: the
+// definition, and the entry of the account's sfHooks that points at it. The
+// hash, namespace, HookCanEmit, parameters, wasm and whether there is a cbak
+// are read from the two.
 HookResult
 apply(
-    ripple::uint256 const& hookSetTxnID, /* this is the txid of the sethook,
-                                            used for caching (one day) */
-    ripple::uint256 const&
-        hookHash, /* hash of the actual hook byte code, used for metadata */
-    ripple::uint256 const& hookCanEmit,
-    ripple::uint256 const& hookNamespace,
-    ripple::Slice wasm,
-    std::map<
-        ripple::Blob, /* param name  */
-        ripple::Blob  /* param value */
-        > hookParams,
+    std::shared_ptr<SLE const> const& hookDef,
+    ripple::STObject const& hookObj,
     std::map<
         ripple::uint256, /* hook hash */
         std::map<ripple::Blob, ripple::Blob>> hookParamOverrides,
@@ -195,7 +190,6 @@ apply(
     ripple::ApplyContext& applyCtx,
     ripple::AccountID const& account, /* the account the hook is INSTALLED ON
                                          not always the otxn account */
-    bool hasCallback,
     ExecutionMode mode,
     uint8_t hookChainPosition,
     // result of apply() if this is weak exec
@@ -214,6 +208,7 @@ computeCreationFee(uint64_t byteCount);
 
 struct HookResult
 {
+    // the txid of the sethook, used for caching (one day)
     ripple::uint256 const hookSetTxnID;
     ripple::uint256 const hookHash;
     ripple::uint256 const hookCanEmit;
