@@ -20,6 +20,7 @@
 #include <test/jtx.h>
 #include <test/jtx/hook.h>
 #include <xrpld/app/ledger/Ledger.h>
+#include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/tx/apply.h>
 #include <xrpld/ledger/ApplyViewImpl.h>
 #include <xrpld/ledger/OpenView.h>
@@ -883,6 +884,148 @@ class RNG_test : public beast::unit_test::suite
             std::vector<std::uint64_t>{rc(TOO_BIG)});
     }
 
+    // Everything an observer can see of a fixed sequence of transactions
+    // whose Hooks draw from the RNG: per closed ledger its hash, the RNG
+    // state it ends with and each transaction's result, recorded RNG state
+    // and Hook return codes (the values drawn); and the RNG state of the
+    // open ledger after each transaction is applied to it.
+    std::vector<std::string>
+    rngTrace(FeatureBitset features)
+    {
+        using namespace jtx;
+
+        Env env{*this, features};
+        std::vector<std::string> trace;
+
+        auto const rngState = [](ReadView const& view) {
+            auto const sle = view.read(keylet::random());
+            return sle ? to_string(sle->getFieldH256(sfRandomData))
+                       : std::string{"-"};
+        };
+
+        // Close a ledger that carries one validator contribution, so that
+        // Hooks can draw in it and in the open ledger built on it. The
+        // secrets are fixed: a real validator's are not reproducible.
+        auto const pk = derivePublicKey(
+            KeyType::ed25519,
+            generateSecretKey(KeyType::ed25519, generateSeed("rng")));
+        std::uint32_t contributions = 0;
+        std::size_t closedDraws = 0;
+        auto const close = [&] {
+            STTx const tx = entropyTx(
+                env.current()->seq(),
+                pk,
+                sha512Half(secret(contributions + 1)),
+                contributions ? std::optional{secret(contributions)}
+                              : std::nullopt);
+            ++contributions;
+            env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+                auto s = std::make_shared<Serializer>();
+                tx.add(*s);
+                env.app().getHashRouter().setFlags(
+                    tx.getTransactionID(), SF_PRIVATE2);
+                view.rawTxInsert(tx.getTransactionID(), std::move(s), nullptr);
+                return true;
+            });
+            env.close();
+
+            auto const lgr = env.closed();
+            trace.push_back("ledger " + to_string(lgr->info().hash));
+            trace.push_back("state " + rngState(*lgr));
+            for (auto const& [tx, meta] : lgr->txs)
+            {
+                std::string line = "tx " + to_string(tx->getTransactionID()) +
+                    " " + std::to_string(meta->getFieldU8(sfTransactionResult));
+                if (meta->isFieldPresent(sfRandomData))
+                {
+                    line += " " + to_string(meta->getFieldH256(sfRandomData));
+                    closedDraws += returnCodes(meta).size();
+                }
+                for (auto const code : returnCodes(meta))
+                    line += " " + std::to_string(code);
+                trace.push_back(line);
+            }
+        };
+
+        // submit, and record what the open ledger shows afterwards
+        std::size_t openDraws = 0;
+        auto const submit = [&](auto const&... args) {
+            auto const before = rngState(*env.current());
+            env(args...);
+            auto const after = rngState(*env.current());
+            trace.push_back("open " + after);
+            if (after != before)
+                ++openDraws;
+        };
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const gw{"gw"};
+        Account const roller{"roller"};
+        env.fund(XRP(10000), alice, bob, gw, roller);
+        close();
+        close();
+
+        // strong: two drawing Hooks on a payment's destination
+        env(hook(alice, {{hso(diceMaxWasm), hso(diceMaxWasm)}}, 0),
+            fee(XRP(100)));
+        // weak: the issuer of a trust line is a weak stakeholder
+        env(fset(gw, asfTshCollect));
+        env(hook(
+                gw,
+                {{hso(
+                    diceMaxWasm,
+                    [](Json::Value& jv) {
+                        jv[jss::Flags] = hsfOVERRIDE | hsfCOLLECT;
+                    })}},
+                0),
+            fee(XRP(100)));
+        // draws, then rolls back
+        env(hook(roller, {{hso(diceRollbackWasm)}}, 0), fee(XRP(100)));
+        close();
+
+        submit(pay(bob, alice, XRP(1)), fee(XRP(1)));
+        submit(trust(bob, gw["USD"](100)), fee(XRP(1)));
+        submit(pay(bob, roller, XRP(1)), fee(XRP(1)), ter(tecHOOK_REJECTED));
+        // the Hooks draw, then the transaction itself fails
+        submit(pay(bob, alice, gw["EUR"](1)), fee(XRP(1)), ter(tecPATH_DRY));
+        submit(pay(bob, alice, XRP(1)), fee(XRP(1)));
+        close();
+        close();
+
+        // every one of the five drew in the open ledger, and the closed
+        // ledger recorded 2 + 1 + 1 + 2 + 2 draws
+        BEAST_EXPECT(openDraws == 5);
+        BEAST_EXPECT(closedDraws == 8);
+
+        return trace;
+    }
+
+    void
+    testAtomicEmitUnchanged(FeatureBitset features)
+    {
+        testcase("AtomicEmit leaves draws unchanged");
+
+        // featureAtomicEmit routes strong Hook draws through a cursor that
+        // is written to the Random object at the end of the strong phase.
+        // Nothing observable may depend on that when no Hook calls
+        // emit_atomic.
+        auto const without = rngTrace(features - featureAtomicEmit);
+        auto const with = rngTrace(features);
+        BEAST_EXPECT(without == with);
+        if (without != with)
+        {
+            for (std::size_t i = 0; i < std::max(without.size(), with.size());
+                 ++i)
+            {
+                auto const a = i < without.size() ? without[i] : "";
+                auto const b = i < with.size() ? with[i] : "";
+                if (a != b)
+                    log << "without: " << a << "\n   with: " << b << std::endl;
+            }
+        }
+    }
+
     void
     testSlotBlocked(FeatureBitset features)
     {
@@ -1001,6 +1144,7 @@ public:
         testUNLReport(all);
         testNoEntropy(all);
         testHooks(all);
+        testAtomicEmitUnchanged(all);
         testSlotBlocked(all);
         testLedgerEntry(all);
     }
