@@ -17426,6 +17426,100 @@ protected:
 
     HASH_WASM_MEMBER(emit_invoke);
 
+    // These two hooks are used in EmitAtomic_test.cpp
+    // On an Invoke carrying a transaction in sfBlob: emit that transaction
+    // atomically. If the Invoke has an InvoiceID, roll back afterwards.
+    TestHook emit_atomic_wasm = wasm[
+        R"[test.hook](
+          #include <stdint.h>
+          extern int32_t _g(uint32_t id, uint32_t maxiter);
+          extern int64_t accept(uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+          extern int64_t rollback(uint32_t read_ptr, uint32_t read_len,
+                                  int64_t error_code);
+          extern int64_t etxn_reserve(uint32_t);
+          extern int64_t otxn_field(uint32_t write_ptr, uint32_t write_len,
+                                    uint32_t field_id);
+          extern int64_t prepare_atomic(uint32_t write_ptr, uint32_t write_len,
+                                        uint32_t read_ptr, uint32_t read_len);
+          extern int64_t emit_atomic(uint32_t write_ptr, uint32_t write_len,
+                                     uint32_t read_ptr, uint32_t read_len);
+          #define sfBlob ((7U << 16U) + 26U)
+          #define sfInvoiceID ((5U << 16U) + 17U)
+          #define SBUF(x) (uint32_t) x, sizeof(x)
+
+          uint8_t blob[1000];
+          uint8_t txn[1200];
+
+          int64_t hook(uint32_t reserved) {
+            _g(1, 1);
+
+            int64_t blob_len = otxn_field(SBUF(blob), sfBlob);
+            if (blob_len < 0)
+              return accept(SBUF("No blob."), __LINE__);
+            uint32_t prefix_len = (blob[0] < 193) ? 1 : (blob[0] < 241) ? 2 : 3;
+
+            etxn_reserve(1);
+            int64_t txn_len = prepare_atomic(SBUF(txn), (uint32_t)blob + prefix_len,
+                                             (uint32_t)blob_len - prefix_len);
+            if (txn_len < 0)
+              return rollback(SBUF("Prepare failed."), txn_len);
+
+            uint8_t hash[32];
+            int64_t result = emit_atomic(SBUF(hash), (uint32_t)txn, (uint32_t)txn_len);
+            if (result < 0)
+              return rollback(SBUF("Emit failed."), result);
+
+            uint8_t invoice[32];
+            if (otxn_field(SBUF(invoice), sfInvoiceID) == 32)
+              return rollback(SBUF("Rejected after emitting."), __LINE__);
+
+            return accept(SBUF("Emitted."), __LINE__);
+          }
+        )[test.hook]"];
+
+    // Accept with the TouchCount of the Hook's own account as it reads now
+    // (0 if the account has never been touched).
+    TestHook touch_count_wasm = wasm[
+        R"[test.hook](
+          #include <stdint.h>
+          extern int32_t _g(uint32_t id, uint32_t maxiter);
+          extern int64_t accept(uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+          extern int64_t hook_account(uint32_t write_ptr, uint32_t write_len);
+          extern int64_t util_keylet(uint32_t write_ptr, uint32_t write_len,
+                                     uint32_t keylet_type, uint32_t a, uint32_t b,
+                                     uint32_t c, uint32_t d, uint32_t e, uint32_t f);
+          extern int64_t slot_set(uint32_t read_ptr, uint32_t read_len, uint32_t slot);
+          extern int64_t slot_subfield(uint32_t parent_slot, uint32_t field_id,
+                                       uint32_t new_slot);
+          extern int64_t slot(uint32_t write_ptr, uint32_t write_len, uint32_t slot);
+          #define KEYLET_ACCOUNT 3
+          #define sfTouchCount ((3U << 16U) + 97U)
+          #define SBUF(x) (uint32_t) x, sizeof(x)
+
+          int64_t hook(uint32_t reserved) {
+            _g(1, 1);
+
+            uint8_t acc[20];
+            uint8_t keylet[34];
+            uint8_t b[8];
+            hook_account(SBUF(acc));
+            if (util_keylet(SBUF(keylet), KEYLET_ACCOUNT, SBUF(acc), 0, 0, 0, 0) != 34)
+              return accept(SBUF("No keylet."), -1);
+            if (slot_set(SBUF(keylet), 1) != 1)
+              return accept(SBUF("No account."), -2);
+            if (slot_subfield(1, sfTouchCount, 2) != 2)
+              return accept(SBUF("Never touched."), 0);
+            if (slot(SBUF(b), 2) != 8)
+              return accept(SBUF("No count."), -3);
+
+            return accept(SBUF("Touched."),
+                          ((int64_t)b[0] << 56) | ((int64_t)b[1] << 48) |
+                          ((int64_t)b[2] << 40) | ((int64_t)b[3] << 32) |
+                          ((int64_t)b[4] << 24) | ((int64_t)b[5] << 16) |
+                          ((int64_t)b[6] << 8) | (int64_t)b[7]);
+          }
+        )[test.hook]"];
+
     // This hook is used in HookEmitTxn_test.cpp
     TestHook emit_tx_wasm = wasm[
         R"[test.hook](
