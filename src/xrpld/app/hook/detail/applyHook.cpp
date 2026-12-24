@@ -9,6 +9,7 @@
 #include <xrpld/app/tx/detail/NFTokenUtils.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/Slice.h>
+#include <xrpl/basics/scope.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/Protocol.h>
@@ -1064,6 +1065,23 @@ hook::apply(
     std::shared_ptr<STObject const> const& provisionalMeta,
     std::optional<ripple::STObject> const& emitFailureTxn)
 {
+    // A weakly executed hook cannot reject the transaction, so nothing
+    // downstream looks at how it exited, and whatever it wrote to the shared
+    // state map before calling rollback (or trapping) would be committed with
+    // everything else. Keep a copy of the map and put it back unless this
+    // execution ends in accept. A strong execution that fails needs none: it
+    // fails the transaction and the map is dropped. A callback has a map of
+    // its own, which is only written if it accepts.
+    std::optional<HookStateMap> weakSnapshot;
+    if (mode == ExecutionMode::Weak || mode == ExecutionMode::AgainAsWeak)
+        weakSnapshot.emplace(stateMap);
+
+    // also runs if anything below throws
+    scope_exit const restoreWeakState{[&] {
+        if (weakSnapshot)
+            stateMap = std::move(*weakSnapshot);
+    }};
+
     std::optional<ripple::STObject> emitFailure;
     if (mode == ExecutionMode::CallbackEmitFailure)
     {
@@ -1134,6 +1152,10 @@ hook::apply(
                             : "ACCEPT")
                     << " RS: '" << hookCtx.result.exitReason.c_str()
                     << "' RC: " << hookCtx.result.exitCode;
+
+    // the execution's writes stay in the map
+    if (hookCtx.result.exitType == hook_api::ExitType::ACCEPT)
+        weakSnapshot.reset();
 
     return std::move(hookCtx.result);
 }

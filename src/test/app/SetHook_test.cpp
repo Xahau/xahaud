@@ -17030,6 +17030,101 @@ public:
         }
     }
 
+    // A weakly executed hook cannot reject the transaction, so what it wrote
+    // to the state map before it rolled back must not reach the ledger with
+    // the state of the executions that accepted.
+    void
+    testWeakRollbackState(FeatureBitset features)
+    {
+        testcase("state set by a weak execution that rolls back is not kept");
+        using namespace test::jtx;
+
+        Env env{*this, features};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        // let alice's hooks be run as a weak stakeholder's
+        env(fset(alice, asfTshCollect), fee(XRP(1)));
+        env.close();
+
+        // strong (0): asks to be run again as weak, and accepts
+        // weak (1) and again as weak (2): sets state under the key 1 or 2,
+        // then rolls back with the code 101 or 102
+        TestHook hook_wasm = wasm[R"[test.hook](
+            #include <stdint.h>
+            extern int32_t _g       (uint32_t id, uint32_t maxiter);
+            extern int64_t accept   (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t rollback (uint32_t read_ptr, uint32_t read_len, int64_t error_code);
+            extern int64_t state_set (
+                uint32_t read_ptr,
+                uint32_t read_len,
+                uint32_t kread_ptr,
+                uint32_t kread_len
+            );
+            extern int64_t hook_again(void);
+
+            int64_t hook(uint32_t r)
+            {
+                _g(1,1);
+
+                if (r == 0)
+                {
+                    hook_again();
+                    return accept(0,0,0);
+                }
+
+                uint8_t key = r;
+                uint8_t data = 0xFFU;
+                if (state_set((uint32_t)&data, 1, (uint32_t)&key, 1) != 1)
+                    return rollback(0,0,1);
+
+                return rollback(0,0,100 + r);
+            }
+        )[test.hook]"];
+
+        auto jvh = hso(hook_wasm);
+        jvh[jss::Flags] = hsfCOLLECT;
+        env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+            M("install weak rollback state hook"),
+            HSFEE);
+        env.close();
+
+        // the last execution in the meta of the last transaction rolled back
+        // with this code, and alice has no hook state
+        auto const expectRolledBack = [&](std::size_t executions,
+                                          uint64_t code) {
+            auto const meta = env.meta();
+            if (!BEAST_EXPECT(meta && meta->isFieldPresent(sfHookExecutions)))
+                return;
+            auto const& execs = meta->getFieldArray(sfHookExecutions);
+            if (!BEAST_EXPECT(execs.size() == executions))
+                return;
+            BEAST_EXPECT(
+                execs.back().getFieldU8(sfHookResult) ==
+                static_cast<uint8_t>(hook_api::ExitType::ROLLBACK));
+            // the code says state_set succeeded before the rollback
+            BEAST_EXPECT(execs.back().getFieldU64(sfHookReturnCode) == code);
+
+            uint256 key;
+            *(key.end() - 1) = static_cast<uint8_t>(code - 100);
+            BEAST_EXPECT(
+                !env.le(keylet::hookState(alice.id(), key, beast::zero)));
+            BEAST_EXPECT((*env.le(alice))[~sfHookStateCount].value_or(0) == 0);
+        };
+
+        // weak: alice is the issuer of the trust line bob sets
+        env(trust(bob, alice["USD"](1000)), fee(XRP(1)));
+        env.close();
+        expectRolledBack(1, 101);
+
+        // again as weak: alice's hook accepts strongly, then runs again
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)));
+        env.close();
+        expectRolledBack(2, 102);
+    }
+
     void
     testWithFeatures(FeatureBitset features)
     {
@@ -17068,6 +17163,8 @@ public:
             testHookOnPosition(f);
             testNormalAgainAsWeak(f);
         }
+
+        testWeakRollbackState(features);
 
         testFillCopy(features);
 

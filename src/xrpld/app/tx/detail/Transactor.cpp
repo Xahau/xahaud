@@ -1622,16 +1622,6 @@ Transactor::executeHookChain(
         JLOG(j_.trace()) << "HookChainExecution: " << hookHash
                          << " strong:" << strongTSH;
 
-        // A weakly executed hook cannot reject the transaction,
-        // so nothing downstream looks at how it exited, and whatever it wrote
-        // to the shared state map before calling rollback (or trapping) was
-        // committed with everything else. Keep a copy of the map to put back
-        // if this execution does not end in accept. A strong execution that
-        // fails needs none: it fails the transaction and the map is dropped.
-        std::optional<hook::HookStateMap> weakSnapshot;
-        if (!strongTSH)
-            weakSnapshot.emplace(stateMap);
-
         try
         {
             results.push_back(hook::apply(
@@ -1667,8 +1657,6 @@ Transactor::executeHookChain(
                         << "]: Execution failure (no exit type specified) "
                         << "HookHash: " << hookHash;
                 }
-                if (weakSnapshot)
-                    stateMap = std::move(*weakSnapshot);
                 return tecHOOK_REJECTED;
             }
 
@@ -1689,8 +1677,6 @@ Transactor::executeHookChain(
                 << "]: Execution failure (exceptional) "
                 << "Exception: " << e.what() << " HookHash: " << hookHash;
 
-            if (weakSnapshot)
-                stateMap = std::move(*weakSnapshot);
             return tecHOOK_REJECTED;
         }
     }
@@ -2075,10 +2061,6 @@ Transactor::doAgainAsWeak(
             continue;
         }
 
-        // as for a weak execution in executeHookChain: put the state map
-        // back if this execution does not end in accept
-        hook::HookStateMap weakSnapshot = stateMap;
-
         try
         {
             hook::HookResult& aawResult = results.emplace_back(hook::apply(
@@ -2097,16 +2079,12 @@ Transactor::doAgainAsWeak(
             JLOG(j_.trace()) << "HookInfo[" << hookAccountID << "-"
                              << ctx_.tx.getAccountID(sfAccount)
                              << "]: aaw Hook ExitCode = " << aawResult.exitCode;
-
-            if (aawResult.exitType != hook_api::ExitType::ACCEPT)
-                stateMap = std::move(weakSnapshot);
         }
         catch (std::exception& e)
         {
             JLOG(j_.fatal()) << "HookError[" << hookAccountID << "-"
                              << ctx_.tx.getAccountID(sfAccount)
                              << "]: aaw failure " << e.what();
-            stateMap = std::move(weakSnapshot);
         }
     }
 }

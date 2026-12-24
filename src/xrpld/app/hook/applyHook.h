@@ -192,6 +192,10 @@ firesFor(
 // definition, and the entry of the account's sfHooks that points at it. The
 // hash, namespace, HookCanEmit, parameters, wasm and whether there is a cbak
 // are read from the two.
+// A weak or again-as-weak execution that does not end in accept, or that
+// throws, leaves stateMap as it found it. A strong execution or a callback
+// leaves its writes in the map however it ends: what becomes of them is up to
+// the caller.
 HookResult
 apply(
     std::shared_ptr<SLE const> const& hookDef,
