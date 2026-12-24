@@ -866,6 +866,37 @@ hook::getHookOn(
     return uint256{0};
 }
 
+bool
+hook::firesFor(
+    STTx const& tx,
+    ripple::STObject const& hookObj,
+    std::shared_ptr<SLE const> const& hookDef,
+    ChainRole role)
+{
+    std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
+        ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
+        : std::nullopt;
+
+    uint256 const hookOn = getHookOn(
+        hookObj,
+        hookDef,
+        isOutgoing(role) ? sfHookOnOutgoing : sfHookOnIncoming);
+
+    if (!canHook(tx, hookOn, hookName))
+        return false;
+
+    if (isStrong(role))
+        return true;
+
+    // a weak stakeholder pays for its own chain (a collect call), and only
+    // the hooks that ask for that are run
+    uint32_t const flags = hookObj.isFieldPresent(sfFlags)
+        ? hookObj.getFieldU32(sfFlags)
+        : hookDef->getFieldU32(sfFlags);
+
+    return (flags & hsfCOLLECT) != 0;
+}
+
 // Update HookState ledger objects for the hook... only called after accept()
 // assumes the specified acc has already been checked for authoriation (hook
 // grants)

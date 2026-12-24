@@ -366,24 +366,7 @@ Transactor::calculateHookChainFee(
             // LCOV_EXCL_STOP
         }
 
-        std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
-            ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
-            : std::nullopt;
-
-        uint32_t flags = 0;
-        if (hookObj.isFieldPresent(sfFlags))
-            flags = hookObj.getFieldU32(sfFlags);
-        else
-            flags = hookDef->getFieldU32(sfFlags);
-
-        // check if the hook can fire
-        uint256 hookOn = hook::getHookOn(
-            hookObj,
-            hookDef,
-            hook::isOutgoing(role) ? sfHookOnOutgoing : sfHookOnIncoming);
-
-        if (hook::canHook(tx, hookOn, hookName) &&
-            (hook::isStrong(role) || (flags & hook::hsfCOLLECT)))
+        if (hook::firesFor(tx, hookObj, hookDef, role))
         {
             XRPAmount const toAdd{hookDef->getFieldAmount(sfFee).xrp().drops()};
 
@@ -1627,30 +1610,12 @@ Transactor::executeHookChain(
             // LCOV_EXCL_STOP
         }
 
-        std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
-            ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
-            : std::nullopt;
-
-        // check if the hook can fire
-        uint256 hookOn = hook::getHookOn(
-            hookObj,
-            hookDef,
-            hook::isOutgoing(role) ? sfHookOnOutgoing : sfHookOnIncoming);
-
-        if (!hook::canHook(ctx_.tx, hookOn, hookName))
-            continue;  // skip if it can't
-
-        uint32_t flags =
-            (hookObj.isFieldPresent(sfFlags) ? hookObj.getFieldU32(sfFlags)
-                                             : hookDef->getFieldU32(sfFlags));
+        // skip the hooks that do not fire for this transaction in this role
+        if (!hook::firesFor(ctx_.tx, hookObj, hookDef, role))
+            continue;
 
         JLOG(j_.trace()) << "HookChainExecution: " << hookHash
-                         << " strong:" << strongTSH
-                         << " flags&hsfCOLLECT: " << (flags & hsfCOLLECT);
-
-        // skip weakly executed hooks that lack a collect flag
-        if (!strongTSH && !(flags & hsfCOLLECT))
-            continue;
+                         << " strong:" << strongTSH;
 
         // A weakly executed hook cannot reject the transaction,
         // so nothing downstream looks at how it exited, and whatever it wrote

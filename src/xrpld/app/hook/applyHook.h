@@ -175,6 +175,19 @@ isStrong(ChainRole role)
     return role != ChainRole::WeakTSH;
 }
 
+// Whether the hook at this entry of an account's sfHooks fires for tx when
+// the account's chain is run in this role: its HookOn for that direction and
+// its HookName admit tx and, in a weak stakeholder's chain, it has hsfCOLLECT.
+// calculateHookChainFee charges for the hooks this accepts and
+// executeHookChain runs no others. It may run fewer: a hook can be skipped
+// with hook_skip, and the chain stops at the first hook that does not accept.
+bool
+firesFor(
+    STTx const& tx,
+    ripple::STObject const& hookObj,
+    std::shared_ptr<SLE const> const& hookDef,
+    ChainRole role);
+
 // Run one hook. What is installed is given as it is in the ledger: the
 // definition, and the entry of the account's sfHooks that points at it. The
 // hash, namespace, HookCanEmit, parameters, wasm and whether there is a cbak
