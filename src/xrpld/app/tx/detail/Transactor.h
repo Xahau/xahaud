@@ -282,6 +282,9 @@ protected:
         touched_;  // fix20261005: accounts touched (featureTouch) in the
                    // current view. Never populated before the fix, emptied
                    // whenever the view is discarded.
+    std::vector<AccountID>
+        deferredTouches_;  // featureAtomicEmit: accounts the strong pass
+                           // of doTSH has yet to touch
     std::optional<STObject>
         emitFailureTxn_;  // fix20261005: for ttEMIT_FAILURE, the original
                           // emitted transaction, captured before doApply

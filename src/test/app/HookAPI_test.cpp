@@ -284,6 +284,42 @@ public:
             return view.read(keylet::account(bob.id()))
                 ->getFieldAmount(sfBalance);
         };
+        auto const prevTxn = [&](ReadView const& view, Account const& a) {
+            return view.read(keylet::account(a.id()))
+                ->getFieldH256(sfPreviousTxnID);
+        };
+        auto const findNode = [](STArray const& nodes,
+                                 uint256 const& key) -> STObject const* {
+            for (auto const& node : nodes)
+            {
+                if (node.getFieldH256(sfLedgerIndex) == key)
+                    return &node;
+            }
+            return nullptr;
+        };
+        auto const stub = [&](ApplyContext& applyCtx) {
+            return makeStubHookContext(
+                applyCtx,
+                alice.id(),
+                alice.id(),
+                {.expected_etxn_count = 1,
+                 .nonce_used = {{uint256(0), true}},
+                 .result = {.isStrong = true}});
+        };
+        // emit_atomic `pay`; true iff it entered the subledger
+        auto const emitAtomic = [](auto& api, STTx const& pay) {
+            Serializer const ser = pay.getSerializer();
+            auto const tpTrans = api.emit(ser.slice(), /*atomic=*/true);
+            return tpTrans && api.apply_atomic(*tpTrans).has_value();
+        };
+        // a change of the transaction's own, made through the working view
+        auto const touchAlice = [&](ApplyContext& applyCtx) {
+            auto sle = applyCtx.view().peek(keylet::account(alice.id()));
+            sle->setFieldAmount(
+                sfBalance,
+                sle->getFieldAmount(sfBalance) - STAmount{XRPAmount{7}});
+            applyCtx.view().update(sle);
+        };
 
         {
             // executed immediately, visible to the hook, inspectable, and
@@ -342,16 +378,19 @@ public:
             BEAST_EXPECT(
                 bobBalance(ov) == bobBefore->getFieldAmount(sfBalance));
 
-            // the subledger's changes (alice and bob) count towards the
-            // oversize cap even though the working view itself is empty
-            BEAST_EXPECT(applyCtx.size() == 2);
+            // the inner's changes are its own transaction's: they do not
+            // count as changes of this one
+            BEAST_EXPECT(applyCtx.size() == 0);
 
             // the provisional metadata already lists the Subledger
             {
                 auto const proMeta = applyCtx.generateProvisionalMeta();
-                BEAST_EXPECT(
-                    proMeta.hasSubledger() &&
-                    proMeta.getSubledger().size() == 1);
+                if (BEAST_EXPECT(
+                        proMeta.hasSubledger() &&
+                        proMeta.getSubledger().size() == 1))
+                    BEAST_EXPECT(
+                        !proMeta.getSubledger().begin()->isFieldPresent(
+                            sfEmittedTxn));
             }
 
             // subledger_slot by txid and by index
@@ -368,34 +407,24 @@ public:
                 api.emit(ser.slice(), /*atomic=*/true).error() ==
                 EMISSION_FAILURE);
 
-            // commit: only the transaction enters the ledger, its
-            // AffectedNodes are the net change, threaded to it, and the
-            // payment is in its Subledger
-            auto const bobPrevTxn = bobBefore->getFieldH256(sfPreviousTxnID);
+            // commit: the payment enters the ledger as its own transaction,
+            // the transaction only refers to it in its Subledger
+            BEAST_EXPECT(applyCtx.endStrongPhase());
             auto outcome = applyCtx.apply(tesSUCCESS);
             BEAST_EXPECT(!outcome.metaDataTooLarge);
             auto& txMeta = outcome.metadata;
             BEAST_EXPECT(txMeta.has_value());
-            BEAST_EXPECT(ov.txCount() == 1);
+            BEAST_EXPECT(ov.txCount() == 2);
             BEAST_EXPECT(ov.txExists(otxn.getTransactionID()));
-            BEAST_EXPECT(!ov.txExists(pay.getTransactionID()));
+            BEAST_EXPECT(ov.txExists(pay.getTransactionID()));
             if (txMeta)
             {
                 BEAST_EXPECT(
                     txMeta->hasSubledger() &&
                     txMeta->getSubledger().size() == 1);
-                bool found = false;
-                for (auto const& node : txMeta->getNodes())
-                {
-                    if (node.getFieldH256(sfLedgerIndex) !=
-                        keylet::account(bob.id()).key)
-                        continue;
-                    found = true;
-                    BEAST_EXPECT(node.getFName() == sfModifiedNode);
-                    BEAST_EXPECT(
-                        node.getFieldH256(sfPreviousTxnID) == bobPrevTxn);
-                }
-                BEAST_EXPECT(found);
+                // the transaction did not touch bob itself
+                BEAST_EXPECT(!findNode(
+                    txMeta->getNodes(), keylet::account(bob.id()).key));
 
                 // the Subledger survives a serialisation round trip
                 Serializer s;
@@ -408,9 +437,7 @@ public:
             BEAST_EXPECT(
                 bobBalance(ov) ==
                 bobBefore->getFieldAmount(sfBalance) + STAmount{XRP(100)});
-            BEAST_EXPECT(
-                ov.read(keylet::account(bob.id()))
-                    ->getFieldH256(sfPreviousTxnID) == otxn.getTransactionID());
+            BEAST_EXPECT(prevTxn(ov, bob) == pay.getTransactionID());
         }
 
         {
@@ -476,84 +503,192 @@ public:
                     bobBalance(applyCtx.view()) == bobBalance(*closed));
             }
         }
-    }
 
-    void
-    test_subledger_merge()
-    {
-        testcase("Test subledger entry merge");
-        using namespace jtx;
+        // recording on a closed base: inners are transactions of their own,
+        // ahead of the owner, numbered after what the base already holds
+        for (std::uint32_t const prior : {0u, 1u})
+        {
+            STTx const otxn = makeOtxn(XRPAmount{10});
+            OpenView ov(&*closed);
+            if (prior)
+                ov.rawTxInsert(
+                    uint256(1),
+                    std::make_shared<Serializer>(),
+                    std::make_shared<Serializer>());
+            ApplyContext applyCtx = createApplyContext(env, ov, otxn);
+            auto hookCtx = stub(applyCtx);
+            STTx const pay = makePayment(ov, otxn, XRP(100).value().xrp());
+            auto const payID = pay.getTransactionID();
+            auto const otxnID = otxn.getTransactionID();
+            if (!BEAST_EXPECT(emitAtomic(hookCtx.api(), pay)))
+                continue;
+            BEAST_EXPECT(applyCtx.endStrongPhase());
+            touchAlice(applyCtx);
+            BEAST_EXPECT(!applyCtx.apply(tesSUCCESS).metaDataTooLarge);
 
-        auto const alice = Account{"alice"};
-        auto const bob = Account{"bob"};
+            BEAST_EXPECT(ov.txCount() == prior + 2);
+            if (!BEAST_EXPECT(ov.txExists(payID) && ov.txExists(otxnID)))
+                continue;
+            auto const inner = ov.txRead(payID).second;
+            auto const outer = ov.txRead(otxnID).second;
+            if (!BEAST_EXPECT(inner && outer))
+                continue;
 
-        auto const make = [&](XRPAmount balance, std::uint32_t ownerCount) {
-            auto sle = std::make_shared<SLE>(keylet::account(alice.id()));
-            sle->setAccountID(sfAccount, alice.id());
-            sle->setFieldAmount(sfBalance, STAmount{balance});
-            sle->setFieldU32(sfOwnerCount, ownerCount);
-            sle->setFieldU32(sfSequence, 5);
-            return sle;
-        };
+            // the inner has complete metadata of its own
+            BEAST_EXPECT(inner->getFieldU32(sfTransactionIndex) == prior);
+            BEAST_EXPECT(
+                inner->getFieldU8(sfTransactionResult) == TERtoInt(tesSUCCESS));
+            auto const& innerNodes = inner->getFieldArray(sfAffectedNodes);
+            BEAST_EXPECT(findNode(innerNodes, keylet::account(alice.id()).key));
+            auto const bobNode =
+                findNode(innerNodes, keylet::account(bob.id()).key);
+            // bob's balance delta is recorded by the inner ...
+            if (BEAST_EXPECT(bobNode))
+            {
+                auto const balanceIn = [&](SField const& f) {
+                    return bobNode->peekAtField(f)
+                        .downcast<STObject>()
+                        .getFieldAmount(sfBalance);
+                };
+                BEAST_EXPECT(
+                    balanceIn(sfFinalFields) - balanceIn(sfPreviousFields) ==
+                    STAmount{XRP(100)});
+            }
 
-        auto const before = make(XRPAmount{100}, 0);
+            // ... and only by it: the owner records its own change, made on
+            // top of the inner's, and refers to the inner by id
+            BEAST_EXPECT(outer->getFieldU32(sfTransactionIndex) == prior + 1);
+            auto const& outerNodes = outer->getFieldArray(sfAffectedNodes);
+            auto const aliceNode =
+                findNode(outerNodes, keylet::account(alice.id()).key);
+            BEAST_EXPECT(
+                aliceNode && aliceNode->getFieldH256(sfPreviousTxnID) == payID);
+            BEAST_EXPECT(!findNode(outerNodes, keylet::account(bob.id()).key));
+            auto const& subledger = outer->getFieldArray(sfSubledger);
+            if (BEAST_EXPECT(subledger.size() == 1))
+            {
+                auto const& ref = *subledger.begin();
+                BEAST_EXPECT(ref.getFieldH256(sfEmittedTxnID) == payID);
+                BEAST_EXPECT(!ref.isFieldPresent(sfEmittedTxn));
+                BEAST_EXPECT(!ref.isFieldPresent(sfTransactionMetaData));
+            }
+
+            // state is threaded to whichever transaction wrote it last
+            BEAST_EXPECT(prevTxn(ov, bob) == payID);
+            BEAST_EXPECT(prevTxn(ov, alice) == otxnID);
+        }
 
         {
-            // disjoint fields: ours from ours, the rest from theirs
-            auto const ours = make(XRPAmount{100}, 1);
-            auto const theirs = make(XRPAmount{150}, 0);
-            auto const merged = subledger::mergeEntry(*before, *ours, *theirs);
-            BEAST_EXPECT(merged);
-            if (merged)
+            // open base: only the owner enters the transaction list, the
+            // subledger's state is folded in
+            STTx const otxn = makeOtxn(XRPAmount{10});
+            OpenView ov(*env.current());
+            BEAST_EXPECT(ov.open());
+            auto const before = bobBalance(ov);
+            ApplyContext applyCtx = createApplyContext(env, ov, otxn);
+            auto hookCtx = stub(applyCtx);
+            STTx const pay = makePayment(ov, otxn, XRP(100).value().xrp());
+            BEAST_EXPECT(emitAtomic(hookCtx.api(), pay));
+            BEAST_EXPECT(applyCtx.endStrongPhase());
+            BEAST_EXPECT(!applyCtx.apply(tesSUCCESS).metaDataTooLarge);
+            BEAST_EXPECT(ov.txCount() == 1);
+            BEAST_EXPECT(ov.txExists(otxn.getTransactionID()));
+            BEAST_EXPECT(!ov.txExists(pay.getTransactionID()));
+            BEAST_EXPECT(bobBalance(ov) == before + STAmount{XRP(100)});
+        }
+
+        {
+            // dry run: metadata is reported, nothing reaches the base
+            STTx const otxn = makeOtxn(XRPAmount{10});
+            OpenView ov(&*closed);
+            ApplyContext applyCtx =
+                createApplyContext(env, ov, otxn, tapDRY_RUN);
+            auto hookCtx = stub(applyCtx);
+            STTx const pay = makePayment(ov, otxn, XRP(100).value().xrp());
+            BEAST_EXPECT(emitAtomic(hookCtx.api(), pay));
+            BEAST_EXPECT(applyCtx.endStrongPhase());
+            auto const outcome = applyCtx.apply(tesSUCCESS);
+            BEAST_EXPECT(
+                outcome.metadata && outcome.metadata->hasSubledger() &&
+                outcome.metadata->getSubledger().size() == 1);
+            BEAST_EXPECT(ov.txCount() == 0);
+            BEAST_EXPECT(bobBalance(ov) == bobBalance(*closed));
+        }
+
+        {
+            // owner's metadata too large: neither the inner transaction nor
+            // its state reaches the base
+            STTx const otxn = makeOtxn(XRPAmount{10});
+            OpenView ov(&*closed);
+            ApplyContext applyCtx = createApplyContext(env, ov, otxn);
+            auto hookCtx = stub(applyCtx);
+            STTx const pay = makePayment(ov, otxn, XRP(100).value().xrp());
+            BEAST_EXPECT(emitAtomic(hookCtx.api(), pay));
+            BEAST_EXPECT(applyCtx.endStrongPhase());
+            // CreatedNode records NewFields in full: 16 * 64000 bytes
+            for (std::uint64_t i = 1; i <= 16; ++i)
+            {
+                auto sle =
+                    std::make_shared<SLE>(keylet::hookDefinition(uint256(i)));
+                sle->setFieldVL(sfCreateCode, Blob(64000, 1));
+                applyCtx.view().insert(sle);
+            }
+            auto const outcome = applyCtx.apply(tesSUCCESS);
+            BEAST_EXPECT(outcome.metaDataTooLarge);
+            BEAST_EXPECT(ov.txCount() == 0);
+            BEAST_EXPECT(!ov.txExists(otxn.getTransactionID()));
+            BEAST_EXPECT(!ov.txExists(pay.getTransactionID()));
+            BEAST_EXPECT(bobBalance(ov) == bobBalance(*closed));
+            BEAST_EXPECT(prevTxn(ov, bob) == prevTxn(*closed, bob));
+            applyCtx.discard();
+            BEAST_EXPECT(!applyCtx.hasSubledger());
+        }
+
+        {
+            // an inner is refused while the owner has changes of its own
+            STTx const otxn = makeOtxn(XRPAmount{10});
+            OpenView ov(&*closed);
+            ApplyContext applyCtx = createApplyContext(env, ov, otxn);
+            auto hookCtx = stub(applyCtx);
+            auto& api = hookCtx.api();
+            touchAlice(applyCtx);
+            STTx const pay = makePayment(ov, otxn, XRP(100).value().xrp());
+            Serializer const ser = pay.getSerializer();
+            auto const tpTrans = api.emit(ser.slice(), /*atomic=*/true);
+            if (BEAST_EXPECT(tpTrans.has_value()))
             {
                 BEAST_EXPECT(
-                    merged->getFieldAmount(sfBalance) ==
-                    STAmount{XRPAmount{150}});
-                BEAST_EXPECT(merged->getFieldU32(sfOwnerCount) == 1);
-                BEAST_EXPECT(merged->getFieldU32(sfSequence) == 5);
+                    api.apply_atomic(*tpTrans).error() == EMISSION_FAILURE);
+                BEAST_EXPECT(applyCtx.subledgerEntries().empty());
+                BEAST_EXPECT(
+                    bobBalance(applyCtx.view()) == bobBalance(*closed));
             }
         }
 
         {
-            // the same field changed on both sides conflicts
-            auto const ours = make(XRPAmount{90}, 0);
-            auto const theirs = make(XRPAmount{150}, 0);
-            BEAST_EXPECT(!subledger::mergeEntry(*before, *ours, *theirs));
-        }
-
-        {
-            // ... unless theirs did not change it
-            auto const ours = make(XRPAmount{90}, 0);
-            auto const theirs = make(XRPAmount{100}, 0);
-            auto const merged = subledger::mergeEntry(*before, *ours, *theirs);
+            // a mere read is no change (no refusal), and what was read before
+            // an inner is not served stale after it
+            STTx const otxn = makeOtxn(XRPAmount{10});
+            OpenView ov(&*closed);
+            ApplyContext applyCtx = createApplyContext(env, ov, otxn);
+            auto hookCtx = stub(applyCtx);
+            auto const bobKey = keylet::account(bob.id());
+            auto const before =
+                applyCtx.view().peek(bobKey)->getFieldAmount(sfBalance);
+            STTx const pay = makePayment(ov, otxn, XRP(100).value().xrp());
+            BEAST_EXPECT(emitAtomic(hookCtx.api(), pay));
             BEAST_EXPECT(
-                merged &&
-                merged->getFieldAmount(sfBalance) == STAmount{XRPAmount{90}});
-        }
+                applyCtx.view().peek(bobKey)->getFieldAmount(sfBalance) ==
+                before + STAmount{XRP(100)});
 
-        {
-            // optional fields: added by ours, removed by ours
-            auto const withKey = make(XRPAmount{100}, 0);
-            withKey->setAccountID(sfRegularKey, bob.id());
-
-            auto const ours = make(XRPAmount{100}, 0);
-            ours->setFieldVL(sfDomain, Slice{"x", 1});
-            auto const theirs = make(XRPAmount{150}, 0);
-            auto const merged = subledger::mergeEntry(*before, *ours, *theirs);
-            BEAST_EXPECT(merged && merged->isFieldPresent(sfDomain));
-
-            // removed by ours while theirs kept it
-            auto const theirsKey = make(XRPAmount{150}, 0);
-            theirsKey->setAccountID(sfRegularKey, bob.id());
-            auto const removed = subledger::mergeEntry(
-                *withKey, *make(XRPAmount{100}, 0), *theirsKey);
-            BEAST_EXPECT(removed && !removed->isFieldPresent(sfRegularKey));
-
-            // removed by ours while theirs changed it
-            auto const theirsOther = make(XRPAmount{100}, 0);
-            theirsOther->setAccountID(sfRegularKey, alice.id());
-            BEAST_EXPECT(!subledger::mergeEntry(
-                *withKey, *make(XRPAmount{100}, 0), *theirsOther));
+            // nor is what was read between two inners
+            STTx const pay2 = makePayment(ov, otxn, XRP(50).value().xrp());
+            BEAST_EXPECT(
+                applyCtx.applyToSubledger(std::make_shared<STTx const>(pay2))
+                    .entry);
+            BEAST_EXPECT(
+                applyCtx.view().peek(bobKey)->getFieldAmount(sfBalance) ==
+                before + STAmount{XRP(150)});
         }
     }
 
@@ -564,7 +699,7 @@ public:
         using namespace jtx;
         using namespace hook_api;
 
-        if (!features[featureAtomicEmit] || !features[featureRNG])
+        if (!features[featureRNG])
             return;
 
         auto const alice = Account{"alice"};
@@ -621,6 +756,27 @@ public:
                 obj[sfFee] = XRPAmount{10};
             });
         };
+        auto const stub = [&](ApplyContext& applyCtx) {
+            return makeStubHookContext(
+                applyCtx,
+                alice.id(),
+                alice.id(),
+                {.result = {.isStrong = true}});
+        };
+
+        if (!features[featureAtomicEmit])
+        {
+            // without the amendment a draw modifies the entry immediately
+            STTx const otxn = makeOtxn();
+            OpenView ov(&*closed);
+            ApplyContext applyCtx = createApplyContext(env, ov, otxn);
+            auto hookCtx = stub(applyCtx);
+            BEAST_EXPECT(hookCtx.api().dice(6).has_value());
+            BEAST_EXPECT(randomState(applyCtx.view()) == step(seed));
+            BEAST_EXPECT(applyCtx.size() == 1);
+            return;
+        }
+
         auto const makePayment = [&](OpenView const& ov,
                                      STTx const& otxn,
                                      Account const& to,
@@ -674,16 +830,14 @@ public:
                 r2.entry && r2.entry->isFieldPresent(sfFlags) &&
                 r2.entry->getFieldU32(sfFlags) == stfIndeterminate);
 
-            // a change this transaction makes on top of the visible
-            // subledger is merged into the real one
+            // end of the strong phase: continue on the real subledger
+            BEAST_EXPECT(applyCtx.endStrongPhase());
+            // the transaction writes its own changes from here on
             {
                 auto sle = applyCtx.view().peek(keylet::account(alice.id()));
                 sle->setFieldVL(sfDomain, Slice{"x", 1});
                 applyCtx.view().update(sle);
             }
-
-            // end of the strong phase: continue on the real subledger
-            BEAST_EXPECT(applyCtx.concretizeSubledger());
             BEAST_EXPECT(applyCtx.subledgerEntries().size() == 2);
             if (applyCtx.subledgerEntries().size() == 2)
             {
@@ -702,7 +856,7 @@ public:
             auto const& txMeta = outcome.metadata;
             BEAST_EXPECT(txMeta && txMeta->hasSubledger());
             // the real cursor advanced once (bob's one draw), and was
-            // written back on commit
+            // written when the strong phase ended
             BEAST_EXPECT(randomState(ov) == step(seed));
             BEAST_EXPECT(
                 ov.read(keylet::account(alice.id()))->isFieldPresent(sfDomain));
@@ -796,6 +950,48 @@ public:
                 BEAST_EXPECT(!dynamic_cast<ApplyViewImpl&>(innerCtx.view())
                                   .getRandomData());
             }
+        }
+
+        {
+            // strong phase draws stay in the cursor even without a
+            // subledger; endStrongPhase() writes them as the owner's change,
+            // and later draws modify the entry directly
+            STTx const otxn = makeOtxn();
+            OpenView ov(&*closed);
+            ApplyContext applyCtx = createApplyContext(env, ov, otxn);
+            auto hookCtx = stub(applyCtx);
+            BEAST_EXPECT(hookCtx.api().dice(6).has_value());
+            BEAST_EXPECT(!applyCtx.hasSubledger());
+            BEAST_EXPECT(randomState(applyCtx.view()) == seed);
+            BEAST_EXPECT(applyCtx.size() == 0);
+            BEAST_EXPECT(applyCtx.endStrongPhase());
+            BEAST_EXPECT(randomState(applyCtx.view()) == step(seed));
+            BEAST_EXPECT(applyCtx.size() == 1);
+            BEAST_EXPECT(hookCtx.api().dice(6).has_value());
+            BEAST_EXPECT(randomState(applyCtx.view()) == step(step(seed)));
+        }
+
+        {
+            // a strong phase draw survives a discard before its end
+            STTx const otxn = makeOtxn();
+            OpenView ov(&*closed);
+            ApplyContext applyCtx = createApplyContext(env, ov, otxn);
+            auto hookCtx = stub(applyCtx);
+            BEAST_EXPECT(hookCtx.api().dice(6).has_value());
+            applyCtx.discard();
+            BEAST_EXPECT(randomState(applyCtx.view()) == step(seed));
+        }
+
+        {
+            // a draw is not a pending change: a later inner is not refused
+            STTx const otxn = makeOtxn();
+            OpenView ov(&*closed);
+            ApplyContext applyCtx = createApplyContext(env, ov, otxn);
+            auto hookCtx = stub(applyCtx);
+            BEAST_EXPECT(hookCtx.api().dice(6).has_value());
+            auto const r =
+                applyCtx.applyToSubledger(makePayment(ov, otxn, carol, 1));
+            BEAST_EXPECT(r.entry && isTesSuccess(r.ter));
         }
     }
 
@@ -6121,8 +6317,8 @@ public:
         test_emit_atomic(features - featureAtomicEmit);
         test_emit_atomic(features);
         test_emit_atomic_subledger(features);
+        test_emit_atomic_rng(features - featureAtomicEmit);
         test_emit_atomic_rng(features);
-        test_subledger_merge();
         test_etxn_burden(features);
         test_etxn_generation(features);
         test_otxn_burden(features);

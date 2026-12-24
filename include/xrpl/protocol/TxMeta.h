@@ -173,9 +173,10 @@ public:
     }
 
     /** The Subledger: the atomically emitted (emit_atomic) transactions
-        that were applied as part of this one, each as a
-        SubledgerTransaction { EmittedTxnID, EmittedTxn, TransactionMetaData }.
-        This transaction's AffectedNodes already include their effects.
+        that were applied with this one, each as a
+        SubledgerTransaction { EmittedTxnID, Flags? }. They are in the same
+        ledger, ahead of this transaction, with their own metadata; this
+        transaction's AffectedNodes do not include their effects.
     */
     STArray const&
     getSubledger() const

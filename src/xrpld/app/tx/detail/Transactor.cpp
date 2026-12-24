@@ -2034,7 +2034,16 @@ Transactor::doTSH(
         // under fix20261005 an account is touched at most once per
         // transaction (a foreign state write in the strong pass or a callback
         // may already have touched an account that is a weak TSH)
-        touchOnce(tshAccountID);
+        //
+        // featureAtomicEmit: this transaction writes nothing during the
+        // strong pass, so that what it writes is all made on top of the
+        // transactions its Hooks emit atomically (ApplyContext::
+        // applyToSubledger). The strong pass's touches are made at the end
+        // of it (operator()).
+        if (strong && view.rules().enabled(featureAtomicEmit))
+            deferredTouches_.push_back(tshAccountID);
+        else
+            touchOnce(tshAccountID);
 
         if (view.rules().enabled(fixHookAPI20251128))
         {
@@ -2366,8 +2375,16 @@ Transactor::operator()()
         // subledger (the visible one only existed for the strong Hooks).
         // Everything below, including the state the strong Hooks set, is
         // applied on top of the real one.
-        if (isTesSuccess(result) && !ctx_.concretizeSubledger())
+        if (isTesSuccess(result) && !ctx_.endStrongPhase())
             result = tecSUBLEDGER_DIVERGED;
+
+        // the touches doTSH deferred; a failed strong phase leaves none
+        if (isTesSuccess(result))
+        {
+            for (auto const& id : deferredTouches_)
+                touchOnce(id);
+        }
+        deferredTouches_.clear();
 
         // write state if all chains executed successfully
         if (isTesSuccess(result))

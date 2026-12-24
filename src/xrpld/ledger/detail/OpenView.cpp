@@ -146,8 +146,8 @@ OpenView::OpenView(
 OpenView::OpenView(subledger_view_t, OpenView const& base) : OpenView(&base)
 {
     // open() is inherited from the base: the transaction that owns the
-    // subledger is applied on top of it and keeps its own semantics. The
-    // subledger's transactions are numbered from zero.
+    // subledger is applied on top of it and keeps its own semantics.
+    baseTxCount_ = base.txCount();
     baseTxs_ = &base;
 }
 

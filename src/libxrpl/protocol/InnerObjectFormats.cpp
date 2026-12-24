@@ -87,14 +87,16 @@ InnerObjectFormats::InnerObjectFormats()
          {sfEmittedTxnID, soeREQUIRED},
          {sfEmitNonce, soeOPTIONAL}});
 
-    // one atomically emitted (emit_atomic) transaction in the Subledger
-    // metadata of the transaction whose hook emitted it
+    // One atomically emitted (emit_atomic) transaction of the transaction
+    // whose hook emitted it. Its Subledger metadata only refers to the
+    // transaction, which is in the ledger with its own metadata; the entry
+    // subledger_slot() shows a hook carries both.
     add(sfSubledgerTransaction.jsonName,
         sfSubledgerTransaction.getCode(),
         {{sfEmittedTxnID, soeREQUIRED},
          {sfFlags, soeOPTIONAL},
-         {sfEmittedTxn, soeREQUIRED},
-         {sfTransactionMetaData, soeREQUIRED}});
+         {sfEmittedTxn, soeOPTIONAL},
+         {sfTransactionMetaData, soeOPTIONAL}});
 
     add(sfHook.jsonName,
         sfHook.getCode(),
