@@ -2781,7 +2781,7 @@ public:
                 alice.id(),
                 {.result = {.provisionalMeta = env.meta()}});
             for (uint32_t i = 1; i <= hook_api::max_slots; ++i)
-                hookCtx.slot[i] = hook::SlotEntry{};
+                hookCtx.slot.set(i, hook::SlotEntry{});
             // no free slots
             auto& api = hookCtx.api();
             auto const result = api.meta_slot(0);
@@ -2844,7 +2844,7 @@ public:
         {
             // no free slots
             for (uint32_t i = 1; i <= hook_api::max_slots - 1; ++i)
-                hookCtx.slot[i] = hook::SlotEntry{};
+                hookCtx.slot.set(i, hook::SlotEntry{});
             auto& api = hookCtx.api();
             auto const result = api.xpop_slot(0, 0);
             BEAST_EXPECT(!result.has_value());
@@ -2886,6 +2886,124 @@ public:
             std::string meta = strHex(smeta.getData());
             BEAST_EXPECT(xpopJson["transaction"]["blob"] == blob);
             BEAST_EXPECT(xpopJson["transaction"]["meta"] == meta);
+        }
+
+        // tx and meta must not end up in the same slot (fixHookSlotAlloc)
+        for (bool const withFix : {true, false})
+        {
+            Env env{
+                *this,
+                withFix ? features | fixHookSlotAlloc
+                        : features - fixHookSlotAlloc};
+            auto const xpopJson = import::loadXpop(ImportTCAccountSet::w_seed);
+            std::string xpopStr = Json::FastWriter().write(xpopJson);
+            STTx importTx = STTx(ttIMPORT, [&](STObject& obj) {
+                obj.setFieldVL(sfBlob, *strUnHex(strHex(xpopStr)));
+            });
+            OpenView ov{*env.current()};
+            ApplyContext applyCtx = createApplyContext(env, ov, importTx);
+
+            using Slots = std::pair<uint32_t, uint32_t>;
+            auto const slotHex = [](hook::HookContext& hookCtx, uint32_t n) {
+                Serializer s;
+                hookCtx.slot[n].entry->add(s);
+                return strHex(s.getData());
+            };
+            // with the fix tx and meta sit in the slots returned, without it
+            // meta has overwritten tx in the slot they share
+            auto const check = [&](hook::HookContext& hookCtx,
+                                   Slots const& got,
+                                   Slots const& fixed,
+                                   Slots const& legacy) {
+                BEAST_EXPECT(got == (withFix ? fixed : legacy));
+                BEAST_EXPECT(
+                    slotHex(hookCtx, got.second) ==
+                    xpopJson["transaction"]["meta"]);
+                if (withFix)
+                {
+                    BEAST_EXPECT(got.first != got.second);
+                    BEAST_EXPECT(
+                        slotHex(hookCtx, got.first) ==
+                        xpopJson["transaction"]["blob"]);
+                    BEAST_EXPECT(slotFreeConsistent(hookCtx));
+                }
+            };
+
+            // both allocated while the queue names one free slot twice
+            {
+                auto hookCtx =
+                    makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+                auto& api = hookCtx.api();
+                BEAST_EXPECT(api.otxn_slot(5).value() == 5);
+                BEAST_EXPECT(api.slot_clear(5).has_value());
+                BEAST_EXPECT(api.otxn_slot(5).value() == 5);
+                BEAST_EXPECT(api.slot_clear(5).has_value());
+                BEAST_EXPECT(
+                    hookCtx.slot.free_queue().size() == (withFix ? 1 : 2));
+                check(hookCtx, api.xpop_slot(0, 0).value(), {5, 1}, {5, 5});
+            }
+
+            // tx by number, meta allocated by the counter
+            {
+                auto hookCtx =
+                    makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+                auto& api = hookCtx.api();
+                check(hookCtx, api.xpop_slot(1, 0).value(), {1, 2}, {1, 1});
+            }
+
+            // tx by number, meta allocated while that number is queued
+            {
+                auto hookCtx =
+                    makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+                auto& api = hookCtx.api();
+                BEAST_EXPECT(api.otxn_slot(5).value() == 5);
+                BEAST_EXPECT(api.slot_clear(5).has_value());
+                check(hookCtx, api.xpop_slot(5, 0).value(), {5, 1}, {5, 5});
+            }
+
+            // meta by number, tx allocated while that number is queued
+            {
+                auto hookCtx =
+                    makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+                auto& api = hookCtx.api();
+                BEAST_EXPECT(api.otxn_slot(5).value() == 5);
+                BEAST_EXPECT(api.slot_clear(5).has_value());
+                check(hookCtx, api.xpop_slot(0, 5).value(), {1, 5}, {5, 5});
+            }
+
+            // the last free slot given by number leaves none to allocate
+            {
+                auto hookCtx =
+                    makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+                for (uint32_t i = 2; i <= hook_api::max_slots; ++i)
+                    hookCtx.slot.set(i, hook::SlotEntry{});
+                auto& api = hookCtx.api();
+                auto const result = api.xpop_slot(1, 0);
+                if (withFix)
+                {
+                    BEAST_EXPECT(result.error() == NO_FREE_SLOTS);
+                    BEAST_EXPECT(!hookCtx.slot.contains(1));
+                }
+                else
+                    BEAST_EXPECT(result.value() == Slots(1, 1));
+            }
+
+            // slots are not allocated for a transaction that cannot be read
+            {
+                auto badJson = xpopJson;
+                badJson["transaction"]["blob"] = "DEADBEEF";
+                std::string badStr = Json::FastWriter().write(badJson);
+                STTx importTx = STTx(ttIMPORT, [&](STObject& obj) {
+                    obj.setFieldVL(sfBlob, *strUnHex(strHex(badStr)));
+                });
+                ApplyContext applyCtx = createApplyContext(env, ov, importTx);
+                auto hookCtx =
+                    makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+                auto& api = hookCtx.api();
+                BEAST_EXPECT(api.xpop_slot(0, 0).error() == INVALID_TXN);
+                BEAST_EXPECT(hookCtx.slot.counter() == (withFix ? 0 : 2));
+                BEAST_EXPECT(hookCtx.slot.size() == 0);
+            }
         }
     }
 
@@ -3200,7 +3318,7 @@ public:
             auto hookCtx =
                 makeStubHookContext(applyCtx, alice.id(), alice.id(), stubCtx);
             for (uint32_t i = 1; i <= hook_api::max_slots; ++i)
-                hookCtx.slot[i] = hook::SlotEntry{};
+                hookCtx.slot.set(i, hook::SlotEntry{});
             BEAST_EXPECT(stubCtx.slot.size() == hook_api::max_slots);
             auto& api = hookCtx.api();
             BEAST_EXPECT(api.otxn_slot(0).error() == NO_FREE_SLOTS);
@@ -3211,7 +3329,7 @@ public:
             auto hookCtx =
                 makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
             for (uint32_t i = 1; i <= 111; ++i)
-                hookCtx.slot[i] = hook::SlotEntry{};
+                hookCtx.slot.set(i, hook::SlotEntry{});
             BEAST_EXPECT(!hookCtx.slot.contains(112));
             auto& api = hookCtx.api();
             auto const result = api.otxn_slot(0);
@@ -3394,7 +3512,143 @@ public:
             auto& api = hookCtx.api();
             BEAST_EXPECT(api.slot_clear(2).has_value());
             BEAST_EXPECT(hookCtx.slot.find(2) == hookCtx.slot.end());
-            BEAST_EXPECT(!hookCtx.slot_free.empty());
+            BEAST_EXPECT(!hookCtx.slot.free_queue().empty());
+        }
+    }
+
+    // every queued slot number is unused and queued only once
+    static bool
+    slotFreeConsistent(hook::HookContext const& hookCtx)
+    {
+        std::set<uint32_t> seen;
+        for (auto const n : hookCtx.slot.free_queue())
+            if (hookCtx.slot.contains(n) || !seen.insert(n).second)
+                return false;
+        return true;
+    }
+
+    void
+    test_slot_free_queue(FeatureBitset features)
+    {
+        testcase("Test slot free queue");
+
+        using namespace jtx;
+        using namespace hook_api;
+
+        auto const alice = Account{"alice"};
+        auto const acc = sfAccount.getCode();
+
+        for (bool const withFix : {true, false})
+        {
+            Env env{
+                *this,
+                withFix ? features | fixHookSlotAlloc
+                        : features - fixHookSlotAlloc};
+            STTx invokeTx = STTx(
+                ttINVOKE, [&](STObject& obj) { obj[sfAccount] = alice.id(); });
+            OpenView ov{*env.current()};
+            ApplyContext applyCtx = createApplyContext(env, ov, invokeTx);
+
+            // A cleared slot that was not reused is handed out again
+            {
+                auto hookCtx =
+                    makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+                auto& api = hookCtx.api();
+                BEAST_EXPECT(api.otxn_slot(1).value() == 1);
+                BEAST_EXPECT(api.slot_subfield(1, acc, 5).value() == 5);
+                BEAST_EXPECT(api.slot_clear(5).has_value());
+                BEAST_EXPECT(api.otxn_slot(0).value() == 5);
+                BEAST_EXPECT(hookCtx.slot.free_queue().empty());
+            }
+
+            // A cleared slot that was refilled explicitly
+            {
+                auto hookCtx =
+                    makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+                auto& api = hookCtx.api();
+                BEAST_EXPECT(api.otxn_slot(1).value() == 1);
+                BEAST_EXPECT(api.slot_subfield(1, acc, 5).value() == 5);
+                BEAST_EXPECT(api.slot_clear(5).has_value());
+                BEAST_EXPECT(api.slot_subfield(1, acc, 5).value() == 5);
+                BEAST_EXPECT(
+                    hookCtx.slot.free_queue().size() == (withFix ? 0 : 1));
+                BEAST_EXPECT(slotFreeConsistent(hookCtx) == withFix);
+                auto const before = api.slot_size(5).value();
+
+                auto const got = api.otxn_slot(0).value();
+                auto const after = api.slot_size(5).value();
+                if (withFix)
+                {
+                    // slot 5 left the queue when it was refilled
+                    BEAST_EXPECT(got == 2);
+                    BEAST_EXPECT(after == before);
+                }
+                else
+                {
+                    // slot 5 is overwritten with the whole transaction
+                    BEAST_EXPECT(got == 5);
+                    BEAST_EXPECT(after != before);
+                }
+                BEAST_EXPECT(hookCtx.slot.free_queue().empty());
+            }
+
+            // Clear, explicit refill, clear
+            {
+                auto hookCtx =
+                    makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+                auto& api = hookCtx.api();
+                BEAST_EXPECT(api.otxn_slot(1).value() == 1);
+                BEAST_EXPECT(api.slot_subfield(1, acc, 5).value() == 5);
+                BEAST_EXPECT(api.slot_clear(5).has_value());
+                BEAST_EXPECT(api.slot_subfield(1, acc, 5).value() == 5);
+                BEAST_EXPECT(api.slot_clear(5).has_value());
+                // without the fix the same slot is queued twice
+                BEAST_EXPECT(
+                    hookCtx.slot.free_queue().size() == (withFix ? 1 : 2));
+                BEAST_EXPECT(slotFreeConsistent(hookCtx) == withFix);
+
+                BEAST_EXPECT(api.otxn_slot(0).value() == 5);
+                auto const before = api.slot_size(5).value();
+                auto const got = api.slot_subfield(1, acc, 0).value();
+                auto const after = api.slot_size(5).value();
+                if (withFix)
+                {
+                    BEAST_EXPECT(got == 2);
+                    BEAST_EXPECT(after == before);
+                }
+                else
+                {
+                    BEAST_EXPECT(got == 5);
+                    BEAST_EXPECT(after != before);
+                }
+                BEAST_EXPECT(hookCtx.slot.free_queue().empty());
+            }
+
+            // Narrowing a slot into itself keeps its storage and takes no
+            // other slot
+            {
+                STArray arr{sfMemos};
+                arr.emplace_back(STObject(sfMemo));
+                STObject obj(sfGeneric);
+                obj.setFieldArray(sfMemos, arr);
+                auto storage = std::make_shared<STObject const>(obj);
+                StubHookContext stubCtx{};
+                stubCtx.slot[1] = {.storage = storage, .entry = &(*storage)};
+                auto hookCtx = makeStubHookContext(
+                    applyCtx, alice.id(), alice.id(), stubCtx);
+                auto& api = hookCtx.api();
+                auto const& memos = storage->getFieldArray(sfMemos);
+
+                BEAST_EXPECT(
+                    api.slot_subfield(1, sfMemos.getCode(), 1).value() == 1);
+                BEAST_EXPECT(hookCtx.slot[1].entry == &memos);
+                BEAST_EXPECT(api.slot_subarray(1, 0, 1).value() == 1);
+                BEAST_EXPECT(hookCtx.slot[1].entry == &memos[0]);
+                BEAST_EXPECT(hookCtx.slot[1].storage == storage);
+                BEAST_EXPECT(hookCtx.slot.size() == 1);
+                BEAST_EXPECT(hookCtx.slot.counter() == 0);
+                BEAST_EXPECT(hookCtx.slot.free_queue().empty());
+            }
         }
     }
 
@@ -3645,7 +3899,7 @@ public:
             auto hookCtx =
                 makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
             for (int i = 0; i < hook_api::max_slots; i++)
-                hookCtx.slot[i] = hook::SlotEntry{};
+                hookCtx.slot.set(i, hook::SlotEntry{});
             auto& api = hookCtx.api();
             BEAST_EXPECT(
                 api.slot_subfield(1, sfAccount.getCode(), 0).error() ==
@@ -5264,6 +5518,7 @@ public:
 
         test_slot(features);
         test_slot_clear(features);
+        test_slot_free_queue(features);
         test_slot_count(features);
         test_slot_float(features);
         test_slot_set(features);

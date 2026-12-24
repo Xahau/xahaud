@@ -110,9 +110,12 @@ makeStubHookContext(
         std::map<std::vector<uint8_t>, std::vector<uint8_t>>{});
     return hook::HookContext{
         .applyCtx = applyCtx,
-        .slot = stubHookContext.slot,
-        .slot_free = stubHookContext.slot_free,
-        .slot_counter = stubHookContext.slot_counter,
+        .slot =
+            hook::SlotTable{
+                applyCtx.view().rules(),
+                stubHookContext.slot,
+                stubHookContext.slot_free,
+                stubHookContext.slot_counter},
         .emit_nonce_counter = stubHookContext.emit_nonce_counter,
         .ledger_nonce_counter = stubHookContext.ledger_nonce_counter,
         .expected_etxn_count = stubHookContext.expected_etxn_count,

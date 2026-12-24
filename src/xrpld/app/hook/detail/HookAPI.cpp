@@ -1660,7 +1660,7 @@ HookAPI::otxn_slot(uint32_t slot_into) const
 
     if (slot_into == 0)
     {
-        if (auto found = get_free_slot(); found)
+        if (auto found = hookCtx.slot.allocate(); found)
             slot_into = *found;
         else
             return Unexpected(NO_FREE_SLOTS);
@@ -1671,9 +1671,7 @@ HookAPI::otxn_slot(uint32_t slot_into) const
                             : const_cast<ripple::STTx&>(hookCtx.applyCtx.tx)
                                   .downcast<ripple::STObject>());
 
-    hookCtx.slot[slot_into] = hook::SlotEntry{.storage = st_tx, .entry = 0};
-
-    hookCtx.slot[slot_into].entry = &(*hookCtx.slot[slot_into].storage);
+    hookCtx.slot.set(slot_into, st_tx);
 
     return slot_into;
 }
@@ -2288,8 +2286,7 @@ HookAPI::slot_clear(uint32_t slot_no) const
     if (hookCtx.slot.find(slot_no) == hookCtx.slot.end())
         return Unexpected(DOESNT_EXIST);
 
-    hookCtx.slot.erase(slot_no);
-    hookCtx.slot_free.push(slot_no);
+    hookCtx.slot.release(slot_no);
     return 1;
 }
 
@@ -2373,14 +2370,13 @@ HookAPI::slot_set(Bytes const& data, uint32_t slot_no) const
 
     if (slot_no == 0)
     {
-        if (auto found = get_free_slot(); found)
+        if (auto found = hookCtx.slot.allocate(); found)
             slot_no = *found;
         else
             return Unexpected(NO_FREE_SLOTS);
     }
 
-    hookCtx.slot[slot_no] = hook::SlotEntry{.storage = *slot_value, .entry = 0};
-    hookCtx.slot[slot_no].entry = &(*hookCtx.slot[slot_no].storage);
+    hookCtx.slot.set(slot_no, *slot_value);
 
     return slot_no;
 }
@@ -2433,27 +2429,28 @@ HookAPI::slot_subarray(
 
         if (new_slot == 0)
         {
-            if (auto found = get_free_slot(); found)
+            if (auto found = hookCtx.slot.allocate(); found)
                 new_slot = *found;
             else
                 return Unexpected(NO_FREE_SLOTS);
         }
 
-        // copy
         if (new_slot != parent_slot)
-        {
             copied = true;
-            hookCtx.slot[new_slot] = hookCtx.slot[parent_slot];
-        }
-        hookCtx.slot[new_slot].entry = &(parent_obj[array_id]);
+
+        // share the parent's storage and point at the element
+        hookCtx.slot.set(
+            new_slot,
+            hook::SlotEntry{
+                .storage = hookCtx.slot[parent_slot].storage,
+                .entry = &(parent_obj[array_id])});
         return new_slot;
     }
     catch (const std::bad_cast& e)
     {
         if (copied)
         {
-            hookCtx.slot.erase(new_slot);
-            hookCtx.slot_free.push(new_slot);
+            hookCtx.slot.release(new_slot);
         }
         return Unexpected(NOT_AN_ARRAY);
     }
@@ -2497,28 +2494,28 @@ HookAPI::slot_subfield(
 
         if (new_slot == 0)
         {
-            if (auto found = get_free_slot(); found)
+            if (auto found = hookCtx.slot.allocate(); found)
                 new_slot = *found;
             else
                 return Unexpected(NO_FREE_SLOTS);
         }
 
-        // copy
         if (new_slot != parent_slot)
-        {
             copied = true;
-            hookCtx.slot[new_slot] = hookCtx.slot[parent_slot];
-        }
 
-        hookCtx.slot[new_slot].entry = &(parent_obj.getField(fieldCode));
+        // share the parent's storage and point at the field
+        hookCtx.slot.set(
+            new_slot,
+            hook::SlotEntry{
+                .storage = hookCtx.slot[parent_slot].storage,
+                .entry = &(parent_obj.getField(fieldCode))});
         return new_slot;
     }
     catch (const std::bad_cast& e)
     {
         if (copied)
         {
-            hookCtx.slot.erase(new_slot);
-            hookCtx.slot_free.push(new_slot);
+            hookCtx.slot.release(new_slot);
         }
         return Unexpected(NOT_AN_OBJECT);
     }
@@ -2632,16 +2629,13 @@ HookAPI::meta_slot(uint32_t slot_into) const
 
     if (slot_into == 0)
     {
-        if (auto found = get_free_slot(); found)
+        if (auto found = hookCtx.slot.allocate(); found)
             slot_into = *found;
         else
             return Unexpected(NO_FREE_SLOTS);
     }
 
-    hookCtx.slot[slot_into] =
-        hook::SlotEntry{.storage = hookCtx.result.provisionalMeta, .entry = 0};
-
-    hookCtx.slot[slot_into].entry = &(*hookCtx.slot[slot_into].storage);
+    hookCtx.slot.set(slot_into, hookCtx.result.provisionalMeta);
 
     return slot_into;
 }
@@ -2670,12 +2664,53 @@ HookAPI::xpop_slot(uint32_t slot_into_tx, uint32_t slot_into_meta) const
     if (needed_count == 0 && slot_into_tx == slot_into_meta)
         return Unexpected(INVALID_ARGUMENT);
 
+    if (hookCtx.applyCtx.view().rules().enabled(fixHookSlotAlloc))
+    {
+        // a slot given by number takes up a free slot too unless it is
+        // already in use
+        for (uint32_t slot_no : {slot_into_tx, slot_into_meta})
+            if (slot_no != 0 &&
+                hookCtx.slot.find(slot_no) == hookCtx.slot.end())
+                ++needed_count;
+
+        if (free_count < needed_count)
+            return Unexpected(NO_FREE_SLOTS);
+
+        auto [tx, meta] =
+            Import::getInnerTxn(hookCtx.applyCtx.tx, hookCtx.applyCtx.journal);
+
+        if (!tx || !meta)
+            return Unexpected(INVALID_TXN);
+
+        // write a slot given by number first, and each allocated slot before
+        // the next allocation, so that no number is handed out twice
+        std::pair<uint32_t*, std::shared_ptr<const STObject>> order[] = {
+            {&slot_into_tx, std::move(tx)}, {&slot_into_meta, std::move(meta)}};
+        if (slot_into_tx == 0 && slot_into_meta != 0)
+            std::swap(order[0], order[1]);
+
+        for (auto& [slot_into, storage] : order)
+        {
+            if (*slot_into == 0)
+            {
+                if (auto found = hookCtx.slot.allocate(); found)
+                    *slot_into = *found;
+                else
+                    return Unexpected(NO_FREE_SLOTS);
+            }
+
+            hookCtx.slot.set(*slot_into, std::move(storage));
+        }
+
+        return std::make_pair(slot_into_tx, slot_into_meta);
+    }
+
     if (slot_into_tx == 0)
     {
         if (no_free_slots())
             return Unexpected(NO_FREE_SLOTS);
 
-        if (auto found = get_free_slot(); found)
+        if (auto found = hookCtx.slot.allocate(); found)
             slot_into_tx = *found;
         else
             return Unexpected(NO_FREE_SLOTS);
@@ -2686,7 +2721,7 @@ HookAPI::xpop_slot(uint32_t slot_into_tx, uint32_t slot_into_meta) const
         if (no_free_slots())
             return Unexpected(NO_FREE_SLOTS);
 
-        if (auto found = get_free_slot(); found)
+        if (auto found = hookCtx.slot.allocate(); found)
             slot_into_meta = *found;
         else
             return Unexpected(NO_FREE_SLOTS);
@@ -2698,16 +2733,8 @@ HookAPI::xpop_slot(uint32_t slot_into_tx, uint32_t slot_into_meta) const
     if (!tx || !meta)
         return Unexpected(INVALID_TXN);
 
-    hookCtx.slot[slot_into_tx] =
-        hook::SlotEntry{.storage = std::move(tx), .entry = 0};
-
-    hookCtx.slot[slot_into_tx].entry = &(*hookCtx.slot[slot_into_tx].storage);
-
-    hookCtx.slot[slot_into_meta] =
-        hook::SlotEntry{.storage = std::move(meta), .entry = 0};
-
-    hookCtx.slot[slot_into_meta].entry =
-        &(*hookCtx.slot[slot_into_meta].storage);
+    hookCtx.slot.set(slot_into_tx, std::move(tx));
+    hookCtx.slot.set(slot_into_meta, std::move(meta));
 
     return std::make_pair(slot_into_tx, slot_into_meta);
 }
@@ -2718,36 +2745,6 @@ inline int32_t
 HookAPI::no_free_slots() const
 {
     return hook_api::max_slots - hookCtx.slot.size() <= 0;
-}
-
-inline std::optional<int32_t>
-HookAPI::get_free_slot() const
-{
-    // allocate a slot
-    int32_t slot_into = 0;
-    if (hookCtx.slot_free.size() > 0)
-    {
-        slot_into = hookCtx.slot_free.front();
-        hookCtx.slot_free.pop();
-        return slot_into;
-    }
-
-    // no slots were available in the queue so increment slot counter until we
-    // find a free slot usually this will be the next available but the hook
-    // developer may have allocated any slot ahead of when the counter gets
-    // there
-    do
-    {
-        slot_into = ++hookCtx.slot_counter;
-    } while (hookCtx.slot.find(slot_into) != hookCtx.slot.end() &&
-             // this condition should always be met, if for some reason, somehow
-             // it is not then we will return the final slot every time.
-             hookCtx.slot_counter <= hook_api::max_slots);
-
-    if (hookCtx.slot_counter > hook_api::max_slots)
-        return {};
-
-    return slot_into;
 }
 
 inline Expected<uint64_t, HookReturnCode>

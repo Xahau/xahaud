@@ -12,6 +12,7 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/digest.h>
 #include <any>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -198,6 +199,136 @@ struct SlotEntry
                                   // freely pointed around inside
 };
 
+// The slots of one hook execution: the slot map, the queue of freed slot
+// numbers and the counter new numbers are taken from. They are private so that
+// allocate(), set() and release() are the only way to change them.
+class SlotTable
+{
+    std::map<uint32_t, SlotEntry> slot_;
+    std::deque<uint32_t> slot_free_;
+    uint32_t slot_counter_{0};  // uint16 to avoid accidental overflow and to
+                                // allow more slots in future
+    bool fixSlotAlloc_;
+
+public:
+    explicit SlotTable(ripple::Rules const& rules)
+        : fixSlotAlloc_(rules.enabled(ripple::fixHookSlotAlloc))
+    {
+    }
+
+    // with initial contents, for tests
+    SlotTable(
+        ripple::Rules const& rules,
+        std::map<uint32_t, SlotEntry> slot,
+        std::deque<uint32_t> slot_free,
+        uint32_t slot_counter)
+        : slot_(std::move(slot))
+        , slot_free_(std::move(slot_free))
+        , slot_counter_(slot_counter)
+        , fixSlotAlloc_(rules.enabled(ripple::fixHookSlotAlloc))
+    {
+    }
+
+    auto
+    find(uint32_t slot_no) const
+    {
+        return slot_.find(slot_no);
+    }
+
+    auto
+    end() const
+    {
+        return slot_.end();
+    }
+
+    bool
+    contains(uint32_t slot_no) const
+    {
+        return slot_.contains(slot_no);
+    }
+
+    std::size_t
+    size() const
+    {
+        return slot_.size();
+    }
+
+    // read only and never inserts: the slot must exist
+    SlotEntry const&
+    operator[](uint32_t slot_no) const
+    {
+        return slot_.at(slot_no);
+    }
+
+    std::deque<uint32_t> const&
+    free_queue() const
+    {
+        return slot_free_;
+    }
+
+    uint32_t
+    counter() const
+    {
+        return slot_counter_;
+    }
+
+    std::optional<int32_t>
+    allocate()
+    {
+        // allocate a slot
+        int32_t slot_into = 0;
+        if (slot_free_.size() > 0)
+        {
+            slot_into = slot_free_.front();
+            slot_free_.pop_front();
+            return slot_into;
+        }
+
+        // no slots were available in the queue so increment slot counter until
+        // we find a free slot usually this will be the next available but the
+        // hook developer may have allocated any slot ahead of when the counter
+        // gets there
+        do
+        {
+            slot_into = ++slot_counter_;
+        } while (slot_.find(slot_into) != slot_.end() &&
+                 // this condition should always be met, if for some reason,
+                 // somehow it is not then we will return the final slot every
+                 // time.
+                 slot_counter_ <= hook_api::max_slots);
+
+        if (slot_counter_ > hook_api::max_slots)
+            return {};
+
+        return slot_into;
+    }
+
+    void
+    set(uint32_t slot_no, SlotEntry entry)
+    {
+        // a slot that is in use must not stay queued as free
+        if (fixSlotAlloc_)
+            std::erase(slot_free_, slot_no);
+
+        slot_[slot_no] = std::move(entry);
+    }
+
+    // the entry points at the storage itself
+    void
+    set(uint32_t slot_no, std::shared_ptr<const ripple::STObject> storage)
+    {
+        auto const* entry = storage.get();
+        set(slot_no, SlotEntry{.storage = std::move(storage), .entry = entry});
+    }
+
+    void
+    release(uint32_t slot_no)
+    {
+        slot_.erase(slot_no);
+        slot_free_.push_back(slot_no);
+    }
+};
+
 struct HookContext
 {
     ripple::ApplyContext& applyCtx;
@@ -210,10 +341,7 @@ struct HookContext
     // unique ptr is required to keep the underlying object alive for the
     // duration of the hook's execution slot number -> { keylet or hash, {
     // pointer to current object, storage for that object } }
-    std::map<uint32_t, SlotEntry> slot{};
-    std::queue<uint32_t> slot_free{};
-    uint32_t slot_counter{0};  // uint16 to avoid accidental overflow and to
-                               // allow more slots in future
+    SlotTable slot{applyCtx.view().rules()};
     uint16_t emit_nonce_counter{
         0};  // incremented whenever nonce is called to ensure unique nonces
     uint16_t ledger_nonce_counter{0};
