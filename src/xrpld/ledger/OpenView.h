@@ -68,8 +68,9 @@ extern closed_view_t const closed_view;
     A view constructed with this tag is the subledger of a transaction
     whose hooks emitted transactions atomically (emit_atomic). It sits on
     top of the view that transaction is being applied to and reports the
-    same open() as that view. Its own transactions are numbered from zero
-    and txExists() also consults the base. See ApplyContext.
+    same open() as that view. Its transactions are numbered after the
+    base's, since they enter the base's transaction list when the subledger
+    is committed, and txExists() also consults the base. See ApplyContext.
 */
 struct subledger_view_t
 {
@@ -78,17 +79,18 @@ struct subledger_view_t
 
 extern subledger_view_t const subledger_view;
 
-/** RNG cursors of a transaction that has a subledger (featureAtomicEmit).
+/** RNG cursors of a transaction's strong phase (featureAtomicEmit).
 
-    While a transaction has a subledger, no Hook draws from the ledger's
-    Random object directly. Every draw goes through one of two cursors:
+    During the strong phase of a transaction, when any of its Hooks may
+    emit atomically, no Hook draws from the ledger's Random object directly.
+    Every draw goes through one of two cursors:
 
     real    the RNG as it will be committed. Seeded from the Random object
-            on first use; it carries on from any draw made before the
-            subledger existed. The owning transaction's own Hooks, and the
-            real application of every inner transaction, draw from it. It is
-            written back to the Random object when the transaction is
-            committed or discarded, so draws are never undone.
+            on first use. The owning transaction's own Hooks, and the real
+            application of every inner transaction, draw from it. It is
+            written to the Random object when the strong phase ends or the
+            transaction is discarded, so draws are never undone, and the
+            change is recorded as the owning transaction's.
 
     shadow  forked off `real` (one-way) on the first draw made while an inner
             transaction is applied to the subledger the emitting Hooks can
@@ -173,10 +175,10 @@ private:
     std::shared_ptr<void const> hold_;
     bool open_ = true;
 
-    // closed_view: number of transactions already in the base chain (so
-    // TransactionIndex continues from the base). closed_view and
-    // subledger_view: the base OpenView for txExists() delegation.
-    // Zero / nullptr for every other view.
+    // closed_view and subledger_view: number of transactions already in the
+    // base chain (so TransactionIndex continues from the base), and the
+    // base OpenView for txExists() delegation. Zero / nullptr for every
+    // other view.
     std::size_t baseTxCount_ = 0;
     OpenView const* baseTxs_ = nullptr;
 
@@ -304,10 +306,8 @@ public:
             The LedgerInfo, rules and open() are copied from the base
             (the sequence is NOT incremented).
 
-            txCount() counts only this view's own transactions, so the
-            transactions applied into it are numbered from zero.
-
-            txExists() also consults the base.
+            txCount() continues from the base, and txExists() also
+            consults the base.
     */
     OpenView(subledger_view_t, OpenView const& base);
 
@@ -334,19 +334,11 @@ public:
 
         Also forwards the XRP destroyed in this view
         (RawStateTable::apply calls to.rawDestroyXRP).
-        Used to fold a subledger into the transaction that owns
-        it: the subledger's transactions are recorded in that
-        transaction's metadata, not in the ledger's tx list.
+        Used to fold a subledger into an open ledger, whose
+        transaction list only takes the transaction that owns it.
     */
     void
     applyState(RawView& to) const;
-
-    /** The number of state entries this view changes in its base. */
-    std::size_t
-    stateSize() const
-    {
-        return items_.size();
-    }
 
     // ReadView
 

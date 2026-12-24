@@ -33,24 +33,6 @@
 
 namespace ripple {
 
-namespace subledger {
-
-/** Three-way merge of one ledger entry, field by field (featureAtomicEmit).
-
-    `before` is the entry as the transaction read it (from the subledger its
-    Hooks see), `ours` is the transaction's version of it and `theirs` is the
-    entry in the real subledger. Every field `ours` changed relative to
-    `before` is taken from `ours`; every other field from `theirs`.
-
-    Returns nullptr on a conflict: a field `ours` changed that `theirs` does
-    not hold as `before` held it. All three must be the same entry (key and
-    type).
-*/
-std::shared_ptr<SLE>
-mergeEntry(SLE const& before, SLE const& ours, SLE const& theirs);
-
-}  // namespace subledger
-
 /** State information when applying a tx. */
 class ApplyContext
 {
@@ -109,24 +91,24 @@ public:
     }
 
     /** Discard changes and start fresh. The subledger(s), if any, are
-        discarded too. RNG draws made through the subledger cursors are
-        written to the Random object of the fresh view (never undone). */
+        discarded too. RNG draws are never undone: the state they left is
+        written to the Random object of the fresh view. */
     void
     discard();
 
     /** Apply the transaction result to the base.
 
-        If the transaction has a subledger it is committed as part of the
-        transaction: the metadata's AffectedNodes describe the net change
-        (subledger and transaction together, every entry threaded to this
-        transaction) and its Subledger array lists the subledger's
-        transactions with their own metadata. Only this transaction is
-        added to the base's transaction list.
+        If the transaction has a subledger it is committed with the
+        transaction. On a closed ledger the subledger's transactions enter
+        the base's transaction list ahead of this one, each with its own
+        metadata; this transaction's AffectedNodes describe its own changes
+        only, made on top of theirs, and its Subledger array lists their
+        ids. On an open ledger only this transaction enters the transaction
+        list, and the subledger's state is folded in with it.
 
         If the outcome says the metadata is too large to record, nothing was
         written to the base. Call discard() before touching the view again
-        (this also drops the subledger, which has already been folded into
-        the working view).
+        (this also drops the subledger).
     */
     [[nodiscard]] ApplyOutcome apply(TER);
 
@@ -146,9 +128,9 @@ public:
         The subledger sits between the base and the working view: from then
         on view() reads through it, this transaction's own changes are made
         on top of it, apply() commits it with them and discard() drops it.
-        Before each inner transaction the working view's pending changes are
-        moved into the subledger, so that the subledger is never modified
-        underneath them.
+        The working view must hold no changes of its own when this is called
+        (nothing this transaction writes during the strong phase is written
+        before endStrongPhase()); otherwise the inner transaction is refused.
 
         The inner transaction is applied with tapATOMIC_EMIT to a closed
         child view of the subledger, where it runs its own preflight,
@@ -172,28 +154,25 @@ public:
     SubledgerResult
     applyToSubledger(std::shared_ptr<STTx const> const& stx);
 
-    /** End of the strong phase (featureAtomicEmit): continue on the real
-        subledger.
+    /** End of the strong phase (featureAtomicEmit).
 
         Called once every strong Hook chain has run, before their state is
         finalized: nothing that runs afterwards can roll this transaction
-        back, so from here on the working view sits on the real subledger,
-        and the visible one is dropped.
+        back.
 
-        The working view's pending changes, made on top of the visible
-        subledger, are merged into the real one field by field (see
-        subledger::mergeEntry). Returns false, leaving everything in place,
-        if the subledgers cannot be reconciled: an inner transaction applied
-        to the visible subledger was not applied to the real one, this
-        transaction could not be applied after the real subledger, or a merge
-        conflicted. The caller must then fail the transaction
-        (tecSUBLEDGER_DIVERGED), which discards both.
+        Continues on the real subledger, if there is one, and drops the
+        visible one. Returns false, leaving everything in place, if that is
+        not possible: an inner transaction applied to the visible subledger
+        was not applied to the real one, or this transaction could not be
+        applied after the real subledger. The caller must then fail the
+        transaction (tecSUBLEDGER_DIVERGED), which discards both.
 
-        Returns true and does nothing when there is no real subledger (no
-        inner transaction drew from the RNG, or there is no subledger).
+        Then writes the RNG state the strong phase left to the Random object
+        of the working view, so that it is recorded as this transaction's
+        change. From here on Hooks draw from the Random object directly.
     */
-    bool
-    concretizeSubledger();
+    [[nodiscard]] bool
+    endStrongPhase();
 
     /** True iff this transaction has a subledger. */
     bool
@@ -206,8 +185,8 @@ public:
         instead of the Random object, or nullptr if they draw from the Random
         object directly (see SubledgerRng). For an inner transaction
         (tapATOMIC_EMIT) these are its parent's, and `shadow` says which
-        cursor; otherwise they exist while this transaction has a subledger
-        and `shadow` is false. */
+        cursor; otherwise they exist (featureAtomicEmit) until
+        endStrongPhase() or discard(), and `shadow` is false. */
     SubledgerRng*
     subledgerRng(bool& shadow) const;
 
@@ -215,24 +194,21 @@ public:
     bool
     subledgerRngDrawn() const
     {
-        return rng_ && rng_->realDrawn;
+        return rngDrawn_ || (rng_ && rng_->realDrawn);
     }
 
     /** The subledger's transactions, in application order. Each is a
         SubledgerTransaction { EmittedTxnID, EmittedTxn,
-        TransactionMetaData }. */
+        TransactionMetaData }. This is what subledger_slot() shows a Hook;
+        the Subledger array in this transaction's metadata only holds the
+        ids. */
     std::vector<std::shared_ptr<STObject const>> const&
     subledgerEntries() const
     {
         return subledgerEntries_;
     }
 
-    /** Get the number of unapplied changes made by this transaction.
-
-        With a subledger this also counts the entries the subledger changes,
-        since apply() commits them as part of this transaction's metadata.
-        An entry changed by both is counted twice, which is conservative
-        (the count only feeds the oversizeMetaDataCap checks). */
+    /** Get the number of unapplied changes. */
     std::size_t
     size();
 
@@ -304,18 +280,14 @@ private:
     ApplyOutcome
     commitSubledger(TER ter);
 
-    // copy subledgerEntries_ into the working view's Subledger metadata
+    // list subledgerEntries_ in the working view's Subledger metadata
     void
     syncSubledgerMetaData();
 
-    // merge the working view's pending changes, made on top of the visible
-    // subledger, into the real subledger; false on a conflict
-    bool
-    mergeInto(OpenView& real);
-
-    // write the real RNG cursor to the working view's Random object
+    // write the real RNG cursor to the working view's Random object and
+    // drop the cursors
     void
-    writeBackRng();
+    closeRng();
 
     std::shared_ptr<STObject const>
     makeSubledgerEntry(STTx const& stx, TxMeta const& meta, bool indeterminate)
@@ -325,8 +297,8 @@ private:
     ApplyFlags flags_;
     std::optional<ApplyViewImpl> view_;
     // see applyToSubledger(). subledger_ is the subledger view() reads
-    // through: until concretizeSubledger() the visible one, afterwards the
-    // real one.
+    // through: until endStrongPhase() the visible one, afterwards the real
+    // one.
     std::unique_ptr<OpenView> subledger_;
     std::vector<std::shared_ptr<STObject const>> subledgerEntries_;
     // the real subledger, once it differs from the visible one (an inner
@@ -338,8 +310,11 @@ private:
     bool indeterminate_ = false;
     // the real subledger could not follow the visible one
     bool diverged_ = false;
-    // see SubledgerRng; exists while subledger_ does
+    // see SubledgerRng; exists (featureAtomicEmit) until endStrongPhase()
+    // or discard()
     std::unique_ptr<SubledgerRng> rng_;
+    // something drew from rng_'s real cursor before it was dropped
+    bool rngDrawn_ = false;
 };
 
 }  // namespace ripple

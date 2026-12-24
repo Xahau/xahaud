@@ -2089,14 +2089,14 @@ HookAPI::ledger_nonce() const
 // The state the transaction's first draw saw is written to the transaction's
 // final metadata (sfRandomData), never its provisional metadata.
 //
-// featureAtomicEmit: while a transaction has a subledger, draws do not touch
+// featureAtomicEmit: during a transaction's strong phase, draws do not touch
 // the Random object. They iterate one of its SubledgerRng cursors instead:
 // the real one (the transaction's own Hooks, and the real application of an
 // inner transaction), or the shadow one (the application of an inner
 // transaction to the subledger the strong Hooks see), which is forked off the
 // real one with H(shadow, real state, txid of the owning transaction). The
-// real cursor is written back to the Random object when the owning
-// transaction is committed or discarded. Inner transactions never record
+// real cursor is written to the Random object when the strong phase ends or
+// the owning transaction is discarded. Inner transactions never record
 // sfRandomData.
 Expected<uint256, HookReturnCode>
 HookAPI::rng_next() const

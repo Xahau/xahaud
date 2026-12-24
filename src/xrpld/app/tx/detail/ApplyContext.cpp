@@ -27,139 +27,48 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/TxFlags.h>
-#include <xrpl/protocol/detail/STVar.h>
 
 namespace ripple {
 
 namespace {
 
-// Forwards to another RawView, rewinding the threading fields
-// (PreviousTxnID / PreviousTxnLgrSeq) of every entry to the values the base
-// holds for it, or to "never threaded" for an entry the base does not have.
-//
-// The subledger threads the entries it touches to its own transactions,
-// which never enter the ledger's transaction list. Rewinding lets the owning
-// transaction's metadata record each entry's real previous transaction and
-// thread every touched entry to the owning transaction instead.
-class Unthreader final : public RawView
+// Forwards state changes to another RawView, but not destroyed XRP: an open
+// ledger never destroys fees (see Transactor::finishApply).
+class StateOnly final : public RawView
 {
 public:
-    Unthreader(RawView& to, ReadView const& base, bool forwardDestroyedXRP)
-        : to_(to), base_(base), forwardDestroyedXRP_(forwardDestroyedXRP)
+    explicit StateOnly(RawView& to) : to_(to)
     {
     }
 
     void
     rawErase(std::shared_ptr<SLE> const& sle) override
     {
-        to_.rawErase(rewind(sle));
+        to_.rawErase(sle);
     }
 
     void
     rawInsert(std::shared_ptr<SLE> const& sle) override
     {
-        to_.rawInsert(rewind(sle));
+        to_.rawInsert(sle);
     }
 
     void
     rawReplace(std::shared_ptr<SLE> const& sle) override
     {
-        to_.rawReplace(rewind(sle));
+        to_.rawReplace(sle);
     }
 
     void
-    rawDestroyXRP(XRPAmount const& fee) override
+    rawDestroyXRP(XRPAmount const&) override
     {
-        // an open ledger never destroys fees (see Transactor::finishApply)
-        if (forwardDestroyedXRP_)
-            to_.rawDestroyXRP(fee);
     }
 
 private:
-    std::shared_ptr<SLE>
-    rewind(std::shared_ptr<SLE> const& sle) const
-    {
-        if (!sle->isFieldPresent(sfPreviousTxnID) &&
-            !sle->isFieldPresent(sfPreviousTxnLgrSeq))
-            return sle;
-
-        auto copy = std::make_shared<SLE>(*sle);
-        auto const orig = base_.read(keylet::unchecked(sle->key()));
-        if (!orig)
-        {
-            // created by the subledger: thread it from scratch
-            if (copy->isFieldPresent(sfPreviousTxnID))
-                copy->setFieldH256(sfPreviousTxnID, uint256{});
-            if (copy->isFieldPresent(sfPreviousTxnLgrSeq))
-                copy->setFieldU32(sfPreviousTxnLgrSeq, 0);
-            return copy;
-        }
-
-        if (orig->isFieldPresent(sfPreviousTxnID))
-            copy->setFieldH256(
-                sfPreviousTxnID, orig->getFieldH256(sfPreviousTxnID));
-        else if (copy->isFieldPresent(sfPreviousTxnID))
-            copy->makeFieldAbsent(sfPreviousTxnID);
-
-        if (orig->isFieldPresent(sfPreviousTxnLgrSeq))
-            copy->setFieldU32(
-                sfPreviousTxnLgrSeq, orig->getFieldU32(sfPreviousTxnLgrSeq));
-        else if (copy->isFieldPresent(sfPreviousTxnLgrSeq))
-            copy->makeFieldAbsent(sfPreviousTxnLgrSeq);
-        return copy;
-    }
-
     RawView& to_;
-    ReadView const& base_;
-    bool const forwardDestroyedXRP_;
 };
 
 }  // namespace
-
-namespace subledger {
-
-std::shared_ptr<SLE>
-mergeEntry(SLE const& before, SLE const& ours, SLE const& theirs)
-{
-    XRPL_ASSERT(
-        before.key() == ours.key() && before.key() == theirs.key() &&
-            before.getType() == ours.getType() &&
-            before.getType() == theirs.getType(),
-        "ripple::subledger::mergeEntry : same entry");
-
-    auto merged = std::make_shared<SLE>(theirs);
-
-    // Ledger entries are templated: all three hold the same fields (present
-    // or not), so iterating `before` visits every one of them.
-    for (auto const& field : before)
-    {
-        SField const& f = field.getFName();
-        bool const inBefore = before.isFieldPresent(f);
-        bool const inOurs = ours.isFieldPresent(f);
-
-        bool const changed = inOurs != inBefore ||
-            (inOurs && !(ours.peekAtField(f) == before.peekAtField(f)));
-        if (!changed)
-            continue;
-
-        bool const inTheirs = theirs.isFieldPresent(f);
-        if (inTheirs != inBefore ||
-            (inTheirs && !(theirs.peekAtField(f) == before.peekAtField(f))))
-            return nullptr;
-
-        if (inOurs)
-        {
-            detail::STVar copy(ours.peekAtField(f));
-            merged->set(std::move(copy.get()));
-        }
-        else
-            merged->makeFieldAbsent(f);
-    }
-
-    return merged;
-}
-
-}  // namespace subledger
 
 ApplyContext::ApplyContext(
     Application& app_,
@@ -178,22 +87,27 @@ ApplyContext::ApplyContext(
     , flags_(flags)
 {
     view_.emplace(&base_, flags_);
+
+    // see endStrongPhase(). An inner transaction draws from its parent's
+    // cursors (subledgerRng()).
+    if (base_.rules().enabled(featureAtomicEmit) && !(flags_ & tapATOMIC_EMIT))
+        rng_ =
+            std::make_unique<SubledgerRng>(tx.getTransactionID(), base_.open());
 }
 
 void
 ApplyContext::discard()
 {
-    // featureRNG: Hook draws are never undone. If this transaction drew from
-    // the RNG, its advanced state survives the discard (as does the record of
-    // what its Hooks were given), so a rollback cannot preserve an RNG state
-    // for whatever executes next. Read through the working view before the
-    // subledger (if any) is dropped: a draw made before the first
-    // emit_atomic was flushed into the subledger and is only visible
-    // through it. Draws made while there is a subledger went to the real
-    // cursor (writeBackRng).
+    // featureRNG: Hook draws are never undone. If this transaction (or one
+    // of its inner transactions) drew from the RNG, the advanced state
+    // survives the discard (as does the record of what its Hooks were
+    // given), so a rollback cannot preserve an RNG state for whatever
+    // executes next. Draws made after the strong phase are in the Random
+    // object of the working view: read it before the view is dropped. Draws
+    // made during the strong phase are still in the cursor (closeRng).
     std::optional<uint256> const randomData = view_->getRandomData();
     std::optional<uint256> rngState;
-    if (randomData)
+    if (randomData || subledgerRngDrawn())
     {
         if (auto const sle = view_->read(keylet::random()))
             rngState = sle->getFieldH256(sfRandomData);
@@ -221,13 +135,16 @@ ApplyContext::discard()
         }
     }
 
-    writeBackRng();
-    rng_.reset();
+    closeRng();
 }
 
 ApplyOutcome
 ApplyContext::apply(TER ter)
 {
+    // endStrongPhase() or discard() already did, on every path that leads
+    // here from Transactor: no draw may ever be left out of the ledger
+    closeRng();
+
     if (subledger_)
         return commitSubledger(ter);
     return view_->apply(base_, tx, ter, flags_ & tapDRY_RUN, journal);
@@ -247,16 +164,22 @@ ApplyContext::subledgerRng(bool& shadow) const
 }
 
 void
-ApplyContext::writeBackRng()
+ApplyContext::closeRng()
 {
-    if (!rng_ || !rng_->realDrawn || !rng_->real)
+    if (!rng_)
         return;
 
-    if (auto sle = view_->peek(keylet::random()))
+    if (rng_->realDrawn && rng_->real)
     {
-        sle->setFieldH256(sfRandomData, *rng_->real);
-        view_->update(sle);
+        if (auto sle = view_->peek(keylet::random()))
+        {
+            sle->setFieldH256(sfRandomData, *rng_->real);
+            view_->update(sle);
+        }
     }
+
+    rngDrawn_ = rngDrawn_ || rng_->realDrawn;
+    rng_.reset();
 }
 
 bool
@@ -308,26 +231,35 @@ ApplyContext::applyToSubledger(std::shared_ptr<STTx const> const& stx)
         !(flags_ & tapATOMIC_EMIT),
         "ripple::ApplyContext::applyToSubledger : not inside a subledger");
 
-    if (!subledger_)
+    // emit_atomic is only reachable during the strong phase
+    if (!rng_)
     {
-        subledger_ = std::make_unique<OpenView>(subledger_view, base_);
-        rng_ =
-            std::make_unique<SubledgerRng>(tx.getTransactionID(), base_.open());
+        // LCOV_EXCL_START
+        UNREACHABLE(
+            "ripple::ApplyContext::applyToSubledger : in the strong phase");
+        return {tefINTERNAL, nullptr};
+        // LCOV_EXCL_STOP
     }
 
-    // Move the working view's pending changes (e.g. the TouchCount of the
-    // TSH accounts touched so far) into the subledger(s) and continue on top
-    // of the visible one. The working view buffers whole entries, so nothing
-    // may change underneath it once it holds any. The real subledger gets
-    // them merged field by field: they were made on top of the visible one.
-    if (realSubledger_ && !diverged_ && !mergeInto(*realSubledger_))
+    // The working view buffers whole entries, so the subledger must not
+    // change underneath anything it holds. It holds nothing: whatever this
+    // transaction writes during the strong phase is deferred to the end of
+    // it (the RNG draws, see endStrongPhase(); the TSH TouchCounts, see
+    // Transactor::doTSH). Refuse the inner transaction rather than move a
+    // change that belongs to no transaction into the subledger.
+    if (view_->size() != 0)
     {
-        JLOG(journal.debug()) << "Subledger[" << tx.getTransactionID()
-                              << "]: pending changes conflict with the real "
-                                 "subledger";
-        diverged_ = true;
+        JLOG(journal.error())
+            << "Subledger[" << tx.getTransactionID()
+            << "]: the transaction has pending changes of its own";
+        return {tefINTERNAL, nullptr};
     }
-    view_->flush(*subledger_);
+
+    if (!subledger_)
+        subledger_ = std::make_unique<OpenView>(subledger_view, base_);
+
+    // continue on top of the subledger, and forget the entries the working
+    // view only read: they are about to go stale
     view_->rebase(subledger_.get());
 
     auto const id = stx->getTransactionID();
@@ -421,68 +353,8 @@ ApplyContext::applyToSubledger(std::shared_ptr<STTx const> const& stx)
 }
 
 bool
-ApplyContext::mergeInto(OpenView& real)
+ApplyContext::endStrongPhase()
 {
-    bool ok = true;
-    view_->visit(
-        *subledger_,
-        [&](uint256 const& key,
-            bool isDelete,
-            std::shared_ptr<SLE const> const& before,
-            std::shared_ptr<SLE const> const& after) {
-            if (!ok)
-                return;
-
-            auto const theirs = real.read(keylet::unchecked(key));
-
-            if (isDelete)
-            {
-                // the entry must be as this transaction saw it
-                if (!before || !theirs || !(*theirs == *before))
-                {
-                    ok = false;
-                    return;
-                }
-                real.rawErase(std::make_shared<SLE>(*theirs));
-                return;
-            }
-
-            if (!before)
-            {
-                // created: the key must still be free
-                if (theirs)
-                {
-                    ok = false;
-                    return;
-                }
-                real.rawInsert(std::make_shared<SLE>(*after));
-                return;
-            }
-
-            if (!theirs)
-            {
-                ok = false;
-                return;
-            }
-
-            auto merged = subledger::mergeEntry(*before, *after, *theirs);
-            if (!merged)
-            {
-                ok = false;
-                return;
-            }
-            real.rawReplace(merged);
-        });
-    return ok;
-}
-
-bool
-ApplyContext::concretizeSubledger()
-{
-    // also called for inner transactions, which never have a subledger
-    if (!subledger_)
-        return true;
-
     if (diverged_)
     {
         JLOG(journal.debug())
@@ -490,31 +362,28 @@ ApplyContext::concretizeSubledger()
         return false;
     }
 
-    if (!realSubledger_)
-        return true;
-
-    // Merge into a copy, so that a failure leaves everything in place.
-    auto real = std::make_unique<OpenView>(*realSubledger_);
-    if (!mergeInto(*real) || !stillApplies(*real))
+    if (realSubledger_)
     {
-        JLOG(journal.debug()) << "Subledger[" << tx.getTransactionID()
-                              << "]: cannot reconcile the real subledger";
-        return false;
+        // nothing is buffered (see applyToSubledger()), so the working view
+        // can simply move over
+        if (view_->size() != 0 || !stillApplies(*realSubledger_))
+        {
+            JLOG(journal.debug()) << "Subledger[" << tx.getTransactionID()
+                                  << "]: cannot continue on the real subledger";
+            return false;
+        }
+
+        view_->rebase(realSubledger_.get());
+        subledger_ = std::move(realSubledger_);
+        subledgerEntries_ = std::move(realEntries_);
+        realEntries_.clear();
+        syncSubledgerMetaData();
+
+        JLOG(journal.trace()) << "Subledger[" << tx.getTransactionID()
+                              << "]: continuing on the real subledger";
     }
 
-    // The working view's changes are in the real subledger now. Drop them
-    // (into the visible subledger, which goes too) and continue on the real
-    // one.
-    view_->flush(*subledger_);
-    view_->rebase(real.get());
-    subledger_ = std::move(real);
-    subledgerEntries_ = std::move(realEntries_);
-    realSubledger_.reset();
-    realEntries_.clear();
-    syncSubledgerMetaData();
-
-    JLOG(journal.trace()) << "Subledger[" << tx.getTransactionID()
-                          << "]: continuing on the real subledger";
+    closeRng();
     return true;
 }
 
@@ -528,47 +397,56 @@ ApplyContext::commitSubledger(TER ter)
     XRPL_ASSERT(
         isTesSuccess(ter),
         "ripple::ApplyContext::commitSubledger : transaction succeeded");
-    // concretizeSubledger() ran at the end of the strong phase
+    // endStrongPhase() ran
     XRPL_ASSERT(
         !realSubledger_,
         "ripple::ApplyContext::commitSubledger : subledger is concrete");
 
-    // Fold the working view into the subledger, then the whole subledger
-    // back into the working view re-layered on the base. The working view
-    // keeps its hook metadata, Subledger metadata (see syncSubledgerMetaData)
-    // and delivered amount, and its AffectedNodes now describe the net change
-    // against the base.
-    view_->flush(*subledger_);
-    view_->rebase(&base_);
+    bool const dryRun = flags_ & tapDRY_RUN;
+
+    if (base_.open() && !dryRun)
     {
-        Unthreader to(*view_, base_, !base_.open());
+        // An open ledger's transaction list is what gets proposed, so only
+        // this transaction may enter it: fold the subledger's state, then
+        // apply this transaction on top. No metadata is built here, so
+        // nothing can refuse the transaction after the fold.
+        StateOnly to(base_);
         subledger_->applyState(to);
+        return view_->apply(base_, tx, ter, false, journal);
     }
-    writeBackRng();
 
-    // the working view no longer refers to it
-    subledger_.reset();
-    subledgerEntries_.clear();
-    rng_.reset();
-    indeterminate_ = false;
-
-    return view_->apply(base_, tx, ter, flags_ & tapDRY_RUN, journal);
+    // Apply this transaction to the subledger like any other, after its
+    // inner transactions, then fold the subledger into the base with its
+    // transactions. Nothing reaches the base if this transaction's metadata
+    // is too large (the caller discards), or in a dry run.
+    auto outcome = view_->apply(*subledger_, tx, ter, dryRun, journal);
+    if (!outcome.metaDataTooLarge && !dryRun)
+        subledger_->apply(base_);
+    return outcome;
 }
 
 void
 ApplyContext::syncSubledgerMetaData()
 {
+    // the inner transactions are in the ledger's transaction list with
+    // their own metadata: only refer to them
     std::vector<STObject> subledger;
     subledger.reserve(subledgerEntries_.size());
     for (auto const& entry : subledgerEntries_)
-        subledger.push_back(*entry);
+    {
+        STObject ref(sfSubledgerTransaction);
+        ref.setFieldH256(sfEmittedTxnID, entry->getFieldH256(sfEmittedTxnID));
+        if (entry->isFieldPresent(sfFlags))
+            ref.setFieldU32(sfFlags, entry->getFieldU32(sfFlags));
+        subledger.push_back(std::move(ref));
+    }
     view_->setSubledgerMetaData(std::move(subledger));
 }
 
 std::size_t
 ApplyContext::size()
 {
-    return view_->size() + (subledger_ ? subledger_->stateSize() : 0);
+    return view_->size();
 }
 
 void
