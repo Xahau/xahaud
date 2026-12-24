@@ -1397,17 +1397,22 @@ Transactor::touchOnce(AccountID const& id)
         touchAccount(view, id);
 }
 
-void
-Transactor::touchHookStateOwners(std::set<AccountID> const& written)
+TER
+Transactor::writeHookState(hook::HookStateMap const& stateMap)
 {
-    if (!view().rules().enabled(fix20261005))
-        return;
+    std::set<AccountID> written;
+    TER const result = hook::finalizeHookState(stateMap, ctx_, written);
 
     // A hook may write into another account's namespace (state_foreign_set
     // under a HookGrant) without that account being a transactional
     // stakeholder. Touch it so the transaction threads to its AccountRoot.
-    for (auto const& acc : written)
-        touchOnce(acc);
+    if (view().rules().enabled(fix20261005))
+    {
+        for (auto const& acc : written)
+            touchOnce(acc);
+    }
+
+    return result;
 }
 
 void
@@ -1795,12 +1800,7 @@ Transactor::doHookCallback(
 
             // write any state changes if cbak resulted in accept()
             if (success)
-            {
-                std::set<AccountID> written;
-                hook::finalizeHookState(
-                    stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
-                touchHookStateOwners(written);
-            }
+                writeHookState(stateMap);
 
             // write the final result
             ripple::TER result =
@@ -2217,10 +2217,7 @@ Transactor::operator()()
         // write state if all chains executed successfully
         if (isTesSuccess(result))
         {
-            std::set<AccountID> written;
-            TER const finalizeResult = hook::finalizeHookState(
-                stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
-            touchHookStateOwners(written);
+            TER const finalizeResult = writeHookState(stateMap);
 
             // finalizeHookState stops at the first entry the
             // ledger refuses, leaving the entries after it unwritten. The
@@ -2676,12 +2673,7 @@ Transactor::finishApply(
             doAgainAsWeak(accID, requests, stateMap, weakResults, proMeta);
 
         // write hook results
-        {
-            std::set<AccountID> written;
-            hook::finalizeHookState(
-                stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
-            touchHookStateOwners(written);
-        }
+        writeHookState(stateMap);
         // as with its state, a weakly executed hook that did not end in
         // accept does not get to emit
         for (auto& weakResult : weakResults)

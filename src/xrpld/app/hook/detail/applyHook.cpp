@@ -1412,10 +1412,10 @@ ripple::TER
 hook::finalizeHookState(
     HookStateMap const& stateMap,
     ripple::ApplyContext& applyCtx,
-    ripple::uint256 const& txnID,
-    std::set<ripple::AccountID>* written)
+    std::set<ripple::AccountID>& written)
 {
     auto const& j = applyCtx.app.journal("View");
+    uint256 const txnID = applyCtx.tx.getTransactionID();
     uint16_t changeCount = 0;
 
     // write all changes to state, if in "apply" mode
@@ -1447,7 +1447,7 @@ hook::finalizeHookState(
 
                     // deleting an entry that does not exist leaves the
                     // ledger unchanged, so it does not count as a write
-                    bool const changesLedger = !written || !blob.empty() ||
+                    bool const changesLedger = !blob.empty() ||
                         applyCtx.view().exists(
                             ripple::keylet::hookState(acc, key, ns));
 
@@ -1463,8 +1463,8 @@ hook::finalizeHookState(
                     }
                     // ^ should not fail... checks were done before map insert
 
-                    if (written && changesLedger)
-                        written->insert(acc);
+                    if (changesLedger)
+                        written.insert(acc);
                 }
             }
         }
