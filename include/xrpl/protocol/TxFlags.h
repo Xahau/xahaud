@@ -240,6 +240,15 @@ constexpr std::uint32_t const tfImmutable = 1;
 // Clawback flags:
 constexpr std::uint32_t const tfClawbackMask               = ~tfUniversal;
 
+// Import flags (featureExport; Import refuses no flag, so no mask):
+enum ImportFlags : uint32_t {
+    // The Import only brings the ledger's record of an exporter up to date
+    // (an export coming back, or its TicketCreate or SignerListSet on the
+    // other network). Anyone may send it: Sequence 0, Fee 0, no Issuer.
+    tfExporterUpdate = 0x00000001,
+};
+constexpr std::uint32_t tfImportMask = ~(tfUniversal | tfExporterUpdate);
+
 // CronSet Flags:
 enum CronSetFlags : uint32_t {
     tfCronUnset = 0x00000001,

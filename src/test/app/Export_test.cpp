@@ -1518,9 +1518,9 @@ class Export_test : public beast::unit_test::suite
     }
 
     void
-    testLoopbackImport()
+    testExporterUpdateImport()
     {
-        testcase("loopback import");
+        testcase("exporter update import");
         using namespace jtx;
 
         OtherNetwork other;
@@ -1590,34 +1590,57 @@ class Export_test : public beast::unit_test::suite
         auto const import = [&](STTx const& tx, std::uint32_t seq) {
             return import::import(alice, other.xpop(tx, seq, closeTime));
         };
+        auto const update = txflags(tfExporterUpdate);
 
-        // a ticketed XPOP must be a loopback: Sequence 0 and Fee 0
+        // a ticketed XPOP must be an exporter update (tfExporterUpdate),
+        // which has Sequence 0 and Fee 0
         auto const paid = landed(ttPAYMENT, 7, signer, pay);
         env(import(paid, 100), ter(temMALFORMED));
-        env(import(paid, 100), seq(0u), ter(temMALFORMED));
-        env(import(paid, 100), fee(drops(0)), ter(temMALFORMED));
+        env(import(paid, 100), seq(0u), fee(drops(0)), ter(temMALFORMED));
+        env(import(paid, 100), update, seq(0u), ter(temMALFORMED));
+        env(import(paid, 100), update, fee(drops(0)), ter(temMALFORMED));
 
         // and then it needs a shadow ticket
         env(import(landed(ttPAYMENT, 11, signer, pay), 100),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tefNO_TICKET));
 
         // whereas a plain XPOP, which alice signed there herself, cannot
-        // ride on the loopback's free pass
-        env(import(
-                landed(
-                    ttPAYMENT,
-                    std::nullopt,
-                    KeyPair{alice.pk(), alice.sk()},
-                    pay),
-                100),
+        // ride on the exporter update's free pass; and without the flag
+        // Sequence 0 is only alice's Sequence long past
+        auto const plain = landed(
+            ttPAYMENT, std::nullopt, KeyPair{alice.pk(), alice.sk()}, pay);
+        env(import(plain, 100),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tefPAST_SEQ));
+        env(import(plain, 100), seq(0u), fee(drops(0)), ter(tefPAST_SEQ));
+
+        // nor is it one of an account that does not exist: refused, where
+        // without the flag the same Import would be a first Import
+        {
+            Account const erin{"erin"};
+            env.memoize(erin);
+            STTx there(ttPAYMENT, [&](STObject& o) {
+                o[sfAccount] = erin.id();
+                o.setFieldAmount(sfFee, XRPAmount{1000});
+                o[sfSequence] = 5;
+                o[sfOperationLimit] = nid;
+                o[sfSigningPubKey] = erin.pk().slice();
+                pay(o);
+            });
+            there.sign(erin.pk(), erin.sk());
+            auto const first =
+                import::import(erin, other.xpop(there, 100, closeTime));
+            env(first, update, seq(0u), fee(drops(0)), ter(tefPAST_SEQ));
+            BEAST_EXPECT(!env.le(erin));
+        }
 
         // the export comes back: free, no sequence used, ticket consumed
-        env(import(paid, 100), seq(0u), fee(drops(0)), ter(tesSUCCESS));
+        env(import(paid, 100), update, seq(0u), fee(drops(0)), ter(tesSUCCESS));
         BEAST_EXPECT(!env.le(keylet::shadowTicket(alice.id(), 0, 7)));
         BEAST_EXPECT((*sle())[sfSequence] == seqBefore);
         BEAST_EXPECT((*sle())[sfOwnerCount] == ownersBefore - 1);
@@ -1632,6 +1655,7 @@ class Export_test : public beast::unit_test::suite
             o.setFieldAmount(sfAmount, XRPAmount{2});
         };
         env(import(landed(ttPAYMENT, 7, signer, pay2), 100),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tefNO_TICKET));
@@ -1645,7 +1669,11 @@ class Export_test : public beast::unit_test::suite
                 o.setFieldArray(sfSignerEntries, signerEntries({who}));
             });
         };
-        env(import(sls(8, b), 100), seq(0u), fee(drops(0)), ter(tesSUCCESS));
+        env(import(sls(8, b), 100),
+            update,
+            seq(0u),
+            fee(drops(0)),
+            ter(tesSUCCESS));
         BEAST_EXPECT(!env.le(keylet::signers(alice.id())));
         if (auto const l = ex()->isFieldPresent(sfExportSignerList)
                 ? &ex()->peekAtField(sfExportSignerList).downcast<STObject>()
@@ -1661,7 +1689,11 @@ class Export_test : public beast::unit_test::suite
         }
 
         // one from an earlier ledger there arriving later does not win
-        env(import(sls(9, a), 99), seq(0u), fee(drops(0)), ter(tesSUCCESS));
+        env(import(sls(9, a), 99),
+            update,
+            seq(0u),
+            fee(drops(0)),
+            ter(tesSUCCESS));
         BEAST_EXPECT(!env.le(keylet::shadowTicket(alice.id(), 0, 9)));
         if (auto const l = ex()->isFieldPresent(sfExportSignerList)
                 ? &ex()->peekAtField(sfExportSignerList).downcast<STObject>()
@@ -1732,6 +1764,7 @@ class Export_test : public beast::unit_test::suite
         // one that made tickets: pooled, watermarks and Sequence recorded
         auto const tc = ticketCreate(5, 3);
         env(sync(tc, 100, tesSUCCESS, made(9, {6, 7, 8})),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tesSUCCESS));
@@ -1742,8 +1775,17 @@ class Export_test : public beast::unit_test::suite
         BEAST_EXPECT(!sle()->isFieldPresent(sfImportSequence));
         BEAST_EXPECT((*sle())[sfSequence] == seqNow);
 
+        // without the flag it is no exporter update, however new what it
+        // would record, but an Import of alice's own: and she did not sign
+        // this TicketCreate with the key that signs the Import
+        env(sync(ticketCreate(9, 1), 101, tesSUCCESS, made(11, {10})),
+            seq(0u),
+            fee(drops(0)),
+            ter(temMALFORMED));
+
         // again, from another ledger's proof: it records nothing new
         env(sync(tc, 101, tesSUCCESS, made(9, {6, 7, 8})),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tefALREADY));
@@ -1760,6 +1802,7 @@ class Export_test : public beast::unit_test::suite
         });
         auto const failed = ticketCreate(9, 50);
         env(sync(failed, 102, tecINSUFFICIENT_RESERVE, made(10, {})),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tesSUCCESS));
@@ -1768,6 +1811,7 @@ class Export_test : public beast::unit_test::suite
         BEAST_EXPECT((*ex())[~sfExportSequence] == 10u);
         BEAST_EXPECT(!ex()->isFieldPresent(sfExportTicketPending));
         env(sync(failed, 103, tecINSUFFICIENT_RESERVE, made(10, {})),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tefALREADY));
@@ -1779,6 +1823,7 @@ class Export_test : public beast::unit_test::suite
                 104,
                 tecINSUFFICIENT_RESERVE,
                 std::function<void(TxMeta&)>{}),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tefALREADY));
@@ -1793,6 +1838,7 @@ class Export_test : public beast::unit_test::suite
         };
         BEAST_EXPECT(pool().contains(6));
         env(import(landed(ttREGULAR_KEY_SET, 6, signer, unpaid), 105),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tesSUCCESS));
@@ -1802,6 +1848,7 @@ class Export_test : public beast::unit_test::suite
         BEAST_EXPECT((*sle())[sfSequence] == seqNow);
         // and only once, whichever ledger's proof brings it
         env(import(landed(ttREGULAR_KEY_SET, 6, signer, unpaid), 106),
+            update,
             seq(0u),
             fee(drops(0)),
             ter(tefNO_TICKET));
@@ -1823,7 +1870,7 @@ class Export_test : public beast::unit_test::suite
             o.setFieldArray(sfSignerEntries, signerEntries({b}));
         });
         bobList.sign(bob.pk(), bob.sk());
-        // not a loopback, so it pays Import's base fee (ten times the
+        // not an exporter update, so it pays Import's base fee (ten times the
         // reference fee for an existing account), which autofill does not
         env(import::import(bob, other.xpop(bobList, 105, closeTime)),
             fee(env.current()->fees().base * 10),
@@ -2277,6 +2324,13 @@ class Export_test : public beast::unit_test::suite
                 import::import(bob, other.xpop(payment(5), 105, closeTime)),
                 fee(importFee),
                 ter(telIMPORT_VL_KEY_NOT_RECOGNISED));
+            // nor does tfExporterUpdate mean anything without it: were it
+            // honoured, this one's Sequence would make it temMALFORMED
+            plain(
+                import::import(bob, other.xpop(payment(5), 105, closeTime)),
+                txflags(tfExporterUpdate),
+                fee(importFee),
+                ter(telIMPORT_VL_KEY_NOT_RECOGNISED));
         }
 
         // a proof that burned nothing there would end in a tec, recording
@@ -2686,7 +2740,7 @@ public:
         testExporterFlag();
         testAutomatic();
         testBackstop();
-        testLoopbackImport();
+        testExporterUpdateImport();
         testNetworks();
         testSetupOtherNetwork();
         testProofOtherNetwork();

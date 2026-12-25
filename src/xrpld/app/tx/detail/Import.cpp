@@ -82,6 +82,64 @@ positionThere(Json::Value const& xpop, STObject const& meta)
         meta[~sfTransactionIndex].value_or(0)};
 }
 
+// featureExport: what an Import is, told once from who sent it and what it
+// proves, for preclaim and doApply alike.
+enum class ImportKind {
+    // Signed by the account and proven by a list of the XRPL's (a first
+    // Import, which creates the account, included): what an Import always
+    // was. The only kind that mints, installs keys or moves the account's
+    // sfImportSequence.
+    SignedXrplTx,
+    // The one Import an account signs from another network than the XRPL
+    // that sets it up: that of its SignerListSet there, which is how it
+    // becomes an exporter on that network (export_setup). It records the
+    // list and nothing else. The list's position there is what keeps an
+    // older one from being imported again.
+    SignedSignerSetup,
+    // Any other transaction of its own there that an account signs the
+    // Import of is a proof and nothing more (an Issuer's hook reads it with
+    // xpop_slot()). What keeps it from being imported twice is its Sequence
+    // there, kept per network in the account's ltEXPORTER
+    // (sfImportSequence), which only an Import the account signs moves:
+    // sfExportSequence also moves with every sync import a relay brings, and
+    // would shut out the account's own earlier transactions.
+    SignedTxProof,
+    // An exporter update (isExporterUpdate: anyone may relay it) whose
+    // transaction was ticketed there: an export coming back, or a pooled
+    // ticket spent by something else.
+    RelayedTicket,
+    // An exporter update that was not ticketed: a sync import of an
+    // exporter's TicketCreate or SignerListSet there.
+    RelayedSync,
+};
+
+// Nullopt where the list is another network's and the Import is none of the
+// kinds that network may bring (telIMPORT_VL_KEY_NOT_RECOGNISED in preclaim).
+// An exporter update says it is one (tfExporterUpdate); whether its account
+// exists is for preclaim to refuse, like anything else its kind requires.
+static std::optional<ImportKind>
+kindOf(
+    Rules const& rules,
+    STTx const& tx,
+    STTx const& inner,
+    bool exists,
+    std::uint32_t net)
+{
+    bool const ticketed = inner.isFieldPresent(sfTicketSequence);
+    if (isExporterUpdate(rules, tx))
+        return ticketed ? ImportKind::RelayedTicket : ImportKind::RelayedSync;
+    // (preflight refused a ticketed one that is not an exporter update)
+    if (ticketed)
+        return std::nullopt;
+    if (net == 0)
+        return ImportKind::SignedXrplTx;
+    if (!exists || !rules.enabled(featureExport))
+        return std::nullopt;
+    return inner.getTxnType() == ttSIGNER_LIST_SET
+        ? ImportKind::SignedSignerSetup
+        : ImportKind::SignedTxProof;
+}
+
 TxConsequences
 Import::makeTxConsequences(PreflightContext const& ctx)
 {
@@ -224,7 +282,7 @@ sameKeying(STTx const& tx, STTx const& inner_, beast::Journal j)
 uint32_t
 Import::getFlagsMask(PreflightContext const& ctx)
 {
-    return 0;
+    return ctx.rules.enabled(featureExport) ? tfImportMask : 0;
 }
 
 bool
@@ -252,12 +310,18 @@ Import::preflight(PreflightContext const& ctx)
         return temMALFORMED;
     }
 
-    // A loopback Import (featureExport, see Export.h) is free and may be
-    // relayed by anyone, and sfIssuer makes its account a weak TSH: that
+    // An exporter update (featureExport, see isExporterUpdate in Export.h)
+    // uses no sequence, so it has Sequence 0 and no ticket: the sequence
+    // checks are skipped for it on the flag alone. And it is free and may be
+    // relayed by anyone, while sfIssuer makes its account a weak TSH: that
     // would let a stranger have any account's hooks run at its expense.
-    if (ctx.tx.isFieldPresent(sfIssuer) && isLoopback(ctx.rules, ctx.tx))
+    bool const update = isExporterUpdate(ctx.rules, ctx.tx);
+    if (update &&
+        (ctx.tx[sfSequence] != 0 || ctx.tx.isFieldPresent(sfTicketSequence) ||
+         ctx.tx.isFieldPresent(sfIssuer)))
     {
-        JLOG(ctx.j.warn()) << "Import: Issuer on a loopback Import.";
+        JLOG(ctx.j.warn()) << "Import: an exporter update needs Sequence 0 "
+                              "and no ticket or Issuer.";
         return temMALFORMED;
     }
 
@@ -314,25 +378,18 @@ Import::preflight(PreflightContext const& ctx)
     if (!stpTrans || !meta)
         return temMALFORMED;
 
-    // A loopback Import (Sequence 0 by an existing account) brings an
-    // exporter's activity on the other network back: an export coming back
-    // (always ticketed), or a TicketCreate or SignerListSet of its own. The
-    // ledger authorises it (preclaim), not the outer signature, so anyone may
-    // relay it; the fee the inner txn burned there paid for it. A first Import
-    // also has Sequence 0, so what differs between the two is checked in
-    // preclaim, where the account is known.
-    bool const shadow = stpTrans->isFieldPresent(sfTicketSequence);
-    if (shadow &&
-        (!ctx.rules.enabled(featureExport) || !isLoopback(ctx.rules, tx) ||
-         tx[sfFee] != beast::zero))
+    // An exporter update brings an exporter's activity on the other network
+    // back: an export coming back (always ticketed), or a TicketCreate or
+    // SignerListSet of its own. The ledger authorises it (preclaim), not the
+    // outer signature, so anyone may relay it; the fee the inner txn burned
+    // there paid for it. Nothing else may be ticketed.
+    if (stpTrans->isFieldPresent(sfTicketSequence) &&
+        (!update || tx[sfFee] != beast::zero))
     {
-        JLOG(ctx.j.warn()) << "Import: a ticketed XPOP needs Sequence and "
-                              "Fee 0.";
+        JLOG(ctx.j.warn()) << "Import: a ticketed XPOP needs "
+                              "tfExporterUpdate and Fee 0.";
         return temMALFORMED;
     }
-    // Sequence 0 without a ticket is a first Import or a sync import; which
-    // one only preclaim can tell, so the checks that differ wait for it.
-    bool const deferred = !shadow && isLoopback(ctx.rules, tx);
 
     // check if txn is emitted or a psuedo
     if (isPseudoTx(*stpTrans) || stpTrans->isFieldPresent(sfEmitDetails))
@@ -393,8 +450,8 @@ Import::preflight(PreflightContext const& ctx)
 
     // ensure inner txn is destined for the network we're on, this is according
     // to OperationLimit field (an exporter's activity there is bound here by
-    // the ledger's own records, so a loopback Import does not need it)
-    if (!stpTrans->isFieldPresent(sfOperationLimit) && !shadow && !deferred)
+    // the ledger's own records, so an exporter update does not need it)
+    if (!stpTrans->isFieldPresent(sfOperationLimit) && !update)
     {
         JLOG(ctx.j.warn()) << "Import: OperationLimit missing from inner xpop "
                               "txn. outer txid: "
@@ -412,9 +469,9 @@ Import::preflight(PreflightContext const& ctx)
     }
 
     // check if the inner transaction is signed using the same keying as the
-    // outer txn (a first Import, which also has Sequence 0, is checked in
-    // preclaim, where it is told apart from a loopback)
-    if (!shadow && !deferred)
+    // outer txn (an exporter update is authorised by the ledger's records
+    // instead: preclaim)
+    if (!update)
     {
         if (auto const r = sameKeying(tx, *stpTrans, ctx.j); !isTesSuccess(r))
             return r;
@@ -1043,8 +1100,7 @@ Import::preclaim(PreclaimContext const& ctx)
     // (an unknown list is refused below, as before); the account's standing
     // there; and whether the ledger acts for it there. First imports and
     // imports that bring keys over are the XRPL's; from another network an
-    // account may bring its SignerListSet (setup) or a proof.
-    bool const loopback = sle && isLoopback(ctx.view.rules(), ctx.tx);
+    // account may bring its SignerListSet (setup) or a proof (ImportKind).
     auto const net =
         vlNetwork(
             ctx.app.config(),
@@ -1052,34 +1108,22 @@ Import::preclaim(PreclaimContext const& ctx)
             (*xpop)[jss::validation][jss::unl][jss::public_key].asString())
             .value_or(0);
     auto const tt = stpTrans->getTxnType();
-    // The one Import an account signs from another network than the XRPL:
-    // that of its SignerListSet there, which is how it becomes an exporter
-    // on that network (export_setup). It records the list and nothing else:
-    // no keys are installed here, nothing is minted, and sfImportSequence
-    // (the XRPL's) is neither consulted nor moved (doApply). The list's
-    // position there is what keeps an older one from being imported again.
-    bool const setup = net != 0 && !loopback && sle &&
-        ctx.view.rules().enabled(featureExport) && tt == ttSIGNER_LIST_SET &&
-        !stpTrans->isFieldPresent(sfTicketSequence);
-    // Any other transaction of its own there that an account signs the
-    // Import of is a proof and nothing more (an Issuer's hook reads it with
-    // xpop_slot()): nothing is minted, no keys are installed and
-    // sfImportSequence on the account (the XRPL's) is neither consulted nor
-    // moved. What keeps it from being imported twice is its Sequence there,
-    // kept per network in the account's ltEXPORTER (sfImportSequence), which
-    // only an Import the account signs moves: sfExportSequence also moves
-    // with every sync import a relay brings, and would shut out the
-    // account's own earlier transactions.
-    bool const proof = net != 0 && !loopback && !setup && sle &&
-        ctx.view.rules().enabled(featureExport) &&
-        !stpTrans->isFieldPresent(sfTicketSequence);
-    if (net != 0 && !loopback && !setup && !proof)
+    auto const kind =
+        kindOf(ctx.view.rules(), ctx.tx, *stpTrans, sle != nullptr, net);
+    if (!kind)
         return telIMPORT_VL_KEY_NOT_RECOGNISED;
+    // An exporter update is of an account that exists. One that does not
+    // has no ticket here and is no exporter: said outright, since nothing
+    // but this stands between it and the account being created (doApply).
+    if (!sle && *kind == ImportKind::RelayedTicket)
+        return tefNO_TICKET;
+    if (!sle && *kind == ImportKind::RelayedSync)
+        return tefPAST_SEQ;
     auto const ex = ctx.view.rules().enabled(featureExport)
         ? ctx.view.read(keylet::exporter(ctx.tx[sfAccount], net))
         : nullptr;
     bool const exporter = ex && isExporter(*ex);
-    if (setup)
+    if (*kind == ImportKind::SignedSignerSetup)
     {
         if (!isTesSuccess(meta->getFieldU8(sfTransactionResult)))
             return tefALREADY;
@@ -1139,7 +1183,7 @@ Import::preclaim(PreclaimContext const& ctx)
             !(exporter && ExportTickets::load(*ex).contains(*t)))
             return tefNO_TICKET;
     }
-    else if (loopback)
+    else if (*kind == ImportKind::RelayedSync)
     {
         // A sync import: an exporter's TicketCreate or SignerListSet, and only
         // one that records something new: the tickets it made, the list it set,
@@ -1178,9 +1222,9 @@ Import::preclaim(PreclaimContext const& ctx)
         if (!records)
             return tefALREADY;
     }
-    else if (proof)
+    else if (*kind == ImportKind::SignedTxProof)
     {
-        // replay attempt (see above)
+        // replay attempt (see ImportKind::SignedTxProof)
         if (ex &&
             (*ex)[~sfImportSequence].value_or(0) >=
                 stpTrans->getFieldU32(sfSequence))
@@ -1191,7 +1235,9 @@ Import::preclaim(PreclaimContext const& ctx)
         if (stpTrans->getFieldAmount(sfFee) <= beast::zero)
             return temBAD_FEE;
     }
-    else if (!setup && sle && sle->isFieldPresent(sfImportSequence))
+    else if (
+        *kind == ImportKind::SignedXrplTx && sle &&
+        sle->isFieldPresent(sfImportSequence))
     {
         uint32_t sleImportSequence = sle->getFieldU32(sfImportSequence);
 
@@ -1203,21 +1249,6 @@ Import::preclaim(PreclaimContext const& ctx)
     // when importing for the first time the fee must be zero
     if (!sle && ctx.tx.getFieldAmount(sfFee) != beast::zero)
         return temBAD_FEE;
-
-    // and what preflight left to here, not knowing the account was new
-    if (!sle && isLoopback(ctx.view.rules(), ctx.tx))
-    {
-        if (!stpTrans->isFieldPresent(sfOperationLimit))
-        {
-            JLOG(ctx.j.warn()) << "Import: OperationLimit missing from inner "
-                                  "xpop txn. outer txid: "
-                               << ctx.tx.getTransactionID();
-            return temMALFORMED;
-        }
-        if (auto const r = sameKeying(ctx.tx, *stpTrans, ctx.j);
-            !isTesSuccess(r))
-            return r;
-    }
 
     auto const vlInfo = getVLInfo(*xpop, ctx.j);
 
@@ -1365,9 +1396,9 @@ Import::doSignerList(std::shared_ptr<SLE>& sle, STTx const& stpTrans)
     // validate signer list
     //
 
-    JLOG(ctx_.journal.warn())
-        << "Import: actioning SignerListSet " << "quorum: " << quorum << " "
-        << "size: " << signers.size();
+    JLOG(ctx_.journal.warn()) << "Import: actioning SignerListSet "
+                              << "quorum: " << quorum << " "
+                              << "size: " << signers.size();
 
     if (SetSignerList::validateQuorumAndSignerEntries(
             quorum, signers, id, ctx_.journal, ctx_.view().rules()) !=
@@ -1424,8 +1455,8 @@ Import::doRegularKey(std::shared_ptr<SLE>& sle, STTx const& stpTrans)
     if (!stpTrans.isFieldPresent(sfRegularKey))
     {
         // delete op
-        JLOG(ctx_.journal.trace())
-            << "Import: clearing SetRegularKey " << " acc: " << id;
+        JLOG(ctx_.journal.trace()) << "Import: clearing SetRegularKey "
+                                   << " acc: " << id;
         if (sle->isFieldPresent(sfRegularKey))
             sle->makeFieldAbsent(sfRegularKey);
         return;
@@ -1525,48 +1556,51 @@ Import::doApply()
     auto const id = ctx_.tx[sfAccount];
     auto sle = view().peek(keylet::account(id));
     auto const ticket = (*stpTrans)[~sfTicketSequence];
-    // featureExport: an export coming back or a sync import (see Export.h):
-    // the XRPL fee it burned paid for it, so it mints nothing, uses no
-    // sequence, installs no keys and runs hooks only as a collect call
-    bool const loopback = sle && isLoopback(view().rules(), ctx_.tx);
-
-    // ensure header is not going to overflow. A loopback is taken even if
-    // its inner transaction burned nothing there (a free key reset on one of
-    // the exporter's tickets, say): it mints nothing whatever was burned,
-    // and a tec here would claim no fee, use no sequence and leave its
-    // ticket or record standing, so anyone could import it again without
-    // end.
-    if ((burn <= beast::zero && !loopback) ||
-        burn.xrp() + view().info().drops < view().info().drops)
-    {
-        JLOG(ctx_.journal.warn()) << "Import: ledger header overflowed\n";
-        return tecINTERNAL;
-    }
-
-    // the network it comes from (preclaim refused an unknown list) and the
-    // account's standing there, made below if a signer list is recorded
+    // the network it comes from (preclaim refused an unknown list)
     auto const net =
         vlNetwork(
             ctx_.app.config(),
             view(),
             (*xpop)[jss::validation][jss::unl][jss::public_key].asString())
             .value_or(0);
+    auto const kind =
+        kindOf(view().rules(), ctx_.tx, *stpTrans, sle != nullptr, net);
+    if (!kind)
+        return tefINTERNAL;
+    // featureExport: an export coming back or a sync import (see Export.h):
+    // the XRPL fee it burned paid for it, so it mints nothing, uses no
+    // sequence, installs no keys and runs hooks only as a collect call
+    bool const update =
+        *kind == ImportKind::RelayedTicket || *kind == ImportKind::RelayedSync;
+    // (preclaim: never of an account that would be created below)
+    if (update && !sle)
+        return tefINTERNAL;
+
+    // ensure header is not going to overflow. An exporter update is taken even
+    // if its inner transaction burned nothing there (a free key reset on one of
+    // the exporter's tickets, say): it mints nothing whatever was burned,
+    // and a tec here would claim no fee, use no sequence and leave its
+    // ticket or record standing, so anyone could import it again without
+    // end.
+    if ((burn <= beast::zero && !update) ||
+        burn.xrp() + view().info().drops < view().info().drops)
+    {
+        JLOG(ctx_.journal.warn()) << "Import: ledger header overflowed\n";
+        return tecINTERNAL;
+    }
+
+    // the account's standing on that network, made below if a signer list
+    // is recorded
     auto ex = view().rules().enabled(featureExport)
         ? view().peek(keylet::exporter(id, net))
         : nullptr;
-    // an account's own import from another network than the XRPL (see
-    // preclaim): its setup records the account's signer list there,
-    // anything else is a proof
-    bool const foreign = net != 0 && !loopback;
-    // ... and of those, every one but the setup import is a proof (preclaim)
-    bool const proof = foreign && stpTrans->getTxnType() != ttSIGNER_LIST_SET;
 
-    // A loopback never touches sfImportSequence: preclaim replay-protects it
-    // by the ledger's own records (shadow ticket, sfExportTicketNext,
-    // sfExportSequence, the signer list's position), so a sync import of an
-    // older TicketCreate or SignerListSet must not be refused by a later
-    // Import the account signed.
-    if (!ticket && !loopback && !foreign && sle &&
+    // An exporter update never touches sfImportSequence: preclaim
+    // replay-protects it by the ledger's own records (shadow ticket,
+    // sfExportTicketNext, sfExportSequence, the signer list's position), so a
+    // sync import of an older TicketCreate or SignerListSet must not be refused
+    // by a later Import the account signed.
+    if (*kind == ImportKind::SignedXrplTx && sle &&
         sle->getFieldU32(sfImportSequence) >= importSequence)
     {
         // make double sure import seq hasn't passed
@@ -1592,7 +1626,7 @@ Import::doApply()
 
     uint64_t creditDrops = burn.xrp().drops();
 
-    if (loopback || foreign)
+    if (*kind != ImportKind::SignedXrplTx)
     {
         // the burned fee paid for this Import; and nothing burned on a
         // network other than the XRPL is ever minted here
@@ -1661,13 +1695,13 @@ Import::doApply()
         }
     }
 
-    if (!loopback && !foreign)
+    if (*kind == ImportKind::SignedXrplTx)
         sle->setFieldU32(sfImportSequence, importSequence);
     sle->setFieldAmount(sfBalance, finalBal);
 
     // a proof from another network than the XRPL: all it records is that it
     // was imported, as the account's import sequence on that network
-    if (proof)
+    if (*kind == ImportKind::SignedTxProof)
     {
         bool const had = ex != nullptr;
         if (!ex)
@@ -1730,7 +1764,7 @@ Import::doApply()
             // (nothing is concluded from a key not being found while the
             // UNLReport is being rebuilt: see exportKeysSettled)
             notOurs = !ours && exportKeysSettled(view());
-            if (ours && !loopback)
+            if (ours && !update)
             {
                 if (auto const ter = setExporter(view(), ex, true);
                     !isTesSuccess(ter))
@@ -1862,7 +1896,7 @@ Import::doApply()
     // each export comes back at most once: its shadow ticket goes, and its
     // hook is called back. A pooled ticket spent there by something else
     // (preclaim) has no shadow ticket and calls nothing back.
-    bool shadow = false;
+    bool cameBack = false;
     if (ticket)
     {
         auto const k = keylet::shadowTicket(id, net, *ticket);
@@ -1891,22 +1925,22 @@ Import::doApply()
             // it came back, so it is no longer one to expire
             if (ex && untrackExpiry(*ex, k.key))
                 view().update(ex);
-            shadow = true;
+            cameBack = true;
         }
     }
 
     // a sync import runs the account's hooks only as a collect call, after
     // apply, paid by the account (lsfTshCollect + hsfCOLLECT)
-    if (loopback && !shadow)
+    if (update && !cameBack)
         originatorAsWeakTSH_ = true;
 
     //
     // Handle any key imports, but only if a tes code
     // these functions update the sle on their own
-    // (never for a loopback: only an Import the account signed may change
-    // its keys here, or the UNL's keys could take the account)
+    // (never for an exporter update: only an Import the account signed may
+    // change its keys here, or the UNL's keys could take the account)
     //
-    if (!loopback && !foreign &&
+    if (*kind == ImportKind::SignedXrplTx &&
         isTesSuccess(meta->getFieldU8(sfTransactionResult)))
     {
         auto const tt = stpTrans->getTxnType();
@@ -1934,7 +1968,7 @@ Import::calculateBaseFee(ReadView const& view, STTx const& tx)
         return XRPAmount{0};
 
     // an export coming back was paid for by the export
-    if (isLoopback(view.rules(), tx))
+    if (isExporterUpdate(view.rules(), tx))
         return XRPAmount{0};
 
     return Transactor::calculateBaseFee(view, tx);
