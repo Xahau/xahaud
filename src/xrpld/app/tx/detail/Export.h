@@ -24,6 +24,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Rules.h>
+#include <xrpl/protocol/TxFlags.h>
 #include <boost/filesystem/path.hpp>
 #include <mutex>
 
@@ -84,7 +85,7 @@ class ValidatorKeys;
       - sfBalance: its XRP there, which relays hold an unfunded export back
         on; and sfIndexes: the shadow tickets of its exports in flight.
     Relays ([export_relay]) Import each transaction there that changes any
-    of these, free of charge (isLoopback). Such an Import only records: it
+    of these, free of charge (isExporterUpdate). Such an Import only records: it
     installs no keys, mints nothing, uses no sequence and runs the account's
     hooks only as a collect call.
 
@@ -369,15 +370,19 @@ using ExportSign = Export;
 using ExportFinal = Export;
 using ExportAuto = Export;
 
-/** Whether `tx` is an Import by (not necessarily signed by) an existing
-    account that is free and uses no sequence: an export coming back, or a
-    sync import of an exporter's activity there. Its XRPL fee paid for it.
-    (A first Import also has Sequence 0, but no account yet.) */
+/** Whether `tx` is an Import that only brings what the ledger records of an
+    exporter up to date (tfExporterUpdate): an export coming back, or a sync
+    import of an exporter's activity there. It is of (not necessarily signed
+    by) an existing account, free, and uses no sequence: its XRPL fee paid
+    for it. Import::preflight holds it to that shape (Sequence 0, no ticket,
+    no Issuer), which is what the callers that skip the sequence rely on.
+    (A first Import also has Sequence 0, but not the flag. Without
+    featureExport the flag means nothing, as no flag of an Import ever did.) */
 inline bool
-isLoopback(Rules const& rules, STTx const& tx)
+isExporterUpdate(Rules const& rules, STTx const& tx)
 {
     return rules.enabled(featureExport) && tx.getTxnType() == ttIMPORT &&
-        tx[sfSequence] == 0 && !tx.isFieldPresent(sfTicketSequence);
+        (tx.getFlags() & tfExporterUpdate);
 }
 
 /** The tickets an exporter holds unused on the other network, as kept in

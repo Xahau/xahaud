@@ -829,9 +829,11 @@ private:
         // not a structured binding: the lambda below captures these
         PublicKey const& pk = relayKey().first;
         SecretKey const& sk = relayKey().second;
-        // free and sequence 0: the XRPL fee paid for it (see isLoopback)
+        // free and sequence 0: the XRPL fee paid for it (see
+        // isExporterUpdate)
         STTx imp(ttIMPORT, [&](auto& o) {
             o[sfAccount] = c.account;
+            o[sfFlags] = tfExporterUpdate;
             o[sfSequence] = 0;
             o[sfFee] = XRPAmount{0};
             o[sfSigningPubKey] = pk.slice();
