@@ -9,6 +9,7 @@
 #include <xrpld/app/tx/detail/NFTokenUtils.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/Slice.h>
+#include <xrpl/basics/scope.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/Protocol.h>
@@ -866,6 +867,37 @@ hook::getHookOn(
     return uint256{0};
 }
 
+bool
+hook::firesFor(
+    STTx const& tx,
+    ripple::STObject const& hookObj,
+    std::shared_ptr<SLE const> const& hookDef,
+    ChainRole role)
+{
+    std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
+        ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
+        : std::nullopt;
+
+    uint256 const hookOn = getHookOn(
+        hookObj,
+        hookDef,
+        isOutgoing(role) ? sfHookOnOutgoing : sfHookOnIncoming);
+
+    if (!canHook(tx, hookOn, hookName))
+        return false;
+
+    if (isStrong(role))
+        return true;
+
+    // a weak stakeholder pays for its own chain (a collect call), and only
+    // the hooks that ask for that are run
+    uint32_t const flags = hookObj.isFieldPresent(sfFlags)
+        ? hookObj.getFieldU32(sfFlags)
+        : hookDef->getFieldU32(sfFlags);
+
+    return (flags & hsfCOLLECT) != 0;
+}
+
 // Update HookState ledger objects for the hook... only called after accept()
 // assumes the specified acc has already been checked for authoriation (hook
 // grants)
@@ -1019,35 +1051,39 @@ hook::setHookState(
 
 hook::HookResult
 hook::apply(
-    ripple::uint256 const& hookSetTxnID, /* this is the txid of the sethook,
-                                            used for caching (one day) */
-    ripple::uint256 const&
-        hookHash, /* hash of the actual hook byte code, used for metadata */
-    ripple::uint256 const& hookCanEmit,
-    ripple::uint256 const& hookNamespace,
-    ripple::Blob const& wasm,
-    std::map<
-        std::vector<uint8_t>, /* param name  */
-        std::vector<uint8_t>  /* param value */
-        > const& hookParams,
+    std::shared_ptr<SLE const> const& hookDef,
+    ripple::STObject const& hookObj,
     std::map<
         ripple::uint256, /* hook hash */
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>>> const&
-        hookParamOverrides,
+        std::map<ripple::Blob, ripple::Blob>> hookParamOverrides,
     HookStateMap& stateMap,
     ApplyContext& applyCtx,
     ripple::AccountID const& account, /* the account the hook is INSTALLED ON
                                          not always the otxn account */
-    bool hasCallback,
-    bool isCallback,
-    bool isStrong,
-    uint32_t wasmParam,
+    ExecutionMode mode,
     uint8_t hookChainPosition,
     std::shared_ptr<STObject const> const& provisionalMeta,
     std::optional<ripple::STObject> const& emitFailureTxn)
 {
+    // A weakly executed hook cannot reject the transaction, so nothing
+    // downstream looks at how it exited, and whatever it wrote to the shared
+    // state map before calling rollback (or trapping) would be committed with
+    // everything else. Keep a copy of the map and put it back unless this
+    // execution ends in accept. A strong execution that fails needs none: it
+    // fails the transaction and the map is dropped. A callback has a map of
+    // its own, which is only written if it accepts.
+    std::optional<HookStateMap> weakSnapshot;
+    if (mode == ExecutionMode::Weak || mode == ExecutionMode::AgainAsWeak)
+        weakSnapshot.emplace(stateMap);
+
+    // also runs if anything below throws
+    scope_exit const restoreWeakState{[&] {
+        if (weakSnapshot)
+            stateMap = std::move(*weakSnapshot);
+    }};
+
     std::optional<ripple::STObject> emitFailure;
-    if (isCallback && (wasmParam & 1))
+    if (mode == ExecutionMode::CallbackEmitFailure)
     {
         if (applyCtx.view().rules().enabled(fix20261005))
         {
@@ -1070,18 +1106,23 @@ hook::apply(
         .applyCtx = applyCtx,
         // we will return this context object (RVO / move constructed)
         .result =
-            {.hookSetTxnID = hookSetTxnID,
-             .hookHash = hookHash,
-             .hookCanEmit = hookCanEmit,
+            {.hookSetTxnID = hookDef->getFieldH256(sfHookSetTxnID),
+             // hash of the actual hook byte code, used for metadata
+             .hookHash = hookObj.getFieldH256(sfHookHash),
+             .hookCanEmit = getHookCanEmit(hookObj, hookDef),
              .accountKeylet = keylet::account(account),
              .hookKeylet = keylet::hook(account),
              .account = account,
              .otxnAccount = applyCtx.tx.getAccountID(sfAccount),
-             .hookNamespace = hookNamespace,
+             // the namespace is the hook object's or, if it has none, the
+             // definition's
+             .hookNamespace = hookObj.isFieldPresent(sfHookNamespace)
+                 ? hookObj.getFieldH256(sfHookNamespace)
+                 : hookDef->getFieldH256(sfHookNamespace),
              .stateMap = stateMap,
              .changedStateCount = 0,
-             .hookParamOverrides = hookParamOverrides,
-             .hookParams = hookParams,
+             .hookParamOverrides = std::move(hookParamOverrides),
+             .hookParams = gatherHookParameters(hookDef, hookObj),
              .hookSkips = {},
              .exitType = applyCtx.view().rules().enabled(fixXahauV3)
                  ? hook_api::ExitType::UNSET
@@ -1089,10 +1130,8 @@ hook::apply(
                                                   // unless hook calls accept()
              .exitReason = std::string(""),
              .exitCode = -1,
-             .hasCallback = hasCallback,
-             .isCallback = isCallback,
-             .isStrong = isStrong,
-             .wasmParam = wasmParam,
+             .hasCallback = hookDef->isFieldPresent(sfHookCallbackFee),
+             .mode = mode,
              .hookChainPosition = hookChainPosition,
              .foreignStateSetDisabled = false,
              .provisionalMeta = provisionalMeta,
@@ -1101,12 +1140,11 @@ hook::apply(
         .module = nullptr,
         .api_ = nullptr};
 
-    auto const& j = applyCtx.app.journal("View");
+    auto const& j = hookCtx.j;
 
     HookExecutor executor{hookCtx};
 
-    executor.executeWasm(
-        wasm.data(), (size_t)wasm.size(), isCallback, wasmParam, j);
+    executor.executeWasm((*hookDef)[sfCreateCode]);
 
     JLOG(j.trace()) << "HookInfo[" << HC_ACC() << "]: "
                     << (hookCtx.result.exitType == hook_api::ExitType::ROLLBACK
@@ -1115,7 +1153,11 @@ hook::apply(
                     << " RS: '" << hookCtx.result.exitReason.c_str()
                     << "' RC: " << hookCtx.result.exitCode;
 
-    return hookCtx.result;
+    // the execution's writes stay in the map
+    if (hookCtx.result.exitType == hook_api::ExitType::ACCEPT)
+        weakSnapshot.reset();
+
+    return std::move(hookCtx.result);
 }
 
 /* If XRPLD is running with trace log level hooks may produce debugging output
@@ -1392,17 +1434,17 @@ ripple::TER
 hook::finalizeHookState(
     HookStateMap const& stateMap,
     ripple::ApplyContext& applyCtx,
-    ripple::uint256 const& txnID,
-    std::set<ripple::AccountID>* written)
+    std::set<ripple::AccountID>& written)
 {
     auto const& j = applyCtx.app.journal("View");
+    uint256 const txnID = applyCtx.tx.getTransactionID();
     uint16_t changeCount = 0;
 
     // write all changes to state, if in "apply" mode
     for (const auto& accEntry : stateMap)
     {
         const auto& acc = accEntry.first;
-        for (const auto& nsEntry : std::get<3>(accEntry.second))
+        for (const auto& nsEntry : accEntry.second.namespaces)
         {
             const auto& ns = nsEntry.first;
             for (const auto& cacheEntry : nsEntry.second)
@@ -1427,7 +1469,7 @@ hook::finalizeHookState(
 
                     // deleting an entry that does not exist leaves the
                     // ledger unchanged, so it does not count as a write
-                    bool const changesLedger = !written || !blob.empty() ||
+                    bool const changesLedger = !blob.empty() ||
                         applyCtx.view().exists(
                             ripple::keylet::hookState(acc, key, ns));
 
@@ -1443,8 +1485,8 @@ hook::finalizeHookState(
                     }
                     // ^ should not fail... checks were done before map insert
 
-                    if (written && changesLedger)
-                        written->insert(acc);
+                    if (changesLedger)
+                        written.insert(acc);
                 }
             }
         }
@@ -1452,21 +1494,14 @@ hook::finalizeHookState(
     return tesSUCCESS;
 }
 
-bool /* retval of true means an error */
+std::map<ripple::Blob, ripple::Blob>
 hook::gatherHookParameters(
     std::shared_ptr<ripple::STLedgerEntry const> const& hookDef,
-    ripple::STObject const& hookObj,
-    std::map<std::vector<uint8_t>, std::vector<uint8_t>>& parameters,
-    beast::Journal const& j_)
+    ripple::STObject const& hookObj)
 {
-    if (!hookDef->isFieldPresent(sfHookParameters))
-    {
-        JLOG(j_.fatal())
-            << "HookError[]: Failure: hook def missing parameters (send)";
-        return true;
-    }
+    std::map<ripple::Blob, ripple::Blob> parameters;
 
-    // first defaults
+    // first defaults: sfHookParameters is a required field of the definition
     auto const& defaultParameters = hookDef->getFieldArray(sfHookParameters);
     for (auto const& hookParameterObj : defaultParameters)
     {
@@ -1484,7 +1519,7 @@ hook::gatherHookParameters(
                 hookParameterObj.getFieldVL(sfHookParameterValue);
         }
     }
-    return false;
+    return parameters;
 }
 
 ripple::TER
@@ -1635,9 +1670,9 @@ hook::finalizeHookResult(
         meta.setFieldH256(sfHookHash, hookResult.hookHash);
 
         uint32_t flags = 0;
-        if (hookResult.isStrong)
+        if (isStrong(hookResult.mode))
             flags |= hefSTRONG;
-        if (hookResult.isCallback)
+        if (isCallback(hookResult.mode))
             flags |= hefCALLBACK;
         if (hookResult.executeAgainAsWeak)
             flags |= hefDOAAW;

@@ -818,8 +818,7 @@ Change::activateXahauGenesis()
             }
 
             std::optional<std::string> result2 =
-                hook::HookExecutor::validateWasm(
-                    wasmBytes.data(), (size_t)wasmBytes.size());
+                hook::HookExecutor::validateWasm(makeSlice(wasmBytes));
 
             if (result2)
             {
@@ -829,8 +828,7 @@ Change::activateXahauGenesis()
                 return;
             }
 
-            auto const hookHash = ripple::sha512Half_s(
-                ripple::Slice(wasmBytes.data(), wasmBytes.size()));
+            auto const hookHash = ripple::sha512Half_s(makeSlice(wasmBytes));
 
             auto const kl = keylet::hookDefinition(hookHash);
             if (view().exists(kl))

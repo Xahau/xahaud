@@ -1029,8 +1029,8 @@ HookAPI::etxn_nonce() const
     // in some cases the same hook might execute multiple times
     // on one txn, therefore we need to pass this information to the nonce
     uint32_t flags = 0;
-    flags |= hookCtx.result.isStrong ? 0b10U : 0;
-    flags |= hookCtx.result.isCallback ? 0b01U : 0;
+    flags |= isStrong(hookCtx.result.mode) ? 0b10U : 0;
+    flags |= isCallback(hookCtx.result.mode) ? 0b01U : 0;
     flags |= (hookCtx.result.hookChainPosition << 2U);
 
     auto const hash = ripple::sha512Half(
@@ -1747,7 +1747,7 @@ HookAPI::hook_again() const
     if (hookCtx.result.executeAgainAsWeak)
         return Unexpected(ALREADY_SET);
 
-    if (hookCtx.result.isStrong)
+    if (isStrong(hookCtx.result.mode))
     {
         hookCtx.result.executeAgainAsWeak = true;
         return 1ULL;
@@ -1815,14 +1815,7 @@ HookAPI::hook_param_set(
 
     hookCtx.result.overrideCount++;
 
-    auto& overrides = hookCtx.result.hookParamOverrides;
-    if (overrides.find(hash) == overrides.end())
-    {
-        overrides[hash] = std::map<Bytes, Bytes>{
-            {std::move(paramName), std::move(paramValue)}};
-    }
-    else
-        overrides[hash][std::move(paramName)] = std::move(paramValue);
+    hookCtx.result.hookParamOverrides[hash][paramName] = paramValue;
 
     return paramValue.size();
 }
@@ -2001,9 +1994,9 @@ HookAPI::rng_next() const
         hr.account,
         hr.hookHash,
         static_cast<std::uint8_t>(hr.hookChainPosition),
-        static_cast<std::uint8_t>(hr.isStrong ? 1 : 0),
-        static_cast<std::uint8_t>(hr.isCallback ? 1 : 0),
-        hr.wasmParam);
+        static_cast<std::uint8_t>(isStrong(hr.mode) ? 1 : 0),
+        static_cast<std::uint8_t>(isCallback(hr.mode) ? 1 : 0),
+        wasmParam(hr.mode));
 
     sle->setFieldH256(sfRandomData, ripple::sha512Half(rngStepTag, state));
     view.update(sle);
@@ -2952,7 +2945,7 @@ HookAPI::lookup_state_cache(
     if (stateMap.find(acc) == stateMap.end())
         return std::nullopt;
 
-    auto const& stateMapAcc = std::get<3>(stateMap.at(acc));
+    auto const& stateMapAcc = stateMap.at(acc).namespaces;
     if (stateMapAcc.find(ns) == stateMapAcc.end())
         return std::nullopt;
 
@@ -3059,10 +3052,10 @@ HookAPI::set_state_cache(
         return 1;
     }
 
-    auto& availableForReserves = std::get<0>(stateMap[acc]);
-    auto& namespaceCount = std::get<1>(stateMap[acc]);
-    auto const& hookStateScale = std::get<2>(stateMap[acc]);
-    auto& stateMapAcc = std::get<3>(stateMap[acc]);
+    auto& availableForReserves = stateMap[acc].availableForReserves;
+    auto& namespaceCount = stateMap[acc].namespaceCount;
+    auto const& hookStateScale = stateMap[acc].hookStateScale;
+    auto& stateMapAcc = stateMap[acc].namespaces;
     bool const canReserveNew = availableForReserves >= hookStateScale;
 
     if (stateMapAcc.find(ns) == stateMapAcc.end())

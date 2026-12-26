@@ -4,6 +4,7 @@
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/tx/detail/ApplyContext.h>
 #include <xrpl/basics/Blob.h>
+#include <xrpl/basics/Slice.h>
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/hook/Enum.h>
 #include <xrpl/hook/Macro.h>
@@ -26,23 +27,29 @@ struct HookResult;
 bool
 isEmittedTxn(ripple::STTx const& tx);
 
+// One account's entry in the HookStateMap.
+struct HookStateMapEntry
+{
+    int64_t availableForReserves;  // remaining available ownercount
+    int64_t namespaceCount;        // total namespace count
+    uint16_t hookStateScale;       // hook state scale
+    std::map<
+        ripple::uint256,  // namespace
+        std::map<
+            ripple::uint256,  // key
+            std::pair<
+                bool,            // is modified from ledger value
+                ripple::Blob>>>  // the value
+        namespaces;
+};
+
 // This map type acts as both a read and write cache for hook execution
 // and is preserved across the execution of the set of hook chains
 // being executed in the current transaction. It is committed to lgr
 // only upon tesSuccess for the otxn.
 class HookStateMap : public std::map<
                          ripple::AccountID,  // account that owns the state
-                         std::tuple<
-                             int64_t,   // remaining available ownercount
-                             int64_t,   // total namespace count
-                             uint16_t,  // hook state scale
-                             std::map<
-                                 ripple::uint256,  // namespace
-                                 std::map<
-                                     ripple::uint256,  // key
-                                     std::pair<
-                                         bool,  // is modified from ledger value
-                                         ripple::Blob>>>>>  // the value
+                         HookStateMapEntry>
 {
 public:
     uint32_t modified_entry_count = 0;  // track the number of total modified
@@ -104,31 +111,103 @@ getHookOn(
 
 struct HookResult;
 
+// What a hook is being run for. Decides whether hook() or cbak() is called
+// and the argument it receives.
+enum class ExecutionMode {
+    Strong,               // hook(0), before the otxn is applied
+    Weak,                 // hook(1), after the otxn is applied
+    AgainAsWeak,          // hook(2), requested with hook_again
+    Callback,             // cbak(0), the emitted txn was applied
+    CallbackEmitFailure,  // cbak(1), the emitted txn could not be applied
+};
+
+constexpr bool
+isCallback(ExecutionMode mode)
+{
+    return mode == ExecutionMode::Callback ||
+        mode == ExecutionMode::CallbackEmitFailure;
+}
+
+constexpr bool
+isStrong(ExecutionMode mode)
+{
+    return mode == ExecutionMode::Strong;
+}
+
+// the argument hook() or cbak() is called with
+constexpr uint32_t
+wasmParam(ExecutionMode mode)
+{
+    // no default, so the compiler reports a mode that is missing here
+    switch (mode)
+    {
+        case ExecutionMode::Strong:
+        case ExecutionMode::Callback:
+            return 0;
+        case ExecutionMode::Weak:
+        case ExecutionMode::CallbackEmitFailure:
+            return 1;
+        case ExecutionMode::AgainAsWeak:
+            return 2;
+    }
+
+    UNREACHABLE("wasmParam: invalid execution mode");
+    return 0;
+}
+
+// Whose hook chain is being run, or charged for, and with what standing.
+enum class ChainRole {
+    Originator,  // the otxn account: HookOnOutgoing, can roll back
+    StrongTSH,   // a stakeholder that can roll back: HookOnIncoming
+    WeakTSH,     // a stakeholder that cannot: HookOnIncoming, and only its
+                 // hooks with hsfCOLLECT
+};
+
+constexpr bool
+isOutgoing(ChainRole role)
+{
+    return role == ChainRole::Originator;
+}
+
+constexpr bool
+isStrong(ChainRole role)
+{
+    return role != ChainRole::WeakTSH;
+}
+
+// Whether the hook at this entry of an account's sfHooks fires for tx when
+// the account's chain is run in this role: its HookOn for that direction and
+// its HookName admit tx and, in a weak stakeholder's chain, it has hsfCOLLECT.
+// calculateHookChainFee charges for the hooks this accepts and
+// executeHookChain runs no others. It may run fewer: a hook can be skipped
+// with hook_skip, and the chain stops at the first hook that does not accept.
+bool
+firesFor(
+    STTx const& tx,
+    ripple::STObject const& hookObj,
+    std::shared_ptr<SLE const> const& hookDef,
+    ChainRole role);
+
+// Run one hook. What is installed is given as it is in the ledger: the
+// definition, and the entry of the account's sfHooks that points at it. The
+// hash, namespace, HookCanEmit, parameters, wasm and whether there is a cbak
+// are read from the two.
+// A weak or again-as-weak execution that does not end in accept, or that
+// throws, leaves stateMap as it found it. A strong execution or a callback
+// leaves its writes in the map however it ends: what becomes of them is up to
+// the caller.
 HookResult
 apply(
-    ripple::uint256 const& hookSetTxnID, /* this is the txid of the sethook,
-                                            used for caching (one day) */
-    ripple::uint256 const&
-        hookHash, /* hash of the actual hook byte code, used for metadata */
-    ripple::uint256 const& hookCanEmit,
-    ripple::uint256 const& hookNamespace,
-    ripple::Blob const& wasm,
-    std::map<
-        std::vector<uint8_t>, /* param name  */
-        std::vector<uint8_t>  /* param value */
-        > const& hookParams,
+    std::shared_ptr<SLE const> const& hookDef,
+    ripple::STObject const& hookObj,
     std::map<
         ripple::uint256, /* hook hash */
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>>> const&
-        hookParamOverrides,
+        std::map<ripple::Blob, ripple::Blob>> hookParamOverrides,
     HookStateMap& stateMap,
     ripple::ApplyContext& applyCtx,
     ripple::AccountID const& account, /* the account the hook is INSTALLED ON
                                          not always the otxn account */
-    bool hasCallback,
-    bool isCallback,
-    bool isStrongTSH,
-    uint32_t wasmParam,
+    ExecutionMode mode,
     uint8_t hookChainPosition,
     // result of apply() if this is weak exec
     std::shared_ptr<STObject const> const& provisionalMeta,
@@ -146,6 +225,7 @@ computeCreationFee(uint64_t byteCount);
 
 struct HookResult
 {
+    // the txid of the sethook, used for caching (one day)
     ripple::uint256 const hookSetTxnID;
     ripple::uint256 const hookHash;
     ripple::uint256 const hookCanEmit;
@@ -162,22 +242,19 @@ struct HookResult
     std::map<
         ripple::uint256,  // hook hash
         std::map<
-            std::vector<uint8_t>,  // hook param name
-            std::vector<uint8_t>   // hook param value
+            ripple::Blob,  // hook param name
+            ripple::Blob   // hook param value
             >>
         hookParamOverrides;
 
-    std::map<std::vector<uint8_t>, std::vector<uint8_t>> const& hookParams;
+    std::map<ripple::Blob, ripple::Blob> hookParams;
     std::set<ripple::uint256> hookSkips;
     hook_api::ExitType exitType = hook_api::ExitType::ROLLBACK;
     std::string exitReason{""};
     int64_t exitCode{-1};
     uint64_t instructionCount{0};
     bool hasCallback = false;  // true iff this hook wasm has a cbak function
-    bool isCallback =
-        false;  // true iff this hook execution is a callback in action
-    bool isStrong = false;
-    uint32_t wasmParam = 0;
+    ExecutionMode mode = ExecutionMode::Weak;
     uint32_t overrideCount = 0;
     uint8_t hookChainPosition = 0;
     bool foreignStateSetDisabled = false;
@@ -271,27 +348,26 @@ finalizeHookResult(
     bool doEmit);
 
 // write state map to ledger
-// if `written` is supplied, every account whose hook state was successfully
-// written is inserted into it (own and foreign namespaces alike); deleting an
-// entry that does not exist is not a write
+// every account whose hook state was successfully written is inserted into
+// `written` (own and foreign namespaces alike); deleting an entry that does
+// not exist is not a write
 ripple::TER
 finalizeHookState(
     HookStateMap const&,
     ripple::ApplyContext&,
-    ripple::uint256 const&,
-    std::set<ripple::AccountID>* written = nullptr);
+    std::set<ripple::AccountID>& written);
 
 // if the txn being executed was an emitted txn then this removes it from the
 // emission directory
 ripple::TER
 removeEmissionEntry(ripple::ApplyContext& applyCtx);
 
-bool /* retval of true means an error */
+// the hook's parameters: the definition's defaults overlaid with the ones
+// set on the hook object
+std::map<ripple::Blob, ripple::Blob>
 gatherHookParameters(
     std::shared_ptr<ripple::STLedgerEntry const> const& hookDef,
-    ripple::STObject const& hookObj,
-    std::map<std::vector<uint8_t>, std::vector<uint8_t>>& parameters,
-    beast::Journal const& j_);
+    ripple::STObject const& hookObj);
 
 // RH TODO: call destruct for these on rippled shutdown
 #define ADD_HOOK_FUNCTION(F, ctx)                          \
@@ -389,15 +465,15 @@ public:
      * Validate that a web assembly blob can be loaded by wasmedge
      */
     static std::optional<std::string>
-    validateWasm(const void* wasm, size_t len)
+    validateWasm(ripple::Slice wasm)
     {
         WasmEdgeVM vm;
 
         if (!vm.sane())
             return "Could not create WASMEDGE instance";
 
-        WasmEdge_Result res = WasmEdge_VMLoadWasmFromBuffer(
-            vm.ctx, reinterpret_cast<const uint8_t*>(wasm), len);
+        WasmEdge_Result res =
+            WasmEdge_VMLoadWasmFromBuffer(vm.ctx, wasm.data(), wasm.size());
 
         if (auto err = getWasmError("VMLoadWasmFromBuffer failed", res); err)
             return *err;
@@ -417,13 +493,11 @@ public:
      * into hookCtx
      */
     void
-    executeWasm(
-        const void* wasm,
-        size_t len,
-        bool callback,
-        uint32_t wasmParam,
-        beast::Journal const& j)
+    executeWasm(ripple::Slice wasm)
     {
+        auto const& j = hookCtx.j;
+        auto const mode = hookCtx.result.mode;
+
         // HookExecutor can only execute once
         XRPL_ASSERT(
             !spent,
@@ -457,14 +531,15 @@ public:
             return;
         }
 
-        WasmEdge_Value params[1] = {WasmEdge_ValueGenI32((int64_t)wasmParam)};
+        WasmEdge_Value params[1] = {
+            WasmEdge_ValueGenI32((int64_t)wasmParam(mode))};
         WasmEdge_Value returns[1];
 
         res = WasmEdge_VMRunWasmFromBuffer(
             vm.ctx,
-            reinterpret_cast<const uint8_t*>(wasm),
-            len,
-            callback ? cbakFunctionName : hookFunctionName,
+            wasm.data(),
+            wasm.size(),
+            isCallback(mode) ? cbakFunctionName : hookFunctionName,
             params,
             1,
             returns,

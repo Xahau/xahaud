@@ -336,8 +336,7 @@ Transactor::calculateHookChainFee(
     ReadView const& view,
     STTx const& tx,
     Keylet const& hookKeylet,
-    bool isOutgoing,
-    bool collectCallsOnly)
+    hook::ChainRole role)
 {
     std::shared_ptr<SLE const> hookSLE = view.read(hookKeylet);
     if (!hookSLE)
@@ -367,22 +366,7 @@ Transactor::calculateHookChainFee(
             // LCOV_EXCL_STOP
         }
 
-        std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
-            ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
-            : std::nullopt;
-
-        uint32_t flags = 0;
-        if (hookObj.isFieldPresent(sfFlags))
-            flags = hookObj.getFieldU32(sfFlags);
-        else
-            flags = hookDef->getFieldU32(sfFlags);
-
-        // check if the hook can fire
-        uint256 hookOn = hook::getHookOn(
-            hookObj, hookDef, isOutgoing ? sfHookOnOutgoing : sfHookOnIncoming);
-
-        if (hook::canHook(tx, hookOn, hookName) &&
-            (!collectCallsOnly || (flags & hook::hsfCOLLECT)))
+        if (hook::firesFor(tx, hookObj, hookDef, role))
         {
             XRPAmount const toAdd{hookDef->getFieldAmount(sfFee).xrp().drops()};
 
@@ -488,7 +472,10 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
         }
         else
             hookExecutionFee += calculateHookChainFee(
-                view, tx, keylet::hook(tx.getAccountID(sfAccount)), true);
+                view,
+                tx,
+                keylet::hook(tx.getAccountID(sfAccount)),
+                hook::ChainRole::Originator);
 
         // find any additional stakeholders whose hooks will be executed and
         // charged to this transaction
@@ -498,7 +485,7 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
         for (auto& [tshAcc, canRollback] : tsh)
             if (canRollback)
                 hookExecutionFee += calculateHookChainFee(
-                    view, tx, keylet::hook(tshAcc), false);
+                    view, tx, keylet::hook(tshAcc), hook::ChainRole::StrongTSH);
     }
 
     XRPAmount accumulator = baseFee;
@@ -1410,17 +1397,22 @@ Transactor::touchOnce(AccountID const& id)
         touchAccount(view, id);
 }
 
-void
-Transactor::touchHookStateOwners(std::set<AccountID> const& written)
+TER
+Transactor::writeHookState(hook::HookStateMap const& stateMap)
 {
-    if (!view().rules().enabled(fix20261005))
-        return;
+    std::set<AccountID> written;
+    TER const result = hook::finalizeHookState(stateMap, ctx_, written);
 
     // A hook may write into another account's namespace (state_foreign_set
     // under a HookGrant) without that account being a transactional
     // stakeholder. Touch it so the transaction threads to its AccountRoot.
-    for (auto const& acc : written)
-        touchOnce(acc);
+    if (view().rules().enabled(fix20261005))
+    {
+        for (auto const& acc : written)
+            touchOnce(acc);
+    }
+
+    return result;
 }
 
 void
@@ -1583,10 +1575,11 @@ Transactor::executeHookChain(
     hook::HookStateMap& stateMap,
     std::vector<hook::HookResult>& results,
     ripple::AccountID const& account,
-    bool strong,
-    bool isOutgoing,
+    hook::ChainRole role,
     std::shared_ptr<STObject const> const& provisionalMeta)
 {
+    bool const strongTSH = hook::isStrong(role);
+
     std::set<uint256> hookSkips;
     std::map<uint256, std::map<std::vector<uint8_t>, std::vector<uint8_t>>>
         hookParamOverrides{};
@@ -1622,76 +1615,24 @@ Transactor::executeHookChain(
             // LCOV_EXCL_STOP
         }
 
-        std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
-            ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
-            : std::nullopt;
-
-        // check if the hook can fire
-        uint256 hookOn = hook::getHookOn(
-            hookObj, hookDef, isOutgoing ? sfHookOnOutgoing : sfHookOnIncoming);
-
-        if (!hook::canHook(ctx_.tx, hookOn, hookName))
-            continue;  // skip if it can't
-
-        uint256 hookCanEmit = hook::getHookCanEmit(hookObj, hookDef);
-
-        uint32_t flags =
-            (hookObj.isFieldPresent(sfFlags) ? hookObj.getFieldU32(sfFlags)
-                                             : hookDef->getFieldU32(sfFlags));
-
-        JLOG(j_.trace()) << "HookChainExecution: " << hookHash
-                         << " strong:" << strong
-                         << " flags&hsfCOLLECT: " << (flags & hsfCOLLECT);
-
-        // skip weakly executed hooks that lack a collect flag
-        if (!strong && !(flags & hsfCOLLECT))
+        // skip the hooks that do not fire for this transaction in this role
+        if (!hook::firesFor(ctx_.tx, hookObj, hookDef, role))
             continue;
 
-        // fetch the namespace either from the hook object of, if absent,
-        // the hook def
-        uint256 const& ns =
-            (hookObj.isFieldPresent(sfHookNamespace)
-                 ? hookObj.getFieldH256(sfHookNamespace)
-                 : hookDef->getFieldH256(sfHookNamespace));
-
-        // gather parameters
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>> parameters;
-        if (hook::gatherHookParameters(hookDef, hookObj, parameters, j_))
-        {
-            JLOG(j_.warn())
-                << "HookError[]: Failure: gatherHookParameters failed)";
-            return tecINTERNAL;
-        }
-
-        bool hasCallback = hookDef->isFieldPresent(sfHookCallbackFee);
-
-        // A weakly executed hook cannot reject the transaction,
-        // so nothing downstream looks at how it exited, and whatever it wrote
-        // to the shared state map before calling rollback (or trapping) was
-        // committed with everything else. Keep a copy of the map to put back
-        // if this execution does not end in accept. A strong execution that
-        // fails needs none: it fails the transaction and the map is dropped.
-        std::optional<hook::HookStateMap> weakSnapshot;
-        if (!strong)
-            weakSnapshot.emplace(stateMap);
+        JLOG(j_.trace()) << "HookChainExecution: " << hookHash
+                         << " strong:" << strongTSH;
 
         try
         {
             results.push_back(hook::apply(
-                hookDef->getFieldH256(sfHookSetTxnID),
-                hookHash,
-                hookCanEmit,
-                ns,
-                hookDef->getFieldVL(sfCreateCode),
-                parameters,
-                hookParamOverrides,
+                hookDef,
+                hookObj,
+                std::move(hookParamOverrides),
                 stateMap,
                 ctx_,
                 account,
-                hasCallback,
-                false,
-                strong,
-                (strong ? 0 : 1UL),  // 0 = strong, 1 = weak
+                strongTSH ? hook::ExecutionMode::Strong
+                          : hook::ExecutionMode::Weak,
                 hook_no - 1,
                 provisionalMeta));
 
@@ -1716,8 +1657,6 @@ Transactor::executeHookChain(
                         << "]: Execution failure (no exit type specified) "
                         << "HookHash: " << hookHash;
                 }
-                if (weakSnapshot)
-                    stateMap = std::move(*weakSnapshot);
                 return tecHOOK_REJECTED;
             }
 
@@ -1726,17 +1665,9 @@ Transactor::executeHookChain(
                 if (hookSkips.find(hash) == hookSkips.end())
                     hookSkips.emplace(hash);
 
-            // gather overrides
-            auto const& resultOverrides = hookResult.hookParamOverrides;
-            for (auto const& [hash, params] : resultOverrides)
-            {
-                if (hookParamOverrides.find(hash) == hookParamOverrides.end())
-                    hookParamOverrides[hash] = {};
-
-                auto& overrides = hookParamOverrides[hash];
-                for (auto const& [k, v] : params)
-                    overrides[k] = v;
-            }
+            // take the overrides back: the hook was handed every override
+            // set so far and can only add to or replace them
+            hookParamOverrides = std::move(hookResult.hookParamOverrides);
         }
         catch (std::exception& e)
         {
@@ -1746,8 +1677,6 @@ Transactor::executeHookChain(
                 << "]: Execution failure (exceptional) "
                 << "Exception: " << e.what() << " HookHash: " << hookHash;
 
-            if (weakSnapshot)
-                stateMap = std::move(*weakSnapshot);
             return tecHOOK_REJECTED;
         }
     }
@@ -1830,23 +1759,6 @@ Transactor::doHookCallback(
         if (hookObj.getFieldH256(sfHookHash) != callbackHookHash)
             continue;
 
-        uint256 hookCanEmit = hook::getHookCanEmit(hookObj, hookDef);
-
-        // fetch the namespace either from the hook object of, if absent, the
-        // hook def
-        uint256 const& ns =
-            (hookObj.isFieldPresent(sfHookNamespace)
-                 ? hookObj.getFieldH256(sfHookNamespace)
-                 : hookDef->getFieldH256(sfHookNamespace));
-
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>> parameters;
-        if (hook::gatherHookParameters(hookDef, hookObj, parameters, j_))
-        {
-            JLOG(j_.warn())
-                << "HookError[]: Failure: gatherHookParameters failed)";
-            return;
-        }
-
         found = true;
 
         // this call will clean up ltEMITTED_NODE as well
@@ -1855,20 +1767,14 @@ Transactor::doHookCallback(
             hook::HookStateMap stateMap;
 
             hook::HookResult callbackResult = hook::apply(
-                hookDef->getFieldH256(sfHookSetTxnID),
-                callbackHookHash,
-                hookCanEmit,
-                ns,
-                hookDef->getFieldVL(sfCreateCode),
-                parameters,
+                hookDef,
+                hookObj,
                 {},
                 stateMap,
                 ctx_,
                 callbackAccountID,
-                true,
-                true,
-                false,
-                isEmitFailure ? 1UL : 0UL,
+                isEmitFailure ? hook::ExecutionMode::CallbackEmitFailure
+                              : hook::ExecutionMode::Callback,
                 hook_no - 1,
                 provisionalMeta,
                 emitFailureTxn_);
@@ -1880,12 +1786,7 @@ Transactor::doHookCallback(
 
             // write any state changes if cbak resulted in accept()
             if (success)
-            {
-                std::set<AccountID> written;
-                hook::finalizeHookState(
-                    stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
-                touchHookStateOwners(written);
-            }
+                writeHookState(stateMap);
 
             // write the final result
             ripple::TER result =
@@ -1939,13 +1840,18 @@ Transactor::addWeakTSHFromBalanceChanges(detail::ApplyViewBase const& pv)
 
 TER
 Transactor::doTSH(
-    bool strong,  // only strong iff true, only weak iff false
+    hook::ChainRole role,  // StrongTSH or WeakTSH: which ones to run
     std::vector<std::pair<AccountID, bool>> tsh,
     hook::HookStateMap& stateMap,
     std::vector<hook::HookResult>& results,
     std::shared_ptr<STObject const> const& provisionalMeta)
 {
+    XRPL_ASSERT(
+        role != hook::ChainRole::Originator,
+        "Transactor::doTSH : role is a stakeholder role");
+
     auto& view = ctx_.view();
+    bool const strong = hook::isStrong(role);
 
     // add the extra TSH marked out by the specific transactor (if applicable)
     if (!strong)
@@ -2024,8 +1930,8 @@ Transactor::doTSH(
                 continue;
 
             // compute and deduct fees for the TSH if applicable
-            XRPAmount tshFeeDrops = calculateHookChainFee(
-                view, ctx_.tx, klTshHook, false, !canRollback);
+            XRPAmount tshFeeDrops =
+                calculateHookChainFee(view, ctx_.tx, klTshHook, role);
 
             // no hooks to execute, skip tsh
             if (tshFeeDrops == 0)
@@ -2090,13 +1996,7 @@ Transactor::doTSH(
 
         // execution to here means we can run the TSH's hook chain
         TER tshResult = executeHookChain(
-            tshHook,
-            stateMap,
-            results,
-            tshAccountID,
-            strong,
-            false,
-            provisionalMeta);
+            tshHook, stateMap, results, tshAccountID, role, provisionalMeta);
 
         if (canRollback && (!isTesSuccess(tshResult)))
             return tshResult;
@@ -2161,64 +2061,30 @@ Transactor::doAgainAsWeak(
             continue;
         }
 
-        uint256 hookCanEmit = hook::getHookCanEmit(hookObj, hookDef);
-
-        // fetch the namespace either from the hook object of, if absent, the
-        // hook def
-        uint256 const& ns =
-            (hookObj.isFieldPresent(sfHookNamespace)
-                 ? hookObj.getFieldH256(sfHookNamespace)
-                 : hookDef->getFieldH256(sfHookNamespace));
-
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>> parameters;
-        if (hook::gatherHookParameters(hookDef, hookObj, parameters, j_))
-        {
-            JLOG(j_.warn())
-                << "HookError[]: Failure: gatherHookParameters failed)";
-            return;
-        }
-
-        // as for a weak execution in executeHookChain: put the state map
-        // back if this execution does not end in accept
-        hook::HookStateMap weakSnapshot = stateMap;
-
         try
         {
-            hook::HookResult aawResult = hook::apply(
-                hookDef->getFieldH256(sfHookSetTxnID),
-                hookHash,
-                hookCanEmit,
-                ns,
-                hookDef->getFieldVL(sfCreateCode),
-                parameters,
+            hook::HookResult& aawResult = results.emplace_back(hook::apply(
+                hookDef,
+                hookObj,
                 {},
                 stateMap,
                 ctx_,
                 hookAccountID,
-                hookDef->isFieldPresent(sfHookCallbackFee),
-                false,
-                false,
-                2UL,  // param 2 = aaw
+                hook::ExecutionMode::AgainAsWeak,
                 hook_no - 1,
-                provisionalMeta);
+                provisionalMeta));
 
             executedHookCount_++;
-
-            results.push_back(aawResult);
 
             JLOG(j_.trace()) << "HookInfo[" << hookAccountID << "-"
                              << ctx_.tx.getAccountID(sfAccount)
                              << "]: aaw Hook ExitCode = " << aawResult.exitCode;
-
-            if (aawResult.exitType != hook_api::ExitType::ACCEPT)
-                stateMap = std::move(weakSnapshot);
         }
         catch (std::exception& e)
         {
             JLOG(j_.fatal()) << "HookError[" << hookAccountID << "-"
                              << ctx_.tx.getAccountID(sfAccount)
                              << "]: aaw failure " << e.what();
-            stateMap = std::move(weakSnapshot);
         }
     }
 }
@@ -2312,8 +2178,7 @@ Transactor::operator()()
                 stateMap,
                 hookResults,
                 accountID,
-                true,
-                true,
+                hook::ChainRole::Originator,
                 {});
 
         if (isTesSuccess(result))
@@ -2323,16 +2188,14 @@ Transactor::operator()()
             // (who have the right to rollback the txn), any weak TSH will be
             // executed after doApply has been successful (callback as well)
 
-            result = doTSH(true, tsh, stateMap, hookResults, {});
+            result = doTSH(
+                hook::ChainRole::StrongTSH, tsh, stateMap, hookResults, {});
         }
 
         // write state if all chains executed successfully
         if (isTesSuccess(result))
         {
-            std::set<AccountID> written;
-            TER const finalizeResult = hook::finalizeHookState(
-                stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
-            touchHookStateOwners(written);
+            TER const finalizeResult = writeHookState(stateMap);
 
             // finalizeHookState stops at the first entry the
             // ledger refuses, leaving the entries after it unwritten. The
@@ -2781,19 +2644,14 @@ Transactor::finishApply(
             tsh = hook::getTransactionalStakeHolders(ctx_.tx, ctx_.view());
         }
 
-        doTSH(false, tsh, stateMap, weakResults, proMeta);
+        doTSH(hook::ChainRole::WeakTSH, tsh, stateMap, weakResults, proMeta);
 
         // execute any hooks that nominated for 'again as weak'
         for (auto const& [accID, requests] : aawMap)
             doAgainAsWeak(accID, requests, stateMap, weakResults, proMeta);
 
         // write hook results
-        {
-            std::set<AccountID> written;
-            hook::finalizeHookState(
-                stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
-            touchHookStateOwners(written);
-        }
+        writeHookState(stateMap);
         // as with its state, a weakly executed hook that did not end in
         // accept does not get to emit
         for (auto& weakResult : weakResults)
