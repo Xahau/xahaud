@@ -282,10 +282,15 @@ NegativeUNLVote::addImportVLTx(
     bool withNetworks)
 {
     // do import VL key voting
+    auto keys = app_.config().IMPORT_VL_KEYS;
+    // without networks a vote is for an XRPL key: not one the config gives
+    // another network
+    if (!withNetworks)
+        std::erase_if(keys, [&](auto const& kv) {
+            return app_.config().importVLNetwork(kv.first) != 0;
+        });
     std::vector<STTx> toInject = generateImportVLVoteTx(
-        app_.config().IMPORT_VL_KEYS,
-        seq,
-        withNetworks ? &app_.config().IMPORT_VL_NETWORKS : nullptr);
+        keys, seq, withNetworks ? &app_.config().IMPORT_VL_NETWORKS : nullptr);
 
     for (auto const& repUnlTx : toInject)
     {
