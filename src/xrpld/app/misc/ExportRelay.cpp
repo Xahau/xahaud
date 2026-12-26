@@ -66,13 +66,13 @@
     and whole transaction tree are fetched (which transactions used a shadow
     ticket cannot be known in advance) and every transaction returning an
     export, or recording an exporter's activity, is imported. And once the
-   ledger proven for the network (ltEXPORT_FEE) has stood for ingest_every
-   seconds of this network's clock (never less than Ingest::spacing, which is as
-   often as the ledger takes one), the next complete ledger is also sent as a
-    ttINGEST (see Ingest.h): it needs no account and costs nothing, so every
-    relay does, and since they go by the record, not by what each last sent,
-    any number of relays add one entry per ingest_every seconds between
-    them.
+    ledger proven for the network (ltEXPORT_FEE) has stood for ingest_every
+    seconds of this network's clock (never less than Ingest::spacing, which
+    is as often as the ledger takes one), the next complete ledger is also
+    sent as a ttINGEST (see Ingest.h): it needs no account and costs
+    nothing, so every relay does, and since they go by the record, not by
+    what each last sent, any number of relays add one entry per
+    ingest_every seconds between them.
 
     Outbound. On each validated ledger, exports at quorum are sent to the
     peer, and resent while the ledger still waits for them (the shadow
