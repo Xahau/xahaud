@@ -450,6 +450,59 @@ class UNLReport_test : public beast::unit_test::suite
     }
 
     void
+    testImportVLNetworkVote()
+    {
+        testcase("Import vl vote names the key's network");
+        using namespace jtx;
+
+        // this node's config gives the key network 1
+        auto cfg = jtx::network::makeNetworkVLConfig(21337, {_ivlKeys[0]});
+        cfg->IMPORT_VL_NETWORKS[_ivlKeys[0]] = 1;
+        test::jtx::Env env{
+            *this, std::move(cfg), supported_amendments() | featureExport};
+        PublicKey const key(makeSlice(*strUnHex(_ivlKeys[0])));
+
+        auto const vote = [&](std::uint32_t nid) {
+            return STTx(ttUNL_REPORT, [&](STObject& o) {
+                o.setFieldU32(sfLedgerSequence, env.closed()->seq());
+                auto inner = std::make_unique<STObject>(sfImportVLKey);
+                inner->setFieldVL(sfPublicKey, key);
+                if (nid != 0)
+                    inner->setFieldU32(sfRemoteNetworkID, nid);
+                o.set(std::move(inner));
+            });
+        };
+        // (a pseudo-transaction applies to a closed ledger only)
+        OpenView view(&*env.closed());
+        auto const recorded = [&]() -> std::optional<std::uint32_t> {
+            auto const unl = view.read(keylet::UNLReport());
+            if (!unl || !unl->isFieldPresent(sfImportVLKeys))
+                return std::nullopt;
+            for (auto const& k : unl->getFieldArray(sfImportVLKeys))
+                if (PublicKey(k[sfPublicKey]) == key)
+                    return k[~sfRemoteNetworkID].value_or(0);
+            return std::nullopt;
+        };
+
+        // A vote the network agreed on applies whatever network this
+        // node's config gives the key: a node that disagrees does not vote
+        // for it, it does not refuse the others' vote.
+        BEAST_EXPECT(
+            apply(env.app(), view, vote(2), tapNONE, env.journal).ter ==
+            tesSUCCESS);
+        BEAST_EXPECT(recorded() == 2);
+        // ... and a later vote replaces the network recorded for the key
+        BEAST_EXPECT(
+            apply(env.app(), view, vote(0), tapNONE, env.journal).ter ==
+            tesSUCCESS);
+        BEAST_EXPECT(recorded() == 0);
+        BEAST_EXPECT(
+            apply(env.app(), view, vote(3), tapNONE, env.journal).ter ==
+            tesSUCCESS);
+        BEAST_EXPECT(recorded() == 3);
+    }
+
+    void
     testWithFeats(FeatureBitset features)
     {
         testNoImportVL(features);
@@ -463,6 +516,7 @@ class UNLReport_test : public beast::unit_test::suite
         using namespace test::jtx;
         auto const sa = supported_amendments();
         testWithFeats(sa);
+        testImportVLNetworkVote();
     }
 };
 
