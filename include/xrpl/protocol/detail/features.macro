@@ -35,6 +35,7 @@
 // in include/xrpl/protocol/Feature.h.
 
 XRPL_FIX    (ClaimRewardTime,            Supported::yes, VoteBehavior::DefaultNo)
+XRPL_FIX    (RemarkIOUEscrow,            Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (NamedHooksAgainAsWeak,      Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (WeakTSHDeletedLines,        Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (RemitIssuerReserve,         Supported::yes, VoteBehavior::DefaultNo)
