@@ -161,8 +161,12 @@ enum error_code_i {
     rpcENTRY_NOT_FOUND = 98,
     rpcUNEXPECTED_LEDGER_TYPE = 99,
 
-    rpcLAST =
-        rpcUNEXPECTED_LEDGER_TYPE  // rpcLAST should always equal the last code.
+    // account_by_index
+    rpcACT_INDEX_BUILDING = 100,
+    rpcACT_NUMBER_MISMATCH = 101,
+
+    // rpcLAST should always equal the last code.
+    rpcLAST = rpcACT_NUMBER_MISMATCH
 };
 
 /** Codes returned in the `warnings` array of certain RPC commands.
