@@ -1113,6 +1113,501 @@ public:
         }
     }
 
+    // Records, per consensus round (keyed by the previous ledger), when each
+    // peer closed and accepted, and the proposals each peer sent.
+    struct ForcedRoundCollector
+    {
+        struct ProposalRecord
+        {
+            csf::SimTime when;
+            std::uint32_t seq;
+        };
+        struct Round
+        {
+            std::map<csf::PeerID, csf::SimTime> closed;
+            std::map<csf::PeerID, csf::SimTime> accepted;
+            std::map<csf::PeerID, std::vector<ProposalRecord>> proposals;
+        };
+        std::map<csf::Ledger::ID, Round> rounds;
+
+        void
+        on(csf::PeerID who, csf::SimTime when, csf::CloseLedger const& e)
+        {
+            rounds[e.prevLedger.id()].closed[who] = when;
+        }
+
+        void
+        on(csf::PeerID who, csf::SimTime when, csf::AcceptLedger const& e)
+        {
+            rounds[e.ledger.parentID()].accepted[who] = when;
+        }
+
+        void
+        on(csf::PeerID who,
+           csf::SimTime when,
+           csf::Share<csf::Proposal> const& e)
+        {
+            rounds[e.val.prevLedger()].proposals[who].push_back(
+                {when, e.val.proposeSeq()});
+        }
+
+        template <class E>
+        void
+        on(csf::PeerID, csf::SimTime, E const&)
+        {
+        }
+    };
+
+    void
+    testForcedInclusionEagerMerge()
+    {
+        using namespace csf;
+        using namespace std::chrono;
+        testcase("forced inclusion eager merge");
+
+        // Model featureRNG: transaction seq * 1000 + peer belongs to that
+        // peer and is put only in that peer's initial position, so every
+        // proposer starts the round with a different transaction set.
+        auto const owner = [](Tx const& tx) -> std::optional<PeerID> {
+            if (tx.id() < 1000)
+                return std::nullopt;
+            return PeerID{tx.id() % 1000};
+        };
+
+        std::size_t const numPeers = 18;
+        SimDuration const fast{milliseconds{200}};
+
+        struct Outcome
+        {
+            bool synchronized = false;
+            bool allIncluded = true;
+            std::vector<milliseconds> converge;
+            std::map<PeerID, milliseconds> convergeByPeer;
+            std::uint32_t maxProposeSeq = 0;
+            // When each proposing peer sent its latest proposal, relative to
+            // when it closed.
+            std::map<PeerID, std::pair<std::uint32_t, milliseconds>>
+                lastProposal;
+            std::string detail;
+        };
+
+        // linkDelay(i, j): delay of the link between peers i and j.
+        // offline: a peer that stops proposing from round 2 on, if any.
+        auto const run = [&](std::function<SimDuration(
+                                 std::size_t, std::size_t)> const& linkDelay,
+                             std::optional<std::size_t> offline) {
+            Sim sim;
+            PeerGroup peers = sim.createGroup(numPeers);
+
+            // A PeerGroup is ordered by address, not by PeerID, so index the
+            // peers by ID: linkDelay, offline and the checks below all name
+            // peers by their ID.
+            std::vector<Peer*> byId(numPeers);
+            for (Peer* p : peers)
+                byId[static_cast<std::uint32_t>(p->id)] = p;
+
+            for (std::size_t i = 0; i < numPeers; ++i)
+                for (std::size_t j = i + 1; j < numPeers; ++j)
+                {
+                    byId[i]->trust(*byId[j]);
+                    byId[j]->trust(*byId[i]);
+                    byId[i]->connect(*byId[j], linkDelay(i, j));
+                }
+
+            ForcedRoundCollector c;
+            sim.collectors.add(c);
+
+            for (Peer* p : peers)
+                p->txOwner = owner;
+
+            // Round 1: let prevProposers settle.
+            sim.run(1);
+
+            // Round 2: every online proposer adds its own contribution.
+            if (offline)
+                byId[*offline]->runAsValidator = false;
+            std::set<std::uint32_t> expected;
+            std::map<PeerID, Ledger::ID> prev;
+            for (Peer* p : peers)
+            {
+                prev[p->id] = p->lastClosedLedger.id();
+                if (!p->runAsValidator)
+                    continue;
+                auto const seq =
+                    static_cast<std::uint32_t>(p->lastClosedLedger.seq()) + 1;
+                Tx const tx{seq * 1000 + static_cast<std::uint32_t>(p->id)};
+                p->openTxs.insert(tx);
+                expected.insert(tx.id());
+            }
+
+            sim.run(1);
+
+            Outcome o;
+            o.synchronized = sim.synchronized();
+            for (Peer* p : peers)
+            {
+                auto const& r = c.rounds[prev[p->id]];
+                auto const ci = r.closed.find(p->id);
+                std::stringstream ss;
+                ss << "peer " << static_cast<std::uint32_t>(p->id);
+                if (!p->runAsValidator)
+                    ss << " (offline)";
+                if (ci != r.closed.end())
+                {
+                    if (auto ai = r.accepted.find(p->id);
+                        ai != r.accepted.end() && p->runAsValidator)
+                    {
+                        auto const d =
+                            round<milliseconds>(ai->second - ci->second);
+                        o.converge.push_back(d);
+                        o.convergeByPeer[p->id] = d;
+                        ss << " accepted @" << d.count() << "ms";
+                    }
+                    if (auto pit = r.proposals.find(p->id);
+                        pit != r.proposals.end())
+                    {
+                        for (auto const& pr : pit->second)
+                        {
+                            o.maxProposeSeq = std::max(o.maxProposeSeq, pr.seq);
+                            o.lastProposal[p->id] = {
+                                pr.seq,
+                                round<milliseconds>(pr.when - ci->second)};
+                            ss << " [" << pr.seq << " @"
+                               << round<milliseconds>(pr.when - ci->second)
+                                      .count()
+                               << "ms]";
+                        }
+                    }
+                }
+                o.detail += ss.str() + ";";
+
+                if (p->runAsValidator)
+                {
+                    auto const& txs = p->lastClosedLedger.txs();
+                    for (auto const id : expected)
+                        if (std::none_of(
+                                txs.begin(), txs.end(), [&](Tx const& t) {
+                                    return t.id() == id;
+                                }))
+                            o.allIncluded = false;
+                }
+            }
+            return o;
+        };
+
+        auto const report = [&](char const* name, Outcome const& o) {
+            std::stringstream ss;
+            ss << name << ": synced=" << o.synchronized
+               << " included=" << o.allIncluded
+               << " maxProposeSeq=" << o.maxProposeSeq << " converge=";
+            for (auto const d : o.converge)
+                ss << d.count() << ",";
+            ss << "\n  " << o.detail;
+            log << ss.str() << std::endl;
+        };
+
+        milliseconds const convergeBy{2000};
+
+        {
+            // All 18 proposers online.
+            auto const o = run(
+                [&](std::size_t, std::size_t) { return fast; }, std::nullopt);
+            report("all online", o);
+            BEAST_EXPECT(o.synchronized);
+            BEAST_EXPECT(o.allIncluded);
+            BEAST_EXPECT(o.converge.size() == numPeers);
+            for (auto const d : o.converge)
+                BEAST_EXPECTS(d <= convergeBy, std::to_string(d.count()));
+            // initial proposal plus a single merged proposal
+            BEAST_EXPECTS(
+                o.maxProposeSeq <= 1, std::to_string(o.maxProposeSeq));
+            // ...sent as soon as every peer position and set is in (200ms),
+            // not at the 1s timer tick.
+            BEAST_EXPECT(o.lastProposal.size() == numPeers);
+            for (auto const& [id, last] : o.lastProposal)
+                BEAST_EXPECTS(
+                    last.first == 1 && last.second == milliseconds{200},
+                    std::to_string(last.first) + " @" +
+                        std::to_string(last.second.count()));
+        }
+
+        {
+            // One proposer goes offline: the others see fewer positions than
+            // last round, so the first merge falls back to the 1s timer.
+            auto const o =
+                run([&](std::size_t, std::size_t) { return fast; }, 17);
+            report("one offline", o);
+            BEAST_EXPECT(o.synchronized);
+            BEAST_EXPECT(o.allIncluded);
+            BEAST_EXPECT(o.converge.size() == numPeers - 1);
+            for (auto const d : o.converge)
+                BEAST_EXPECTS(d <= convergeBy, std::to_string(d.count()));
+            // Still one short of last round's proposers, so the merge waits
+            // for the 1s timer fallback.
+            for (auto const& [id, last] : o.lastProposal)
+                BEAST_EXPECTS(
+                    last.first == 1 && last.second == milliseconds{1000},
+                    std::to_string(last.first) + " @" +
+                        std::to_string(last.second.count()));
+        }
+
+        {
+            // Peer 17 is a straggler: its links take 1300ms, so its
+            // contribution reaches the others after their 1s timer merge
+            // (they are one short of last round's proposers, so they do not
+            // merge eagerly before that) but before 2s.
+            auto const o = run(
+                [&](std::size_t i, std::size_t j) {
+                    return (i == 17 || j == 17)
+                        ? SimDuration{milliseconds{1300}}
+                        : fast;
+                },
+                std::nullopt);
+            report("straggler", o);
+            BEAST_EXPECT(o.synchronized);
+            BEAST_EXPECT(o.allIncluded);
+            BEAST_EXPECT(o.converge.size() == numPeers);
+            // The other proposers merged the 1s timer fallback, then merged
+            // the straggler as soon as it arrived at 1300ms, and accepted at
+            // 2s with its contribution.
+            BEAST_EXPECT(o.converge.size() == numPeers);
+            for (std::size_t i = 0; i + 1 < numPeers; ++i)
+            {
+                auto const ci = o.convergeByPeer.find(
+                    PeerID{static_cast<std::uint32_t>(i)});
+                BEAST_EXPECT(ci != o.convergeByPeer.end());
+                if (ci != o.convergeByPeer.end())
+                    BEAST_EXPECTS(
+                        ci->second <= convergeBy,
+                        std::to_string(ci->second.count()));
+            }
+            for (std::size_t i = 0; i + 1 < numPeers; ++i)
+            {
+                auto const it =
+                    o.lastProposal.find(PeerID{static_cast<std::uint32_t>(i)});
+                BEAST_EXPECT(it != o.lastProposal.end());
+                if (it != o.lastProposal.end())
+                    BEAST_EXPECTS(
+                        it->second.first == 2 &&
+                            it->second.second == milliseconds{1300},
+                        std::to_string(it->second.first) + " @" +
+                            std::to_string(it->second.second.count()));
+            }
+            // The straggler itself hears the others late, so it settles a
+            // tick later, but still with a single merged proposal.
+            auto const it = o.lastProposal.find(PeerID{17});
+            BEAST_EXPECT(it != o.lastProposal.end());
+            if (it != o.lastProposal.end())
+                BEAST_EXPECTS(
+                    it->second.first == 1, std::to_string(it->second.first));
+        }
+    }
+
+    void
+    testAwaitTxSets()
+    {
+        using namespace csf;
+        using namespace std::chrono;
+        testcase("await tx sets");
+
+        // As with featureRNG: five validators, each with a transaction only
+        // it holds that forced inclusion puts into the ledger, so that the
+        // set they agree on is one nobody held when the round began. One
+        // tracking server follows them, holds none of those transactions,
+        // and takes a while to get hold of a transaction set.
+        auto const owner = [](Tx const& tx) -> std::optional<PeerID> {
+            return PeerID{tx.id() / 1000 - 1};
+        };
+
+        struct Outcome
+        {
+            bool synchronized;
+            std::size_t branches;
+            std::size_t closeJumps;
+            std::size_t validatedJumps;
+        };
+
+        auto const run = [&](milliseconds grace, milliseconds txSetDelay) {
+            ConsensusParms const parms{};
+            Sim sim;
+            PeerGroup validators = sim.createGroup(5);
+            PeerGroup tracking = sim.createGroup(1);
+            auto const delay =
+                round<milliseconds>(0.2 * parms.ledgerGRANULARITY);
+            validators.trustAndConnect(validators, delay);
+            tracking.trustAndConnect(validators, delay);
+
+            for (Peer* p : validators)
+            {
+                p->txOwner = owner;
+                // a proposing node never waits, whatever it is told
+                p->txSetWait = grace;
+                p->openTxs.insert(
+                    Tx{(static_cast<std::uint32_t>(p->id) + 1) * 1000 + 1});
+            }
+
+            Peer* const tracker = tracking[0];
+            tracker->runAsValidator = false;
+            tracker->txOwner = owner;
+            tracker->txSetWait = grace;
+            tracker->delays.recvTxSet = txSetDelay;
+
+            JumpCollector jumps;
+            sim.collectors.add(jumps);
+
+            // Long enough for a server that fell behind to catch up again.
+            sim.run(40s);
+
+            return Outcome{
+                sim.synchronized(),
+                sim.branches(),
+                jumps.closeJumps.size(),
+                jumps.fullyValidatedJumps.size()};
+        };
+
+        // The sets reach the tracking server in time. It builds the ledger
+        // the validators build, whether or not it is prepared to wait.
+        for (auto const grace : {0ms, 2000ms})
+        {
+            auto const o = run(grace, 0ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 0 && o.validatedJumps == 0);
+        }
+
+        // The validators have validated their ledger by the time the sets
+        // reach the tracking server. Without the grace period it accepts
+        // the set it holds, builds a ledger of its own and has to switch to
+        // the validators' chain afterwards.
+        {
+            auto const o = run(0ms, 3000ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 1);
+        }
+
+        // With it, the sets arrive while it waits, and it builds the ledger
+        // the validators built.
+        {
+            auto const o = run(2000ms, 3000ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 0 && o.validatedJumps == 0);
+        }
+
+        // It does not wait for ever. If the sets take longer than the grace
+        // period it goes ahead as it would have, and recovers the same way.
+        {
+            auto const o = run(2000ms, 8000ms);
+            BEAST_EXPECT(o.synchronized && o.branches == 1);
+            BEAST_EXPECT(o.closeJumps == 1);
+        }
+    }
+
+    // When one peer accepted which ledgers.
+    struct AcceptCollector
+    {
+        csf::PeerID who;
+        std::vector<std::pair<csf::SimTime, csf::Ledger::ID>> accepted;
+
+        template <class E>
+        void
+        on(csf::PeerID, csf::SimTime, E const&)
+        {
+        }
+
+        void
+        on(csf::PeerID id, csf::SimTime when, csf::AcceptLedger const& e)
+        {
+            if (id == who)
+                accepted.emplace_back(when, e.ledger.id());
+        }
+    };
+
+    void
+    testAwaitTxSetsStraggler()
+    {
+        using namespace csf;
+        using namespace std::chrono;
+        testcase("await tx sets: straggler");
+
+        // As in testAwaitTxSets, five validators each force a transaction
+        // of their own into the ledger, and a tracking server follows them.
+        // It also trusts a sixth validator, whose position always holds a
+        // transaction of its own that nobody else takes, and whose sets
+        // never reach the tracking server. The sets the other five propose
+        // do, in good time. One straggler like that is no reason to put off
+        // accepting what the network moved on with.
+        //
+        // A tracking server that holds the set most validators propose
+        // follows their votes on it and usually has their position by the
+        // time the network moves on, so this guards against a straggler
+        // adding delay rather than pinning down the case awaitTxSets weighs
+        // it against the other sets we hold for.
+        auto const owner = [](Tx const& tx) -> std::optional<PeerID> {
+            return PeerID{tx.id() / 1000 - 1};
+        };
+
+        struct Outcome
+        {
+            std::vector<std::pair<SimTime, Ledger::ID>> accepted;
+            std::size_t closeJumps;
+        };
+
+        auto const run = [&](milliseconds grace) {
+            ConsensusParms const parms{};
+            Sim sim;
+            PeerGroup validators = sim.createGroup(5);
+            PeerGroup tracking = sim.createGroup(1);
+            PeerGroup straggling = sim.createGroup(1);
+            auto const delay =
+                round<milliseconds>(0.2 * parms.ledgerGRANULARITY);
+            validators.trustAndConnect(validators, delay);
+            straggling.trustAndConnect(validators + straggling, delay);
+            tracking.trustAndConnect(validators + straggling, delay);
+
+            for (Peer* p : validators + straggling)
+            {
+                p->txOwner = owner;
+                p->txSetWait = grace;
+                p->openTxs.insert(
+                    Tx{(static_cast<std::uint32_t>(p->id) + 1) * 1000 + 1});
+            }
+
+            Peer* const straggler = straggling[0];
+            Tx const stragglers{
+                (static_cast<std::uint32_t>(straggler->id) + 1) * 1000 + 1};
+
+            Peer* const tracker = tracking[0];
+            tracker->runAsValidator = false;
+            tracker->txOwner = owner;
+            tracker->txSetWait = grace;
+            tracker->dropTxSet = [stragglers](TxSet const& txs) {
+                return txs.exists(stragglers.id());
+            };
+
+            AcceptCollector accepts{tracker->id, {}};
+            sim.collectors.add(accepts);
+            JumpCollector jumps;
+            sim.collectors.add(jumps);
+
+            sim.run(40s);
+
+            return Outcome{
+                accepts.accepted,
+                static_cast<std::size_t>(std::count_if(
+                    jumps.closeJumps.begin(),
+                    jumps.closeJumps.end(),
+                    [&](auto const& j) { return j.id == tracker->id; }))};
+        };
+
+        auto const without = run(0ms);
+        auto const with = run(2000ms);
+
+        BEAST_EXPECT(!without.accepted.empty());
+        // It follows the validators' chain, without having to switch to it.
+        BEAST_EXPECT(with.closeJumps == 0 && without.closeJumps == 0);
+        // Not a moment later, and the same ledgers.
+        BEAST_EXPECT(with.accepted == without.accepted);
+    }
+
     void
     run() override
     {
@@ -1130,6 +1625,9 @@ public:
         testPreferredByBranch();
         testPauseForLaggards();
         testForcedInclusion();
+        testForcedInclusionEagerMerge();
+        testAwaitTxSets();
+        testAwaitTxSetsStraggler();
     }
 };
 
