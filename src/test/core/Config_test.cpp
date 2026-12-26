@@ -612,6 +612,17 @@ main
             BEAST_EXPECT(c.IMPORT_VL_KEYS.count(key) == 1);
             BEAST_EXPECT(c.importVLNetwork(key) == 21338);
         }
+        // one key, one network, whatever its spelling
+        {
+            std::string lower = key;
+            for (auto& ch : lower)
+                ch = std::tolower(static_cast<unsigned char>(ch));
+            Config c;
+            BEAST_EXPECT(load(c, key + " 1\n" + lower + " 2") != "");
+            Config d;
+            BEAST_EXPECT(load(d, key + " 1\n" + lower + " 1") == "");
+            BEAST_EXPECT(d.IMPORT_VL_KEYS.size() == 2);
+        }
         for (std::string const bad : {" testnet", " -1", " 1x", " 1 2"})
         {
             Config c;
