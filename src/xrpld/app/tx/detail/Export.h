@@ -37,12 +37,12 @@ class ValidatorKeys;
     on behalf of a hook's account, which has the same AccountID there.
 
     Networks. An export's destination is the NetworkID of the transaction the
-    hook supplies (absent: 0, the XRPL; or, where exactly one import VL key
-    is trusted, that key's network: Import::soleNetwork). The ledger records
-    it (sfRemoteNetworkID) and strips the field for ids of 1024 and below,
-    which refuse it. All state is per network: the ltEXPORTER, shadow tickets
-    and ltEXPORT_FEE. What comes back names its network by the validator list
-    that proves it (Import::vlNetwork).
+    hook supplies (absent: 0, the XRPL; or, where the UNLReport's import VL
+    keys name exactly one network, that network: Import::soleNetwork). The
+    ledger records it (sfRemoteNetworkID) and strips the field for ids of
+    1024 and below, which refuse it. All state is per network: the ltEXPORTER,
+   shadow tickets and ltEXPORT_FEE. What comes back names its network by the
+   validator list that proves it (Import::vlNetwork).
 
     Export keys. Each UNLReport validator nominates an ed25519 export key,
     with a proof of possession, in its flag ledger validations. The UNL
@@ -295,9 +295,9 @@ public:
     /** What xport_prepare() does: complete `inner`, a transaction a hook of
         `account` means to export, leaving alone every field it already
         carries. Filled in if absent:
-          - NetworkID, with the one network this one knows
-            (Import::soleNetwork), if there is exactly one. Otherwise none
-            stays none, which is the XRPL;
+          - NetworkID, with the one network the UNLReport's import VL keys
+            name (Import::soleNetwork), if exactly one. Otherwise none stays
+            none, which is the XRPL;
           - Account, SigningPubKey (empty), Sequence (0) and OperationLimit
             (this network);
           - LastLedgerSequence, `expiry` past the ledger last proven for the

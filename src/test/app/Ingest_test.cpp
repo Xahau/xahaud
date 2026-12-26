@@ -422,6 +422,11 @@ class Ingest_test : public beast::unit_test::suite
         auto const aliceSeq = env.seq(alice);
         auto const aliceBalance = env.balance(alice);
         BEAST_EXPECT(!env.le(keylet::account(AccountID{})));
+        // the key is in the config (as an XRPL key) but not on the ledger:
+        // an Ingest is every node's to apply, so the ledger alone decides
+        BEAST_EXPECT(submit(env, *first) == "telIMPORT_VL_KEY_NOT_RECOGNISED");
+        BEAST_EXPECT(!feeObj());
+        unl::seedImportVLKeys(env, {{other.vlMaster.first, 0}});
         BEAST_EXPECT(submit(env, *first) == "tesSUCCESS");
         env.close();
         auto sle = feeObj();

@@ -101,7 +101,7 @@ doExportSetup(RPC::JsonContext& context)
     // as xport() does for a hook that names no network
     std::uint32_t const nid = params.isMember(jss::network_id)
         ? params[jss::network_id].asUInt()
-        : Import::soleNetwork(context.app.config(), *ledger);
+        : Import::soleNetwork(*ledger);
 
     auto const unl = ledger->read(keylet::UNLReport());
     result["export_keys_seq"] = unl ? (*unl)[~sfExportKeysSeq].value_or(0) : 0;

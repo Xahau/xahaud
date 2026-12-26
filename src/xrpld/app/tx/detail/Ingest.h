@@ -95,8 +95,10 @@ namespace ripple {
     of the tree a proof gives, so nothing else rests on it, and neither
     xport_fee() nor export_info reports it.
 
-    The list that proves a ledger must be one trusted for sfRemoteNetworkID
-    (Import::vlNetwork), and in date: a proof that is not, or not yet, is
+    The list that proves a ledger must be one the ledger's UNLReport records
+    for sfRemoteNetworkID (Import::vlNetwork, the ledger only: every node
+    applies an Ingest, so a key only some nodes have in their config cannot
+    count), and in date: a proof that is not, or not yet, is
     refused with a tef, not as malformed, so that the one id it has is not
     remembered as bad by a node that only saw it too early. */
 class Ingest : public Transactor
