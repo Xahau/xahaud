@@ -69,6 +69,11 @@ TxFormats::TxFormats()
 #pragma pop_macro("TRANSACTION")
 #undef UNWRAP
 #pragma pop_macro("UNWRAP")
+
+    // Alternative names that resolve to existing transaction types.
+    addAlias(jss::RegularKeySet, ttREGULAR_KEY_SET);
+    addAlias(jss::HookSet, ttHOOK_SET);
+    addAlias(jss::RemarksSet, ttREMARKS_SET);
 }
 
 std::optional<uint256>

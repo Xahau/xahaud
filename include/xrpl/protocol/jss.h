@@ -121,6 +121,8 @@ JSS(PriceDataSeries);          // field.
 JSS(PriceData);                // field.
 JSS(Provider);                 // field.
 JSS(QuoteAsset);               // in: Oracle.
+JSS(RegularKeySet);            // transaction type alias (SetRegularKey).
+JSS(RemarksSet);               // transaction type alias (SetRemarks).
 JSS(SLE_hit_rate);             // out: GetCounts.
 JSS(Scale);                    // field.
 JSS(SettleDelay);              // in: TransactionSign
@@ -129,6 +131,7 @@ JSS(Sequence);                 // in/out: TransactionSign; field.
 JSS(SetFlag);                  // field.
 JSS(Signer);                   // field.
 JSS(Signers);                  // field.
+JSS(HookSet);                  // transaction type alias (SetHook).
 JSS(HookStateData);            // field.
 JSS(HookStateKey);             // field.
 JSS(EmitDetails);              // field.
