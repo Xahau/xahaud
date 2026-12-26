@@ -1920,7 +1920,8 @@ class Export_test : public beast::unit_test::suite
         testcase("setup on another network");
         using namespace jtx;
 
-        // the one VL key trusted here is trusted for network 1 (a testnet)
+        // the one VL key trusted here is trusted for network 1 (a testnet):
+        // the config votes for it, the ledger records it
         OtherNetwork other;
         auto cfg = network::makeNetworkVLConfig(21337, {other.vlKeyHex()});
         cfg->IMPORT_VL_NETWORKS[other.vlKeyHex()] = 1;
@@ -1928,11 +1929,11 @@ class Export_test : public beast::unit_test::suite
         Account const bob{"bob"};
         env.fund(XRP(10000), bob);
         env.close();
+        unl::seedImportVLKeys(env, {{other.vlMaster.first, 1}});
 
         auto const nid = env.app().config().NETWORK_ID;
         // so that is where an export naming no network goes
-        BEAST_EXPECT(
-            Import::soleNetwork(env.app().config(), *env.current()) == 1);
+        BEAST_EXPECT(Import::soleNetwork(*env.current()) == 1);
 
         // bob's SignerListSet there, naming an export key of the UNL, signed
         // by bob and imported by bob: the Import export_setup describes
@@ -1982,6 +1983,102 @@ class Export_test : public beast::unit_test::suite
     }
 
     void
+    testVLNetworkFromLedger()
+    {
+        testcase("import VL network from the ledger");
+        using namespace jtx;
+
+        OtherNetwork other;
+        auto const key = other.vlMaster.first;
+        auto const hex = other.vlKeyHex();
+        auto const lower = [&]() {
+            std::string l = hex;
+            for (auto& c : l)
+                c = std::tolower(static_cast<unsigned char>(c));
+            return l;
+        }();
+        using Keys = std::map<PublicKey, std::uint32_t>;
+
+        // bob's SignerListSet on the other network, imported under `key`,
+        // in a ledger that records `ledgerKeys`: it must come to `want`, and
+        // make an ltEXPORTER on `net` exactly when that is a success
+        auto const run = [&](std::unique_ptr<Config> cfg,
+                             FeatureBitset features,
+                             Keys const& ledgerKeys,
+                             TER want,
+                             std::uint32_t net) {
+            Env env{*this, std::move(cfg), features};
+            Account const bob{"bob"};
+            env.fund(XRP(10000), bob);
+            env.close();
+            unl::seedImportVLKeys(env, ledgerKeys);
+            auto const kb = randomKeyPair(KeyType::ed25519).first;
+            env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+                registerExportKeys(view, {kb});
+                return true;
+            });
+            STTx list(ttSIGNER_LIST_SET, [&](STObject& o) {
+                o[sfAccount] = bob.id();
+                o.setFieldAmount(sfFee, XRPAmount{1000});
+                o[sfSequence] = 2;
+                o[sfOperationLimit] = env.app().config().NETWORK_ID;
+                o[sfSigningPubKey] = bob.pk().slice();
+                o[sfSignerQuorum] = 1;
+                o.setFieldArray(
+                    sfSignerEntries, signerEntries({calcAccountID(kb)}));
+            });
+            list.sign(bob.pk(), bob.sk());
+            auto const closeTime = static_cast<std::uint32_t>(
+                env.closed()->info().closeTime.time_since_epoch().count());
+            env(import::import(bob, other.xpop(list, 105, closeTime)),
+                fee(env.current()->fees().base * 10),
+                ter(want));
+            BEAST_EXPECT(
+                static_cast<bool>(exporter(env, bob, net)) ==
+                (want == tesSUCCESS));
+        };
+        auto const cfg = [&](std::string const& spelling,
+                             std::uint32_t nid = 0) {
+            auto c = network::makeNetworkVLConfig(21337, {spelling});
+            if (nid)
+                c->IMPORT_VL_NETWORKS[spelling] = nid;
+            return c;
+        };
+        auto const on = supported_amendments() | featureExport;
+
+        // (a) the ledger says network 1, whatever the config says
+        run(cfg(hex), on, {{key, 1}}, tesSUCCESS, 1);
+        run(cfg(hex, 2), on, {{key, 1}}, tesSUCCESS, 1);
+        // (b) a config-only key for another network is not recognised
+        run(cfg(hex, 1), on, {}, telIMPORT_VL_KEY_NOT_RECOGNISED, 1);
+        // (c) a config-only XRPL key is, in whatever spelling
+        run(cfg(lower), on, {}, tesSUCCESS, 0);
+
+        // (d) soleNetwork counts the ledger's networks, not keys, not config
+        {
+            auto const k2 = randomKeyPair(KeyType::ed25519).first;
+            auto const k3 = randomKeyPair(KeyType::ed25519).first;
+            auto c = cfg(hex, 3);
+            c->IMPORT_VL_KEYS.emplace(strHex(k2), k2);
+            c->IMPORT_VL_KEYS.emplace(strHex(k3), k3);
+            Env env{*this, std::move(c), on};
+            BEAST_EXPECT(Import::soleNetwork(*env.current()) == 0);
+            unl::seedImportVLKeys(env, {{key, 1}, {k2, 1}});
+            BEAST_EXPECT(Import::soleNetwork(*env.current()) == 1);
+            unl::seedImportVLKeys(env, {{k3, 2}});
+            BEAST_EXPECT(Import::soleNetwork(*env.current()) == 0);
+        }
+
+        // (e) before the amendment a key the config gives network 1 is not
+        // vouched for as an XRPL key
+        run(cfg(hex, 1),
+            supported_amendments() - featureExport,
+            {},
+            telIMPORT_VL_KEY_NOT_RECOGNISED,
+            0);
+    }
+
+    void
     testProofOtherNetwork()
     {
         testcase("proof on another network");
@@ -2001,6 +2098,7 @@ class Export_test : public beast::unit_test::suite
         env.close();
 
         auto const nid = env.app().config().NETWORK_ID;
+        unl::seedImportVLKeys(env, {{other.vlMaster.first, 1}});
 
         // an Issuer whose hook (SetHook_test's xpop_slot one) accepts, with
         // code 2, only after xpop_slot() and slot_subfield() on the XPOP
@@ -2690,6 +2788,7 @@ public:
         testNetworks();
         testSetupOtherNetwork();
         testProofOtherNetwork();
+        testVLNetworkFromLedger();
         testExpiry();
         testPrepare();
     }

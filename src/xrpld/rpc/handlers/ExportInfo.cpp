@@ -162,7 +162,7 @@ exportInfoRecord(ReadView const& view, SLE const& ex, bool detail)
         marker     where the last call's exporters left off
 
     Without `account`: enabled, network_id, default_network_id
-    (Import::soleNetwork), and
+    (Import::soleNetwork: the ledger only), and
         keys        the UNL's export keys: export_keys_seq, the rotation
                     epoch and when it ends, how many UNLReport validators
                     hold a key and had one recorded this epoch, and the
@@ -212,7 +212,7 @@ doExportInfo(RPC::JsonContext& context)
 
     result["enabled"] = view.rules().enabled(featureExport);
     result[jss::network_id] = config.NETWORK_ID;
-    result["default_network_id"] = Import::soleNetwork(config, view);
+    result["default_network_id"] = Import::soleNetwork(view);
 
     if (account)
     {
@@ -286,15 +286,18 @@ doExportInfo(RPC::JsonContext& context)
     // the networks known here, and what has been proven of each
     {
         std::map<std::uint32_t, Json::UInt> nets{{0, 0}};
-        for (auto const& [hex, pk] : config.IMPORT_VL_KEYS)
-        {
-            ++nets[config.importVLNetwork(hex)];
-        }
+        // what Import would accept: each ledger key under its ledger
+        // network, a config key not on the ledger only as an XRPL key
+        std::set<PublicKey> onLedger;
         if (unl && unl->isFieldPresent(sfImportVLKeys))
             for (auto const& k : unl->getFieldArray(sfImportVLKeys))
-                if (auto const hex = strHex(k[sfPublicKey]);
-                    !config.IMPORT_VL_KEYS.count(hex))
-                    ++nets[k[~sfRemoteNetworkID].value_or(0)];
+            {
+                onLedger.insert(PublicKey(k[sfPublicKey]));
+                ++nets[k[~sfRemoteNetworkID].value_or(0)];
+            }
+        for (auto const& [hex, pk] : config.IMPORT_VL_KEYS)
+            if (!onLedger.count(pk) && config.importVLNetwork(hex) == 0)
+                ++nets[0];
         auto& networks = result["networks"] = Json::arrayValue;
         for (auto const& [nid, keys] : nets)
         {
