@@ -18,11 +18,18 @@
 //==============================================================================
 
 #include <test/jtx.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/misc/AmendmentTable.h>
+#include <xrpld/rpc/Context.h>
+#include <xrpld/rpc/handlers/Handlers.h>
+#include <xrpl/basics/chrono.h>
+#include <xrpl/beast/insight/NullCollector.h>
 #include <xrpl/beast/unit_test.h>
 #include <xrpl/json/json_reader.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/resource/Consumer.h>
+#include <xrpl/resource/Fees.h>
 
 namespace ripple {
 
@@ -189,6 +196,56 @@ public:
             BEAST_EXPECT(result[jss::result].isMember(jss::HOOK));
             BEAST_EXPECT(result[jss::result].isMember(jss::hash));
         }
+    }
+
+    // Before a ledger is validated: the definitions without features.
+    void
+    testNoValidatedLedger()
+    {
+        testcase("No validated ledger");
+
+        using namespace test::jtx;
+        Env env{*this};
+
+        auto const call = [&env](LedgerMaster& lm) {
+            Resource::Charge loadType = Resource::feeMediumBurdenRPC;
+            Resource::Consumer consumer;
+            RPC::JsonContext context{
+                {env.app().journal("RPCHandler"),
+                 env.app(),
+                 loadType,
+                 env.app().getOPs(),
+                 lm,
+                 consumer,
+                 Role::USER,
+                 {},
+                 {},
+                 RPC::apiVersionIfUnspecified},
+                Json::objectValue,
+                {}};
+            return doServerDefinitions(context);
+        };
+
+        // Same thread first with a validated ledger, so the features cached
+        // by that call must not leak into the one below.
+        auto const synced = call(env.app().getLedgerMaster());
+        BEAST_EXPECT(synced.isMember(jss::features));
+
+        // A LedgerMaster that has never validated a ledger.
+        LedgerMaster lm(
+            env.app(),
+            stopwatch(),
+            beast::insight::NullCollector::New(),
+            env.app().journal("LedgerMaster"));
+        if (!BEAST_EXPECT(lm.getValidatedLedger() == nullptr))
+            return;
+
+        auto const jv = call(lm);
+        BEAST_EXPECT(!jv.isMember(jss::error));
+        BEAST_EXPECT(jv.isMember(jss::FIELDS));
+        BEAST_EXPECT(!jv.isMember(jss::features));
+        BEAST_EXPECT(jv[jss::hash] == getStaticServerDefinitions()[jss::hash]);
+        BEAST_EXPECT(jv[jss::hash] != synced[jss::hash]);
     }
 
     void
@@ -524,6 +581,7 @@ public:
     {
         testDefinitions(features);
         testDefinitionsHash(features);
+        testNoValidatedLedger();
     }
 
     void
