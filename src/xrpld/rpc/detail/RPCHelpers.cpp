@@ -148,6 +148,13 @@ isRelatedToAccount(
         // the Destination account's directory.
         return sle->getAccountID(sfOwner) == accountID;
     }
+    else if (
+        sle->getType() == ltURI_TOKEN || sle->getType() == ltCRON ||
+        sle->getType() == ltORACLE)
+    {
+        // These are only added to the Owner's directory.
+        return sle->getAccountID(sfOwner) == accountID;
+    }
 
     return false;
 }
