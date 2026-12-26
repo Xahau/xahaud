@@ -1609,6 +1609,53 @@ class Import_test : public beast::unit_test::suite
     }
 
     void
+    testGetXPOP(FeatureBitset features)
+    {
+        testcase("import utils - getXPOP");
+
+        using namespace test::jtx;
+
+        test::jtx::Env env{*this, network::makeNetworkVLConfig(21337, keys)};
+        auto const alice = Account("alice");
+        env.memoize(alice);
+
+        auto const makeTx = [&](Json::Value const& xpop) {
+            Json::Value tx = import::import(alice, xpop);
+            tx[jss::Sequence] = 0;
+            tx[jss::Fee] = 0;
+            return env.jt(tx, alice).stx;
+        };
+
+        // more transactions than getXPOP keeps, each with its own document
+        std::vector<std::shared_ptr<STTx const>> txs;
+        for (int i = 0; i < 20; ++i)
+        {
+            Json::Value xpop = import::loadXpop(ImportTCAccountSet::w_seed);
+            xpop[jss::ledger][jss::index] = i;
+            txs.push_back(makeTx(xpop));
+        }
+
+        // whether or not its document is still kept, every transaction reads
+        // as a fresh parse of its own blob, and repeated reads agree
+        for (int round = 0; round < 2; ++round)
+        {
+            for (auto const& tx : txs)
+            {
+                auto const fresh =
+                    syntaxCheckXPOP(tx->getFieldVL(sfBlob), env.journal);
+                auto const xpop = Import::getXPOP(*tx, env.journal);
+                BEAST_EXPECT(fresh && xpop && *xpop == *fresh);
+                BEAST_EXPECT(Import::getXPOP(*tx, env.journal) == xpop);
+            }
+        }
+
+        // a blob that fails the syntax check reads as null every time
+        auto const bad = makeTx(Json::objectValue);
+        BEAST_EXPECT(!Import::getXPOP(*bad, env.journal));
+        BEAST_EXPECT(!Import::getXPOP(*bad, env.journal));
+    }
+
+    void
     testProofInnerNodeSpoof(FeatureBitset features)
     {
         testcase("import proof inner node spoof");
@@ -6661,6 +6708,7 @@ public:
         testSyntaxCheckProofObject(features);
         testSyntaxCheckXPOP(features);
         testProofInnerNodeSpoof(features);
+        testGetXPOP(features);
         testGetVLInfo(features);
         testEnabled(features);
         testInvalidPreflight(features);

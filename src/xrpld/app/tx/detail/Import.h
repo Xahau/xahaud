@@ -73,6 +73,11 @@ public:
 
     static constexpr ConsequencesFactoryType ConsequencesFactory{Custom};
 
+    // The parsed and syntax checked sfBlob of an Import, or null if it has
+    // none or it fails the check.
+    static std::shared_ptr<Json::Value const>
+    getXPOP(STTx const& tx, beast::Journal const& j);
+
     static std::
         pair<std::unique_ptr<STTx const>, std::unique_ptr<STObject const>>
         getInnerTxn(
