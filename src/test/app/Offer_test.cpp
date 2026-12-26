@@ -4653,7 +4653,7 @@ public:
         auto const USD = gw["USD"];
         auto const BUX = alice["BUX"];
 
-        Env env{*this, features};
+        Env env{*this, features | featureDeletableAccounts};
 
         env.fund(XRP(10000), alice, becky, carol, noripple(gw));
         env.trust(USD(1000), becky);

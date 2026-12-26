@@ -2001,7 +2001,7 @@ struct PayChan_test : public beast::unit_test::suite
             auto const amd = withOwnerDirFix
                 ? features
                 : features - fixPayChanRecipientOwnerDir;
-            Env env{*this, amd};
+            Env env{*this, amd | featureDeletableAccounts};
             env.fund(XRP(10000), alice, bob, carol);
             env.close();
             auto const feeDrops = env.current()->fees().base;
@@ -2093,7 +2093,10 @@ struct PayChan_test : public beast::unit_test::suite
 
         {
             // test resurrected account
-            Env env{*this, features - fixPayChanRecipientOwnerDir};
+            Env env{
+                *this,
+                (features | featureDeletableAccounts) -
+                    fixPayChanRecipientOwnerDir};
             env.fund(XRP(10000), alice, bob, carol);
             env.close();
             auto const feeDrops = env.current()->fees().base;
@@ -4338,7 +4341,7 @@ struct PayChan_test : public beast::unit_test::suite
             auto const amd = withOwnerDirFix
                 ? supported_amendments()
                 : supported_amendments() - fixPayChanRecipientOwnerDir;
-            Env env{*this, amd};
+            Env env{*this, amd | featureDeletableAccounts};
 
             env.fund(XRP(10000), alice, bob, carol, gw);
             env.close();
@@ -4458,7 +4461,9 @@ struct PayChan_test : public beast::unit_test::suite
         {
             // test resurrected account
             Env env{
-                *this, supported_amendments() - fixPayChanRecipientOwnerDir};
+                *this,
+                (supported_amendments() | featureDeletableAccounts) -
+                    fixPayChanRecipientOwnerDir};
 
             env.fund(XRP(10000), alice, bob, carol, gw);
             env.close();

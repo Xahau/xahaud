@@ -4169,6 +4169,7 @@ struct XChain_test : public beast::unit_test::suite,
         // Deleting an account that owns bridge should fail
         {
             XEnv mcEnv(*this);
+            mcEnv.enableFeature(featureDeletableAccounts);
 
             mcEnv.tx(create_bridge(mcDoor, jvb, XRP(1), XRP(1))).close();
 
@@ -4187,6 +4188,7 @@ struct XChain_test : public beast::unit_test::suite,
         // Deleting an account that owns a claim id should fail
         {
             XEnv scEnv(*this, true);
+            scEnv.enableFeature(featureDeletableAccounts);
 
             scEnv.tx(create_bridge(Account::master, jvb))
                 .close()

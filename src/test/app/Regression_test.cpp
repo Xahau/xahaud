@@ -336,7 +336,9 @@ struct Regression_test : public beast::unit_test::suite
     run() override
     {
         using namespace test::jtx;
-        auto const all{jtx::supported_amendments() - featureXahauGenesis};
+        auto const all{
+            (jtx::supported_amendments() | featureDeletableAccounts) -
+            featureXahauGenesis};
         testOffer1(all);
         testLowBalanceDestroy(all);
         testSecp256r1key(all);

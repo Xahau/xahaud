@@ -145,7 +145,7 @@ class NFTokenBurnBaseUtil_test : public beast::unit_test::suite
 
         using namespace test::jtx;
 
-        Env env{*this, features};
+        Env env{*this, features | featureDeletableAccounts};
 
         // Keep information associated with each account together.
         struct AcctStat
@@ -1162,7 +1162,7 @@ class NFTokenBurnBaseUtil_test : public beast::unit_test::suite
         Account const alice{"alice"};
         Account const minter{"minter"};
 
-        Env env{*this, features};
+        Env env{*this, features | featureDeletableAccounts};
         env.fund(XRP(1000), alice, minter);
 
         // A lambda that generates 96 nfts packed into three pages of 32 each.

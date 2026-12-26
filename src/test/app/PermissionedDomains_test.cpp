@@ -284,7 +284,7 @@ class PermissionedDomains_test : public beast::unit_test::suite
     testSet()
     {
         testcase("Set");
-        Env env(*this, withFeature_);
+        Env env(*this, withFeature_ | featureDeletableAccounts);
         env.set_parse_failure_expected(true);
 
         const int accNum = 12;

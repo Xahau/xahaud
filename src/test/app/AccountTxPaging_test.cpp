@@ -269,7 +269,8 @@ public:
     {
         using namespace test::jtx;
         auto const sa = supported_amendments();
-        testAccountTxPaging(sa - featureXahauGenesis);
+        testAccountTxPaging(
+            (sa | featureDeletableAccounts) - featureXahauGenesis);
     }
 };
 

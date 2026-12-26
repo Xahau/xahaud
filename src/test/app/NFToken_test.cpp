@@ -4669,7 +4669,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
 
         using namespace test::jtx;
 
-        Env env{*this, features};
+        Env env{*this, features | featureDeletableAccounts};
 
         Account const issuer{"issuer"};
         Account const minter{"minter"};
@@ -6130,7 +6130,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
         // We check if NFTokenIDs can be duplicated by
         // re-creation of an account
         {
-            Env env{*this, features};
+            Env env{*this, features | featureDeletableAccounts};
             Account const alice("alice");
             Account const becky("becky");
 
@@ -6190,7 +6190,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
         // Test if the issuer account can be deleted after an authorized
         // minter mints and burns a batch of NFTokens.
         {
-            Env env{*this, features};
+            Env env{*this, features | featureDeletableAccounts};
             Account const alice("alice");
             Account const becky("becky");
             Account const minter{"minter"};
@@ -6326,7 +6326,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
         // When an account mints and burns a batch of NFTokens using tickets,
         // see if the account can be deleted.
         {
-            Env env{*this, features};
+            Env env{*this, features | featureDeletableAccounts};
 
             Account const alice{"alice"};
             Account const becky{"becky"};
@@ -6477,7 +6477,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
         // not have the same NFTokenID as the ones authorized minter minted.
         if (features[fixNFTokenRemint])
         {
-            Env env{*this, features};
+            Env env{*this, features | featureDeletableAccounts};
             Account const alice("alice");
             Account const becky("becky");
             Account const minter{"minter"};

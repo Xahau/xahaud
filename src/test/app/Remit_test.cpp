@@ -3113,7 +3113,7 @@ public:
     {
         using namespace test::jtx;
         auto const sa = supported_amendments();
-        testWithFeats(sa - featureXahauGenesis);
+        testWithFeats((sa | featureDeletableAccounts) - featureXahauGenesis);
         testWithFeats(sa);
     }
 };

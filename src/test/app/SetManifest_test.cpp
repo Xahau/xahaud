@@ -610,7 +610,7 @@ struct SetManifest_test : public beast::unit_test::suite
         testcase("account delete");
         using namespace jtx;
 
-        Env env{*this, makeConfig(), features};
+        Env env{*this, makeConfig(), features | featureDeletableAccounts};
 
         auto const master = Account("master", KeyType::ed25519);
         auto const ephemeral = Account("ephemeral", KeyType::ed25519);

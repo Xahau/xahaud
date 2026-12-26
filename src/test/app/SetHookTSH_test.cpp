@@ -828,7 +828,7 @@ private:
             test::jtx::Env env{
                 *this,
                 network::makeNetworkConfig(21337, "10", "1000000", "200000"),
-                features};
+                features | featureDeletableAccounts};
 
             auto const account = Account("alice");
             auto const bene = Account("bob");
