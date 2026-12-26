@@ -60,7 +60,7 @@ class EmittedBuild_test : public beast::unit_test::suite
         using namespace jtx;
         env.fund(XRP(10000), alice, bob);
         env.close();
-        env(hook(alice, {{hso(emit_tx_wasm)}}, 0),
+        env(sethook(alice, {{hso(emit_tx_wasm)}}),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();

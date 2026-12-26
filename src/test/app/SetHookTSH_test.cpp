@@ -54,16 +54,6 @@ private:
     const uint64_t tshWEAK = 1;
     const uint64_t tshNONE = 2;
 
-    // helper
-    void static overrideFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = hsfOVERRIDE;
-    }
-    void static collectFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = hsfOVERRIDE | hsfCOLLECT;
-    }
-
     const std::vector<uint8_t> CallbackHook = {
         0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x35U,
         0x08U, 0x60U, 0x03U, 0x7FU, 0x7FU, 0x7EU, 0x01U, 0x7EU, 0x60U, 0x05U,
@@ -651,8 +641,9 @@ private:
         bool const& testStrong)
     {
         using namespace test::jtx;
-        auto const tshFlag = testStrong ? overrideFlag : collectFlag;
-        env(hook(account, {{hso(TshHook, tshFlag)}}, 0),
+        auto const tshFlag =
+            testStrong ? hsfOVERRIDE : hsfOVERRIDE | hsfCOLLECT;
+        env(sethook(account, {{hso(TshHook, hookflags(tshFlag))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();
@@ -665,8 +656,9 @@ private:
         bool const& testStrong)
     {
         using namespace test::jtx;
-        auto const tshFlag = testStrong ? overrideFlag : collectFlag;
-        env(hook(account, {{hso(CallbackHook, tshFlag)}}, 0),
+        auto const tshFlag =
+            testStrong ? hsfOVERRIDE : hsfOVERRIDE | hsfCOLLECT;
+        env(sethook(account, {{hso(CallbackHook, hookflags(tshFlag))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();
@@ -1646,7 +1638,7 @@ private:
             env.fund(XRP(1000), account);
             env.close();
 
-            env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0),
+            env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}),
                 fee(XRP(1)));
             env.close();
 
@@ -3149,7 +3141,9 @@ private:
             setTSHHook(env, account, testStrong);
 
             // set mint hook on master
-            env(hook(issuer, {{hso(genesis::MintTestHook, overrideFlag)}}, 0),
+            env(sethook(
+                    issuer,
+                    {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -3197,11 +3191,10 @@ private:
                 addWeakTSH(env, issuer);
 
             // set tsh hook && set mint hook on master
-            env(hook(
+            env(sethook(
                     issuer,
-                    {{hso(TshHook, overrideFlag),
-                      hso(genesis::MintTestHook, overrideFlag)}},
-                    0),
+                    {{hso(TshHook, hookflags(hsfOVERRIDE)),
+                      hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(2)),
                 ter(tesSUCCESS));
             env.close();
@@ -3252,7 +3245,9 @@ private:
             setTSHHook(env, bene, testStrong);
 
             // set mint hook on master
-            env(hook(issuer, {{hso(genesis::MintTestHook, overrideFlag)}}, 0),
+            env(sethook(
+                    issuer,
+                    {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -5745,11 +5740,14 @@ private:
                 addWeakTSH(env, account);
 
             // set tsh hook
-            auto hook1 = hso(TshHook, overrideFlag);
-            hook1[jss::HookOn] =
-                "00000000000000000000000000000000000000000000000000000000004000"
-                "00";
-            env(hook(account, {{hook1}}, 0), fee(XRP(1)), ter(tesSUCCESS));
+            env(sethook(
+                    account,
+                    {{hso(
+                        TshHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(UINT256_BIT[ttHOOK_SET]))}}),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // set tsh hook
@@ -5977,7 +5975,7 @@ private:
             env.close();
 
             // set tsh hook
-            env(hook(signer1, {{hso(TshHook, overrideFlag)}}, 0),
+            env(sethook(signer1, {{hso(TshHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -7856,15 +7854,10 @@ private:
             setTSHHook(env, account, true);
 
             // invoke
-            auto tx = invoke::invoke(account);
-            tx[jss::HookParameters] = Json::Value{Json::arrayValue};
-            tx[jss::HookParameters][0U] = Json::Value{};
-            tx[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
-            tx[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterName] = "414157";
-            tx[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterValue] = "01";
-            env(tx, fee(XRP(2)), ter(tesSUCCESS));
+            env(invoke::invoke(account),
+                hookparams({{"414157", "01"}}),
+                fee(XRP(2)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -8295,7 +8288,7 @@ private:
         env.close();
 
         // set tsh hook
-        env(hook(alice, {{hso(EmitTenHook, overrideFlag)}}, 0),
+        env(sethook(alice, {{hso(EmitTenHook, hookflags(hsfOVERRIDE))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();

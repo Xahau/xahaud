@@ -21,11 +21,14 @@
 #define RIPPLE_TEST_JTX_HOOK_H_INCLUDED
 
 #include <test/jtx/Account.h>
+#include <test/jtx/Env.h>
 #include <xrpld/app/hook/applyHook.h>
+#include <xrpl/basics/strHex.h>
 #include <xrpl/json/json_value.h>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ripple {
@@ -33,19 +36,209 @@ namespace test {
 namespace jtx {
 
 Json::Value
-hook(
-    Account const& account,
-    std::optional<std::vector<Json::Value>> hooks,
-    std::uint32_t flags);
+sethook(Account const& account, std::optional<std::vector<Json::Value>> hooks);
+
+/** Build a HookSetObject that creates a hook from the wasm. */
 
 Json::Value
-hso(std::vector<uint8_t> const& wasmBytes, void (*f)(Json::Value& jv) = 0);
+hso_create(std::string const& wasmHex);
 
 Json::Value
-hso(std::string const& wasmHex, void (*f)(Json::Value& jv) = 0);
+hso_install(uint256 const& hash);
 
 Json::Value
-hso_delete(void (*f)(Json::Value& jv) = 0);
+hso_update();
+
+Json::Value
+hso_delete();
+
+Json::Value
+hso_delete_ns(uint256 const& ns);
+
+/** Build a HookSetObject and apply each modifier to it, in order.
+
+    A modifier is anything callable with the HookSetObject json, e.g.
+    hso(wasm, hookname("41424344"), hookflags(hsfCOLLECT)).
+*/
+/** @{ */
+Json::Value
+hso(std::string const& wasmHex, auto const&... fN)
+{
+    auto jv = hso_create(wasmHex);
+    (fN(jv), ...);
+    return jv;
+}
+
+Json::Value
+hso(std::vector<uint8_t> const& wasmBytes, auto const&... fN)
+{
+    return hso(strHex(wasmBytes), fN...);
+}
+
+Json::Value
+hso_create(std::string const& wasmHex, auto const&... fN)
+{
+    auto jv = hso_create(wasmHex);
+    (fN(jv), ...);
+    return jv;
+}
+
+Json::Value
+hso_create(std::vector<uint8_t> const& wasmBytes, auto const&... fN)
+{
+    return hso_create(strHex(wasmBytes), fN...);
+}
+
+Json::Value
+hso_install(uint256 const& hash, auto const&... fN)
+{
+    auto jv = hso_install(hash);
+    (fN(jv), ...);
+    return jv;
+}
+
+Json::Value
+hso_update(auto const&... fN)
+{
+    auto jv = hso_update();
+    (fN(jv), ...);
+    return jv;
+}
+/** @} */
+
+/** Set the Flags of a HookSetObject. */
+class hookflags
+{
+    std::uint32_t flags_;
+
+public:
+    explicit hookflags(std::uint32_t flags) : flags_(flags)
+    {
+    }
+    void
+    operator()(Json::Value& jv) const;
+};
+
+/** Set the HookOn of a HookSetObject. */
+class hookon
+{
+    std::optional<uint256> on_;
+    std::optional<uint256> on_incoming_;
+    std::optional<uint256> on_outgoing_;
+
+public:
+    hookon(uint256 const& on)
+        : on_(on), on_incoming_(std::nullopt), on_outgoing_(std::nullopt)
+    {
+    }
+    hookon(uint256 const& on_incoming, uint256 const& on_outgoing)
+        : on_(std::nullopt)
+        , on_incoming_(on_incoming)
+        , on_outgoing_(on_outgoing)
+    {
+    }
+    void
+    operator()(Json::Value& jv) const;
+};
+
+/** Set the HookCanEmit of a HookSetObject. */
+class hookcanemit
+{
+    uint256 can_emit_;
+
+public:
+    explicit hookcanemit(uint256 const& can_emit) : can_emit_(can_emit)
+    {
+    }
+    void
+    operator()(Json::Value& jv) const;
+};
+
+/** Set the HookNamespace of a HookSetObject. */
+class hookns
+{
+    uint256 ns_;
+
+public:
+    explicit hookns(uint256 const& ns) : ns_(ns)
+    {
+    }
+    void
+    operator()(Json::Value& jv) const;
+};
+
+/** Set HookName, on a transaction or on a HookSetObject. */
+class hookname
+{
+    std::string name_;
+
+public:
+    hookname(std::string const& name) : name_(name)
+    {
+    }
+    /** Set the HookName on a transaction. */
+    void
+    operator()(Env&, JTx& jt) const;
+    /** Set the HookName on a HookSetObject. */
+    void
+    operator()(Json::Value& jv) const;
+};
+
+/** One entry of a HookParameters array. Name and value are hex strings.
+    Without a value the entry carries only HookParameterName. */
+struct hookparam
+{
+    std::string name;
+    std::optional<std::string> value = std::nullopt;
+};
+
+/** Set HookParameters, on a transaction or on a HookSetObject.
+
+    hookparams({{"CAFE", "FACADE"}, {"AA"}}) sets two parameters, the second
+    without a value. hookparams() sets an empty array.
+
+    To apply it to json directly from a named vector write
+    hookparams{v}(jv); the statement hookparams(v)(jv); declares v.
+*/
+class hookparams
+{
+    std::vector<hookparam> params_;
+
+public:
+    hookparams(std::vector<hookparam> params = {}) : params_(std::move(params))
+    {
+    }
+    hookparams(std::initializer_list<hookparam> params) : params_(params)
+    {
+    }
+    /** Set the HookParameters on a transaction. */
+    void
+    operator()(Env&, JTx& jt) const;
+    /** Set the HookParameters on a HookSetObject. */
+    void
+    operator()(Json::Value& jv) const;
+};
+
+/** One entry of a HookGrants array. */
+struct hookgrant
+{
+    uint256 hash;
+    std::optional<Account> authorize = std::nullopt;
+};
+
+/** Set the HookGrants of a HookSetObject. hookgrants() sets an empty array.
+ */
+class hookgrants
+{
+    std::vector<hookgrant> grants_;
+
+public:
+    hookgrants(std::vector<hookgrant> grants = {}) : grants_(std::move(grants))
+    {
+    }
+    void
+    operator()(Json::Value& jv) const;
+};
 
 struct StubHookResult
 {

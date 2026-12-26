@@ -65,16 +65,16 @@ private:
         return nodeIndex(meta, nodeKind, type).has_value();
     }
 
-    // Installs the emit_tx hook on `account`. `f` may edit the HookSetObject
+    // Installs the emit_tx hook on `account`. `fN` may edit the HookSetObject
     // (e.g. to set HookCanEmit).
     void
     installEmitHook(
         jtx::Env& env,
         jtx::Account const& account,
-        void (*f)(Json::Value&) = nullptr)
+        auto const&... fN)
     {
         using namespace jtx;
-        env(hook(account, {{hso(emit_tx_wasm, f)}}, 0),
+        env(sethook(account, {{hso(emit_tx_wasm, fN...)}}),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();
@@ -184,15 +184,13 @@ private:
         Account const alice{"alice"};
         env.fund(XRP(10000), alice);
         env.close();
-        installEmitHook(env, alice, [](Json::Value& jv) {
-            // ttHOOK_SET bit is active high (see hook::canHook)
-            jv[jss::HookCanEmit] = std::string(58, '0') + "400000";
-        });
+        // ttHOOK_SET bit is active high (see hook::canHook)
+        installEmitHook(env, alice, hookcanemit(UINT256_BIT[ttHOOK_SET]));
         // position 0 keeps emit_tx, position 1 creates a new definition
         return emitTxn(
             env,
             alice,
-            hook(alice, {{Json::objectValue, hso(makestate_wasm)}}, 0));
+            sethook(alice, {{Json::objectValue, hso(makestate_wasm)}}));
     }
 
     void
@@ -582,7 +580,7 @@ private:
         installEmitHook(env, alice);
         // bob's hook runs as a strong TSH of the emitted Invoke and writes
         // state
-        env(hook(bob, {{hso(makestate_wasm)}}, 0), fee(XRP(1)));
+        env(sethook(bob, {{hso(makestate_wasm)}}), fee(XRP(1)));
         env.close();
 
         auto jv = invoke::invoke(alice);
