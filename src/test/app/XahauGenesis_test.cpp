@@ -658,22 +658,13 @@ struct XahauGenesis_test : public beast::unit_test::suite
     {
         Json::Value txn(Json::objectValue);
 
-        txn[jss::HookParameters] = Json::arrayValue;
-        txn[jss::HookParameters][0u] = Json::objectValue;
+        std::vector<jtx::hookparam> params;
 
-        txn[jss::HookParameters][0u][jss::HookParameter] = Json::objectValue;
-        txn[jss::HookParameters][0u][jss::HookParameter]
-           [jss::HookParameterName] = "54";  // 'T'
         std::string val =
             charToHex(topic1) + (topic2 ? charToHex(*topic2) : "");
         if (DEBUG_XGTEST)
             std::cout << "val: `" << val << "`\n";
-        txn[jss::HookParameters][0u][jss::HookParameter]
-           [jss::HookParameterValue] = val;
-
-        txn[jss::HookParameters][1u] = Json::objectValue;
-        txn[jss::HookParameters][1u][jss::HookParameter]
-           [jss::HookParameterName] = "56";  // 'V'
+        params.push_back({"54", val});  // 'T'
 
         {
             std::string strData;
@@ -681,32 +672,19 @@ struct XahauGenesis_test : public beast::unit_test::suite
             for (uint8_t c : data)
                 strData += charToHex(c);
 
-            txn[jss::HookParameters][1u][jss::HookParameter]
-               [jss::HookParameterValue] = strData;
+            params.push_back({"56", strData});  // 'V'
         }
 
-        uint8_t upto = 2u;
         if (layer)
-        {
-            txn[jss::HookParameters][upto] = Json::objectValue;
-            txn[jss::HookParameters][upto][jss::HookParameter]
-               [jss::HookParameterName] = "4C";
-            txn[jss::HookParameters][upto][jss::HookParameter]
-               [jss::HookParameterValue] = charToHex(*layer);
-            upto++;
-        }
+            params.push_back({"4C", charToHex(*layer)});
 
         // add a line number for debugging
-        txn[jss::HookParameters][upto] = Json::objectValue;
-        txn[jss::HookParameters][upto][jss::HookParameter]
-           [jss::HookParameterName] = "44";  // D
-        {
-            std::string strData;
-            strData += charToHex((uint8_t)(lineno >> 8U));
-            strData += charToHex((uint8_t)(lineno & 0xFFU));
-            txn[jss::HookParameters][upto][jss::HookParameter]
-               [jss::HookParameterValue] = strData;
-        }
+        params.push_back(
+            {"44",  // D
+             charToHex((uint8_t)(lineno >> 8U)) +
+                 charToHex((uint8_t)(lineno & 0xFFU))});
+
+        jtx::hookparams{params}(txn);
 
         txn[jss::Account] = acc.human();
         txn[jss::TransactionType] = "Invoke";
@@ -1061,40 +1039,17 @@ struct XahauGenesis_test : public beast::unit_test::suite
         // 100% vote to install the accept hook at hook position 7
         // create a definition for accept hook first
         {
-            Json::Value tx(Json::objectValue);
-
-            tx[jss::Account] = m21.human();
-            tx[jss::TransactionType] = "SetHook";
-            tx[jss::Hooks] = Json::arrayValue;
-            tx[jss::Hooks][0u] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook][jss::CreateCode] =
-                strHex(jtx::genesis::AcceptHook);
-
-            tx[jss::Hooks][0u][jss::Hook][jss::HookApiVersion] = "0";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookNamespace] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookOn] =
-                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFFFFFFFFFFFFFBFFF"
-                "FF";
+            Json::Value iv = hso_create(
+                jtx::genesis::AcceptHook,
+                hookon(~(UINT256_BIT[ttINVOKE] | UINT256_BIT[ttHOOK_SET])));
 
             // we'll also make a reference anchor for reward and governance
             // hooks here, so they aren't deleted from the ledger in subsequent
             // tests
-            tx[jss::Hooks][1u] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook][jss::HookHash] =
-                strHex(governHookHash);
+            Json::Value iv2 = hso_install(governHookHash);
+            Json::Value iv3 = hso_install(rewardHookHash);
 
-            tx[jss::Hooks][2u] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook][jss::HookHash] =
-                strHex(rewardHookHash);
-
-            env(tx, M(__LINE__), fee(XRP(100)));
+            env(sethook(m21, {{iv, iv2, iv3}}), M(__LINE__), fee(XRP(100)));
             env.close();
 
             BEAST_EXPECT(
@@ -3236,40 +3191,17 @@ struct XahauGenesis_test : public beast::unit_test::suite
         // t2 = { m11, m12, m13, m14, m15 }
 
         {
-            Json::Value tx(Json::objectValue);
-
-            tx[jss::Account] = m21.human();
-            tx[jss::TransactionType] = "SetHook";
-            tx[jss::Hooks] = Json::arrayValue;
-            tx[jss::Hooks][0u] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook][jss::CreateCode] =
-                strHex(jtx::genesis::AcceptHook);
-
-            tx[jss::Hooks][0u][jss::Hook][jss::HookApiVersion] = "0";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookNamespace] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookOn] =
-                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFFFFFFFFFFFFFBFFF"
-                "FF";
+            Json::Value iv = hso_create(
+                jtx::genesis::AcceptHook,
+                hookon(~(UINT256_BIT[ttINVOKE] | UINT256_BIT[ttHOOK_SET])));
 
             // we'll also make a reference anchor for reward and governance
             // hooks here, so they aren't deleted from the ledger in subsequent
             // tests
-            tx[jss::Hooks][1u] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook][jss::HookHash] =
-                strHex(governHookHash);
+            Json::Value iv2 = hso_install(governHookHash);
+            Json::Value iv3 = hso_install(rewardHookHash);
 
-            tx[jss::Hooks][2u] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook][jss::HookHash] =
-                strHex(rewardHookHash);
-
-            env(tx, M(__LINE__), fee(XRP(100)));
+            env(sethook(m21, {{iv, iv2, iv3}}), M(__LINE__), fee(XRP(100)));
             env.close();
 
             BEAST_EXPECT(
