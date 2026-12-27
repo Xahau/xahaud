@@ -229,7 +229,7 @@ public:
         env.fund(XRP(1000), alice);
         env.close();
 
-        env(hook(Account::master, {{hso(jtx::genesis::AcceptHook)}}, 0),
+        env(sethook(Account::master, {{hso(jtx::genesis::AcceptHook)}}),
             fee(XRP(1)));
         env.close();
 
