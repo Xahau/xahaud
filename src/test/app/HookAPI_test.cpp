@@ -2297,13 +2297,12 @@ public:
         env.fund(XRP(10000), alice);
         env.close();
 
-        env(hook(
+        env(sethook(
                 alice,
                 {{
                     hso(genesis::AcceptHook),
                     hso(genesis::MintTestHook),
-                }},
-                0),
+                }}),
             fee(XRP(100)));
         env.close();
 
@@ -2515,7 +2514,7 @@ public:
         Env env{*this, features};
         env.fund(XRP(10000), alice);
         env.close();
-        env(hook(alice, {{hso(genesis::AcceptHook)}}, 0), fee(XRP(1)));
+        env(sethook(alice, {{hso(genesis::AcceptHook)}}), fee(XRP(1)));
         env.close();
 
         STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
@@ -4103,7 +4102,7 @@ public:
             ripple::sha512Half_s(ripple::Slice(wasm.data(), wasm.size()));
 
         // Set up a hook on bob (no grants)
-        env(hook(bob, {{hso(genesis::AcceptHook)}}, 0), fee(XRP(1)));
+        env(sethook(bob, {{hso(genesis::AcceptHook)}}), fee(XRP(1)));
         env.close();
 
         STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
@@ -4255,8 +4254,8 @@ public:
             auto& api = hookCtx.api();
 
             // setup a hook on alice, and on claire, no grants
-            env(hook(alice, {{hso(genesis::AcceptHook)}}, 0), fee(XRP(1)));
-            env(hook(claire, {{hso(genesis::AcceptHook)}}, 0), fee(XRP(1)));
+            env(sethook(alice, {{hso(genesis::AcceptHook)}}), fee(XRP(1)));
+            env(sethook(claire, {{hso(genesis::AcceptHook)}}), fee(XRP(1)));
             env.close();
 
             // First modification

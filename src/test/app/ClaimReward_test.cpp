@@ -27,13 +27,6 @@ namespace ripple {
 namespace test {
 struct ClaimReward_test : public beast::unit_test::suite
 {
-private:
-    // helper
-    void static overrideFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = hsfOVERRIDE;
-    }
-
 public:
     bool
     expectRewards(
@@ -158,11 +151,8 @@ public:
     std::uint32_t
     getCurrentTime(jtx::Env& env, FeatureBitset features)
     {
-        auto const& epoch = env.app()
-                                .getLedgerMaster()
-                                .getValidatedLedger()
-                                ->info()
-                                .parentCloseTime.time_since_epoch();
+        auto const& epoch =
+            env.current()->info().parentCloseTime.time_since_epoch();
         return std::chrono::duration_cast<std::chrono::seconds>(epoch).count();
     }
 
@@ -188,7 +178,7 @@ public:
             env.fund(XRP(1000), alice);
             env.close();
 
-            env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0),
+            env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}),
                 fee(XRP(1)));
             env.close();
 
@@ -221,6 +211,61 @@ public:
                 BEAST_EXPECT(expectNoRewards(env, alice) == true);
             }
         }
+    }
+
+    void
+    testLegacyPath(FeatureBitset features)
+    {
+        testcase("legacy path (fixClaimRewardTime disabled)");
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        test::jtx::Env env{
+            *this,
+            network::makeNetworkConfig(21337),
+            features - fixClaimRewardTime};
+
+        auto const alice = Account("alice");
+        env.fund(XRP(1000), alice);
+        env.close();
+
+        env(sethook(Account::master, {{hso(jtx::genesis::AcceptHook)}}),
+            fee(XRP(1)));
+        env.close();
+
+        for (int i = 0; i < 3; ++i)
+            env.close();
+
+        auto const validatedTime =
+            std::chrono::duration_cast<std::chrono::seconds>(
+                env.app()
+                    .getLedgerMaster()
+                    .getValidatedLedger()
+                    ->info()
+                    .parentCloseTime.time_since_epoch())
+                .count();
+        auto const currentTime =
+            std::chrono::duration_cast<std::chrono::seconds>(
+                env.current()->info().parentCloseTime.time_since_epoch())
+                .count();
+
+        BEAST_EXPECT(validatedTime != currentTime);
+
+        auto const currentLedger = env.current()->seq();
+        env(reward::claim(alice),
+            reward::issuer(Account::master),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+        env.close();
+
+        BEAST_EXPECT(
+            expectRewards(
+                env,
+                alice,
+                currentLedger,
+                currentLedger,
+                0,
+                static_cast<std::uint32_t>(validatedTime)) == true);
     }
 
     void
@@ -283,7 +328,7 @@ public:
                 env.fund(XRP(1000), alice);
                 env.close();
 
-                env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0),
+                env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}),
                     fee(XRP(1)));
                 env.close();
 
@@ -394,7 +439,7 @@ public:
             env.fund(XRP(1000), alice, badIssuer);
             env.close();
 
-            env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0),
+            env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}),
                 fee(XRP(1)));
             env.close();
 
@@ -544,9 +589,13 @@ public:
             }
             // Invalid HookOn
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
-                hookObj[jss::HookOn] = to_string(UINT256_BIT[ttCLAIM_REWARD]);
-                env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
+                env(sethook(
+                        issuer,
+                        {{hso(
+                            jtx::genesis::AcceptHook,
+                            hookflags(hsfOVERRIDE),
+                            hookon(UINT256_BIT[ttCLAIM_REWARD]))}}),
+                    fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),
@@ -556,12 +605,11 @@ public:
             }
             // Invalid IncomingHookOn
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
-                hookObj.removeMember(jss::HookOn);
-                hookObj[jss::HookOnIncoming] =
-                    to_string(UINT256_BIT[ttCLAIM_REWARD]);
-                hookObj[jss::HookOnOutgoing] = to_string(uint256{});
-                env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(UINT256_BIT[ttCLAIM_REWARD], uint256{}));
+                env(sethook(issuer, {{hookObj}}), fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),
@@ -571,10 +619,14 @@ public:
             }
             // Invalid HookName
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
-                hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-                hookObj[jss::HookName] = "4142434445";
-                env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
+                env(sethook(
+                        issuer,
+                        {{hso(
+                            jtx::genesis::AcceptHook,
+                            hookflags(hsfOVERRIDE),
+                            hookon(~UINT256_BIT[ttCLAIM_REWARD]),
+                            hookname("4142434445"))}}),
+                    fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),
@@ -586,13 +638,7 @@ public:
             // The sfHooks entry keeps an STI_NOTPRESENT placeholder for
             // sfHookName, which preclaim must treat as "no name".
             {
-                Json::Value jv;
-                jv[jss::Account] = issuer.human();
-                jv[jss::TransactionType] = jss::SetHook;
-                jv[jss::Flags] = 0;
-                jv[jss::Hooks] = Json::Value{Json::arrayValue};
-                jv[jss::Hooks][0U][jss::Hook][jss::HookName] = "";
-                env(jv, fee(XRP(1)));
+                env(sethook(issuer, {{hso_update(hookname(""))}}), fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),
@@ -603,9 +649,13 @@ public:
             }
             // Vaild HookOn
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
-                hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-                env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
+                env(sethook(
+                        issuer,
+                        {{hso(
+                            jtx::genesis::AcceptHook,
+                            hookflags(hsfOVERRIDE),
+                            hookon(~UINT256_BIT[ttCLAIM_REWARD]))}}),
+                    fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),
@@ -615,12 +665,11 @@ public:
             }
             // Vaild IncomingHookOn
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
-                hookObj.removeMember(jss::HookOn);
-                hookObj[jss::HookOnIncoming] =
-                    to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-                hookObj[jss::HookOnOutgoing] = to_string(uint256{});
-                env(hook(issuer, {{hookObj}}, 0), fee(XRP(1)));
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD], uint256{}));
+                env(sethook(issuer, {{hookObj}}), fee(XRP(1)));
                 env.close();
 
                 env(reward::claim(alice),
@@ -630,9 +679,11 @@ public:
             }
             // Invalid Hooks Array
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
-                hookObj[jss::HookOn] = to_string(UINT256_BIT[ttCLAIM_REWARD]);
-                env(hook(
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(UINT256_BIT[ttCLAIM_REWARD]));
+                env(sethook(
                         issuer,
                         {{
                             hookObj,
@@ -645,8 +696,7 @@ public:
                             hookObj,
                             hookObj,
                             hookObj,
-                        }},
-                        0),
+                        }}),
                     fee(XRP(1)));
                 env.close();
 
@@ -657,11 +707,15 @@ public:
             }
             // Vaild Hooks Array
             {
-                auto hookObj = hso(jtx::genesis::AcceptHook, overrideFlag);
-                hookObj[jss::HookOn] = to_string(UINT256_BIT[ttCLAIM_REWARD]);
-                auto hookObj2 = hso(jtx::genesis::AcceptHook, overrideFlag);
-                hookObj2[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-                env(hook(
+                auto hookObj =
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(UINT256_BIT[ttCLAIM_REWARD]));
+                auto hookObj2 =
+                    hso(jtx::genesis::AcceptHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD]));
+                env(sethook(
                         issuer,
                         {{
                             hookObj,
@@ -674,8 +728,7 @@ public:
                             hookObj,
                             hookObj,
                             hookObj2,
-                        }},
-                        0),
+                        }}),
                     fee(XRP(1)));
                 env.close();
 
@@ -697,7 +750,7 @@ public:
             env.fund(XRP(1000), alice, gw);
             env.close();
 
-            env(hook(gw, {{hso(jtx::genesis::AcceptHook)}}, 0), fee(XRP(1)));
+            env(sethook(gw, {{hso(jtx::genesis::AcceptHook)}}), fee(XRP(1)));
             env.close();
 
             jtx::IOU const USD = gw["USD"];
@@ -727,9 +780,9 @@ public:
         env.fund(XRP(1000), alice, bob, gw, issuer);
         env.close();
 
-        env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0), fee(XRP(1)));
+        env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}), fee(XRP(1)));
         env.close();
-        env(hook(Account::master, {{hso(jtx::genesis::AcceptHook)}}, 0),
+        env(sethook(Account::master, {{hso(jtx::genesis::AcceptHook)}}),
             fee(XRP(1)));
         env.close();
 
@@ -807,7 +860,7 @@ public:
         std::uint32_t const aliceSeq{env.seq(alice)};
         env.require(owners(alice, 10));
 
-        env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0), fee(XRP(1)));
+        env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}), fee(XRP(1)));
         env.close();
 
         env(reward::claim(alice),
@@ -838,7 +891,7 @@ public:
             env.fund(XRP(10001), alice, gw);
             env.close();
 
-            env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0),
+            env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}),
                 fee(XRP(1)));
             env.close();
 
@@ -880,9 +933,12 @@ public:
             env.fund(XRP(10000), user, gw, issuer);
             env(fset(gw, asfDefaultRipple));
 
-            auto hookObj = hso(jtx::genesis::AcceptHook);
-            hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-            env(hook(gw, {{hookObj}}, 0), fee(XRP(1)));
+            env(sethook(
+                    gw,
+                    {{hso(
+                        jtx::genesis::AcceptHook,
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD]))}}),
+                fee(XRP(1)));
             env.close();
 
             env(trust(user, gw["USD"](1000000)), fee(XRP(1)));
@@ -947,9 +1003,12 @@ public:
             env(fset(gw, asfDefaultRipple));
             env.close();
 
-            auto hookObj = hso(jtx::genesis::AcceptHook);
-            hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-            env(hook(gw, {{hookObj}}, 0), fee(XRP(1)));
+            env(sethook(
+                    gw,
+                    {{hso(
+                        jtx::genesis::AcceptHook,
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD]))}}),
+                fee(XRP(1)));
             env.close();
 
             env(trust(user, gw["USD"](1000000)));
@@ -1005,9 +1064,12 @@ public:
                 env.fund(XRP(10000), user, gw, issuer);
                 env(fset(gw, asfDefaultRipple));
 
-                auto hookObj = hso(jtx::genesis::AcceptHook);
-                hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-                env(hook(gw, {{hookObj}}, 0), fee(XRP(1)));
+                env(sethook(
+                        gw,
+                        {{hso(
+                            jtx::genesis::AcceptHook,
+                            hookon(~UINT256_BIT[ttCLAIM_REWARD]))}}),
+                    fee(XRP(1)));
                 env.close();
 
                 env(trust(user, gw["USD"](1000000)), fee(XRP(1)));
@@ -1078,9 +1140,12 @@ public:
             env(fset(gw, asfDefaultRipple));
             env.close();
 
-            auto hookObj = hso(jtx::genesis::AcceptHook);
-            hookObj[jss::HookOn] = to_string(~UINT256_BIT[ttCLAIM_REWARD]);
-            env(hook(gw, {{hookObj}}, 0), fee(XRP(1)));
+            env(sethook(
+                    gw,
+                    {{hso(
+                        jtx::genesis::AcceptHook,
+                        hookon(~UINT256_BIT[ttCLAIM_REWARD]))}}),
+                fee(XRP(1)));
             env.close();
 
             // Use a near-max IOU balance at exponent 80. When
@@ -1139,7 +1204,7 @@ public:
             auto const alice = Account("alice");
             env.fund(XRP(1000), alice);
             env.close();
-            env(hook(Account::master, {{hso(jtx::genesis::AcceptHook)}}, 0),
+            env(sethook(Account::master, {{hso(jtx::genesis::AcceptHook)}}),
                 fee(XRP(1)));
             env.close();
 
@@ -1172,6 +1237,7 @@ public:
     testWithFeats(FeatureBitset features)
     {
         testEnabled(features);
+        testLegacyPath(features);
         testInvalidPreflight(features);
         testInvalidPreclaim(features);
         testValidNoHook(features);
