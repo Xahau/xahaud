@@ -1653,6 +1653,14 @@ class Import_test : public beast::unit_test::suite
         auto const bad = makeTx(Json::objectValue);
         BEAST_EXPECT(!Import::getXPOP(*bad, env.journal));
         BEAST_EXPECT(!Import::getXPOP(*bad, env.journal));
+
+        // and has no inner transaction
+        auto const [inner, meta] = Import::getInnerTxn(*bad, env.journal);
+        BEAST_EXPECT(!inner && !meta);
+
+        // a transaction without a blob reads as null
+        STTx const noBlob(ttINVOKE, [](STObject&) {});
+        BEAST_EXPECT(!Import::getXPOP(noBlob, env.journal));
     }
 
     void
