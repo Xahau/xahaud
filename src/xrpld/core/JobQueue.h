@@ -325,6 +325,13 @@ private:
 
     std::condition_variable cv_;
 
+    // Effective concurrency limit for a job type. Reserves at least 2 worker
+    // threads for client/consensus work when the queue has >= 4 workers so
+    // inbound jtTRANSACTION bursts cannot starve lower-priority client jobs
+    // on smaller submit nodes while keeping large validators near full width.
+    int
+    jobLimit(JobType type) const noexcept;
+
     void
     collect();
 

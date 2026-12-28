@@ -22,6 +22,7 @@
 #include <xrpl/basics/contract.h>
 #include <xrpl/beast/core/CurrentThreadName.h>
 
+#include <algorithm>
 #include <mutex>
 #include <utility>
 
@@ -66,6 +67,18 @@ JobQueue::collect()
     activeThreadsGauge_ = activeThreads_;
 }
 
+int
+JobQueue::jobLimit(JobType type) const noexcept
+{
+    if (type == jtTRANSACTION)
+    {
+        int const workers = static_cast<int>(m_workers.count());
+        if (workers >= 4)
+            return std::max(2, workers - 2);
+    }
+    return jobTypes[type].limit;
+}
+
 bool
 JobQueue::addRefCountedJob(
     JobType type,
@@ -92,7 +105,7 @@ JobQueue::addRefCountedJob(
 
     perfLog_.jobQueue(type);
 
-    if (d.waiting + d.running < jobTypes[type].limit)
+    if (d.waiting + d.running < jobLimit(type))
         m_workers.addTask();
     else
         ++d.deferred;
@@ -290,9 +303,9 @@ JobQueue::processTask(unsigned int instance)
                 JobType const t = iter->getType();
 
                 auto& d = data_[t];
-                assert(d.running <= jobTypes[t].limit);
+                assert(d.running <= jobLimit(t));
 
-                if (d.running < jobTypes[t].limit)
+                if (d.running < jobLimit(t))
                 {
                     assert(d.waiting > 0);
                     --d.waiting;
@@ -345,7 +358,7 @@ JobQueue::processTask(unsigned int instance)
     // run next; only that one is now runnable.
     if (d.deferred > 0)
     {
-        assert(d.running + d.waiting >= jobTypes[type].limit);
+        assert(d.running + d.waiting >= jobLimit(type));
         --d.deferred;
         m_workers.addTask();
     }
