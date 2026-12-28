@@ -116,9 +116,7 @@ doAccountNamespace(RPC::JsonContext& context)
 
     if (!RPC::getAccountNamespace(
             *ledger, accountID, nsID, dirIndex, entryIndex, limit, result))
-    {
-        result[jss::account_objects] = Json::arrayValue;
-    }
+        return RPC::invalid_field_error(jss::marker);
 
     result[jss::account] = toBase58(accountID);
     result[jss::namespace_id] = ns;

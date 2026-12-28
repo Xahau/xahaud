@@ -200,6 +200,31 @@ public:
             BEAST_EXPECT(
                 resp[jss::result][jss::error_message] ==
                 "Invalid field 'marker'.");
+
+            params.removeMember(jss::marker);
+            resp = env.rpc("json", "account_namespace", to_string(params));
+            BEAST_EXPECT(resp[jss::result][jss::namespace_entries].size() == 1);
+            auto const entry =
+                resp[jss::result][jss::namespace_entries][0U][jss::index]
+                    .asString();
+            auto const page = to_string(keylet::hookStateDir(bob.id(), ns).key);
+            auto const missing = to_string(uint256{1});
+
+            params[jss::marker] = page + "," + entry;
+            resp = env.rpc("json", "account_namespace", to_string(params));
+            BEAST_EXPECT(resp[jss::result][jss::namespace_entries].size() == 1);
+
+            params[jss::marker] = page + "," + missing;
+            resp = env.rpc("json", "account_namespace", to_string(params));
+            BEAST_EXPECT(
+                resp[jss::result][jss::error_message] ==
+                "Invalid field 'marker'.");
+
+            params[jss::marker] = missing + "," + entry;
+            resp = env.rpc("json", "account_namespace", to_string(params));
+            BEAST_EXPECT(
+                resp[jss::result][jss::error_message] ==
+                "Invalid field 'marker'.");
         }
 
         // test error on limit -ve
