@@ -443,8 +443,8 @@ private:
     // How much history do we want to keep
     std::uint32_t const ledger_history_;
 
-    // [node_db] type=rwdb: the node store keeps nothing, so recent
-    // ledgers are retained in memory (see mRetainedLedgers).
+    // [node_db] type=rwdb without pinned_type: the node store keeps nothing,
+    // so recent ledgers are retained in memory (see mRetainedLedgers).
     bool const nullBackend_;
 
     std::uint32_t const ledger_fetch_size_;
