@@ -5383,6 +5383,9 @@ class Import_test : public beast::unit_test::suite
         using namespace test::jtx;
         using namespace std::literals;
 
+        // featureDeletableAccounts is not in supported_amendments().
+        features = features | featureDeletableAccounts;
+
         // Account Index from Import
         {
             for (std::uint32_t const withFeature : {0, 1, 2})
@@ -5610,7 +5613,9 @@ class Import_test : public beast::unit_test::suite
 
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this,
+                network::makeNetworkVLConfig(21337, keys),
+                supported_amendments() | featureDeletableAccounts};
 
             auto const feeDrops = env.current()->fees().base;
 
