@@ -1112,6 +1112,7 @@ RCLConsensus::gotTxSet(NetClock::time_point const& now, RCLTxSet const& txSet)
     {
         std::lock_guard _{mutex_};
         consensus_.gotTxSet(now, txSet);
+        consensus_.checkEstablishOnEvent();
     }
     catch (SHAMapMissingNode const& mn)
     {

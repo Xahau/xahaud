@@ -387,6 +387,16 @@ public:
         NetClock::time_point const& now,
         std::unique_ptr<std::stringstream> const& clog = {});
 
+    /** Re-run the establish-phase check when a peer proposal or a
+        transaction set arrives, instead of waiting for the next heartbeat.
+
+        Does nothing unless the round is in the establish phase and
+        ledgerMIN_CONSENSUS has already passed. Voting rules and thresholds
+        are unchanged; only the moment the existing check runs moves earlier.
+    */
+    void
+    checkEstablishOnEvent();
+
     /** Process a transaction set acquired from the network
 
         @param now The network adjusted time
@@ -785,7 +795,9 @@ Consensus<Adaptor>::peerProposal(
 
         props.push_back(newPeerPos);
     }
-    return peerProposalInternal(now, newPeerPos);
+    bool const relay = peerProposalInternal(now, newPeerPos);
+    checkEstablishOnEvent();
+    return relay;
 }
 
 template <class Adaptor>
@@ -914,6 +926,22 @@ Consensus<Adaptor>::timerEntry(
     else if (phase_ == ConsensusPhase::establish)
         phaseEstablish(clog);
     CLOG(clog) << "timerEntry finishing in phase " << to_string(phase_) << ". ";
+}
+
+template <class Adaptor>
+void
+Consensus<Adaptor>::checkEstablishOnEvent()
+{
+    if (phase_ != ConsensusPhase::establish || !result_)
+        return;
+
+    // roundTime is only advanced by phaseEstablish, so refresh it before
+    // comparing against the minimum consensus window.
+    result_->roundTime.tick(clock_.now());
+    if (result_->roundTime.read() < adaptor_.parms().ledgerMIN_CONSENSUS)
+        return;
+
+    timerEntry(now_);
 }
 
 template <class Adaptor>
