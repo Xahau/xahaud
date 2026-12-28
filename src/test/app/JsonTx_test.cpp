@@ -1159,7 +1159,7 @@ struct JsonTx_test : public beast::unit_test::suite
         testcase("AccountDelete and sfLastTxnTime");
         using namespace jtx;
 
-        Env env{*this, features};
+        Env env{*this, features | featureDeletableAccounts};
         Account const alice{"alice", KeyType::ed25519};
         Account const bob{"bob"};
         env.fund(XRP(10000), alice, bob);
