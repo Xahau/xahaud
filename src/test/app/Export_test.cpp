@@ -1089,6 +1089,57 @@ class Export_test : public beast::unit_test::suite
     };
 
     void
+    testXportTicketApi()
+    {
+        testcase("xport_ticket lists the pool in order");
+        using namespace jtx;
+        using enum hook_api::hook_return_code;
+
+        Env env{*this, xahau(), supported_amendments() | featureExport};
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+        auto const ka = randomKeyPair(KeyType::ed25519).first;
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            registerExportKeys(view, {ka});
+            setSignerList(view, alice.id(), signerEntries({calcAccountID(ka)}));
+            auto s = std::make_shared<SLE>(
+                *view.read(keylet::exporter(alice.id(), 0)));
+            ExportTickets t;
+            t.add(100, 3);
+            t.add(110, 2);
+            t.store(*s);
+            view.rawReplace(s);
+            return true;
+        });
+
+        STTx const invokeTx(ttINVOKE, [](STObject&) {});
+        OpenView ov{*env.current()};
+        ApplyContext applyCtx{
+            env.app(),
+            ov,
+            invokeTx,
+            tesSUCCESS,
+            env.current()->fees().base,
+            tapNONE,
+            env.journal};
+        auto hookCtx =
+            makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+        auto& api = hookCtx.api();
+
+        auto const n = api.xport_tickets(0);
+        BEAST_EXPECT(n && *n == 5);
+        std::vector<std::uint64_t> const want{100, 101, 102, 110, 111};
+        for (std::uint32_t i = 0; i < want.size(); ++i)
+        {
+            auto const r = api.xport_ticket(0, i);
+            BEAST_EXPECT(r && *r == want[i]);
+        }
+        BEAST_EXPECT(api.xport_ticket(0, 5).error() == DOESNT_EXIST);
+        BEAST_EXPECT(api.xport_ticket(7, 0).error() == DOESNT_EXIST);
+    }
+
+    void
     testTicketPool()
     {
         testcase("export ticket pool");
@@ -2863,6 +2914,7 @@ public:
         testSignerList();
         testSignAndFinal();
         testTicketPool();
+        testXportTicketApi();
         testExporterFlag();
         testAutomatic();
         testBackstop();

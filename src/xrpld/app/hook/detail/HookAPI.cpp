@@ -1007,8 +1007,10 @@ HookAPI::xport_ticket(std::uint32_t nid, std::uint32_t index) const
         keylet::exporter(hookCtx.result.account, nid));
     if (!ex)
         return Unexpected(DOESNT_EXIST);
-    // ranges are sorted and disjoint, so this is the pool in ascending order
-    for (auto const& r : ExportTickets::load(*ex).ranges())
+    // ranges are sorted and disjoint, so this is the pool in ascending order.
+    // Keep the pool alive: ranges() returns a reference into it.
+    auto const tickets = ExportTickets::load(*ex);
+    for (auto const& r : tickets.ranges())
     {
         if (index < r.count)
             return std::uint64_t{r.first} + index;
