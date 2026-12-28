@@ -1188,7 +1188,6 @@ public:
             // when it closed.
             std::map<PeerID, std::pair<std::uint32_t, milliseconds>>
                 lastProposal;
-            std::string detail;
         };
 
         // linkDelay(i, j): delay of the link between peers i and j.
@@ -1248,10 +1247,6 @@ public:
             {
                 auto const& r = c.rounds[prev[p->id]];
                 auto const ci = r.closed.find(p->id);
-                std::stringstream ss;
-                ss << "peer " << static_cast<std::uint32_t>(p->id);
-                if (!p->runAsValidator)
-                    ss << " (offline)";
                 if (ci != r.closed.end())
                 {
                     if (auto ai = r.accepted.find(p->id);
@@ -1261,7 +1256,6 @@ public:
                             round<milliseconds>(ai->second - ci->second);
                         o.converge.push_back(d);
                         o.convergeByPeer[p->id] = d;
-                        ss << " accepted @" << d.count() << "ms";
                     }
                     if (auto pit = r.proposals.find(p->id);
                         pit != r.proposals.end())
@@ -1272,14 +1266,9 @@ public:
                             o.lastProposal[p->id] = {
                                 pr.seq,
                                 round<milliseconds>(pr.when - ci->second)};
-                            ss << " [" << pr.seq << " @"
-                               << round<milliseconds>(pr.when - ci->second)
-                                      .count()
-                               << "ms]";
                         }
                     }
                 }
-                o.detail += ss.str() + ";";
 
                 if (p->runAsValidator)
                 {
@@ -1295,24 +1284,12 @@ public:
             return o;
         };
 
-        auto const report = [&](char const* name, Outcome const& o) {
-            std::stringstream ss;
-            ss << name << ": synced=" << o.synchronized
-               << " included=" << o.allIncluded
-               << " maxProposeSeq=" << o.maxProposeSeq << " converge=";
-            for (auto const d : o.converge)
-                ss << d.count() << ",";
-            ss << "\n  " << o.detail;
-            log << ss.str() << std::endl;
-        };
-
         milliseconds const convergeBy{2000};
 
         {
             // All 18 proposers online.
             auto const o = run(
                 [&](std::size_t, std::size_t) { return fast; }, std::nullopt);
-            report("all online", o);
             BEAST_EXPECT(o.synchronized);
             BEAST_EXPECT(o.allIncluded);
             BEAST_EXPECT(o.converge.size() == numPeers);
@@ -1336,7 +1313,6 @@ public:
             // last round, so the first merge falls back to the 1s timer.
             auto const o =
                 run([&](std::size_t, std::size_t) { return fast; }, 17);
-            report("one offline", o);
             BEAST_EXPECT(o.synchronized);
             BEAST_EXPECT(o.allIncluded);
             BEAST_EXPECT(o.converge.size() == numPeers - 1);
@@ -1363,14 +1339,12 @@ public:
                         : fast;
                 },
                 std::nullopt);
-            report("straggler", o);
             BEAST_EXPECT(o.synchronized);
             BEAST_EXPECT(o.allIncluded);
             BEAST_EXPECT(o.converge.size() == numPeers);
-            // The other proposers merged the 1s timer fallback, then merged
+            // The other proposers merged at the 1s timer fallback, then merged
             // the straggler as soon as it arrived at 1300ms, and accepted at
             // 2s with its contribution.
-            BEAST_EXPECT(o.converge.size() == numPeers);
             for (std::size_t i = 0; i + 1 < numPeers; ++i)
             {
                 auto const ci = o.convergeByPeer.find(

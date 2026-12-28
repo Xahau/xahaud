@@ -293,16 +293,18 @@ uniqueId(uint256 const& digest, Slice const& publicKey, Slice const& signature);
 
     - the set each entropy set names, from the base it names. A base is the
       transactions other than the close-time ones of a set of this round: our
-   own position, the open ledger (in a slot of its own, see openBase), and every
-   set acquired from a peer. A validator whose other transactions are not ours
-   usually shares them with the validators whose sets we did acquire. Where it
-   does not, and its entropy set lists the short IDs of its base, the base is
-   put together from the transactions of the bases we have had in this round. An
-   entropy set that says nothing about its base is tried on every base we have.
+      own position, the open ledger (in a slot of its own, see openBase), and
+      every set acquired from a peer. A validator whose other transactions are
+      not ours usually shares them with the validators whose sets we did
+      acquire. Where it does not, and its entropy set lists the short IDs of
+      its base, the base is put together from the transactions of the bases we
+      have had in this round. An entropy set that says nothing about its base
+      is tried on every base we have.
     - for every base, that base with every close-time transaction of the
-      round we have seen. This is the position the round converges on once each
-   validator has merged the others' contributions, so it is there when the first
-      validator proposes it, whether or not the entropy set for it arrives.
+      round we have seen. This is the position the round converges on once
+      each validator has merged the others' contributions, so it is there when
+      the first validator proposes it, whether or not the entropy set for it
+      arrives.
 
     Everything is built to a hash, so a base or a transaction that does not
     belong costs a comparison and nothing else. A close-time transaction is only
@@ -362,15 +364,16 @@ public:
         Txns txns,
         std::optional<BaseInfo> base = std::nullopt);
 
-    /** A transaction set of this round that we hold: our own position, the
-        open ledger while we have no position, or a set acquired from a peer.
+    /** A transaction set of this round that we hold: our own position or a
+        set acquired from a peer. The open ledger goes to openBase instead.
 
         Its transactions other than the close-time ones become a base, its
-       close-time transactions are added to the ones we know, and an entropy set
-        waiting to build it is dropped.
+        close-time transactions are added to the ones we know, and an entropy
+        set waiting to build it is dropped.
 
-        A set holding a close-time transaction for another ledger is not of this
-       round (a late acquisition for the round before, say) and is ignored.
+        A set holding a close-time transaction for another ledger is not of
+        this round (a late acquisition for the round before, say) and is
+        ignored.
 
         When there are maxBases bases already, the oldest one makes room.
 
@@ -390,7 +393,7 @@ public:
         Like base(), but there is only ever one open-ledger base, and it is
         not counted against maxBases: the open ledger changes with every
         transaction applied to it, and it must not push out the bases taken
-        from sets peers acquired. A new one replaces the last, unless a set
+        from sets acquired from peers. A new one replaces the last, unless a set
         given to base() has shown the last to be a base of this round.
     */
     void
