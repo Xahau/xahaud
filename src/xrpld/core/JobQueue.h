@@ -226,6 +226,13 @@ public:
     bool
     isOverloaded();
 
+    /** Like isOverloaded(), but ignores job types with no outstanding work.
+
+        The latency averages take a while to decay after load clears, so a
+        job type only counts as overloaded here if it also has jobs waiting
+        or running. Special job types, which are not dispatched via the
+        queue, are judged on latency alone.
+     */
     // Cannot be const because LoadMonitor has no const methods.
     bool
     isOverloadedWithBacklog();
