@@ -2857,8 +2857,6 @@ public:
             BEAST_EXPECT(result.error() == INVALID_ARGUMENT);
         }
 
-        // TODO: test INVALID_TXN
-
         {
             // Success
             auto const xpopJson = import::loadXpop(ImportTCAccountSet::w_seed);
