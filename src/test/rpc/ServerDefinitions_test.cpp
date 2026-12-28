@@ -207,7 +207,7 @@ public:
         using namespace test::jtx;
         Env env{*this};
 
-        auto const call = [&env](LedgerMaster& lm) {
+        auto const call = [&env](LedgerMaster& lm, Json::Value const& params) {
             Resource::Charge loadType = Resource::feeMediumBurdenRPC;
             Resource::Consumer consumer;
             RPC::JsonContext context{
@@ -221,14 +221,15 @@ public:
                  {},
                  {},
                  RPC::apiVersionIfUnspecified},
-                Json::objectValue,
+                params,
                 {}};
             return doServerDefinitions(context);
         };
 
         // Same thread first with a validated ledger, so the features cached
         // by that call must not leak into the one below.
-        auto const synced = call(env.app().getLedgerMaster());
+        auto const synced =
+            call(env.app().getLedgerMaster(), Json::objectValue);
         BEAST_EXPECT(synced.isMember(jss::features));
 
         // A LedgerMaster that has never validated a ledger.
@@ -240,12 +241,27 @@ public:
         if (!BEAST_EXPECT(lm.getValidatedLedger() == nullptr))
             return;
 
-        auto const jv = call(lm);
+        auto const jv = call(lm, Json::objectValue);
         BEAST_EXPECT(!jv.isMember(jss::error));
         BEAST_EXPECT(jv.isMember(jss::FIELDS));
         BEAST_EXPECT(!jv.isMember(jss::features));
         BEAST_EXPECT(jv[jss::hash] == getStaticServerDefinitions()[jss::hash]);
         BEAST_EXPECT(jv[jss::hash] != synced[jss::hash]);
+
+        // Polling with that hash: only the hash until a ledger is validated,
+        // then the full response with features.
+        Json::Value params = Json::objectValue;
+        params[jss::hash] = jv[jss::hash];
+
+        auto const unchanged = call(lm, params);
+        BEAST_EXPECT(unchanged[jss::hash] == jv[jss::hash]);
+        BEAST_EXPECT(!unchanged.isMember(jss::FIELDS));
+        BEAST_EXPECT(!unchanged.isMember(jss::features));
+
+        auto const changed = call(env.app().getLedgerMaster(), params);
+        BEAST_EXPECT(changed[jss::hash] == synced[jss::hash]);
+        BEAST_EXPECT(changed.isMember(jss::FIELDS));
+        BEAST_EXPECT(changed.isMember(jss::features));
     }
 
     void
