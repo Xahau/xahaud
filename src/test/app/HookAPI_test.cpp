@@ -105,7 +105,7 @@ public:
             auto tx = emitInvokeTx;
             Serializer s = tx.getSerializer();
             s.add8(0);  // invalid value
-            auto const result = api.prepare(s.slice());
+            auto const result = api.prepare(s.slice(), 1024);
             BEAST_EXPECT(result.error() == PREREQUISITE_NOT_MET);
         }
 
@@ -122,7 +122,7 @@ public:
             auto tx = emitInvokeTx;
             Serializer s = tx.getSerializer();
             s.add8(0);  // invalid value
-            auto const result = api.prepare(s.slice());
+            auto const result = api.prepare(s.slice(), 1024);
             BEAST_EXPECT(result.error() == INVALID_ARGUMENT);
         }
 
@@ -138,7 +138,7 @@ public:
             auto& api = hookCtx.api();
             auto tx = emitInvokeTx;
             Serializer s = tx.getSerializer();
-            auto const result = api.prepare(s.slice());
+            auto const result = api.prepare(s.slice(), 1024);
             BEAST_EXPECT(result.has_value());
 
             SerialIter sit(Slice(result.value().data(), result.value().size()));
@@ -154,6 +154,12 @@ public:
             auto const result2 =
                 api.emit(Slice(result.value().data(), result.value().size()));
             BEAST_EXPECT(result2.has_value());
+
+            auto const tooSmall = api.prepare(s.slice(), 1);
+            if (features[fixHookPrepareWriteLen])
+                BEAST_EXPECT(!tooSmall && tooSmall.error() == TOO_SMALL);
+            else
+                BEAST_EXPECT(tooSmall.has_value());
         }
     }
 
@@ -2291,13 +2297,12 @@ public:
         env.fund(XRP(10000), alice);
         env.close();
 
-        env(hook(
+        env(sethook(
                 alice,
                 {{
                     hso(genesis::AcceptHook),
                     hso(genesis::MintTestHook),
-                }},
-                0),
+                }}),
             fee(XRP(100)));
         env.close();
 
@@ -2509,7 +2514,7 @@ public:
         Env env{*this, features};
         env.fund(XRP(10000), alice);
         env.close();
-        env(hook(alice, {{hso(genesis::AcceptHook)}}, 0), fee(XRP(1)));
+        env(sethook(alice, {{hso(genesis::AcceptHook)}}), fee(XRP(1)));
         env.close();
 
         STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
@@ -4097,7 +4102,7 @@ public:
             ripple::sha512Half_s(ripple::Slice(wasm.data(), wasm.size()));
 
         // Set up a hook on bob (no grants)
-        env(hook(bob, {{hso(genesis::AcceptHook)}}, 0), fee(XRP(1)));
+        env(sethook(bob, {{hso(genesis::AcceptHook)}}), fee(XRP(1)));
         env.close();
 
         STTx invokeTx = STTx(ttINVOKE, [&](STObject& obj) {});
@@ -4249,8 +4254,8 @@ public:
             auto& api = hookCtx.api();
 
             // setup a hook on alice, and on claire, no grants
-            env(hook(alice, {{hso(genesis::AcceptHook)}}, 0), fee(XRP(1)));
-            env(hook(claire, {{hso(genesis::AcceptHook)}}, 0), fee(XRP(1)));
+            env(sethook(alice, {{hso(genesis::AcceptHook)}}), fee(XRP(1)));
+            env(sethook(claire, {{hso(genesis::AcceptHook)}}), fee(XRP(1)));
             env.close();
 
             // First modification
@@ -5204,6 +5209,7 @@ public:
         testGuards(features);
 
         test_prepare(features);
+        test_prepare(features - fixHookPrepareWriteLen);
         test_emit(features);
         test_emitted_txn_entry(features);
         test_etxn_burden(features);
