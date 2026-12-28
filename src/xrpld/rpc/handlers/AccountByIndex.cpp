@@ -162,17 +162,21 @@ doAccountByIndex(RPC::JsonContext& context)
         fees && fees->isFieldPresent(sfAccountCount))
         accountCount = fees->getFieldU64(sfAccountCount);
 
+    // Checked before the lookup: the index may already have moved past the
+    // ledger this response is about.
+    if (index >= accountCount)
+        return rpcError(rpcACT_NOT_FOUND);
+
+    // Read before the lookup, so that a miss is not judged against progress
+    // the index made after it.
+    auto const status = indexer.status();
     auto const account = indexer.lookup(index);
 
     if (!account)
     {
-        if (index >= accountCount)
-            return rpcError(rpcACT_NOT_FOUND);
-
         // The account exists but is not in the index. Either the index is
         // still building / lagging the validated ledger, or something is
         // inconsistent (which the indexer detects and repairs by rescanning).
-        auto const status = indexer.status();
         if (!status.built || status.indexedSeq < ledger->info().seq)
             return rpcError(rpcACT_INDEX_BUILDING);
         return rpcError(

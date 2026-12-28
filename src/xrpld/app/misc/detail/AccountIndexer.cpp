@@ -36,9 +36,11 @@
 #include <xrpl/protocol/STObject.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -78,6 +80,9 @@ constexpr LedgerIndex MaxCatchUpLedgers{2000};
 // between batches, so this bounds how long an RPC can be held off.
 constexpr std::size_t ScanBatchRows{10000};
 
+// State entries visited between checks for shutdown during a full scan.
+constexpr std::size_t ScanStopCheckInterval{4096};
+
 }  // namespace
 
 class AccountIndexerImp : public AccountIndexer
@@ -85,7 +90,10 @@ class AccountIndexerImp : public AccountIndexer
     Application& app_;
     beast::Journal const j_;
 
+    // Written only by start(). RPC and ledger threads may already be running
+    // by then, so they must not touch db_ until ready_ is set.
     std::unique_ptr<DatabaseCon> db_;
+    std::atomic<bool> ready_{false};
 
     mutable std::mutex mutex_;
     std::condition_variable wakeup_;
@@ -143,6 +151,7 @@ public:
                         << (built_ ? "built" : "not built")
                         << ", indexed through ledger " << indexedSeq_;
 
+        ready_ = true;
         thread_ = std::thread{&AccountIndexerImp::run, this};
     }
 
@@ -163,7 +172,9 @@ public:
     void
     onValidatedLedger(LedgerIndex seq) override
     {
-        if (!db_)
+        // Not conditional on ready_: a ledger validated before start() must
+        // still be recorded as the target.
+        if (!app_.config().ACCOUNT_INDEX)
             return;
         std::lock_guard lock(mutex_);
         if (seq > targetSeq_)
@@ -176,14 +187,14 @@ public:
     bool
     enabled() const override
     {
-        return db_ != nullptr;
+        return ready_;
     }
 
     Status
     status() const override
     {
         Status s;
-        s.enabled = db_ != nullptr;
+        s.enabled = ready_;
         if (!s.enabled)
             return s;
         std::lock_guard lock(mutex_);
@@ -197,7 +208,7 @@ public:
     std::optional<AccountID>
     lookup(std::uint64_t index) const override
     {
-        if (!db_)
+        if (!ready_)
             return std::nullopt;
         if (index >
             static_cast<std::uint64_t>(std::numeric_limits<long long>::max()))
@@ -315,7 +326,15 @@ private:
         soci::session& session,
         std::vector<std::pair<std::uint64_t, AccountID>> const& batch)
     {
-        std::uint64_t added = 0;
+        // Ignored inserts do not count towards total_changes(), so the
+        // difference is exactly the number of rows added.
+        auto const totalChanges = [&session] {
+            long long n = 0;
+            session << "SELECT total_changes();", soci::into(n);
+            return n;
+        };
+        auto const before = totalChanges();
+
         long long idx = 0;
         std::string hex;
         soci::statement st =
@@ -331,9 +350,8 @@ private:
             idx = static_cast<long long>(i);
             hex = strHex(acct);
             st.execute(true);
-            added += st.get_affected_rows();
         }
-        return added;
+        return static_cast<std::uint64_t>(totalChanges() - before);
     }
 
     //--------------------------------------------------------------------------
@@ -400,7 +418,7 @@ private:
             std::lock_guard lock(mutex_);
             needRescan_ = false;
             built_ = false;
-            wipe = std::exchange(wipeOnRescan_, false);
+            wipe = wipeOnRescan_;
         }
 
         std::uint64_t added = 0;
@@ -419,6 +437,8 @@ private:
                 tr.commit();
                 std::lock_guard lock(mutex_);
                 count_ = 0;
+                // Only now: if the wipe failed, the retry must repeat it.
+                wipeOnRescan_ = false;
             }
 
             std::vector<std::pair<std::uint64_t, AccountID>> batch;
@@ -429,13 +449,25 @@ private:
                     return;
                 auto db = db_->checkoutDb();
                 soci::transaction tr(*db);
-                added += insertBatch(*db, batch);
+                auto const n = insertBatch(*db, batch);
                 tr.commit();
                 batch.clear();
+                added += n;
+                // Count each batch as it is committed: the rows stay if the
+                // scan fails later, and the retry will not see them as new.
+                std::lock_guard lock(mutex_);
+                count_ += n;
             };
 
+            std::size_t visited = 0;
             for (auto const& sle : ledger->sles)
             {
+                if (++visited % ScanStopCheckInterval == 0)
+                {
+                    std::lock_guard lock(mutex_);
+                    if (shouldExit_)
+                        return true;
+                }
                 if (sle->getType() != ltACCOUNT_ROOT ||
                     !sle->isFieldPresent(sfAccountIndex))
                     continue;
@@ -444,14 +476,7 @@ private:
                     sle->getFieldU64(sfAccountIndex),
                     sle->getAccountID(sfAccount));
                 if (batch.size() >= ScanBatchRows)
-                {
                     flush();
-                    {
-                        std::lock_guard lock(mutex_);
-                        if (shouldExit_)
-                            return true;
-                    }
-                }
             }
             flush();
 
@@ -479,19 +504,19 @@ private:
             std::lock_guard lock(mutex_);
             built_ = true;
             indexedSeq_ = seq;
-            count_ += added;
         }
         JLOG(j_.info()) << "Account index: full scan of ledger " << seq
                         << " done in " << elapsed.count() << "s; " << seen
                         << " accounts seen, " << added << " new";
 
-        checkDense(*ledger);
-        return true;
+        // If the index still disagrees with the ledger straight after a full
+        // scan, back off rather than rescan in a tight loop.
+        return checkDense(*ledger);
     }
 
     /** Index the accounts created by ledgers indexedSeq_+1 .. targetSeq_
-        from their transaction metadata. Returns false to retry after a
-        backoff (only when a rescan was scheduled instead). */
+        from their transaction metadata. Any failure schedules a rescan
+        instead, so this always returns true (no backoff). */
     bool
     catchUp()
     {
@@ -513,19 +538,20 @@ private:
                 seq = indexedSeq_ + 1;
             }
 
-            auto const ledger = app_.getLedgerMaster().getLedgerBySeq(seq);
-            if (!ledger)
-            {
-                JLOG(j_.warn()) << "Account index: ledger " << seq
-                                << " unavailable; rescanning";
-                std::lock_guard lock(mutex_);
-                needRescan_ = true;
-                return true;
-            }
-
+            std::shared_ptr<Ledger const> ledger;
             std::uint64_t added = 0;
             try
             {
+                ledger = app_.getLedgerMaster().getLedgerBySeq(seq);
+                if (!ledger)
+                {
+                    JLOG(j_.warn()) << "Account index: ledger " << seq
+                                    << " unavailable; rescanning";
+                    std::lock_guard lock(mutex_);
+                    needRescan_ = true;
+                    return true;
+                }
+
                 std::vector<std::pair<std::uint64_t, AccountID>> batch;
                 for (auto const& [tx, meta] : ledger->txs)
                 {
@@ -553,12 +579,24 @@ private:
                             continue;
                         auto const& fields =
                             node.peekAtField(*fieldsName).downcast<STObject>();
-                        if (!fields.isFieldPresent(sfAccountIndex) ||
-                            !fields.isFieldPresent(sfAccount))
+                        if (!fields.isFieldPresent(sfAccount))
                             continue;
-                        batch.emplace_back(
-                            fields.getFieldU64(sfAccountIndex),
-                            fields.getAccountID(sfAccount));
+                        auto const id = fields.getAccountID(sfAccount);
+                        if (fields.isFieldPresent(sfAccountIndex))
+                        {
+                            batch.emplace_back(
+                                fields.getFieldU64(sfAccountIndex), id);
+                        }
+                        else if (kind == sfCreatedNode)
+                        {
+                            // NewFields omits fields holding their default
+                            // value, so AccountIndex 0 looks the same as no
+                            // AccountIndex at all. The state tells them apart.
+                            auto const root = ledger->read(keylet::account(id));
+                            if (root && root->isFieldPresent(sfAccountIndex))
+                                batch.emplace_back(
+                                    root->getFieldU64(sfAccountIndex), id);
+                        }
                     }
                 }
 
@@ -596,27 +634,41 @@ private:
     }
 
     /** Compare the number of indexed accounts with sfAccountCount on the
-        ledger's FeeSettings. Any disagreement schedules a rebuild. */
-    void
+        ledger's FeeSettings. Any disagreement schedules a rebuild and
+        returns false. */
+    bool
     checkDense(ReadView const& ledger)
     {
-        auto const fees = ledger.read(keylet::fees());
-        if (!fees || !fees->isFieldPresent(sfAccountCount))
-            return;
-        auto const expected = fees->getFieldU64(sfAccountCount);
+        std::uint64_t expected = 0;
+        try
+        {
+            auto const fees = ledger.read(keylet::fees());
+            if (!fees || !fees->isFieldPresent(sfAccountCount))
+                return true;
+            expected = fees->getFieldU64(sfAccountCount);
+        }
+        catch (std::exception const& e)
+        {
+            // Typically SHAMapMissingNode. Nothing to compare against.
+            JLOG(j_.warn()) << "Account index: cannot read AccountCount of "
+                            << "ledger " << ledger.info().seq << ": "
+                            << e.what();
+            return true;
+        }
 
         std::lock_guard lock(mutex_);
-        if (count_ != expected)
-        {
-            JLOG(j_.warn())
-                << "Account index: have " << count_ << " accounts but ledger "
-                << ledger.info().seq << " reports AccountCount " << expected
-                << "; scheduling rebuild";
-            needRescan_ = true;
-            // More rows than accounts means rows that should not exist.
-            if (count_ > expected)
-                wipeOnRescan_ = true;
-        }
+        if (count_ == expected)
+            return true;
+
+        JLOG(j_.warn()) << "Account index: have " << count_
+                        << " accounts but ledger " << ledger.info().seq
+                        << " reports AccountCount " << expected
+                        << "; scheduling rebuild";
+        needRescan_ = true;
+        // More rows than accounts means rows that should not exist.
+        if (count_ > expected)
+            wipeOnRescan_ = true;
+        return false;
     }
 };
 

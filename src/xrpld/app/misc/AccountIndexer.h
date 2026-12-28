@@ -35,11 +35,13 @@ class Application;
 
 /** Maintains a persistent AccountIndex -> AccountID index.
 
-    Every AccountRoot created since featureXahauGenesis carries an
-    sfAccountIndex: a dense counter (sfAccountCount on the FeeSettings
-    object) assigned at creation. Accounts are never deleted on Xahau, so
-    the mapping index -> account is immutable and append-only. That gives
-    the index two useful properties:
+    Every AccountRoot created by a Payment, Remit or Import since
+    featureXahauGenesis carries an sfAccountIndex: a dense counter
+    (sfAccountCount on the FeeSettings object) assigned at creation.
+    Accounts created any other way (e.g. by GenesisMint) have no index and
+    do not appear here. Accounts are never deleted on Xahau, so the mapping
+    index -> account is immutable and append-only. That gives the index two
+    useful properties:
 
       * a hit is always authoritative, even while the index is building;
       * a miss is only authoritative once the index has caught up with
@@ -49,7 +51,7 @@ class Application;
     built once by walking the state of a validated ledger on a background
     thread, then kept current from the metadata of each newly validated
     ledger. If a gap in locally available ledgers is detected, or the
-    highest indexed value disagrees with sfAccountCount, the index
+    number of indexed accounts disagrees with sfAccountCount, the index
     rebuilds itself from the current validated ledger.
 
     Enabled by the [account_index] config stanza.
