@@ -28,6 +28,7 @@
 #include <xrpl/resource/Fees.h>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace ripple {
 
@@ -183,6 +184,7 @@ public:
         bool fromAcquire) override
     {
         bool isNew = true;
+        TransactionAcquire::pointer oldAcquire;
 
         {
             std::lock_guard sl(mLock);
@@ -197,7 +199,7 @@ public:
             else
                 inboundSet.mSet = set;
 
-            inboundSet.mAcquire.reset();
+            oldAcquire = std::move(inboundSet.mAcquire);
         }
 
         if (isNew)
@@ -207,27 +209,34 @@ public:
     void
     newRound(std::uint32_t seq) override
     {
-        std::lock_guard lock(mLock);
+        std::vector<InboundTransactionSet> expired;
 
-        // Protect zero set from expiration
-        m_zeroSet.mSeq = seq;
-
-        if (m_seq != seq)
         {
-            m_seq = seq;
+            std::lock_guard lock(mLock);
 
-            auto it = m_map.begin();
+            // Protect zero set from expiration
+            m_zeroSet.mSeq = seq;
 
-            std::uint32_t const minSeq =
-                (seq < setKeepRounds) ? 0 : (seq - setKeepRounds);
-            std::uint32_t maxSeq = seq + setKeepRounds;
-
-            while (it != m_map.end())
+            if (m_seq != seq)
             {
-                if (it->second.mSeq < minSeq || it->second.mSeq > maxSeq)
-                    it = m_map.erase(it);
-                else
-                    ++it;
+                m_seq = seq;
+
+                auto it = m_map.begin();
+
+                std::uint32_t const minSeq =
+                    (seq < setKeepRounds) ? 0 : (seq - setKeepRounds);
+                std::uint32_t maxSeq = seq + setKeepRounds;
+
+                while (it != m_map.end())
+                {
+                    if (it->second.mSeq < minSeq || it->second.mSeq > maxSeq)
+                    {
+                        expired.push_back(std::move(it->second));
+                        it = m_map.erase(it);
+                    }
+                    else
+                        ++it;
+                }
             }
         }
     }

@@ -647,6 +647,9 @@ SHAMap::addKnownNode(
 
             if (backed_)
                 canonicalize(childHash, newNode);
+            else if (newNode->getType() == SHAMapNodeType::tnTRANSACTION_NM)
+                f_.getTreeNodeCache()->canonicalize_replace_client(
+                    childHash.as_uint256(), newNode);
 
             newNode = prevNode->canonicalizeChild(branch, std::move(newNode));
 

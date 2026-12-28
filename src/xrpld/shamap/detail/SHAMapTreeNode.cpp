@@ -42,8 +42,10 @@ SHAMapTreeNode::makeTransaction(
     SHAMapHash const& hash,
     bool hashValid)
 {
-    auto item =
-        make_shamapitem(sha512Half(HashPrefix::transactionID, data), data);
+    auto item = make_shamapitem(
+        hashValid ? hash.as_uint256()
+                  : sha512Half(HashPrefix::transactionID, data),
+        data);
 
     if (hashValid)
         return std::make_shared<SHAMapTxLeafNode>(std::move(item), 0, hash);

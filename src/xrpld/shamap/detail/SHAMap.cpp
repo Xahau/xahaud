@@ -267,6 +267,9 @@ SHAMap::checkFilter(SHAMapHash const& hash, SHAMapSyncFilter* filter) const
                     node->getType());
                 if (backed_)
                     canonicalize(hash, node);
+                else if (node->getType() == SHAMapNodeType::tnTRANSACTION_NM)
+                    f_.getTreeNodeCache()->canonicalize_replace_client(
+                        hash.as_uint256(), node);
             }
             return node;
         }
