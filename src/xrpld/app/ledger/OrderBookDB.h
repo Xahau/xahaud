@@ -59,6 +59,8 @@ public:
     getBookListeners(Book const&);
     BookListeners::pointer
     makeBookListeners(Book const&);
+    bool
+    hasListeners();
 
     // see if this txn effects any orderbook
     void

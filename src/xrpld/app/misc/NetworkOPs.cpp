@@ -3424,18 +3424,8 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
     // Ledgers are published only when they acquire sufficient validations
     // Holes are filled across connection loss or other catastrophe
 
-    std::shared_ptr<AcceptedLedger> alpAccepted =
-        app_.getAcceptedLedgerCache().fetch(lpAccepted->info().hash);
-    if (!alpAccepted)
-    {
-        alpAccepted = std::make_shared<AcceptedLedger>(lpAccepted, app_);
-        app_.getAcceptedLedgerCache().canonicalize_replace_client(
-            lpAccepted->info().hash, alpAccepted);
-    }
-
-    XRPL_ASSERT(
-        alpAccepted->getLedger().get() == lpAccepted.get(),
-        "ripple::NetworkOPsImp::pubLedger : accepted input");
+    bool const hasBookListeners = app_.getOrderBookDB().hasListeners();
+    bool needTxPublish = false;
 
     {
         JLOG(m_journal.debug())
@@ -3443,6 +3433,12 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
             << lpAccepted->info().hash;
 
         std::lock_guard sl(mSubLock);
+
+        needTxPublish = hasBookListeners ||
+            !mStreamMaps[sTransactions].empty() ||
+            !mStreamMaps[sRTTransactions].empty() || !mSubAccount.empty() ||
+            !mSubRTAccount.empty() || !mSubAccountHistory.empty() ||
+            bool(m_journal.trace());
 
         if (!mStreamMaps[sLedger].empty())
         {
@@ -3462,7 +3458,21 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
             jvObj[jss::reserve_inc] =
                 lpAccepted->fees().increment.jsonClipped();
 
-            jvObj[jss::txn_count] = Json::UInt(alpAccepted->size());
+            std::size_t txCount = 0;
+            if (auto const* ledger =
+                    dynamic_cast<Ledger const*>(lpAccepted.get()))
+            {
+                ledger->txMap().visitLeaves(
+                    [&txCount](boost::intrusive_ptr<SHAMapItem const> const&) {
+                        ++txCount;
+                    });
+            }
+            else
+            {
+                txCount = std::distance(
+                    lpAccepted->txs.begin(), lpAccepted->txs.end());
+            }
+            jvObj[jss::txn_count] = Json::UInt(txCount);
 
             if (mMode >= OperatingMode::SYNCING)
             {
@@ -3515,14 +3525,31 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
                         auto& subInfo = inner.second;
                         if (subInfo.index_->separationLedgerSeq_ == 0)
                         {
-                            subAccountHistoryStart(
-                                alpAccepted->getLedger(), subInfo);
+                            subAccountHistoryStart(lpAccepted, subInfo);
                         }
                     }
                 }
             }
         }
     }
+
+    if (!needTxPublish)
+        return;
+
+    bool const needJson = bool(m_journal.trace());
+    std::shared_ptr<AcceptedLedger> alpAccepted =
+        app_.getAcceptedLedgerCache().fetch(lpAccepted->info().hash);
+    if (!alpAccepted)
+    {
+        alpAccepted =
+            std::make_shared<AcceptedLedger>(lpAccepted, app_, needJson);
+        app_.getAcceptedLedgerCache().canonicalize_replace_client(
+            lpAccepted->info().hash, alpAccepted);
+    }
+
+    XRPL_ASSERT(
+        alpAccepted->getLedger().get() == lpAccepted.get(),
+        "ripple::NetworkOPsImp::pubLedger : accepted input");
 
     // Don't lock since pubAcceptedTransaction is locking.
     for (auto const& accTx : *alpAccepted)
