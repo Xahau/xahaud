@@ -1139,9 +1139,13 @@ Import::preclaim(PreclaimContext const& ctx)
     }
 
     if ((tt == ttSIGNER_LIST_SET || tt == ttREGULAR_KEY_SET) &&
-        ctx.view.rules().enabled(fixReduceImport) && sle)
+        ctx.view.rules().enabled(fixReduceImport) && sle &&
+        *kind != ImportKind::RelayedTicket && *kind != ImportKind::RelayedSync)
     {
-        // blackhole check
+        // blackhole check. An export coming back and a sync install no keys,
+        // and a blackholed exporter must still take those; an Import the
+        // account signs is checked whatever network it is from, since whoever
+        // blackholed it can sign for it there.
         do
         {
             // if master key is not set then it is not blackholed

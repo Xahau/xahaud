@@ -1966,6 +1966,130 @@ class Export_test : public beast::unit_test::suite
     }
 
     void
+    testBlackholedExporterUpdate()
+    {
+        testcase("blackholed exporter takes its updates back");
+        using namespace jtx;
+
+        OtherNetwork other, net1;
+        Env env{
+            *this,
+            network::makeNetworkVLConfig(
+                21337, {other.vlKeyHex(), net1.vlKeyHex()}),
+            supported_amendments() | featureExport};
+        Account const alice{"alice"}, bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+        unl::seedImportVLKeys(
+            env, {{other.vlMaster.first, 0}, {net1.vlMaster.first, 1}});
+
+        auto const nid = env.app().config().NETWORK_ID;
+        auto const a = calcAccountID(randomKeyPair(KeyType::ed25519).first);
+
+        // alice is a listed exporter with two shadow tickets, and blackholed
+        // here: no master key, regular key ACCOUNT_ONE, no signer list
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            setSignerList(view, alice.id(), signerEntries({a}));
+            for (std::uint32_t t : {7u, 8u})
+                applyExport(
+                    env,
+                    view,
+                    exportTx(env, alice.id(), payment(alice.id(), t, t, nid)));
+            auto acc =
+                std::make_shared<SLE>(*view.read(keylet::account(alice.id())));
+            acc->setFieldU32(sfFlags, acc->getFlags() | lsfDisableMaster);
+            acc->setAccountID(sfRegularKey, AccountID(1));
+            view.rawReplace(acc);
+            return true;
+        });
+        BEAST_EXPECT(!env.le(keylet::signers(alice.id())));
+
+        auto const signer = randomKeyPair(KeyType::secp256k1);
+        auto const closeTime = static_cast<std::uint32_t>(
+            env.closed()->info().closeTime.time_since_epoch().count());
+        auto const landed =
+            [&](TxType type, std::uint32_t ticket, auto&& fill) {
+                STTx tx(type, [&](STObject& o) {
+                    o[sfAccount] = alice.id();
+                    o.setFieldAmount(sfFee, XRPAmount{1000});
+                    o[sfSequence] = 0u;
+                    o[sfTicketSequence] = ticket;
+                    o[sfOperationLimit] = nid;
+                    o[sfSigningPubKey] = signer.first.slice();
+                    fill(o);
+                });
+                tx.sign(signer.first, signer.second);
+                return tx;
+            };
+        auto const update = txflags(tfExporterUpdate);
+        auto const back = [&](STTx const& tx) {
+            return import::import(alice, other.xpop(tx, 100, closeTime));
+        };
+
+        // the ledger's own SignerListSet comes back
+        env(back(landed(
+                ttSIGNER_LIST_SET,
+                7,
+                [&](STObject& o) {
+                    o[sfSignerQuorum] = 1;
+                    o.setFieldArray(sfSignerEntries, signerEntries({a}));
+                })),
+            update,
+            sig(alice),
+            seq(0u),
+            fee(drops(0)),
+            ter(tesSUCCESS));
+        BEAST_EXPECT(!env.le(keylet::shadowTicket(alice.id(), 0, 7)));
+        BEAST_EXPECT(!env.le(keylet::signers(alice.id())));
+
+        // and so does an exported SetRegularKey
+        env(back(landed(
+                ttREGULAR_KEY_SET,
+                8,
+                [&](STObject& o) { o[sfRegularKey] = a; })),
+            update,
+            sig(alice),
+            seq(0u),
+            fee(drops(0)),
+            ter(tesSUCCESS));
+        BEAST_EXPECT(!env.le(keylet::shadowTicket(alice.id(), 0, 8)));
+        BEAST_EXPECT(
+            env.le(keylet::account(alice.id()))->getAccountID(sfRegularKey) ==
+            AccountID(1));
+        // (a blackholed account's own XRPL SignerListSet / SetRegularKey
+        // Import, the one that would bring keys over, is refused: Import_test)
+
+        // nor does it let a blackholed account sign up as an exporter on
+        // another network, where whoever blackholed it can still sign
+        auto const k2 = randomKeyPair(KeyType::ed25519).first;
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            registerExportKeys(view, {k2});
+            auto acc =
+                std::make_shared<SLE>(*view.read(keylet::account(bob.id())));
+            acc->setFieldU32(sfFlags, acc->getFlags() | lsfDisableMaster);
+            acc->setAccountID(sfRegularKey, AccountID(1));
+            view.rawReplace(acc);
+            return true;
+        });
+        auto const a2 = calcAccountID(k2);
+        STTx list(ttSIGNER_LIST_SET, [&](STObject& o) {
+            o[sfAccount] = bob.id();
+            o.setFieldAmount(sfFee, XRPAmount{1000});
+            o[sfSequence] = 2;
+            o[sfOperationLimit] = nid;
+            o[sfSigningPubKey] = bob.pk().slice();
+            o[sfSignerQuorum] = 1;
+            o.setFieldArray(sfSignerEntries, signerEntries({a2}));
+        });
+        list.sign(bob.pk(), bob.sk());
+        env(import::import(bob, net1.xpop(list, 105, closeTime)),
+            sig(bob),
+            fee(env.current()->fees().base * 10),
+            ter(tefIMPORT_BLACKHOLED));
+        BEAST_EXPECT(!env.le(keylet::exporter(bob.id(), 1)));
+    }
+
+    void
     testNetworks()
     {
         testcase("other networks");
@@ -2919,6 +3043,7 @@ public:
         testAutomatic();
         testBackstop();
         testExporterUpdateImport();
+        testBlackholedExporterUpdate();
         testNetworks();
         testSetupOtherNetwork();
         testProofOtherNetwork();
