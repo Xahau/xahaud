@@ -710,13 +710,27 @@ private:
                 return;
             if (cookie == cookieHeader_ && !headerAsked_.count(info.seq))
                 return;
-            std::size_t bare = 0;
-            for (auto const& e : ledgers_)
-                if (e.second.vals.size() == 0)
-                    ++bare;
-            if (bare >= retain_ ||
-                (cfg_.maxLedgers && ledgers_.size() >= cfg_.maxLedgers))
+            if (cfg_.maxLedgers && ledgers_.size() >= cfg_.maxLedgers)
                 return;
+            // No more headers without a validation than one backfill asks
+            // for. The oldest goes first: after a reconnect those are the
+            // last session's, and must not keep this one's out.
+            std::size_t bare = 0;
+            auto oldest = ledgers_.end();
+            for (auto e = ledgers_.begin(); e != ledgers_.end(); ++e)
+                if (e->second.vals.size() == 0)
+                {
+                    ++bare;
+                    if (oldest == ledgers_.end() ||
+                        e->second.seq < oldest->second.seq)
+                        oldest = e;
+                }
+            if (bare >= retain_)
+            {
+                if (oldest->second.seq >= info.seq)
+                    return;
+                ledgers_.erase(oldest);
+            }
             it = ledgers_.emplace(h, Ledger{}).first;
             it->second.seq = info.seq;
         }
@@ -780,8 +794,6 @@ private:
     void
     onLedgerData(protocol::TMLedgerData const& m)
     {
-        if (m.has_error())
-            return;
         if (m.type() == protocol::liBASE)
         {
             onBase(m);

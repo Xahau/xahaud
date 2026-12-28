@@ -447,11 +447,11 @@ class Ingest_test : public beast::unit_test::suite
             }
         }
 
-        // One sample a minute, by this network's clock: until it has
+        // One sample per spacing, by this network's clock: until it has
         // passed nothing is taken, not the whole tree of the ledger
         // recorded (that ledger has closed, and nothing the record keeps
         // would change) and not a newer ledger. Refused from the envelope
-        // alone, and not as malformed: the same proof is good in a minute.
+        // alone, and not as malformed: the same proof is good later.
         auto const full = OtherNetwork::proof(l1, l1.inner);
         auto const l2 = other.ledger(l1.info, closeTime + 4, fees);
         auto const p2 = OtherNetwork::proof(l2, l2.inner);
@@ -579,13 +579,13 @@ class Ingest_test : public beast::unit_test::suite
                 "invalidTransaction");
         }
 
-        // The minute over, the record is open again, to a newer ledger
+        // The spacing over, the record is open again, to a newer ledger
         // only.
         std::vector<std::pair<std::int64_t, int>> dear(40, {5'000, 0});
         auto const l3 = other.ledger(l2.info, closeTime + 8, dear);
         auto const p3 = OtherNetwork::proof(l3, l3.inner);
-        auto const minute = std::chrono::seconds{2 * Ingest::spacing};
-        env.close(minute);
+        auto const spaced = std::chrono::seconds{2 * Ingest::spacing};
+        env.close(spaced);
         BEAST_EXPECT(submit(env, *ingest(env, 100, full)) == "tefPAST_SEQ");
 
         // The fullest proof is the sample. While the ledger a proof was
@@ -601,7 +601,7 @@ class Ingest_test : public beast::unit_test::suite
         BEAST_EXPECT(submit(env, *ingest(env, 102, p3)) == "tefALREADY");
         // Both went into the set, and the set applies the fullest first:
         // that one lands and the other is refused for counting no more, so
-        // a closed ledger holds one proof a minute and no more.
+        // a closed ledger holds one proof per spacing and no more.
         env.close();
         BEAST_EXPECT(inLedger(full2) && !inLedger(thin2));
         sle = feeObj();
@@ -614,7 +614,7 @@ class Ingest_test : public beast::unit_test::suite
         }
 
         // newer ledgers fold the recorded median into the unit, one behind
-        env.close(minute);
+        env.close(spaced);
         BEAST_EXPECT(submit(env, *ingest(env, 102, p3)) == "tesSUCCESS");
         env.close();
         sle = feeObj();
@@ -628,7 +628,7 @@ class Ingest_test : public beast::unit_test::suite
 
         // Strictly newer, always: not an older ledger, and not the one
         // recorded, which is the very transaction that recorded it
-        env.close(minute);
+        env.close(spaced);
         BEAST_EXPECT(submit(env, *ingest(env, 101, p2)) == "tefPAST_SEQ");
         BEAST_EXPECT(submit(env, *ingest(env, 102, p3)) == "tefPAST_SEQ");
         BEAST_EXPECT(applyDirect(env, *ingest(env, 102, p3)) == tefPAST_SEQ);

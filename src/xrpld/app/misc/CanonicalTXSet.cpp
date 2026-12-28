@@ -61,7 +61,7 @@ CanonicalTXSet::makeKey(
     uint256 const& id)
 {
     // featureExport: a proof of fees (ttINGEST) has no account, Sequence
-    // or Time to be ordered by, only a rival for the one record a minute
+    // or Time to be ordered by, only a rival for the one record per spacing
     // (see Ingest.h). It takes the same place by the complement of the
     // leaves it counts, so that a set applies the fullest first and that
     // is the one that lands. The count is the envelope's own field: nothing
