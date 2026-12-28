@@ -28,6 +28,7 @@
 #include <boost/filesystem.hpp>
 #include <boost/format.hpp>
 
+#include <cctype>
 #include <fstream>
 #include <iostream>
 #include <regex>
@@ -617,8 +618,18 @@ main
             std::string lower = key;
             for (auto& ch : lower)
                 ch = std::tolower(static_cast<unsigned char>(ch));
-            Config c;
-            BEAST_EXPECT(load(c, key + " 1\n" + lower + " 2") != "");
+            // a line without an id names the XRPL (0), so it conflicts too
+            for (auto const& lines :
+                 {key + " 1\n" + lower + " 2",
+                  key + " 1\n" + key + " 2",
+                  key + "\n" + key + " 1",
+                  key + " 1\n" + lower})
+            {
+                Config c;
+                BEAST_EXPECT(
+                    load(c, lines).find("listed for two different networks") !=
+                    std::string::npos);
+            }
             Config d;
             BEAST_EXPECT(load(d, key + " 1\n" + lower + " 1") == "");
             BEAST_EXPECT(d.IMPORT_VL_KEYS.size() == 2);
