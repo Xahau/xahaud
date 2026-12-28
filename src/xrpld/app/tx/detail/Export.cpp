@@ -761,13 +761,12 @@ Export::prepare(
     STObject& inner)
 {
     // The destination: the NetworkID the hook gave, none meaning the XRPL
-    // (0), unless exactly one other network is known here at all (one
-    // trusted import VL key), in which case none means that one. It stays
-    // on the transaction until the export applies, which records it
-    // (RemoteNetworkID) and takes it off again for networks of 1024 and
-    // below, where the field is not allowed.
+    // (0), unless the UNLReport's import VL keys name exactly one network, in
+    // which case none means that one. It stays on the transaction until the
+    // export applies, which records it (RemoteNetworkID) and takes it off
+    // again for networks of 1024 and below, where the field is not allowed.
     if (!inner.isFieldPresent(sfNetworkID))
-        if (auto const sole = Import::soleNetwork(config, view); sole != 0)
+        if (auto const sole = Import::soleNetwork(view); sole != 0)
             inner[sfNetworkID] = sole;
     auto const dest = destination(inner);
 

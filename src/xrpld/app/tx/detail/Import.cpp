@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <charconv>
 #include <iostream>
+#include <set>
 #include <vector>
 
 namespace ripple {
@@ -1249,19 +1250,27 @@ Import::preclaim(PreclaimContext const& ctx)
 }
 
 std::uint32_t
-Import::soleNetwork(Config const& config, ReadView const& view)
+Import::soleNetwork(ReadView const& view)
 {
-    std::map<PublicKey, std::uint32_t> keys;
-    for (auto const& [hex, pk] : config.IMPORT_VL_KEYS)
-        keys.emplace(pk, config.importVLNetwork(hex));
+    std::set<std::uint32_t> networks;
     if (auto const unl = view.read(keylet::UNLReport());
         unl && unl->isFieldPresent(sfImportVLKeys))
         for (auto const& k : unl->getFieldArray(sfImportVLKeys))
             if (publicKeyType(k[sfPublicKey]))
-                keys.emplace(
-                    PublicKey(k[sfPublicKey]),
-                    k[~sfRemoteNetworkID].value_or(0));
-    return keys.size() == 1 ? keys.begin()->second : 0;
+                networks.insert(k[~sfRemoteNetworkID].value_or(0));
+    return networks.size() == 1 ? *networks.begin() : 0;
+}
+
+std::optional<std::uint32_t>
+Import::vlNetwork(ReadView const& view, PublicKey const& pk)
+{
+    if (auto const unl = view.read(keylet::UNLReport());
+        unl && unl->isFieldPresent(sfImportVLKeys))
+        for (auto const& k : unl->getFieldArray(sfImportVLKeys))
+            if (publicKeyType(k[sfPublicKey]) &&
+                PublicKey(k[sfPublicKey]) == pk)
+                return k[~sfRemoteNetworkID].value_or(0);
+    return std::nullopt;
 }
 
 std::optional<std::uint32_t>
@@ -1270,16 +1279,25 @@ Import::vlNetwork(
     ReadView const& view,
     std::string const& pkHex)
 {
-    if (config.IMPORT_VL_KEYS.count(pkHex))
-        return config.importVLNetwork(pkHex);
+    bool const exportOn = view.rules().enabled(featureExport);
+    // Before the amendment the config decides, as it always did: an exact
+    // match is the XRPL. A key the config gives another network is not
+    // vouched for by it.
+    if (!exportOn && config.IMPORT_VL_KEYS.count(pkHex) &&
+        config.importVLNetwork(pkHex) == 0)
+        return 0;
     auto const raw = strUnHex(pkHex);
     if (!raw || !publicKeyType(makeSlice(*raw)))
         return std::nullopt;
     PublicKey const pk(makeSlice(*raw));
-    if (auto const unl = view.read(keylet::UNLReport()))
-        for (auto const& k : unl->getFieldArray(sfImportVLKeys))
-            if (PublicKey(k[sfPublicKey]) == pk)
-                return k[~sfRemoteNetworkID].value_or(0);
+    if (auto const n = vlNetwork(view, pk))
+        return n;
+    // The ledger decides the network of a key it knows; the config alone
+    // vouches only for the XRPL, by key value whatever the spelling.
+    if (exportOn)
+        for (auto const& [hex, k] : config.IMPORT_VL_KEYS)
+            if (k == pk && config.importVLNetwork(hex) == 0)
+                return 0;
     return std::nullopt;
 }
 

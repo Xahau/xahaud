@@ -519,7 +519,9 @@ Ingest::preclaim(PreclaimContext const& ctx)
     if (auto const vl = ctx.view.read(keylet::import_vlseq(x->vlKey));
         vl && (*vl)[sfImportSequence] > x->vlSeq)
         return tefPAST_IMPORT_VL_SEQ;
-    if (Import::vlNetwork(ctx.app.config(), ctx.view, strHex(x->vlKey)) != nid)
+    // The ledger only: every node applies an Ingest, so what a node's own
+    // config says must not decide it.
+    if (Import::vlNetwork(ctx.view, x->vlKey) != nid)
         return telIMPORT_VL_KEY_NOT_RECOGNISED;
     return tesSUCCESS;
 }
