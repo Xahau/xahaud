@@ -517,7 +517,9 @@ doServerDefinitions(RPC::JsonContext& context)
             return RPC::invalid_field_error(jss::hash);
     }
 
-    uint32_t curLgrSeq = context.ledgerMaster.getValidatedLedger()->info().seq;
+    // null until a ledger is validated (a node that has not synced)
+    auto const validated = context.ledgerMaster.getValidatedLedger();
+    uint32_t const curLgrSeq = validated ? validated->info().seq : 0;
 
     // static values used for cache
     static thread_local uint32_t lastGenerated =
@@ -530,11 +532,11 @@ doServerDefinitions(RPC::JsonContext& context)
 
     // if a flag ledger has passed since it was last generated, regenerate it,
     // update the cache above
-    if (curLgrSeq > ((lastGenerated >> 8) + 1) << 8 || lastGenerated == 0)
+    if (validated &&
+        (curLgrSeq > ((lastGenerated >> 8) + 1) << 8 || lastGenerated == 0))
     {
-        majorityAmendments_t majorities;
-        if (auto const valLedger = context.ledgerMaster.getValidatedLedger())
-            majorities = getMajorityAmendments(*valLedger);
+        majorityAmendments_t const majorities =
+            getMajorityAmendments(*validated);
         auto& table = context.app.getAmendmentTable();
         bool const isAdmin = true;
         auto features = table.getJson(isAdmin);
@@ -571,8 +573,10 @@ doServerDefinitions(RPC::JsonContext& context)
 
     static const Definitions defs{};
 
-    // the hash is the xor of the two parts
-    uint256 retHash = lastFeatureHash ^ defs.getHash();
+    // the hash is the xor of the two parts (the definitions alone while
+    // there are no features, see below)
+    uint256 const retHash =
+        validated ? lastFeatureHash ^ defs.getHash() : defs.getHash();
 
     if (reqHash == retHash)
     {
@@ -584,7 +588,11 @@ doServerDefinitions(RPC::JsonContext& context)
     // definitions
     Json::Value ret = defs();
     ret[jss::hash] = to_string(retHash);
-    ret[jss::features] = lastFeatures;
+    // features depends on the validated ledger (enabled amendments,
+    // majorities), so it is not set until a ledger is validated: absent means
+    // unknown, not none enabled.
+    if (validated)
+        ret[jss::features] = lastFeatures;
 
     return ret;
 }
