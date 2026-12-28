@@ -25,7 +25,9 @@
 #include <boost/filesystem.hpp>
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <fstream>
+#include <set>
 #include <thread>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -113,6 +115,33 @@ class MmapBackend_test : public TestBase
         out.put(static_cast<char>(bytes[pos] ^ 0x5a));
     }
 
+    // Put a reference that is nowhere near the data file in the first empty
+    // slot of the first index table.
+    void
+    plantWildReference(std::string const& idxPath)
+    {
+        std::fstream idx(
+            idxPath, std::ios::binary | std::ios::in | std::ios::out);
+        // The table starts at 1 MiB; a slot is tag:u64 ref:u64
+        std::streamoff pos = 1024 * 1024;
+        std::uint64_t slot[2];
+        for (;; pos += sizeof(slot))
+        {
+            idx.seekg(pos);
+            idx.read(reinterpret_cast<char*>(slot), sizeof(slot));
+            if (!BEAST_EXPECT(idx.good()))
+                return;
+            if (slot[1] == 0)
+                break;
+        }
+        // 8-byte aligned, and wraps around when a header size is added
+        slot[1] = ~std::uint64_t{7};
+        idx.seekp(pos);
+        idx.write(reinterpret_cast<char const*>(slot), sizeof(slot));
+        idx.close();
+        BEAST_EXPECT(!idx.fail());
+    }
+
 public:
     void
     testGrowth()
@@ -177,6 +206,41 @@ public:
             fetchCopyOfBatch(*backend, &copy, absent);
             BEAST_EXPECT(areBatchesEqual(absent, copy));
         }
+    }
+
+    void
+    testGrowthDuringForEach()
+    {
+        testcase("index growth during for_each");
+
+        DummyScheduler scheduler;
+        test::SuiteJournal journal("MmapBackend_test", *this);
+        beast::temp_dir dir;
+        auto backend = makeBackend(makeParams(dir.path()), scheduler, journal);
+
+        // Few enough objects that the initial index has not grown yet.
+        auto const before = createPredictableBatch(400, 21);
+        auto const during = createPredictableBatch(4000, 22);
+        storeBatch(*backend, before);
+
+        // The maintenance thread can replace the index during a walk, for
+        // example to catch up on growth right after open(). Force that from
+        // the callback: these stores only return once the index has grown,
+        // and the commit then disposes of the tables that were replaced.
+        std::set<uint256> seen;
+        backend->for_each([&](std::shared_ptr<NodeObject> object) {
+            if (seen.empty())
+            {
+                storeBatch(*backend, during);
+                BEAST_EXPECT(backend->syncDurable());
+            }
+            seen.insert(object->getHash());
+        });
+        for (auto const& object : before)
+            BEAST_EXPECT(seen.count(object->getHash()) == 1);
+
+        BEAST_EXPECT(backend->syncDurable());
+        BEAST_EXPECT(countObjects(*backend) == before.size() + during.size());
     }
 
     void
@@ -305,6 +369,8 @@ public:
         for (int i = 0; i < 10; ++i)
             damageRecord(datPath, uncommitted[i]);
         damageRecord(datPath, committed[0]);
+        // And leave a slot of garbage in the index.
+        plantWildReference(crashed.file("mmap.idx"));
 
         auto const params = makeParams(crashed.path());
         auto const checkRecovered = [&](Backend& backend) {
@@ -460,6 +526,7 @@ public:
     run() override
     {
         testGrowth();
+        testGrowthDuringForEach();
         testConcurrency();
         testRecovery();
         testLifecycle();

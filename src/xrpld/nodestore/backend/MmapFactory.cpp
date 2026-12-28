@@ -77,6 +77,7 @@
 #include <xrpld/nodestore/detail/codec.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/contract.h>
+#include <xrpl/basics/scope.h>
 #include <xrpl/beast/core/CurrentThreadName.h>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -380,6 +381,8 @@ class MmapBackend : public Backend
     std::atomic<Table*> table_{nullptr};
     std::vector<std::unique_ptr<Table>> tables_;
     std::vector<Table*> retired_;
+    // for_each() calls in progress. Retired tables are not punched meanwhile.
+    std::size_t walkers_ = 0;
     std::uint64_t count_ = 0;
     struct Rebuild
     {
@@ -669,9 +672,20 @@ public:
     {
         // Walks the index, not the log: after an unclean shutdown the log
         // can hold torn records that only the index knows to skip.
-        Table const* const t = table_.load(std::memory_order_acquire);
-        if (t == nullptr)
-            return;
+        Table const* t;
+        {
+            std::lock_guard lock(writeMutex_);
+            t = table_.load(std::memory_order_relaxed);
+            if (t == nullptr)
+                return;
+            // The maintenance thread can replace this table at any time.
+            // Keep it from being punched before the walk is over.
+            ++walkers_;
+        }
+        scope_exit const walkDone([this]() noexcept {
+            std::lock_guard lock(writeMutex_);
+            --walkers_;
+        });
         for (std::uint64_t i = 0; i < t->nslots; ++i)
         {
             auto const ref = t->ref(i);
@@ -982,9 +996,11 @@ private:
         if (allocEnd > kMaxSegments * segSize_)
             Throw<std::runtime_error>(
                 "mmap nodestore: database in " + name_ + " is damaged");
-        if (fileSize(datFd_) < allocEnd &&
-            ::ftruncate(datFd_, static_cast<off_t>(allocEnd)) != 0)
-            throwErrno("ftruncate");
+        // The superblock can reach the disk before the file's new size does.
+        // Reserve the space again rather than leave a hole that could raise
+        // SIGBUS on a full disk.
+        if (auto const size = fileSize(datFd_); size < allocEnd)
+            preallocate(datFd_, size, allocEnd - size);
         mapSegments(allocEnd);
 
         // Drop whatever is not the live table: older generations that were
@@ -1043,6 +1059,17 @@ private:
         table_.store(table.get(), std::memory_order_release);
         tables_.push_back(std::move(table));
 
+        if (!clean)
+        {
+            // The records kept and the slots retired above may exist only in
+            // the page cache. The superblock written below vouches for them,
+            // so they have to be durable first, as in commit().
+            syncFd(datFd_);
+            auto const& live = *tables_.back();
+            if (::msync(live.words, live.bytes, MS_SYNC) != 0)
+                throwErrno("msync index");
+        }
+
         // From here on the files are "in use": record that before anything
         // is written, so that a crash is recognized as one.
         committed_ = sb;
@@ -1064,10 +1091,14 @@ private:
         if (ref < kDataStart || (ref & 7) != 0 ||
             ref + sizeof(RecHdr) > allocEnd)
             return 0;
+        // Checked before segs_ is indexed: for a ref close to 2^64 the sum
+        // above wraps around, and this is what rejects it.
         auto const segOff = ref & segMask_;
+        if (segOff + sizeof(RecHdr) > segSize_)
+            return 0;
         std::uint8_t const* const base =
             segs_[ref >> segShift_].load(std::memory_order_acquire);
-        if (base == nullptr || segOff + sizeof(RecHdr) > segSize_)
+        if (base == nullptr)
             return 0;
         RecHdr hdr;
         std::memcpy(&hdr, base + segOff, sizeof(hdr));
@@ -1414,7 +1445,10 @@ private:
                 return;
             tail = tail_.load(std::memory_order_relaxed);
             count = count_;
-            retired = retired_;
+            // A for_each() that starts later walks the live table, so it is
+            // enough to look for one here.
+            if (walkers_ == 0)
+                retired = retired_;
             if (!clean && retired.empty() && committed_.tail == tail &&
                 committed_.count == count &&
                 committed_.tableOff == table->fileOff)
@@ -1604,7 +1638,19 @@ private:
 
             try
             {
-                topUp();
+                // Without space for new data, what is already stored still
+                // has to be committed, and writers waiting for the index to
+                // grow still have to get an answer. Report the failure last.
+                std::exception_ptr topUpFailure;
+                try
+                {
+                    topUp();
+                }
+                catch (std::exception const&)
+                {
+                    topUpFailure = std::current_exception();
+                }
+
                 while (!stopping_ && clock::now() >= retryGrowAt &&
                        wantRebuild())
                 {
@@ -1644,6 +1690,8 @@ private:
                         commit(false);
                 }
                 commitIfDue();
+                if (topUpFailure)
+                    std::rethrow_exception(topUpFailure);
             }
             catch (std::exception const& e)
             {
