@@ -488,6 +488,58 @@ port_wss_admin
     }
 
     void
+    testLiteMode()
+    {
+        testcase("lite_mode");
+
+        {
+            Config c;
+            c.loadFromString("");
+            BEAST_EXPECT(!c.liteMode());
+        }
+
+        // Implies the null node store and no pathfinding.
+        {
+            Config c;
+            c.loadFromString("[lite_mode]\n1\n\n[path_search_max]\n5\n");
+            BEAST_EXPECT(c.liteMode());
+            BEAST_EXPECT(c.LITE_DISCOVER);
+            BEAST_EXPECT(c.LITE_WATCH.empty());
+            BEAST_EXPECT(c.nullBackend());
+            BEAST_EXPECT(c.PATH_SEARCH_MAX == 0);
+        }
+
+        {
+            Config c;
+            c.loadFromString(
+                "[lite_mode]\n1\n\n[lite_discover]\n0\n\n[lite_watch]\n" +
+                std::string(64, 'A') + "\n\n[node_db]\ntype=rwdb\n");
+            BEAST_EXPECT(!c.LITE_DISCOVER);
+            BEAST_EXPECT(c.LITE_WATCH.size() == 1);
+        }
+
+        auto const rejects = [this](std::string const& extra, bool standalone) {
+            Config c;
+            c.setupControl(true, true, standalone);
+            try
+            {
+                c.loadFromString("[lite_mode]\n1\n\n" + extra);
+                fail();
+            }
+            catch (std::runtime_error const&)
+            {
+                pass();
+            }
+        };
+        rejects("", true);
+        rejects("[node_db]\ntype=NuDB\npath=main\n", false);
+        rejects("[validation_seed]\nseed\n", false);
+        rejects("[validator_token]\ntoken\n", false);
+        rejects("[ledger_replay]\n1\n", false);
+        rejects("[lite_watch]\nnot a key\n", false);
+    }
+
+    void
     testLegacyGetObjectByHash()
     {
         testcase("legacy_get_object_by_hash");
@@ -1871,6 +1923,7 @@ r.ripple.com:51235
         testNetworkID();
         testEarlyManifestSync();
         testUdpHighway();
+        testLiteMode();
         testLegacyGetObjectByHash();
     }
 };

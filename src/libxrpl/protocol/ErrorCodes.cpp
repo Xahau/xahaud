@@ -116,6 +116,7 @@ constexpr static ErrorInfo unorderedErrorInfos[]{
     {rpcTX_SIGNED,              "transactionSigned",    "Transaction should not be signed.", 400},
     {rpcENTRY_NOT_FOUND,        "entryNotFound",        "Entry not found.", 400},
     {rpcUNEXPECTED_LEDGER_TYPE, "unexpectedLedgerType", "Unexpected ledger type.", 400},
+    {rpcLITE_NOT_WATCHED,       "liteNotWatched",       "This lite node does not watch that ledger object; add it with lite_watch.", 404},
 };
 // clang-format on
 
