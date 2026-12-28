@@ -63,11 +63,13 @@ public:
             Json::Value lines{
                 env.rpc("json", "account_lines", to_string(account_gw))};
             auto const& gline0 = lines[jss::result][jss::lines][0u];
+            BEAST_EXPECT(gline0.isMember(jss::no_ripple) == SetOrClear);
             BEAST_EXPECT(gline0[jss::no_ripple].asBool() == SetOrClear);
 
             // Check no-ripple peer flag on destination 'alice'
             lines = env.rpc("json", "account_lines", to_string(account_alice));
             auto const& aline0 = lines[jss::result][jss::lines][0u];
+            BEAST_EXPECT(aline0.isMember(jss::no_ripple_peer) == SetOrClear);
             BEAST_EXPECT(aline0[jss::no_ripple_peer].asBool() == SetOrClear);
         }
     }
