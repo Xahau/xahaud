@@ -1790,7 +1790,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
             else if (e.result == tefPAST_SEQ)
             {
                 // duplicate or conflict
-                JLOG(m_journal.info()) << "Transaction is obsolete";
+                JLOG(m_journal.debug()) << "Transaction is obsolete";
                 e.transaction->setStatus(OBSOLETE);
             }
             else if (e.result == terQUEUED)
