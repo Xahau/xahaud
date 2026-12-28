@@ -36,20 +36,22 @@ namespace ripple {
 
 namespace {
 
+// JSONTxSignatures.cpp has like helpers in its own unnamed namespace. A unity
+// build can put both files in one translation unit, so the names here differ.
 [[noreturn]] void
-fail(std::string const& why)
+deny(std::string const& why)
 {
     Throw<std::runtime_error>("creditnote: " + why);
 }
 
 constexpr bool
-digit(char c)
+isNum(char c)
 {
     return c >= '0' && c <= '9';
 }
 
 constexpr bool
-space(char c)
+blank(char c)
 {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
@@ -70,7 +72,7 @@ struct Val
 // the document - one object, printable ASCII, no escapes, no duplicates,
 // bounded integers - so this reader's job is shape, not sanitation; it still
 // refuses anything outside that language rather than assume it.
-class Reader
+class Parser
 {
     std::string_view s_;
     std::size_t p_ = 0;
@@ -78,7 +80,7 @@ class Reader
     void
     skip()
     {
-        while (p_ < s_.size() && space(s_[p_]))
+        while (p_ < s_.size() && blank(s_[p_]))
             ++p_;
     }
 
@@ -86,7 +88,7 @@ class Reader
     peek() const
     {
         if (p_ >= s_.size())
-            fail("unexpected end of note");
+            deny("unexpected end of note");
         return s_[p_];
     }
 
@@ -94,7 +96,7 @@ class Reader
     expect(char c, char const* what)
     {
         if (peek() != c)
-            fail(what);
+            deny(what);
         ++p_;
     }
 
@@ -106,12 +108,12 @@ class Reader
         for (;;)
         {
             if (p_ >= s_.size())
-                fail("unterminated string");
+                deny("unterminated string");
             auto const c = static_cast<unsigned char>(s_[p_]);
             if (c == '"')
                 break;
             if (c == '\\' || c < 0x20 || c > 0x7E)
-                fail("strings are printable ASCII without escapes");
+                deny("strings are printable ASCII without escapes");
             ++p_;
         }
         std::string r(s_.substr(b, p_ - b));
@@ -125,21 +127,21 @@ class Reader
         std::size_t const b = p_;
         if (peek() == '-')
             ++p_;
-        if (!digit(peek()))
-            fail("malformed number");
+        if (!isNum(peek()))
+            deny("malformed number");
         if (s_[p_] == '0')
         {
             ++p_;
-            if (p_ < s_.size() && digit(s_[p_]))
-                fail("malformed number");
+            if (p_ < s_.size() && isNum(s_[p_]))
+                deny("malformed number");
         }
         else
         {
-            while (p_ < s_.size() && digit(s_[p_]))
+            while (p_ < s_.size() && isNum(s_[p_]))
                 ++p_;
         }
         if (p_ < s_.size() && (s_[p_] == '.' || s_[p_] == 'e' || s_[p_] == 'E'))
-            fail("numbers are integers");
+            deny("numbers are integers");
         return std::string(s_.substr(b, p_ - b));
     }
 
@@ -157,13 +159,13 @@ class Reader
             v.text = string();
             return v;
         }
-        if (c == '-' || digit(c))
+        if (c == '-' || isNum(c))
         {
             v.kind = Val::Kind::number;
             v.text = number();
             return v;
         }
-        fail("unexpected token");
+        deny("unexpected token");
     }
 
     Val
@@ -171,7 +173,7 @@ class Reader
     {
         // the note, and at most one object inside it (an issued Amount)
         if (depth > 2)
-            fail("nested too deeply");
+            deny("nested too deeply");
 
         Val v;
         v.kind = Val::Kind::object;
@@ -187,7 +189,7 @@ class Reader
             skip();
             auto key = string();
             if (std::find(v.keys.begin(), v.keys.end(), key) != v.keys.end())
-                fail("duplicate member " + key);
+                deny("duplicate member " + key);
             skip();
             expect(':', "expected ':'");
             v.items.push_back(value(depth));
@@ -204,12 +206,12 @@ class Reader
                 ++p_;
                 return v;
             }
-            fail("expected ',' or '}'");
+            deny("expected ',' or '}'");
         }
     }
 
 public:
-    explicit Reader(std::string_view s) : s_(s)
+    explicit Parser(std::string_view s) : s_(s)
     {
     }
 
@@ -218,11 +220,11 @@ public:
     {
         skip();
         if (p_ >= s_.size() || s_[p_] != '{')
-            fail("a note is a JSON object");
+            deny("a note is a JSON object");
         auto root = object(1);
         skip();
         if (p_ != s_.size())
-            fail("trailing data after note");
+            deny("trailing data after note");
         return root;
     }
 };
@@ -233,7 +235,7 @@ member(Val const& obj, std::string_view key)
     for (std::size_t i = 0; i < obj.keys.size(); ++i)
         if (obj.keys[i] == key)
             return obj.items[i];
-    fail("missing " + std::string(key));
+    deny("missing " + std::string(key));
 }
 
 std::string const&
@@ -241,7 +243,7 @@ str(Val const& obj, std::string_view key)
 {
     auto const& v = member(obj, key);
     if (v.kind != Val::Kind::string)
-        fail(std::string(key) + " must be a string");
+        deny(std::string(key) + " must be a string");
     return v.text;
 }
 
@@ -251,9 +253,9 @@ std::uint64_t
 unsignedValue(Val const& v, std::string_view key)
 {
     if (v.kind != Val::Kind::number)
-        fail(std::string(key) + " must be a bare integer");
+        deny(std::string(key) + " must be a bare integer");
     if (v.text.empty() || v.text[0] == '-')
-        fail(std::string(key) + " must not be negative");
+        deny(std::string(key) + " must not be negative");
     std::uint64_t n = 0;
     for (char const c : v.text)
         n = n * 10 + static_cast<std::uint64_t>(c - '0');
@@ -268,13 +270,13 @@ CreditNote
 parseCreditNote(std::string_view raw)
 {
     if (raw.size() > maxCreditNoteBytes)
-        fail("note too large");
+        deny("note too large");
 
     // The note is a JsonTx document first: same character set, integer
     // rules and bounds as a plaintext-signed transaction preimage.
     jsontx_strict(raw);
 
-    auto const root = Reader(raw).parse();
+    auto const root = Parser(raw).parse();
 
     static constexpr std::array<std::string_view, 6> allowed{
         "NetworkID", "Account", "Amount", "IssueTime", "Expiration", "Bearer"};
@@ -282,18 +284,18 @@ parseCreditNote(std::string_view raw)
     // Exactly the six, each exactly once (the reader refused duplicates).
     // Anything else - including a TransactionType - is not a note.
     if (root.keys.size() != allowed.size())
-        fail(
+        deny(
             "a note has exactly NetworkID, Account, Amount, IssueTime, "
             "Expiration and Bearer");
     for (auto const& k : root.keys)
         if (std::find(allowed.begin(), allowed.end(), k) == allowed.end())
-            fail("unknown member " + k);
+            deny("unknown member " + k);
 
     std::uint32_t networkID;
     {
         auto const n = unsignedValue(member(root, "NetworkID"), "NetworkID");
         if (n > std::numeric_limits<std::uint32_t>::max())
-            fail("NetworkID out of range");
+            deny("NetworkID out of range");
         networkID = static_cast<std::uint32_t>(n);
     }
 
@@ -301,7 +303,7 @@ parseCreditNote(std::string_view raw)
     {
         auto const id = parseBase58<AccountID>(str(root, "Account"));
         if (!id || *id == noAccount() || isXRP(*id))
-            fail("Account is not an r-address");
+            deny("Account is not an r-address");
         account = *id;
     }
 
@@ -318,18 +320,18 @@ parseCreditNote(std::string_view raw)
         else if (a.kind == Val::Kind::object)
         {
             if (a.keys.size() != 3)
-                fail(
+                deny(
                     "an issued Amount has exactly currency, issuer and "
                     "value");
 
             Currency currency;
             if (!to_currency(currency, str(a, "currency")) || isXRP(currency) ||
                 isBadCurrency(currency))
-                fail("bad currency");
+                deny("bad currency");
 
             auto const issuer = parseBase58<AccountID>(str(a, "issuer"));
             if (!issuer || *issuer == noAccount() || isXRP(*issuer))
-                fail("issuer is not an r-address");
+                deny("issuer is not an r-address");
 
             try
             {
@@ -338,25 +340,25 @@ parseCreditNote(std::string_view raw)
             }
             catch (std::exception const&)
             {
-                fail("bad value");
+                deny("bad value");
             }
         }
         else
         {
-            fail("Amount is drops or an issued amount");
+            deny("Amount is drops or an issued amount");
         }
 
         if (amount.signum() <= 0 || !isLegalNet(amount))
-            fail("Amount must be positive");
+            deny("Amount must be positive");
     }
 
     std::uint64_t const issueTime = jsontx_iso(str(root, "IssueTime"));
     std::uint64_t const expiration = jsontx_iso(str(root, "Expiration"));
 
     if (expiration <= issueTime)
-        fail("Expiration must be after IssueTime");
+        deny("Expiration must be after IssueTime");
     if (expiration - issueTime > creditNoteMaxLifeMs)
-        fail(
+        deny(
             "a note lives at most " +
             std::to_string(creditNoteMaxLifeMs / 60000) + " minutes");
 
@@ -370,7 +372,7 @@ parseCreditNote(std::string_view raw)
         auto const raw = strUnHex(text);
         if (text.size() % 2 != 0 || !raw ||
             publicKeyType(makeSlice(*raw)) != KeyType::ed25519)
-            fail("Bearer must be an ed25519 public key in hex");
+            deny("Bearer must be an ed25519 public key in hex");
         bearer.emplace(makeSlice(*raw));
     }
 

@@ -22,14 +22,12 @@
 #include <xrpld/core/Config.h>
 #include <xrpld/ledger/View.h>
 #include <xrpl/basics/Log.h>
-#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/JSONTxSignatures.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Rate.h>
 #include <xrpl/protocol/TER.h>
-#include <xrpl/protocol/TxFlags.h>
 
 #include <optional>
 #include <stdexcept>
@@ -55,19 +53,7 @@ NoteClaim::note(STTx const& tx)
 NotTEC
 NoteClaim::preflight(PreflightContext const& ctx)
 {
-    if (!ctx.rules.enabled(featureCreditNote))
-        return temDISABLED;
-
-    if (auto const ret = preflight1(ctx); !isTesSuccess(ret))
-        return ret;
-
     auto const& tx = ctx.tx;
-
-    if (tx.getFlags() & tfUniversalMask)
-    {
-        JLOG(ctx.j.warn()) << "NoteClaim: invalid flags set.";
-        return temINVALID_FLAG;
-    }
 
     // Everything below is a pure function of the transaction, so a failure
     // is malformed rather than a claimed fee: the bearer could have checked
@@ -134,7 +120,7 @@ NoteClaim::preflight(PreflightContext const& ctx)
         return temBAD_SIGNATURE;
     }
 
-    return preflight2(ctx);
+    return tesSUCCESS;
 }
 
 TER

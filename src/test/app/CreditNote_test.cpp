@@ -613,6 +613,55 @@ struct CreditNote_test : public beast::unit_test::suite
     }
 
     void
+    testAccountDelete()
+    {
+        testcase("AccountDelete and sfLastNoteTime");
+        using namespace jtx;
+        using namespace std::chrono_literals;
+        Env env{*this, supported_amendments()};
+        Account const alice{"alice", KeyType::ed25519};
+        Account const bob{"bob"};
+        auto const key = bearerKey();
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        auto const reserve = drops(env.current()->fees().increment);
+        auto const closeUntilSeqOk = [&] {
+            while (env.seq(alice) + 255 + 2 > env.current()->seq())
+                env.close();
+        };
+        closeUntilSeqOk();
+
+        // a note with the longest life there is
+        auto const issue = nowMs(env) - 60'000;
+        auto const text = noteText(
+            env, alice, "10000000", issue, issue + creditNoteMaxLifeMs, key);
+        env(claim(bob, text, alice, key));
+        env.close();
+        BEAST_EXPECT(lastNoteTime(env, alice) == issue);
+
+        // While the note is live its replay protection cannot be deleted.
+        env(acctdelete(alice, bob), fee(reserve), ter(tecTOO_SOON));
+        env.close();
+        BEAST_EXPECT(env.le(alice));
+
+        env.close(1h);
+        closeUntilSeqOk();
+        BEAST_EXPECT(nowMs(env) >= issue + creditNoteMaxLifeMs);
+        env(acctdelete(alice, bob), fee(reserve));
+        env.close();
+        BEAST_EXPECT(!env.le(alice));
+
+        // Re-created, the account has no sfLastNoteTime, and the note still
+        // cannot be redeemed again: it expired before deletion could happen.
+        env(pay(bob, alice, XRP(1000)));
+        env.close();
+        BEAST_EXPECT(env.le(alice));
+        BEAST_EXPECT(!lastNoteTime(env, alice));
+        env(claim(bob, text, alice, key), ter(tecEXPIRED));
+    }
+
+    void
     run() override
     {
         testParse();
@@ -621,6 +670,7 @@ struct CreditNote_test : public beast::unit_test::suite
         testBearer();
         testRegularKey();
         testIOU();
+        testAccountDelete();
     }
 };
 

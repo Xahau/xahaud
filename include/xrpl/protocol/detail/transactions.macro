@@ -797,10 +797,15 @@ TRANSACTION(ttENTROPY, 89, Entropy,
     recorded in the issuer's AccountRoot as sfLastNoteTime, and only notes
     issued after it can still be redeemed.
  */
-TRANSACTION(ttNOTE_CLAIM, 90, NoteClaim, ({
-    {sfNote,            soeREQUIRED},
-    {sfNoteSignature,   soeREQUIRED},
-    {sfPublicKey,       soeREQUIRED},
+#if TRANSACTION_INCLUDE
+#   include <xrpld/app/tx/detail/NoteClaim.h>
+#endif
+TRANSACTION(ttNOTE_CLAIM, 90, NoteClaim,
+    featureCreditNote,
+    ({
+    {sfNote, soeREQUIRED},
+    {sfNoteSignature, soeREQUIRED},
+    {sfPublicKey, soeREQUIRED},
     {sfBearerSignature, soeREQUIRED},
 }))
 
