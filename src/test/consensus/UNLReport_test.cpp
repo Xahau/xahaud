@@ -500,6 +500,16 @@ class UNLReport_test : public beast::unit_test::suite
             apply(env.app(), view, vote(3), tapNONE, env.journal).ter ==
             tesSUCCESS);
         BEAST_EXPECT(recorded() == 3);
+
+        // The same for a key only the ledger lists: it is recognised there
+        // whatever network it is recorded for.
+        auto& cfgKeys = env.app().config().IMPORT_VL_KEYS;
+        cfgKeys.clear();
+        cfgKeys.emplace(_ivlKeys[1], makeSlice(*strUnHex(_ivlKeys[1])));
+        BEAST_EXPECT(
+            apply(env.app(), view, vote(4), tapNONE, env.journal).ter ==
+            tesSUCCESS);
+        BEAST_EXPECT(recorded() == 4);
     }
 
     void
@@ -709,13 +719,16 @@ struct URNetworkHistory
          * from negUNLSize, hasToDisable, and hasToReEnable
          */
         std::optional<int> numLedgers;
+        bool withExport = true;  // featureExport enabled
     };
 
     URNetworkHistory(beast::unit_test::suite& suite, Parameter const& p)
         : env(suite,
               p.withVL ? jtx::network::makeNetworkVLConfig(21337, keys)
                        : jtx::envconfig(),
-              jtx::supported_amendments() | featureNegativeUNL)
+              (jtx::supported_amendments() | featureNegativeUNL) -
+                  (p.withExport ? FeatureBitset{}
+                                : FeatureBitset{featureExport}))
         , param(p)
         , validations(env.app().getValidations())
     {
@@ -1480,7 +1493,75 @@ class UNLReportVoteExportKeys_test : public beast::unit_test::suite
     }
 };
 
+/*
+ * An import VL key is voted for the network the config gives it. Before
+ * featureExport a vote cannot name one and reads as the XRPL, so a key of
+ * another network is not voted for at all.
+ */
+class UNLReportVoteImportVLNetwork_test : public beast::unit_test::suite
+{
+    void
+    testDoVoting(bool withExport, std::uint32_t network)
+    {
+        std::string const with = withExport ? "with" : "without";
+        testcase(
+            "Import vl votes " + with + " featureExport, key of network " +
+            std::to_string(network));
+
+        URNetworkHistory history = {
+            *this, {10, 0, false, false, true, {}, withExport}};
+        BEAST_EXPECT(history.goodHistory);
+        if (!history.goodHistory)
+            return;
+        BEAST_EXPECT(
+            history.lastLedger()->rules().enabled(featureExport) == withExport);
+
+        auto& env = history.env;
+        env.app().config().IMPORT_VL_NETWORKS[keys[0]] = network;
+        history.walkHistoryAndAddValidations(
+            [](std::shared_ptr<Ledger const> const&, std::size_t) {
+                return true;
+            });
+
+        NegativeUNLVote vote(history.UNLNodeIDs[0], env.journal, env.app());
+        auto txSet = std::make_shared<SHAMap>(
+            SHAMapType::TRANSACTION, env.app().getNodeFamily());
+        vote.doVoting(
+            history.lastLedger(),
+            history.UNLKeySet,
+            history.validations,
+            txSet);
+
+        // the network each import VL vote names, 0 if none
+        std::vector<std::uint32_t> voted;
+        for (auto i = txSet->begin(); i != txSet->end(); ++i)
+        {
+            SerialIter sit(i->slice());
+            STTx const tx(sit);
+            if (!tx.isFieldPresent(sfImportVLKey))
+                continue;
+            auto const& inner =
+                tx.peekAtField(sfImportVLKey).downcast<STObject>();
+            voted.push_back(inner[~sfRemoteNetworkID].value_or(0));
+        }
+
+        if (withExport || network == 0)
+            BEAST_EXPECT(voted == std::vector<std::uint32_t>{network});
+        else
+            BEAST_EXPECT(voted.empty());
+    }
+
+    void
+    run() override
+    {
+        for (bool const withExport : {true, false})
+            for (std::uint32_t const network : {0, 1})
+                testDoVoting(withExport, network);
+    }
+};
+
 BEAST_DEFINE_TESTSUITE(UNLReport, ledger, ripple);
+BEAST_DEFINE_TESTSUITE(UNLReportVoteImportVLNetwork, consensus, ripple);
 BEAST_DEFINE_TESTSUITE(UNLReportVoteExportKeys, consensus, ripple);
 BEAST_DEFINE_TESTSUITE(UNLReportNoAmendment, ledger, ripple);
 BEAST_DEFINE_TESTSUITE(UNLReportFork, consensus, ripple);
