@@ -97,10 +97,11 @@ public:
         the network (absent: the XRPL, 0). A key only [import_vl_keys] lists
         is trusted for the XRPL if the config gives it network 0 (matched by
         key, not spelling); for another network it is not trusted until
-        validators have voted it into the ledger. Config differing between
-        validators therefore cannot make ledgers differ. Before the
-        amendment: a config key (exact string) is the XRPL, and a key the
-        config gives another network is not vouched for by it. */
+        validators have voted it into the ledger. So nodes that accept an
+        Import agree on its network, but whether one under a config-only
+        XRPL key is accepted at all still depends on each node's config.
+        Before the amendment: a config key (exact string) is the XRPL, and a
+        key the config gives another network is not vouched for by it. */
     static std::optional<std::uint32_t>
     vlNetwork(
         Config const& config,

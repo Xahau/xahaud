@@ -30,6 +30,7 @@
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/TxFormats.h>
 #include <xrpl/protocol/jss.h>
+#include <map>
 #include <set>
 
 namespace ripple {
@@ -288,15 +289,15 @@ doExportInfo(RPC::JsonContext& context)
         std::map<std::uint32_t, Json::UInt> nets{{0, 0}};
         // what Import would accept: each ledger key under its ledger
         // network, a config key not on the ledger only as an XRPL key
-        std::set<PublicKey> onLedger;
+        // (each key once, however many ways the config spells it)
+        std::set<PublicKey> counted;
         if (unl && unl->isFieldPresent(sfImportVLKeys))
             for (auto const& k : unl->getFieldArray(sfImportVLKeys))
-            {
-                onLedger.insert(PublicKey(k[sfPublicKey]));
-                ++nets[k[~sfRemoteNetworkID].value_or(0)];
-            }
+                if (publicKeyType(k[sfPublicKey]) &&
+                    counted.insert(PublicKey(k[sfPublicKey])).second)
+                    ++nets[k[~sfRemoteNetworkID].value_or(0)];
         for (auto const& [hex, pk] : config.IMPORT_VL_KEYS)
-            if (!onLedger.count(pk) && config.importVLNetwork(hex) == 0)
+            if (config.importVLNetwork(hex) == 0 && counted.insert(pk).second)
                 ++nets[0];
         auto& networks = result["networks"] = Json::arrayValue;
         for (auto const& [nid, keys] : nets)

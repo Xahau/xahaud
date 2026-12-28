@@ -41,8 +41,8 @@ class ValidatorKeys;
     keys name exactly one network, that network: Import::soleNetwork). The
     ledger records it (sfRemoteNetworkID) and strips the field for ids of
     1024 and below, which refuse it. All state is per network: the ltEXPORTER,
-   shadow tickets and ltEXPORT_FEE. What comes back names its network by the
-   validator list that proves it (Import::vlNetwork).
+    shadow tickets and ltEXPORT_FEE. What comes back names its network by the
+    validator list that proves it (Import::vlNetwork).
 
     Export keys. Each UNLReport validator nominates an ed25519 export key,
     with a proof of possession, in its flag ledger validations. The UNL

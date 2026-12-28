@@ -2049,6 +2049,8 @@ class Export_test : public beast::unit_test::suite
         // (a) the ledger says network 1, whatever the config says
         run(cfg(hex), on, {{key, 1}}, tesSUCCESS, 1);
         run(cfg(hex, 2), on, {{key, 1}}, tesSUCCESS, 1);
+        // ... and the XRPL where it names none
+        run(cfg(hex, 1), on, {{key, 0}}, tesSUCCESS, 0);
         // (b) a config-only key for another network is not recognised
         run(cfg(hex, 1), on, {}, telIMPORT_VL_KEY_NOT_RECOGNISED, 1);
         // (c) a config-only XRPL key is, in whatever spelling

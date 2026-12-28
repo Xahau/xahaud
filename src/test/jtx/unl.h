@@ -98,9 +98,9 @@ createUNLReportTx(
  * open ledger's UNLReport, as the flag ledger's votes leave them. The state
  * is raw, so a ttUNL_REPORT per key is put in the open ledger's transaction
  * set too (a pseudo-transaction cannot be applied to an open ledger):
- * close() replays it and the closed ledger keeps the keys. Call it after
- * the Env's last close you do not want it to survive without; the keys
- * must be in the config (Change::preclaim asks that of a node that has any).
+ * close() replays it and the closed ledger keeps the keys. To survive a
+ * close, each key must be in the config, for the same network, unless the
+ * config has no import VL keys at all (see Change::preclaim).
  */
 void
 seedImportVLKeys(jtx::Env& env, std::map<PublicKey, std::uint32_t> const& keys);

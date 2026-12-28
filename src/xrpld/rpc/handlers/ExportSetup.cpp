@@ -46,8 +46,8 @@ isUnsigned(Json::Value const& v)
     Takes the usual ledger selectors, plus optional:
         account    the account, filled into tx_json
         network_id the network the list is for (default: the one network
-                   an import VL key is trusted for here, if there is exactly
-                   one; otherwise 0, the XRPL); above 1024 it is set as the
+                   the UNLReport's import VL keys name, if exactly one;
+                   otherwise 0, the XRPL); above 1024 it is set as the
                    transaction's NetworkID, which such networks require
         quorum     SignerQuorum (default: 80% of the signers, rounded up)
         as_of      ripple epoch seconds: each validator's newest export key
