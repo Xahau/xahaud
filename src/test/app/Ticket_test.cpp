@@ -988,7 +988,9 @@ public:
     run() override
     {
         using namespace test::jtx;
-        FeatureBitset const all{supported_amendments() - featureXahauGenesis};
+        FeatureBitset const all{
+            (supported_amendments() | featureDeletableAccounts) -
+            featureXahauGenesis};
         testTicketNotEnabled(all);
         testTicketCreatePreflightFail(all);
         testTicketCreatePreclaimFail(all);
