@@ -1599,6 +1599,24 @@ class Export_test : public beast::unit_test::suite
         env(import(paid, 100), seq(0u), fee(drops(0)), ter(temMALFORMED));
         env(import(paid, 100), update, seq(0u), ter(temMALFORMED));
         env(import(paid, 100), update, fee(drops(0)), ter(temMALFORMED));
+        // no ticket of its own, and no Issuer, whose hooks would run free
+        env(import(paid, 100),
+            update,
+            ticket::use(1),
+            fee(drops(0)),
+            ter(temMALFORMED));
+        env(import(paid, 100),
+            update,
+            import::issuer(env.master),
+            seq(0u),
+            fee(drops(0)),
+            ter(temMALFORMED));
+        // with featureExport, any other flag is refused
+        env(import(paid, 100),
+            txflags(tfExporterUpdate | 0x00000002),
+            seq(0u),
+            fee(drops(0)),
+            ter(temINVALID_FLAG));
 
         // and then it needs a shadow ticket
         env(import(landed(ttPAYMENT, 11, signer, pay), 100),
@@ -1624,18 +1642,26 @@ class Export_test : public beast::unit_test::suite
         {
             Account const erin{"erin"};
             env.memoize(erin);
-            STTx there(ttPAYMENT, [&](STObject& o) {
-                o[sfAccount] = erin.id();
-                o.setFieldAmount(sfFee, XRPAmount{1000});
-                o[sfSequence] = 5;
-                o[sfOperationLimit] = nid;
-                o[sfSigningPubKey] = erin.pk().slice();
-                pay(o);
-            });
-            there.sign(erin.pk(), erin.sk());
-            auto const first =
-                import::import(erin, other.xpop(there, 100, closeTime));
-            env(first, update, seq(0u), fee(drops(0)), ter(tefPAST_SEQ));
+            auto const first = [&](std::optional<std::uint32_t> ticket) {
+                STTx there(ttPAYMENT, [&](STObject& o) {
+                    o[sfAccount] = erin.id();
+                    o.setFieldAmount(sfFee, XRPAmount{1000});
+                    o[sfSequence] = ticket ? 0u : 5u;
+                    if (ticket)
+                        o[sfTicketSequence] = *ticket;
+                    o[sfOperationLimit] = nid;
+                    o[sfSigningPubKey] = erin.pk().slice();
+                    pay(o);
+                });
+                there.sign(erin.pk(), erin.sk());
+                return import::import(erin, other.xpop(there, 100, closeTime));
+            };
+            env(first(std::nullopt),
+                update,
+                seq(0u),
+                fee(drops(0)),
+                ter(tefPAST_SEQ));
+            env(first(7), update, seq(0u), fee(drops(0)), ter(tefNO_TICKET));
             BEAST_EXPECT(!env.le(erin));
         }
 

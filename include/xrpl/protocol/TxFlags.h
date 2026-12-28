@@ -240,7 +240,8 @@ constexpr std::uint32_t const tfImmutable = 1;
 // Clawback flags:
 constexpr std::uint32_t const tfClawbackMask               = ~tfUniversal;
 
-// Import flags (featureExport; Import refuses no flag, so no mask):
+// Import flags (featureExport; without it Import ignores every flag, and the
+// mask is not applied):
 enum ImportFlags : uint32_t {
     // The Import only brings the ledger's record of an exporter up to date
     // (an export coming back, or its TicketCreate or SignerListSet on the

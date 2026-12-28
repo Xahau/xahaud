@@ -59,6 +59,7 @@ MAGIC_ENUM_FLAG(ripple::PaymentChannelClaimFlags);
 MAGIC_ENUM_FLAG(ripple::NFTokenMintFlags);
 MAGIC_ENUM_FLAG(ripple::NFTokenCreateOfferFlags);
 MAGIC_ENUM_FLAG(ripple::ClaimRewardFlags);
+MAGIC_ENUM_FLAG(ripple::ImportFlags);
 MAGIC_ENUM_16(ripple::AccountFlags);
 
 // hook_return_code spans [-10024, 0] because of INVALID_FLOAT
@@ -379,6 +380,7 @@ private:
         addFlagsToJson<NFTokenMintFlags>(ret, "NFTokenMint");
         addFlagsToJson<NFTokenCreateOfferFlags>(ret, "NFTokenCreateOffer");
         addFlagsToJson<ClaimRewardFlags>(ret, "ClaimReward");
+        addFlagsToJson<ImportFlags>(ret, "Import");
         addFlagsToJson<CronSetFlags>(ret, "CronSet");
         addFlagsToJson<BridgeModifyFlags>(ret, "XChainModifyBridge");
         addFlagsToJson<MPTokenIssuanceCreateFlags>(
