@@ -142,6 +142,7 @@ private:
         ManualTimeKeeper* timeKeeper = nullptr;
         std::thread thread;
         std::unique_ptr<AbstractClient> client;
+        std::unique_ptr<AbstractClient> keptRpc;
 
         AppBundle() = default;
         AppBundle(
@@ -766,6 +767,18 @@ protected:
         unsigned apiVersion,
         std::vector<std::string> const& args,
         std::unordered_map<std::string, std::string> const& headers = {});
+
+    /** A client for the calls Env itself makes on every ledger and every
+        transaction.
+
+        rpc() opens a new connection for every call. One run of the unit
+        tests closes about 140,000 ledgers and submits about 220,000
+        transactions, and that many connections fill the connection tracking
+        table of a CI container. This client keeps one connection and gets
+        the same replies as rpc().
+    */
+    AbstractClient&
+    keptRpc();
 
     void
     autofill_sig(JTx& jt, Account const& account);

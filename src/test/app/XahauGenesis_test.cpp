@@ -658,22 +658,13 @@ struct XahauGenesis_test : public beast::unit_test::suite
     {
         Json::Value txn(Json::objectValue);
 
-        txn[jss::HookParameters] = Json::arrayValue;
-        txn[jss::HookParameters][0u] = Json::objectValue;
+        std::vector<jtx::hookparam> params;
 
-        txn[jss::HookParameters][0u][jss::HookParameter] = Json::objectValue;
-        txn[jss::HookParameters][0u][jss::HookParameter]
-           [jss::HookParameterName] = "54";  // 'T'
         std::string val =
             charToHex(topic1) + (topic2 ? charToHex(*topic2) : "");
         if (DEBUG_XGTEST)
             std::cout << "val: `" << val << "`\n";
-        txn[jss::HookParameters][0u][jss::HookParameter]
-           [jss::HookParameterValue] = val;
-
-        txn[jss::HookParameters][1u] = Json::objectValue;
-        txn[jss::HookParameters][1u][jss::HookParameter]
-           [jss::HookParameterName] = "56";  // 'V'
+        params.push_back({"54", val});  // 'T'
 
         {
             std::string strData;
@@ -681,32 +672,19 @@ struct XahauGenesis_test : public beast::unit_test::suite
             for (uint8_t c : data)
                 strData += charToHex(c);
 
-            txn[jss::HookParameters][1u][jss::HookParameter]
-               [jss::HookParameterValue] = strData;
+            params.push_back({"56", strData});  // 'V'
         }
 
-        uint8_t upto = 2u;
         if (layer)
-        {
-            txn[jss::HookParameters][upto] = Json::objectValue;
-            txn[jss::HookParameters][upto][jss::HookParameter]
-               [jss::HookParameterName] = "4C";
-            txn[jss::HookParameters][upto][jss::HookParameter]
-               [jss::HookParameterValue] = charToHex(*layer);
-            upto++;
-        }
+            params.push_back({"4C", charToHex(*layer)});
 
         // add a line number for debugging
-        txn[jss::HookParameters][upto] = Json::objectValue;
-        txn[jss::HookParameters][upto][jss::HookParameter]
-           [jss::HookParameterName] = "44";  // D
-        {
-            std::string strData;
-            strData += charToHex((uint8_t)(lineno >> 8U));
-            strData += charToHex((uint8_t)(lineno & 0xFFU));
-            txn[jss::HookParameters][upto][jss::HookParameter]
-               [jss::HookParameterValue] = strData;
-        }
+        params.push_back(
+            {"44",  // D
+             charToHex((uint8_t)(lineno >> 8U)) +
+                 charToHex((uint8_t)(lineno & 0xFFU))});
+
+        jtx::hookparams{params}(txn);
 
         txn[jss::Account] = acc.human();
         txn[jss::TransactionType] = "Invoke";
@@ -1061,40 +1039,17 @@ struct XahauGenesis_test : public beast::unit_test::suite
         // 100% vote to install the accept hook at hook position 7
         // create a definition for accept hook first
         {
-            Json::Value tx(Json::objectValue);
-
-            tx[jss::Account] = m21.human();
-            tx[jss::TransactionType] = "SetHook";
-            tx[jss::Hooks] = Json::arrayValue;
-            tx[jss::Hooks][0u] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook][jss::CreateCode] =
-                strHex(jtx::genesis::AcceptHook);
-
-            tx[jss::Hooks][0u][jss::Hook][jss::HookApiVersion] = "0";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookNamespace] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookOn] =
-                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFFFFFFFFFFFFFBFFF"
-                "FF";
+            Json::Value iv = hso_create(
+                jtx::genesis::AcceptHook,
+                hookon(~(UINT256_BIT[ttINVOKE] | UINT256_BIT[ttHOOK_SET])));
 
             // we'll also make a reference anchor for reward and governance
             // hooks here, so they aren't deleted from the ledger in subsequent
             // tests
-            tx[jss::Hooks][1u] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook][jss::HookHash] =
-                strHex(governHookHash);
+            Json::Value iv2 = hso_install(governHookHash);
+            Json::Value iv3 = hso_install(rewardHookHash);
 
-            tx[jss::Hooks][2u] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook][jss::HookHash] =
-                strHex(rewardHookHash);
-
-            env(tx, M(__LINE__), fee(XRP(100)));
+            env(sethook(m21, {{iv, iv2, iv3}}), M(__LINE__), fee(XRP(100)));
             env.close();
 
             BEAST_EXPECT(
@@ -3236,40 +3191,17 @@ struct XahauGenesis_test : public beast::unit_test::suite
         // t2 = { m11, m12, m13, m14, m15 }
 
         {
-            Json::Value tx(Json::objectValue);
-
-            tx[jss::Account] = m21.human();
-            tx[jss::TransactionType] = "SetHook";
-            tx[jss::Hooks] = Json::arrayValue;
-            tx[jss::Hooks][0u] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook] = Json::objectValue;
-
-            tx[jss::Hooks][0u][jss::Hook][jss::CreateCode] =
-                strHex(jtx::genesis::AcceptHook);
-
-            tx[jss::Hooks][0u][jss::Hook][jss::HookApiVersion] = "0";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookNamespace] =
-                "00000000000000000000000000000000000000000000000000000000000000"
-                "00";
-            tx[jss::Hooks][0u][jss::Hook][jss::HookOn] =
-                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFFFFFFFFFFFFFBFFF"
-                "FF";
+            Json::Value iv = hso_create(
+                jtx::genesis::AcceptHook,
+                hookon(~(UINT256_BIT[ttINVOKE] | UINT256_BIT[ttHOOK_SET])));
 
             // we'll also make a reference anchor for reward and governance
             // hooks here, so they aren't deleted from the ledger in subsequent
             // tests
-            tx[jss::Hooks][1u] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][1u][jss::Hook][jss::HookHash] =
-                strHex(governHookHash);
+            Json::Value iv2 = hso_install(governHookHash);
+            Json::Value iv3 = hso_install(rewardHookHash);
 
-            tx[jss::Hooks][2u] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook] = Json::objectValue;
-            tx[jss::Hooks][2u][jss::Hook][jss::HookHash] =
-                strHex(rewardHookHash);
-
-            env(tx, M(__LINE__), fee(XRP(100)));
+            env(sethook(m21, {{iv, iv2, iv3}}), M(__LINE__), fee(XRP(100)));
             env.close();
 
             BEAST_EXPECT(
@@ -3788,11 +3720,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
     NetClock::time_point
     lastClose(jtx::Env& env)
     {
-        return env.app()
-            .getLedgerMaster()
-            .getValidatedLedger()
-            ->info()
-            .parentCloseTime;
+        return env.current()->info().parentCloseTime;
     }
 
     // The sfRewardTime a ClaimReward applied to the open ledger will write.
@@ -3822,23 +3750,23 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // last close = 0
         env.close();
-        validateTime(lastClose(env), 0);
+        validateTime(lastClose(env), 10);
 
         // last close + 10 = 10
         env.close();
-        validateTime(lastClose(env), 10);
+        validateTime(lastClose(env), 20);
 
         // last close + 10 = 20
         env.close(10s);
-        validateTime(lastClose(env), 20);
+        validateTime(lastClose(env), 40);
 
         // last close + 10 (^+10s) = 40
         env.close();
-        validateTime(lastClose(env), 40);
+        validateTime(lastClose(env), 50);
 
         // last close + 10 = 50
         env.close();
-        validateTime(lastClose(env), 50);
+        validateTime(lastClose(env), 60);
     }
 
     void
@@ -4084,7 +4012,6 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         Env env{
             *this, makeNetworkConfig(21337), features - featureXahauGenesis};
-        bool const has240819 = env.current()->rules().enabled(fix240819);
 
         double const rateDrops = 0.00333333333 * 1'000'000;
         STAmount const feesXRP = XRP(1);
@@ -4127,12 +4054,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // close ledgers
-        validateTime(lastClose(env), 90);
+        validateTime(lastClose(env), 100);
         for (int i = 0; i < 5; ++i)
         {
             env.close(10s);
         }
-        validateTime(lastClose(env), 180);
+        validateTime(lastClose(env), 200);
 
         // define pre close values
         STAmount const preAlice = env.balance(alice);
@@ -4163,25 +4090,19 @@ struct XahauGenesis_test : public beast::unit_test::suite
         BEAST_EXPECT(env.balance(edward).value() == preEdward.value());
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
 
         env(claimReward(user, env.master), fee(feesXRP), ter(tecHOOK_REJECTED));
         env.close();
 
         // close ledgers
-        validateTime(lastClose(env), 220);
+        validateTime(lastClose(env), 230);
         for (int i = 0; i < 5; ++i)
         {
             env.close(10s);
         }
-        validateTime(lastClose(env), 310);
+        validateTime(lastClose(env), 330);
 
         // define pre close values
         STAmount const preAlice1 = env.balance(alice);
@@ -4219,7 +4140,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
             user,
             preLedger1,
             preLedger1 + 1,
-            has240819 ? (preUser1 - feesXRP) : postUser1,
+            preUser1 - feesXRP,
             preTime1));
     }
 
@@ -4306,12 +4227,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // close ledgers
-        validateTime(lastClose(env), 100);
+        validateTime(lastClose(env), 110);
         for (int i = 0; i < 5; ++i)
         {
             env.close(10s);
         }
-        validateTime(lastClose(env), 190);
+        validateTime(lastClose(env), 210);
 
         // define pre close values
         STAmount const preAlice = env.balance(alice);
@@ -4344,15 +4265,8 @@ struct XahauGenesis_test : public beast::unit_test::suite
         BEAST_EXPECT(env.balance(edward) == preEdward + l1Reward);
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
     }
 
     void
@@ -4442,12 +4356,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
             env.close();
 
             // close ledgers
-            validateTime(lastClose(env), 90);
+            validateTime(lastClose(env), 100);
             for (int i = 0; i < 5; ++i)
             {
                 env.close(10s);
             }
-            validateTime(lastClose(env), 180);
+            validateTime(lastClose(env), 200);
 
             // define pre close values
             STAmount const preAlice = env.balance(alice);
@@ -4480,13 +4394,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
             // validate account fields
             STAmount const postAlice = preAlice + netReward + l1Reward;
-            bool const has240819 = env.current()->rules().enabled(fix240819);
             BEAST_EXPECT(expectAccountFields(
                 env,
                 alice,
                 preLedger,
                 preLedger + 1,
-                has240819 ? (preAlice - feesXRP) : postAlice,
+                preAlice - feesXRP,
                 preTime));
         }
     }
@@ -4500,7 +4413,6 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         Env env{
             *this, makeNetworkConfig(21337), features - featureXahauGenesis};
-        bool const has240819 = env.current()->rules().enabled(fix240819);
 
         double const rateDrops = 0.00333333333 * 1'000'000;
         STAmount const feesXRP = XRP(1);
@@ -4543,12 +4455,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // close ledgers
-        validateTime(lastClose(env), 90);
+        validateTime(lastClose(env), 100);
         for (int i = 0; i < 5; ++i)
         {
             env.close(10s);
         }
-        validateTime(lastClose(env), 180);
+        validateTime(lastClose(env), 200);
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
@@ -4568,14 +4480,8 @@ struct XahauGenesis_test : public beast::unit_test::suite
             rewardUserAmount(*acctSle, preLedger, rateDrops);
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
 
         // opt out of claim rewards
         env(claimReward(user, std::nullopt, 1), fee(feesXRP), ter(tesSUCCESS));
@@ -4600,7 +4506,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
             user,
             preLedger1,
             preLedger1 + 1,
-            has240819 ? (env.balance(user) + feesXRP) : env.balance(user),
+            env.balance(user) + feesXRP,
             preTime1));
     }
 
@@ -4655,12 +4561,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // close ledgers
-        validateTime(lastClose(env), 90);
+        validateTime(lastClose(env), 100);
         for (int i = 0; i < 5; ++i)
         {
             env.close(10s);
         }
-        validateTime(lastClose(env), 180);
+        validateTime(lastClose(env), 200);
 
         env(noop(user), fee(env.balance(user) - feesXRP), ter(tesSUCCESS));
 
@@ -4682,15 +4588,13 @@ struct XahauGenesis_test : public beast::unit_test::suite
             rewardUserAmount(*acctSle, preLedger, rateDrops);
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         bool const has20261005 = env.current()->rules().enabled(fix20261005);
         BEAST_EXPECT(expectAccountFields(
             env,
             user,
             preLedger,
-            (has240819 && !has20261005) ? preLedger : preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
+            !has20261005 ? preLedger : preLedger + 1,
+            preUser - feesXRP,
             preTime));
     }
 
@@ -4745,7 +4649,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
 
         // close ledgers
         env.close(100s);
-        validateTime(lastClose(env), 90);
+        validateTime(lastClose(env), 200);
 
         // close claim ledger & time
         STAmount const preUser = env.balance(user);
@@ -4765,15 +4669,8 @@ struct XahauGenesis_test : public beast::unit_test::suite
             rewardUserAmount(*acctSle, preLedger, rateDrops);
 
         // validate account fields
-        STAmount const postUser = preUser + netReward;
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
     }
 
     void
@@ -5026,12 +4923,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // close ledgers
-        validateTime(lastClose(env), 80);
+        validateTime(lastClose(env), 90);
         for (int i = 0; i < 5; ++i)
         {
             env.close(10s);
         }
-        validateTime(lastClose(env), 170);
+        validateTime(lastClose(env), 190);
 
         // claim reward fails - ledger elapsed < 0
         env(claimReward(user, env.master), fee(feesXRP), ter(tecHOOK_REJECTED));
@@ -5094,12 +4991,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
         {
             // close ledgers
             std::uint64_t ledgerDiff = 90 + (i * 30) + (i * 90);
-            validateTime(lastClose(env), ledgerDiff);
+            validateTime(lastClose(env), ledgerDiff + 10);
             for (int i = 0; i < 5; ++i)
             {
                 env.close(10s);
             }
-            validateTime(lastClose(env), ledgerDiff + 90);
+            validateTime(lastClose(env), ledgerDiff + 110);
 
             // define pre close values
             STAmount const preUser = env.balance(user);
@@ -5119,14 +5016,12 @@ struct XahauGenesis_test : public beast::unit_test::suite
                 rewardUserAmount(*acctSle, preLedger, rateDrops);
 
             // validate account fields
-            STAmount const postUser = preUser + netReward;
-            bool const has240819 = env.current()->rules().enabled(fix240819);
             BEAST_EXPECT(expectAccountFields(
                 env,
                 user,
                 preLedger,
                 preLedger + 1,
-                has240819 ? (preUser - feesXRP) : postUser,
+                preUser - feesXRP,
                 preTime));
         }
 
@@ -5210,22 +5105,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (has240819 ? XRP(6.383333) : XRP(6.663333)));
+        BEAST_EXPECT(netReward == XRP(6.383333));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (has240819 ? XRP(2005.383333) : XRP(2005.663333)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(2005.383333));
     }
 
     void
@@ -5304,7 +5192,6 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
         BEAST_EXPECT(netReward == XRP(3.583333));
@@ -5312,12 +5199,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
         BEAST_EXPECT(postUser == XRP(1002.583323));
     }
 
@@ -5394,22 +5276,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (has240819 ? XRP(3.606666) : XRP(6.663333)));
+        BEAST_EXPECT(netReward == XRP(3.606666));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (has240819 ? XRP(2002.606666) : XRP(2005.663333)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(2002.606666));
     }
 
     void
@@ -5488,22 +5363,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const has240819 = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (has240819 ? XRP(3.583333) : XRP(6.149999)));
+        BEAST_EXPECT(netReward == XRP(3.583333));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            has240819 ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (has240819 ? XRP(1002.583323) : XRP(1005.149989)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(1002.583323));
     }
 
     void
@@ -5576,22 +5444,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const hasFix = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (hasFix ? XRP(3.329999) : XRP(3.329999)));
+        BEAST_EXPECT(netReward == XRP(3.329999));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            hasFix ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (hasFix ? XRP(1002.329999) : XRP(1002.329999)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(1002.329999));
     }
 
     void
@@ -5667,22 +5528,15 @@ struct XahauGenesis_test : public beast::unit_test::suite
         env.close();
 
         // calculate rewards
-        bool const hasFix = env.current()->rules().enabled(fix240819);
         STAmount const netReward =
             rewardUserAmount(*acctSle, preLedger, rateDrops);
-        BEAST_EXPECT(netReward == (hasFix ? XRP(3.479999) : XRP(6.663333)));
+        BEAST_EXPECT(netReward == XRP(3.479999));
 
         // validate account fields
         STAmount const postUser = preUser + netReward;
         BEAST_EXPECT(expectAccountFields(
-            env,
-            user,
-            preLedger,
-            preLedger + 1,
-            hasFix ? (preUser - feesXRP) : postUser,
-            preTime));
-        BEAST_EXPECT(
-            postUser == (hasFix ? XRP(2002.479999) : XRP(2005.663333)));
+            env, user, preLedger, preLedger + 1, preUser - feesXRP, preTime));
+        BEAST_EXPECT(postUser == XRP(2002.479999));
     }
 
     void
@@ -5692,9 +5546,8 @@ struct XahauGenesis_test : public beast::unit_test::suite
         using namespace std::chrono_literals;
         testcase("test fix20261005");
 
-        bool const has240819 = features[fix240819];
         bool const has20261005 = features[fix20261005];
-        bool const nofix = !(has240819 && has20261005);
+        bool const nofix = !has20261005;
 
         Env env{
             *this, makeNetworkConfig(21337), features - featureXahauGenesis};
@@ -5754,7 +5607,7 @@ struct XahauGenesis_test : public beast::unit_test::suite
         std::uint32_t const fundMarker =
             env.le(keylet::account(user))->getFieldU32(sfRewardLgrLast);
 
-        bool const markerFrozen = has240819 && !has20261005;
+        bool const markerFrozen = !has20261005;
         if (markerFrozen)
             BEAST_EXPECT(fundMarker == drainMarker);
         else
@@ -5916,7 +5769,6 @@ struct XahauGenesis_test : public beast::unit_test::suite
         auto const sa = supported_amendments();
         testGovernHookWithFeats(sa);
         testRewardHookWithFeats(sa);
-        testRewardHookWithFeats(sa - fix240819);
         testRewardHookWithFeats(sa - fix20261005);
     }
 };

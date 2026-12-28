@@ -33,11 +33,13 @@
 #include <xrpl/protocol/jss.h>
 #include <boost/filesystem.hpp>
 
+#include <array>
 #include <chrono>
 #include <exception>
 #include <limits>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace ripple {
 namespace test {
@@ -661,7 +663,6 @@ public:
         nscfg.set("path", "rotating");
 
         auto dbr = std::make_unique<NodeStore::DatabaseRotatingImp>(
-            env.app(),
             scheduler,
             1,
             makeMemoryBackend(env, scheduler, "writable"),
@@ -696,7 +697,7 @@ public:
         BEAST_EXPECT(matches(db.fetchNodeObject(hash)));
     }
 
-    // getWriteLoad, sync, storeLedger, importDatabase and for_each changed
+    // getWriteLoad, sync, importDatabase and for_each changed
     // lock type. In null mode no Env builds a DatabaseRotatingImp, so
     // drive them directly.
     void
@@ -705,15 +706,12 @@ public:
         testcase("rotating database accessors");
 
         using namespace jtx;
-        // Source ledger must come from a node store that holds its nodes.
         Env env(*this, envconfig([](std::unique_ptr<Config> cfg) {
             auto& section = cfg->section(ConfigSection::nodeDatabase());
             section.set("type", "memory");
             section.set("path", "rotating-accessors-app");
             return cfg;
         }));
-        env.fund(XRP(10000), Account{"alice"});
-        env.close();
 
         NodeStoreScheduler scheduler(env.app().getJobQueue());
         Section nscfg;
@@ -721,7 +719,6 @@ public:
         nscfg.set("path", "rotating-accessors");
         auto makeDb = [&](std::string const& prefix) {
             return std::make_unique<NodeStore::DatabaseRotatingImp>(
-                env.app(),
                 scheduler,
                 1,
                 makeMemoryBackend(env, scheduler, prefix + "-writable"),
@@ -735,22 +732,21 @@ public:
         BEAST_EXPECT(src->getWriteLoad() >= 0);
         src->sync();
 
-        auto const ledger = env.app().getLedgerMaster().getClosedLedger();
-        if (!BEAST_EXPECT(ledger))
-            return;
-        BEAST_EXPECT(src->storeLedger(ledger));
+        Blob const expected(32, 0xab);
+        auto const hash = sha512Half(makeSlice(expected));
+        {
+            Blob data = expected;
+            src->store(hotTRANSACTION_NODE, std::move(data), hash, 1);
+        }
 
         NodeStore::Database& srcDb = *src;
-        auto const stateRoot = ledger->stateMap().getHash().as_uint256();
-        BEAST_EXPECT(srcDb.fetchNodeObject(ledger->info().hash));
-        BEAST_EXPECT(srcDb.fetchNodeObject(stateRoot));
+        BEAST_EXPECT(srcDb.fetchNodeObject(hash));
 
         // importDatabase walks the source with for_each.
         auto dst = makeDb("rotating-accessors-dst");
         dst->importDatabase(*src);
         NodeStore::Database& dstDb = *dst;
-        BEAST_EXPECT(dstDb.fetchNodeObject(ledger->info().hash));
-        BEAST_EXPECT(dstDb.fetchNodeObject(stateRoot));
+        BEAST_EXPECT(dstDb.fetchNodeObject(hash));
     }
 
     static auto
@@ -1030,6 +1026,60 @@ public:
         BEAST_EXPECT(!db.fetchNodeObject(hash, 1));
     }
 
+    // The same transactions close to the same ledgers whether or not the
+    // node store keeps nodes; a null node store just skips serializing them.
+    void
+    testNullModeLedgerHashes()
+    {
+        testcase("null node store builds the same ledgers");
+
+        using namespace jtx;
+
+        auto const run = [&](std::unique_ptr<Config> cfg) {
+            std::vector<std::array<uint256, 3>> hashes;
+            Env env(*this, std::move(cfg));
+            Account const alice{"alice"};
+            Account const bob{"bob"};
+            Account const gw{"gw"};
+            auto const USD = gw["USD"];
+
+            auto const close = [&] {
+                env.close();
+                auto const info = env.closed()->info();
+                hashes.push_back({info.hash, info.accountHash, info.txHash});
+            };
+
+            env.fund(XRP(10000), alice, bob, gw);
+            close();
+            env(trust(alice, USD(1000)));
+            env(trust(bob, USD(1000)));
+            close();
+            env(pay(gw, alice, USD(100)));
+            env(pay(alice, bob, XRP(25)));
+            env(offer(bob, USD(10), XRP(10)));
+            close();
+            for (int i = 0; i < 4; ++i)
+            {
+                env(pay(alice, bob, XRP(1 + i)));
+                env(noop(gw));
+                close();
+            }
+            return hashes;
+        };
+
+        auto const nullRes = run(envconfig(nullBackend));
+        auto const storing = run(envconfig([](std::unique_ptr<Config> cfg) {
+            cfg->LEDGER_HISTORY = 8;
+            auto& section = cfg->section(ConfigSection::nodeDatabase());
+            section.set("type", "memory");
+            section.set("path", "nullModeLedgerHashes");
+            return cfg;
+        }));
+
+        BEAST_EXPECT(nullRes.size() == 7);
+        BEAST_EXPECT(nullRes == storing);
+    }
+
     void
     testRotate()
     {
@@ -1069,7 +1119,6 @@ public:
         // data
         constexpr int readThreads = 4;
         auto dbr = std::make_unique<NodeStore::DatabaseRotatingImp>(
-            env.app(),
             scheduler,
             readThreads,
             std::move(writableBackend),
@@ -1444,6 +1493,7 @@ public:
         testNullBackendIsPerConfig();
         testResidentLedgerLookup();
         testNullFactoryDropsWrites();
+        testNullModeLedgerHashes();
         testRotate();
         testPinnedRangeRestoreRequiresPinnedData();
         testPinnedRangeRestoreEmpty();

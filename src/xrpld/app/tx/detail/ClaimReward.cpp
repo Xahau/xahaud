@@ -128,10 +128,14 @@ ClaimReward::preclaim(PreclaimContext const& ctx)
     if (!sle)
         return terNO_ACCOUNT;
 
-    std::optional<uint32_t> flags = ctx.tx[~sfFlags];
+    auto const flags = ctx.tx.getFlags();
     std::optional<AccountID const> issuer = ctx.tx[~sfIssuer];
 
-    bool isOptOut = flags && *flags == tfOptOut;
+    // fixClaimRewardOptOutFlags: tfOptOut is a bit, so other (valid) flags such
+    // as tfFullyCanonicalSig must not hide it.
+    bool const isOptOut = ctx.view.rules().enabled(fixClaimRewardOptOutFlags)
+        ? (flags & tfOptOut) != 0
+        : flags == tfOptOut;
     if ((issuer && isOptOut) || (!issuer && !isOptOut))
         return temMALFORMED;
 
@@ -204,20 +208,32 @@ ClaimReward::doApply()
     if (!sle)
         return tefINTERNAL;
 
-    std::optional<uint32_t> flags = ctx_.tx[~sfFlags];
+    auto const flags = ctx_.tx.getFlags();
 
-    bool isOptOut = flags && *flags == tfOptOut;
+    bool const isOptOut = view().rules().enabled(fixClaimRewardOptOutFlags)
+        ? (flags & tfOptOut) != 0
+        : flags == tfOptOut;
 
     uint32_t lgrCur = view().seq();
     uint32_t lgrFirst = lgrCur;
     uint32_t lgrLast = lgrCur;
     uint64_t accumulator = 0ULL;
-    uint32_t rewardTime = std::chrono::duration_cast<std::chrono::seconds>(
-                              ctx_.app.getLedgerMaster()
-                                  .getValidatedLedger()
-                                  ->info()
-                                  .parentCloseTime.time_since_epoch())
-                              .count();
+    uint32_t rewardTime;
+    if (view().rules().enabled(fixClaimRewardTime))
+    {
+        rewardTime = std::chrono::duration_cast<std::chrono::seconds>(
+                         view().info().parentCloseTime.time_since_epoch())
+                         .count();
+    }
+    else
+    {
+        rewardTime = std::chrono::duration_cast<std::chrono::seconds>(
+                         ctx_.app.getLedgerMaster()
+                             .getValidatedLedger()
+                             ->info()
+                             .parentCloseTime.time_since_epoch())
+                         .count();
+    }
 
     if (ctx_.tx.isFieldPresent(sfClaimCurrency))
     {

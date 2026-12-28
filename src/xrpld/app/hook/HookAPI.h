@@ -3,6 +3,9 @@
 
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpl/hook/Enum.h>
+#include <xrpl/protocol/IOUAmount.h>
+#include <xrpl/protocol/Keylet.h>
+#include <xrpl/protocol/STTx.h>
 #include <cfenv>
 
 namespace hook {
@@ -346,7 +349,7 @@ public:
 
     /// etxn APIs
     Expected<Bytes, HookReturnCode>
-    prepare(Slice const& txBlob) const;
+    prepare(Slice const& txBlob, uint32_t write_len) const;
 
     Expected<std::shared_ptr<Transaction>, HookReturnCode>
     emit(Slice const& txBlob) const;
@@ -356,6 +359,10 @@ public:
 
     Expected<uint64_t, HookReturnCode>
     etxn_fee_base(Slice const& txBlob) const;
+
+    // etxn_fee_base() for a txn that is already parsed
+    Expected<uint64_t, HookReturnCode>
+    etxn_fee_base_impl(STTx const& stpTrans) const;
 
     Expected<uint64_t, HookReturnCode>
     etxn_details(uint8_t* out_ptr) const;

@@ -95,6 +95,7 @@ Env::AppBundle::AppBundle(
 Env::AppBundle::~AppBundle()
 {
     client.reset();
+    keptRpc.reset();
     // Make sure all jobs finish, otherwise tests
     // might not get the coverage they expect.
     if (app)
@@ -133,7 +134,7 @@ Env::close(
         app().getOPs().acceptLedger(consensusDelay);
     else
     {
-        auto resp = rpc("ledger_accept");
+        auto resp = keptRpc().invoke("ledger_accept");
         if (resp["result"]["status"] != std::string("success"))
         {
             std::string reason = "internal error";
@@ -329,7 +330,9 @@ Env::submit(JTx const& jt)
             txid_ = jt.stx->getTransactionID();
             Serializer s;
             jt.stx->add(s);
-            auto const jr = rpc("submit", strHex(s.slice()));
+            Json::Value params;
+            params[jss::tx_blob] = strHex(s.slice());
+            auto const jr = keptRpc().invoke("submit", params);
 
             parsedResult = parseResult(jr);
             test.expect(parsedResult.ter, "ter uninitialized!");
@@ -605,6 +608,16 @@ Env::ust(JTx const& jt)
     {
     }
     return nullptr;
+}
+
+AbstractClient&
+Env::keptRpc()
+{
+    // Connect on first use: ServerStatus_test counts the connections of an
+    // Env that has not made a call yet. Version 1, as rpc() uses.
+    if (!bundle_.keptRpc)
+        bundle_.keptRpc = makeJSONRPCClient(app().config(), 1);
+    return *bundle_.keptRpc;
 }
 
 Json::Value

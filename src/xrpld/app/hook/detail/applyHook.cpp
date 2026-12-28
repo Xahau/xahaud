@@ -11,6 +11,7 @@
 #include <xrpl/basics/Slice.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/ErrorCodes.h>
+#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/st.h>
@@ -43,19 +44,25 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
 
     TxType const& tt = tx.getTxnType();
 
-    std::map<AccountID, std::pair<int, bool>> tshEntries;
+    // In first-added order (the order their hooks execute in); the rollback
+    // flag is OR-ed across additions.
+    std::vector<std::pair<AccountID, bool>> tshEntries;
 
-    int upto = 0;
-
-    auto const ADD_TSH = [&otxnAcc, &tshEntries, &upto](
+    auto const ADD_TSH = [&otxnAcc, &tshEntries](
                              const AccountID& acc_r, bool rb) {
-        if (acc_r != *otxnAcc)
+        if (acc_r == *otxnAcc)
+            return;
+
+        for (auto& entry : tshEntries)
         {
-            if (tshEntries.find(acc_r) != tshEntries.end())
-                tshEntries[acc_r].second |= rb;
-            else
-                tshEntries.emplace(acc_r, std::make_pair(upto++, rb));
+            if (entry.first == acc_r)
+            {
+                entry.second |= rb;
+                return;
+            }
         }
+
+        tshEntries.emplace_back(acc_r, rb);
     };
 
     bool const tshSTRONG = true;  // tshROLLBACK
@@ -90,13 +97,10 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
 
             if (tx.isFieldPresent(sfURITokenIDs))
             {
-                STVector256 tokenIds = tx.getFieldV256(sfURITokenIDs);
-                for (uint256 const klRaw : tokenIds)
+                STVector256 const& tokenIds = tx.getFieldV256(sfURITokenIDs);
+                for (uint256 const& klRaw : tokenIds)
                 {
                     Keylet const id{ltURI_TOKEN, klRaw};
-                    if (!rv.exists(id))
-                        continue;
-
                     auto const ut = rv.read(id);
                     if (!ut ||
                         ut->getFieldU16(sfLedgerEntryType) != ltURI_TOKEN)
@@ -124,8 +128,6 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
 
         case ttURITOKEN_BURN: {
             Keylet const id{ltURI_TOKEN, tx.getFieldH256(sfURITokenID)};
-            if (!rv.exists(id))
-                return {};
 
             auto const ut = rv.read(id);
             if (!ut || ut->getFieldU16(sfLedgerEntryType) != ltURI_TOKEN)
@@ -156,8 +158,6 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
 
         case ttURITOKEN_BUY: {
             Keylet const id{ltURI_TOKEN, tx.getFieldH256(sfURITokenID)};
-            if (!rv.exists(id))
-                return {};
 
             auto const ut = rv.read(id);
             if (!ut || ut->getFieldU16(sfLedgerEntryType) != ltURI_TOKEN)
@@ -190,8 +190,6 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
 
         case ttURITOKEN_CANCEL_SELL_OFFER: {
             Keylet const id{ltURI_TOKEN, tx.getFieldH256(sfURITokenID)};
-            if (!rv.exists(id))
-                return {};
 
             auto const ut = rv.read(id);
             if (!ut || ut->getFieldU16(sfLedgerEntryType) != ltURI_TOKEN)
@@ -207,8 +205,6 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
 
         case ttURITOKEN_CREATE_SELL_OFFER: {
             Keylet const id{ltURI_TOKEN, tx.getFieldH256(sfURITokenID)};
-            if (!rv.exists(id))
-                return {};
 
             auto const ut = rv.read(id);
             if (!ut || ut->getFieldU16(sfLedgerEntryType) != ltURI_TOKEN)
@@ -567,11 +563,7 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
         }
     }
 
-    std::vector<std::pair<AccountID, bool>> ret{tshEntries.size()};
-    for (auto& [a, e] : tshEntries)
-        ret[e.first] = std::pair<AccountID, bool>{a, e.second};
-
-    return ret;
+    return tshEntries;
 }
 
 }  // namespace hook
@@ -834,7 +826,7 @@ hook::canHook(
 ripple::uint256
 hook::getHookCanEmit(
     ripple::STObject const& hookObj,
-    SLE::pointer const& hookDef)
+    std::shared_ptr<SLE const> const& hookDef)
 {
     // default allows all transaction types
     uint256 defaultHookCanEmit = UINT256_BIT[ttHOOK_SET];
@@ -1453,7 +1445,7 @@ hook::finalizeHookState(
 
 bool /* retval of true means an error */
 hook::gatherHookParameters(
-    std::shared_ptr<ripple::STLedgerEntry> const& hookDef,
+    std::shared_ptr<ripple::STLedgerEntry const> const& hookDef,
     ripple::STObject const& hookObj,
     std::map<std::vector<uint8_t>, std::vector<uint8_t>>& parameters,
     beast::Journal const& j_)
@@ -2696,7 +2688,7 @@ DEFINE_HOOK_FUNCTION(
     ripple::Slice txBlob{
         reinterpret_cast<const void*>(memory + read_ptr), read_len};
 
-    auto const res = api.prepare(txBlob);
+    auto const res = api.prepare(txBlob, write_len);
     if (!res)
         return res.error();
 
@@ -3477,12 +3469,10 @@ DEFINE_HOOK_FUNCTION(int32_t, _g, uint32_t id, uint32_t maxitr)
         return RC_ROLLBACK;
     }
 
-    if (hookCtx.guard_map.find(id) == hookCtx.guard_map.end())
-        hookCtx.guard_map[id] = 1;
-    else
-        hookCtx.guard_map[id]++;
+    // operator[] inserts 0 on first sight, so the first call counts 1
+    auto const cnt = ++hookCtx.guard_map[id];
 
-    if (hookCtx.guard_map[id] > maxitr)
+    if (cnt > maxitr)
     {
         if (id > 0xFFFFU)
         {
@@ -3490,13 +3480,13 @@ DEFINE_HOOK_FUNCTION(int32_t, _g, uint32_t id, uint32_t maxitr)
                 << "HookInfo[" << HC_ACC() << "]: Macro guard violation. "
                 << "Src line: " << (id & 0xFFFFU) << " "
                 << "Macro line: " << (id >> 16) << " "
-                << "Iterations: " << hookCtx.guard_map[id];
+                << "Iterations: " << cnt;
         }
         else
         {
             JLOG(j.trace()) << "HookInfo[" << HC_ACC() << "]: Guard violation. "
                             << "Src line: " << id << " "
-                            << "Iterations: " << hookCtx.guard_map[id];
+                            << "Iterations: " << cnt;
         }
         hookCtx.result.exitType = hook_api::ExitType::ROLLBACK;
         hookCtx.result.exitCode = (int64_t)GUARD_VIOLATION;
@@ -3982,13 +3972,13 @@ DEFINE_HOOK_FUNCTION(
         if (kread_len < 1)
             return TOO_SMALL;
 
-        if (kread_len > hook::maxHookParameterKeySize())
+        if (kread_len > maxHookParameterKeySize)
             return TOO_BIG;
 
         if (hread_len != 32)
             return INVALID_ARGUMENT;
 
-        if (read_len > hook::maxHookParameterValueSize())
+        if (read_len > maxHookParameterValueSize)
             return TOO_BIG;
     }
 
