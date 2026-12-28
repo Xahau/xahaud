@@ -34,8 +34,11 @@
 #include <xrpl/protocol/STValidation.h>
 #include <xrpl/protocol/st.h>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace ripple {
@@ -66,6 +69,48 @@ Import::makeTxConsequences(PreflightContext const& ctx)
     return TxConsequences{ctx.tx, calculate(ctx)};
 }
 
+std::shared_ptr<Json::Value const>
+Import::getXPOP(STTx const& tx, beast::Journal const& j)
+{
+    if (!tx.isFieldPresent(sfBlob))
+        return {};
+
+    // One apply reads the xpop in preflight, makeTxConsequences, preclaim,
+    // doApply and the invariant check, and only the transaction is handed
+    // from one to the next. The last few documents are kept here so that
+    // they share one parse. The transaction id covers sfBlob, so an entry is
+    // what parsing the blob again would give. Blobs that fail the check are
+    // not kept.
+    static std::mutex mutex;
+    static std::array<std::pair<uint256, std::shared_ptr<Json::Value const>>, 8>
+        recent;
+    static std::size_t next = 0;
+
+    auto const id = tx.getTransactionID();
+    {
+        std::lock_guard lock(mutex);
+        for (auto const& [key, xpop] : recent)
+            if (xpop && key == id)
+                return xpop;
+    }
+
+    auto parsed = syntaxCheckXPOP(tx.getFieldVL(sfBlob), j);
+    if (!parsed)
+        return {};
+
+    auto xpop = std::make_shared<Json::Value const>(std::move(*parsed));
+
+    // The entry this one replaces is released after the lock: destroying a
+    // large document takes long.
+    std::pair displaced{id, xpop};
+    {
+        std::lock_guard lock(mutex);
+        std::swap(recent[next], displaced);
+        next = (next + 1) % recent.size();
+    }
+    return xpop;
+}
+
 std::pair<
     std::unique_ptr<STTx const>,      // txn
     std::unique_ptr<STObject const>>  // meta
@@ -76,12 +121,12 @@ Import::getInnerTxn(
 {
     // parse blob as json
 
-    std::optional<Json::Value> xpop_storage;
+    std::shared_ptr<Json::Value const> xpop_storage;
 
-    if (!xpop && outer.isFieldPresent(sfBlob))
+    if (!xpop)
     {
-        xpop_storage = syntaxCheckXPOP(outer.getFieldVL(sfBlob), j);
-        xpop = &(*xpop_storage);
+        xpop_storage = getXPOP(outer, j);
+        xpop = xpop_storage.get();
     }
 
     if (!xpop)
@@ -172,7 +217,7 @@ Import::preflight(PreflightContext const& ctx)
     }
 
     // parse blob as json
-    auto const xpop = syntaxCheckXPOP(tx.getFieldVL(sfBlob), ctx.j);
+    auto const xpop = getXPOP(tx, ctx.j);
 
     if (!xpop)
         return temMALFORMED;
@@ -905,7 +950,7 @@ Import::preclaim(PreclaimContext const& ctx)
         return tefINTERNAL;
 
     // parse blob as json
-    auto const xpop = syntaxCheckXPOP(ctx.tx.getFieldVL(sfBlob), ctx.j);
+    auto const xpop = getXPOP(ctx.tx, ctx.j);
 
     if (!xpop)
     {
@@ -1229,7 +1274,7 @@ Import::doApply()
     //
     // Before starting decode and validate XPOP, update ImportVL seq
     //
-    auto const xpop = syntaxCheckXPOP(ctx_.tx.getFieldVL(sfBlob), ctx_.journal);
+    auto const xpop = getXPOP(ctx_.tx, ctx_.journal);
 
     if (!xpop)
         return tefINTERNAL;
