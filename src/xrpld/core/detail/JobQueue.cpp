@@ -158,18 +158,16 @@ JobQueue::isOverloadedWithBacklog()
 {
     std::lock_guard lock(m_mutex);
 
-    for (std::size_t i = 0; i < data_.size(); ++i)
-    {
-        auto& d = data_[i];
+    return std::any_of(
+        jobTypes.begin(), jobTypes.end(), [this](auto const& info) {
+            auto& d = data_[info.type];
 
-        // Special job types (e.g. jtPEER) are never dispatched via the queue,
-        // so their counts are always zero: judge them on latency alone.
-        if ((jobTypes[i].special() || d.waiting + d.running > 0) &&
-            d.load.isOver())
-            return true;
-    }
-
-    return false;
+            // Special job types (e.g. jtPEER) are never dispatched via the
+            // queue, so their counts are always zero: judge them on latency
+            // alone.
+            return (info.special() || d.waiting + d.running > 0) &&
+                d.load.isOver();
+        });
 }
 
 Json::Value
