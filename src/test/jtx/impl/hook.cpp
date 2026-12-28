@@ -30,15 +30,11 @@ namespace test {
 namespace jtx {
 
 Json::Value
-hook(
-    Account const& account,
-    std::optional<std::vector<Json::Value>> hooks,
-    std::uint32_t flags)
+sethook(Account const& account, std::optional<std::vector<Json::Value>> hooks)
 {
     Json::Value jv;
     jv[jss::Account] = account.human();
     jv[jss::TransactionType] = jss::SetHook;
-    jv[jss::Flags] = flags;
 
     if (hooks)
     {
@@ -50,26 +46,7 @@ hook(
 }
 
 Json::Value
-hso_delete(void (*f)(Json::Value& jv))
-{
-    Json::Value jv;
-    jv[jss::CreateCode] = "";
-    jv[jss::Flags] = hsfOVERRIDE;
-
-    if (f)
-        f(jv);
-
-    return jv;
-}
-
-Json::Value
-hso(std::vector<uint8_t> const& wasmBytes, void (*f)(Json::Value& jv))
-{
-    return hso(strHex(wasmBytes), f);
-}
-
-Json::Value
-hso(std::string const& wasmHex, void (*f)(Json::Value& jv))
+hso_create(std::string const& wasmHex)
 {
     if (wasmHex.size() == 0)
         throw std::runtime_error(
@@ -79,16 +56,125 @@ hso(std::string const& wasmHex, void (*f)(Json::Value& jv))
     Json::Value jv;
     jv[jss::CreateCode] = wasmHex;
     {
-        jv[jss::HookOn] =
-            "0000000000000000000000000000000000000000000000000000000000000000";
+        jv[jss::HookOn] = to_string(uint256{beast::zero});
         jv[jss::HookNamespace] = to_string(uint256{beast::zero});
         jv[jss::HookApiVersion] = Json::Value{0};
     }
-
-    if (f)
-        f(jv);
-
     return jv;
+}
+
+Json::Value
+hso_install(uint256 const& hash)
+{
+    Json::Value jv;
+    jv[jss::HookHash] = to_string(hash);
+    return jv;
+}
+
+Json::Value
+hso_update()
+{
+    Json::Value jv;
+    return jv;
+}
+
+Json::Value
+hso_delete()
+{
+    Json::Value jv;
+    jv[jss::CreateCode] = "";
+    jv[jss::Flags] = hsfOVERRIDE;
+    return jv;
+}
+
+Json::Value
+hso_delete_ns(uint256 const& ns)
+{
+    Json::Value jv;
+    jv[jss::Flags] = hsfNSDELETE;
+    jv[jss::HookNamespace] = to_string(ns);
+    return jv;
+}
+
+void
+hookflags::operator()(Json::Value& jv) const
+{
+    jv[jss::Flags] = flags_;
+}
+
+void
+hookon::operator()(Json::Value& jv) const
+{
+    if (on_)
+    {
+        jv.removeMember(jss::HookOnIncoming);
+        jv.removeMember(jss::HookOnOutgoing);
+        jv[jss::HookOn] = to_string(*on_);
+    }
+    else
+    {
+        jv.removeMember(jss::HookOn);
+        jv[jss::HookOnIncoming] = to_string(*on_incoming_);
+        jv[jss::HookOnOutgoing] = to_string(*on_outgoing_);
+    }
+}
+
+void
+hookcanemit::operator()(Json::Value& jv) const
+{
+    jv[jss::HookCanEmit] = to_string(can_emit_);
+}
+
+void
+hookns::operator()(Json::Value& jv) const
+{
+    jv[jss::HookNamespace] = to_string(ns_);
+}
+
+void
+hookname::operator()(Env&, JTx& jt) const
+{
+    (*this)(jt.jv);
+}
+
+void
+hookname::operator()(Json::Value& jv) const
+{
+    jv[jss::HookName] = name_;
+}
+
+void
+hookparams::operator()(Env&, JTx& jt) const
+{
+    (*this)(jt.jv);
+}
+
+void
+hookparams::operator()(Json::Value& jv) const
+{
+    Json::Value params{Json::arrayValue};
+    for (auto const& p : params_)
+    {
+        auto& pv = params.append(Json::objectValue)[jss::HookParameter];
+        pv[jss::HookParameterName] = p.name;
+        if (p.value)
+            pv[jss::HookParameterValue] = *p.value;
+    }
+    jv[jss::HookParameters] = params;
+}
+
+void
+hookgrants::operator()(Json::Value& jv) const
+{
+    Json::Value grants{Json::arrayValue};
+    for (auto const& g : grants_)
+    {
+        auto& gv = grants.append(Json::objectValue)[jss::HookGrant];
+        gv[jss::HookHash] = to_string(g.hash);
+        if (g.authorize)
+            gv[jss::Authorize] = g.authorize->human();
+    }
+    jv[jss::HookGrants] = grants;
 }
 
 // Helper function to create HookContext with external stateMap
