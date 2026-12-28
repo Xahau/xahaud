@@ -41,10 +41,6 @@ if(Git_FOUND)
     endif()
 endif() #git
 
-# make SOURCE_ROOT_PATH define available for logging
-set(SOURCE_ROOT_PATH "${CMAKE_CURRENT_SOURCE_DIR}/src/")
-add_definitions(-DSOURCE_ROOT_PATH="${SOURCE_ROOT_PATH}")
-
 # BEAST_ENHANCED_LOGGING - adds file:line numbers and formatting to logs
 # Automatically enabled for Debug builds via generator expression
 # Can be explicitly controlled with -DBEAST_ENHANCED_LOGGING=ON/OFF
