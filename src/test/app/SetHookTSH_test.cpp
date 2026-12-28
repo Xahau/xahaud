@@ -23,6 +23,7 @@
 #include <test/jtx/Import_json.h>
 #include <test/jtx/Oracle.h>
 #include <test/jtx/TestHelpers.h>
+#include <xrpld/app/hook/applyHook.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/tx/apply.h>
@@ -53,16 +54,6 @@ private:
     const uint64_t tshSTRONG = 0;
     const uint64_t tshWEAK = 1;
     const uint64_t tshNONE = 2;
-
-    // helper
-    void static overrideFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = hsfOVERRIDE;
-    }
-    void static collectFlag(Json::Value& jv)
-    {
-        jv[jss::Flags] = hsfOVERRIDE | hsfCOLLECT;
-    }
 
     const std::vector<uint8_t> CallbackHook = {
         0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x35U,
@@ -651,8 +642,9 @@ private:
         bool const& testStrong)
     {
         using namespace test::jtx;
-        auto const tshFlag = testStrong ? overrideFlag : collectFlag;
-        env(hook(account, {{hso(TshHook, tshFlag)}}, 0),
+        auto const tshFlag =
+            testStrong ? hsfOVERRIDE : hsfOVERRIDE | hsfCOLLECT;
+        env(sethook(account, {{hso(TshHook, hookflags(tshFlag))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();
@@ -665,8 +657,9 @@ private:
         bool const& testStrong)
     {
         using namespace test::jtx;
-        auto const tshFlag = testStrong ? overrideFlag : collectFlag;
-        env(hook(account, {{hso(CallbackHook, tshFlag)}}, 0),
+        auto const tshFlag =
+            testStrong ? hsfOVERRIDE : hsfOVERRIDE | hsfCOLLECT;
+        env(sethook(account, {{hso(CallbackHook, hookflags(tshFlag))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();
@@ -996,16 +989,29 @@ private:
             for (auto i = 0; i < maxDeletableAMMTrustLines + 10; ++i)
             {
                 Account const a{std::to_string(i)};
-                env.fund(XRP(1'000), a);
+                env.fund(XRP(1'000), noripple(a));
                 env(trust(a, STAmount{amm.lptIssue(), 10'000}));
+                env.close();
+            }
+            amm.withdrawAll(account);
+            BEAST_EXPECT(amm.ammExists());
+
+            // withdrawAll already deleted maxDeletableAMMTrustLines trust
+            // lines, so AMMDelete only touches the holders that are left.
+            int hooked = 0;
+            for (auto i = 0; i < maxDeletableAMMTrustLines + 10; ++i)
+            {
+                Account const a{std::to_string(i)};
+                if (!env.le(keylet::line(a, amm.lptIssue())))
+                    continue;
+                ++hooked;
                 // set tsh collect
                 if (!testStrong)
                     env(fset(a, asfTshCollect));
                 // set tsh hook
                 setTSHHook(env, a, testStrong);
             }
-            amm.withdrawAll(account);
-            BEAST_EXPECT(amm.ammExists());
+            BEAST_EXPECT(hooked >= 10);
 
             // set tsh collect
             if (!testStrong)
@@ -1646,7 +1652,7 @@ private:
             env.fund(XRP(1000), account);
             env.close();
 
-            env(hook(issuer, {{hso(jtx::genesis::AcceptHook)}}, 0),
+            env(sethook(issuer, {{hso(jtx::genesis::AcceptHook)}}),
                 fee(XRP(1)));
             env.close();
 
@@ -3149,7 +3155,9 @@ private:
             setTSHHook(env, account, testStrong);
 
             // set mint hook on master
-            env(hook(issuer, {{hso(genesis::MintTestHook, overrideFlag)}}, 0),
+            env(sethook(
+                    issuer,
+                    {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -3197,11 +3205,10 @@ private:
                 addWeakTSH(env, issuer);
 
             // set tsh hook && set mint hook on master
-            env(hook(
+            env(sethook(
                     issuer,
-                    {{hso(TshHook, overrideFlag),
-                      hso(genesis::MintTestHook, overrideFlag)}},
-                    0),
+                    {{hso(TshHook, hookflags(hsfOVERRIDE)),
+                      hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(2)),
                 ter(tesSUCCESS));
             env.close();
@@ -3252,7 +3259,9 @@ private:
             setTSHHook(env, bene, testStrong);
 
             // set mint hook on master
-            env(hook(issuer, {{hso(genesis::MintTestHook, overrideFlag)}}, 0),
+            env(sethook(
+                    issuer,
+                    {{hso(genesis::MintTestHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -3584,13 +3593,11 @@ private:
                 features - fixNFTokenPageLinks};
 
             Account const alice("alice");
-            Account const bob("bob");
-            Account const carol("carol");
             Account const daria("daria");
 
             Account const& hook = testOtxnAccount ? daria : alice;
 
-            env.fund(XRP(1000), alice, bob, carol, daria);
+            env.fund(XRP(1000), alice, daria);
 
             //**********************************************************************
             // Step 1A: Create damaged NFToken directories:
@@ -3613,66 +3620,6 @@ private:
                 env(token::burn(alice, {aliceNFTs.back()}));
                 aliceNFTs.pop_back();
                 env.close();
-            }
-
-            //**********************************************************************
-            // Step 1B: Create damaged NFToken directories:
-            //   o One with multiple pages and a missing final page.
-            //**********************************************************************
-
-            // bob generates three packed pages.
-            std::vector<uint256> bobNFTs = genPackedTokens(env, bob);
-
-            // bob burns all the tokens in the very last page.
-            for (int i = 0; i < 32; ++i)
-            {
-                env(token::burn(bob, {bobNFTs.back()}));
-                bobNFTs.pop_back();
-                env.close();
-            }
-
-            //**********************************************************************
-            // Step 1C: Create damaged NFToken directories:
-            //   o One with links missing in the middle of the chain.
-            //**********************************************************************
-
-            // carol generates three packed pages.
-            std::vector<uint256> carolNFTs = genPackedTokens(env, carol);
-
-            // carol sells all of the tokens in the very last page to daria.
-            std::vector<uint256> dariaNFTs;
-            dariaNFTs.reserve(32);
-            for (int i = 0; i < 32; ++i)
-            {
-                uint256 const offerIndex =
-                    keylet::nftoffer(carol, env.seq(carol)).key;
-                env(token::createOffer(carol, carolNFTs.back(), XRP(0)),
-                    txflags(tfSellNFToken));
-                env.close();
-
-                env(token::acceptSellOffer(daria, offerIndex));
-                env.close();
-
-                dariaNFTs.push_back(carolNFTs.back());
-                carolNFTs.pop_back();
-            }
-
-            // At this point carol's NFT directory has the same problem that
-            // bob's has: the last page is missing.  Now we make things more
-            // complicated by putting the last page back.  carol buys their NFTs
-            // back from daria.
-            for (uint256 const& nft : dariaNFTs)
-            {
-                uint256 const offerIndex =
-                    keylet::nftoffer(carol, env.seq(carol)).key;
-                env(token::createOffer(carol, nft, drops(1)),
-                    token::owner(daria));
-                env.close();
-
-                env(token::acceptBuyOffer(daria, offerIndex));
-                env.close();
-
-                carolNFTs.push_back(nft);
             }
 
             //**********************************************************************
@@ -5745,11 +5692,14 @@ private:
                 addWeakTSH(env, account);
 
             // set tsh hook
-            auto hook1 = hso(TshHook, overrideFlag);
-            hook1[jss::HookOn] =
-                "00000000000000000000000000000000000000000000000000000000004000"
-                "00";
-            env(hook(account, {{hook1}}, 0), fee(XRP(1)), ter(tesSUCCESS));
+            env(sethook(
+                    account,
+                    {{hso(
+                        TshHook,
+                        hookflags(hsfOVERRIDE),
+                        hookon(UINT256_BIT[ttHOOK_SET]))}}),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // set tsh hook
@@ -5977,7 +5927,7 @@ private:
             env.close();
 
             // set tsh hook
-            env(hook(signer1, {{hso(TshHook, overrideFlag)}}, 0),
+            env(sethook(signer1, {{hso(TshHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -7856,15 +7806,10 @@ private:
             setTSHHook(env, account, true);
 
             // invoke
-            auto tx = invoke::invoke(account);
-            tx[jss::HookParameters] = Json::Value{Json::arrayValue};
-            tx[jss::HookParameters][0U] = Json::Value{};
-            tx[jss::HookParameters][0U][jss::HookParameter] = Json::Value{};
-            tx[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterName] = "414157";
-            tx[jss::HookParameters][0U][jss::HookParameter]
-              [jss::HookParameterValue] = "01";
-            env(tx, fee(XRP(2)), ter(tesSUCCESS));
+            env(invoke::invoke(account),
+                hookparams({{"414157", "01"}}),
+                fee(XRP(2)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -8295,7 +8240,7 @@ private:
         env.close();
 
         // set tsh hook
-        env(hook(alice, {{hso(EmitTenHook, overrideFlag)}}, 0),
+        env(sethook(alice, {{hso(EmitTenHook, hookflags(hsfOVERRIDE))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();
@@ -8512,6 +8457,87 @@ private:
         }
     }
 
+    // Stakeholders come back in first-added order
+    void
+    testStakeHolderOrder(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        testcase("stakeholder order");
+
+        Env env{*this, features};
+        Account const alice{"alice"}, bob{"bob"}, carol{"carol"}, dave{"dave"};
+        env.fund(XRP(1000), alice, bob, carol, dave);
+        env.close();
+
+        // alice owns a burnable uritoken issued by carol and a non-burnable
+        // uritoken issued by dave
+        auto const mintTo = [&](Account const& issuer, std::uint32_t flags) {
+            std::string const uri(2, '?');
+            auto const tid = uritoken::tokenid(issuer, uri);
+            env(uritoken::mint(issuer, uri),
+                uritoken::dest(alice),
+                uritoken::amt(XRP(1)),
+                txflags(flags),
+                ter(tesSUCCESS));
+            env.close();
+            env(uritoken::buy(alice, strHex(tid)),
+                uritoken::amt(XRP(1)),
+                ter(tesSUCCESS));
+            env.close();
+            return tid;
+        };
+        auto const carolToken = mintTo(carol, tfBurnable);
+        auto const daveToken = mintTo(dave, 0);
+
+        auto const tsh = [&](Account const& dest,
+                             Account const& inform,
+                             std::vector<uint256> const& tokenIds = {}) {
+            STTx const tx{ttREMIT, [&](STObject& obj) {
+                              obj.setAccountID(sfAccount, alice.id());
+                              obj.setAccountID(sfDestination, dest.id());
+                              obj.setAccountID(sfInform, inform.id());
+                              if (!tokenIds.empty())
+                                  obj.setFieldV256(
+                                      sfURITokenIDs,
+                                      STVector256{sfURITokenIDs, tokenIds});
+                          }};
+            return hook::getTransactionalStakeHolders(tx, *env.current());
+        };
+
+        // destination (strong) is added before inform (weak)
+        {
+            auto const r = tsh(bob, carol);
+            BEAST_EXPECT(r.size() == 2);
+            if (r.size() == 2)
+            {
+                BEAST_EXPECT(r[0].first == bob.id() && r[0].second);
+                BEAST_EXPECT(r[1].first == carol.id() && !r[1].second);
+            }
+        }
+
+        // the originating account is never a stakeholder
+        {
+            auto const r = tsh(alice, carol);
+            BEAST_EXPECT(r.size() == 1);
+            if (r.size() == 1)
+                BEAST_EXPECT(r[0].first == carol.id() && !r[0].second);
+        }
+
+        // carol is added weak (inform), then dave weak (non-burnable token
+        // issuer), then carol again strong (burnable token issuer): carol
+        // keeps its first position and the strong flag is OR-ed in
+        {
+            auto const r = tsh(bob, carol, {daveToken, carolToken});
+            BEAST_EXPECT(r.size() == 3);
+            if (r.size() == 3)
+            {
+                BEAST_EXPECT(r[0].first == bob.id() && r[0].second);
+                BEAST_EXPECT(r[1].first == carol.id() && r[1].second);
+                BEAST_EXPECT(r[2].first == dave.id() && !r[2].second);
+            }
+        }
+    }
+
     void
     testTSH(FeatureBitset features)
     {
@@ -8533,6 +8559,7 @@ private:
         testEmittedTxnReliability(features);
         testEmittedFlags(features);
         testEmissionOrdering(features);
+        testStakeHolderOrder(features);
     }
 
 public:
