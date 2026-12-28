@@ -495,6 +495,35 @@ class Ingest_test : public beast::unit_test::suite
                 [](STObject& o) { o[sfSourceTag] = 7u; },
                 [](STObject& o) { o[sfLastLedgerSequence] = 1'000'000u; },
                 [](STObject& o) { o[sfTxnSignature] = Slice{}; },
+                // Nor with what any other transaction pays a higher fee to
+                // carry (Transactor::calculateBaseFee): a base fee more for
+                // each of its Signers, a drop for each byte of its Memos
+                // and of its HookParameters, and with a HookName the fee of
+                // every hook of that name it sets off. A ttINGEST pays no
+                // fee (Ingest::calculateBaseFee), so it carries none of
+                // them.
+                [&](STObject& o) {
+                    STArray a(sfSigners);
+                    a.push_back(STObject::makeInnerObject(sfSigner));
+                    a.back()[sfAccount] = alice.id();
+                    a.back()[sfSigningPubKey] = alice.pk().slice();
+                    a.back()[sfTxnSignature] = Slice{"x", 1};
+                    o.setFieldArray(sfSigners, a);
+                },
+                [](STObject& o) { o[sfHookName] = Slice{"x", 1}; },
+                [](STObject& o) {
+                    STArray a(sfMemos);
+                    a.push_back(STObject::makeInnerObject(sfMemo));
+                    a.back()[sfMemoData] = Slice{"x", 1};
+                    o.setFieldArray(sfMemos, a);
+                },
+                [](STObject& o) {
+                    STArray a(sfHookParameters);
+                    a.push_back(STObject::makeInnerObject(sfHookParameter));
+                    a.back()[sfHookParameterName] = Slice{"x", 1};
+                    a.back()[sfHookParameterValue] = Slice{"x", 1};
+                    o.setFieldArray(sfHookParameters, a);
+                },
                 // (it does prove a ledger, but not the one it names)
                 [](STObject& o) { o[sfLedgerSequence] = 102u; },
                 // (nor does it count the leaves it says: a proof cannot be
