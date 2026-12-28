@@ -3,6 +3,7 @@ name: Verify Generated Hook Headers
 on:
   push:
   pull_request:
+  merge_group:
 
 jobs:
   verify-generated-headers:
