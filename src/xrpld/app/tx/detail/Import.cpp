@@ -1136,12 +1136,27 @@ Import::preclaim(PreclaimContext const& ctx)
                 positionThere(*xpop, *meta))
                 return tefALREADY;
         }
+        // all this kind is for is recording that list: not where the account
+        // already has one on another network of 1024 or below
+        if (!(ex && ex->isFieldPresent(sfExportSignerList)) &&
+            listedOnOtherLegacyNetwork(ctx.view, ctx.tx[sfAccount], net))
+        {
+            JLOG(ctx.j.warn())
+                << "Import: " << ctx.tx[sfAccount]
+                << " already has a signer list on another network of 1024 or "
+                   "below, bailing.";
+            return tefFAILURE;
+        }
     }
 
     if ((tt == ttSIGNER_LIST_SET || tt == ttREGULAR_KEY_SET) &&
-        ctx.view.rules().enabled(fixReduceImport) && sle)
+        ctx.view.rules().enabled(fixReduceImport) && sle &&
+        *kind != ImportKind::RelayedTicket && *kind != ImportKind::RelayedSync)
     {
-        // blackhole check
+        // blackhole check. An export coming back and a sync install no keys,
+        // and a blackholed exporter must still take those; an Import the
+        // account signs is checked whatever network it is from, since whoever
+        // blackholed it can sign for it there.
         do
         {
             // if master key is not set then it is not blackholed
@@ -1746,7 +1761,16 @@ Import::doApply()
         auto const old = ex && ex->isFieldPresent(sfExportSignerList)
             ? &ex->peekAtField(sfExportSignerList).downcast<STObject>()
             : nullptr;
-        if (!old ||
+        if (!old && listedOnOtherLegacyNetwork(view(), id, net))
+        {
+            // not recorded (the Import itself is not refused: it may carry a
+            // burn or keys): see listedOnOtherLegacyNetwork
+            JLOG(ctx_.journal.warn())
+                << "Import: " << id << " has a signer list on another network "
+                << "of 1024 or below, not recording one on " << net;
+        }
+        else if (
+            !old ||
             std::pair{(*old)[sfLedgerSequence], (*old)[sfTransactionIndex]} <
                 at)
         {

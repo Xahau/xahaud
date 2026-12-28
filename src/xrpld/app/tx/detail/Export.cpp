@@ -561,6 +561,23 @@ exportersOf(ReadView const& view, AccountID const& account)
     return out;
 }
 
+bool
+listedOnOtherLegacyNetwork(
+    ReadView const& view,
+    AccountID const& account,
+    std::uint32_t net)
+{
+    if (net > 1024)
+        return false;
+    for (auto const& ex : exportersOf(view, account))
+    {
+        auto const n = (*ex)[~sfRemoteNetworkID].value_or(0);
+        if (n != net && n <= 1024 && ex->isFieldPresent(sfExportSignerList))
+            return true;
+    }
+    return false;
+}
+
 std::shared_ptr<SLE>
 exporterOf(
     ApplyView& view,

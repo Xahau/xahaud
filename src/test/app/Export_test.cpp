@@ -1089,6 +1089,57 @@ class Export_test : public beast::unit_test::suite
     };
 
     void
+    testXportTicketApi()
+    {
+        testcase("xport_ticket lists the pool in order");
+        using namespace jtx;
+        using enum hook_api::hook_return_code;
+
+        Env env{*this, xahau(), supported_amendments() | featureExport};
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+        auto const ka = randomKeyPair(KeyType::ed25519).first;
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            registerExportKeys(view, {ka});
+            setSignerList(view, alice.id(), signerEntries({calcAccountID(ka)}));
+            auto s = std::make_shared<SLE>(
+                *view.read(keylet::exporter(alice.id(), 0)));
+            ExportTickets t;
+            t.add(100, 3);
+            t.add(110, 2);
+            t.store(*s);
+            view.rawReplace(s);
+            return true;
+        });
+
+        STTx const invokeTx(ttINVOKE, [](STObject&) {});
+        OpenView ov{*env.current()};
+        ApplyContext applyCtx{
+            env.app(),
+            ov,
+            invokeTx,
+            tesSUCCESS,
+            env.current()->fees().base,
+            tapNONE,
+            env.journal};
+        auto hookCtx =
+            makeStubHookContext(applyCtx, alice.id(), alice.id(), {});
+        auto& api = hookCtx.api();
+
+        auto const n = api.xport_tickets(0);
+        BEAST_EXPECT(n && *n == 5);
+        std::vector<std::uint64_t> const want{100, 101, 102, 110, 111};
+        for (std::uint32_t i = 0; i < want.size(); ++i)
+        {
+            auto const r = api.xport_ticket(0, i);
+            BEAST_EXPECT(r && *r == want[i]);
+        }
+        BEAST_EXPECT(api.xport_ticket(0, 5).error() == DOESNT_EXIST);
+        BEAST_EXPECT(api.xport_ticket(7, 0).error() == DOESNT_EXIST);
+    }
+
+    void
     testTicketPool()
     {
         testcase("export ticket pool");
@@ -1912,6 +1963,255 @@ class Export_test : public beast::unit_test::suite
         }
         BEAST_EXPECT(env.le(keylet::signers(bob.id())));
         BEAST_EXPECT(env.seq(bob) == bobSeq + 1);
+    }
+
+    void
+    testBlackholedExporterUpdate()
+    {
+        testcase("blackholed exporter takes its updates back");
+        using namespace jtx;
+
+        OtherNetwork other, net1;
+        Env env{
+            *this,
+            network::makeNetworkVLConfig(
+                21337, {other.vlKeyHex(), net1.vlKeyHex()}),
+            supported_amendments() | featureExport};
+        Account const alice{"alice"}, bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+        unl::seedImportVLKeys(
+            env, {{other.vlMaster.first, 0}, {net1.vlMaster.first, 1}});
+
+        auto const nid = env.app().config().NETWORK_ID;
+        auto const a = calcAccountID(randomKeyPair(KeyType::ed25519).first);
+
+        // alice is a listed exporter with two shadow tickets, and blackholed
+        // here: no master key, regular key ACCOUNT_ONE, no signer list
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            setSignerList(view, alice.id(), signerEntries({a}));
+            for (std::uint32_t t : {7u, 8u})
+                applyExport(
+                    env,
+                    view,
+                    exportTx(env, alice.id(), payment(alice.id(), t, t, nid)));
+            auto acc =
+                std::make_shared<SLE>(*view.read(keylet::account(alice.id())));
+            acc->setFieldU32(sfFlags, acc->getFlags() | lsfDisableMaster);
+            acc->setAccountID(sfRegularKey, AccountID(1));
+            view.rawReplace(acc);
+            return true;
+        });
+        BEAST_EXPECT(!env.le(keylet::signers(alice.id())));
+
+        auto const signer = randomKeyPair(KeyType::secp256k1);
+        auto const closeTime = static_cast<std::uint32_t>(
+            env.closed()->info().closeTime.time_since_epoch().count());
+        auto const landed =
+            [&](TxType type, std::uint32_t ticket, auto&& fill) {
+                STTx tx(type, [&](STObject& o) {
+                    o[sfAccount] = alice.id();
+                    o.setFieldAmount(sfFee, XRPAmount{1000});
+                    o[sfSequence] = 0u;
+                    o[sfTicketSequence] = ticket;
+                    o[sfOperationLimit] = nid;
+                    o[sfSigningPubKey] = signer.first.slice();
+                    fill(o);
+                });
+                tx.sign(signer.first, signer.second);
+                return tx;
+            };
+        auto const update = txflags(tfExporterUpdate);
+        auto const back = [&](STTx const& tx) {
+            return import::import(alice, other.xpop(tx, 100, closeTime));
+        };
+
+        // the ledger's own SignerListSet comes back
+        env(back(landed(
+                ttSIGNER_LIST_SET,
+                7,
+                [&](STObject& o) {
+                    o[sfSignerQuorum] = 1;
+                    o.setFieldArray(sfSignerEntries, signerEntries({a}));
+                })),
+            update,
+            sig(alice),
+            seq(0u),
+            fee(drops(0)),
+            ter(tesSUCCESS));
+        BEAST_EXPECT(!env.le(keylet::shadowTicket(alice.id(), 0, 7)));
+        BEAST_EXPECT(!env.le(keylet::signers(alice.id())));
+
+        // and so does an exported SetRegularKey
+        env(back(landed(
+                ttREGULAR_KEY_SET,
+                8,
+                [&](STObject& o) { o[sfRegularKey] = a; })),
+            update,
+            sig(alice),
+            seq(0u),
+            fee(drops(0)),
+            ter(tesSUCCESS));
+        BEAST_EXPECT(!env.le(keylet::shadowTicket(alice.id(), 0, 8)));
+        BEAST_EXPECT(
+            env.le(keylet::account(alice.id()))->getAccountID(sfRegularKey) ==
+            AccountID(1));
+        // (a blackholed account's own XRPL SignerListSet / SetRegularKey
+        // Import, the one that would bring keys over, is refused: Import_test)
+
+        // nor does it let a blackholed account sign up as an exporter on
+        // another network, where whoever blackholed it can still sign
+        auto const k2 = randomKeyPair(KeyType::ed25519).first;
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            registerExportKeys(view, {k2});
+            auto acc =
+                std::make_shared<SLE>(*view.read(keylet::account(bob.id())));
+            acc->setFieldU32(sfFlags, acc->getFlags() | lsfDisableMaster);
+            acc->setAccountID(sfRegularKey, AccountID(1));
+            view.rawReplace(acc);
+            return true;
+        });
+        auto const a2 = calcAccountID(k2);
+        STTx list(ttSIGNER_LIST_SET, [&](STObject& o) {
+            o[sfAccount] = bob.id();
+            o.setFieldAmount(sfFee, XRPAmount{1000});
+            o[sfSequence] = 2;
+            o[sfOperationLimit] = nid;
+            o[sfSigningPubKey] = bob.pk().slice();
+            o[sfSignerQuorum] = 1;
+            o.setFieldArray(sfSignerEntries, signerEntries({a2}));
+        });
+        list.sign(bob.pk(), bob.sk());
+        env(import::import(bob, net1.xpop(list, 105, closeTime)),
+            sig(bob),
+            fee(env.current()->fees().base * 10),
+            ter(tefIMPORT_BLACKHOLED));
+        BEAST_EXPECT(!env.le(keylet::exporter(bob.id(), 1)));
+    }
+
+    void
+    testOneLegacyNetworkPerAccount()
+    {
+        testcase("one network of 1024 or below per account");
+        using namespace jtx;
+
+        // networks 0 (the XRPL), 1 and 2 refuse a NetworkID, so what the
+        // UNL signs for one cannot be told from what it signs for another
+        OtherNetwork n0, n1, n2;
+        auto cfg = network::makeNetworkVLConfig(
+            21337, {n0.vlKeyHex(), n1.vlKeyHex(), n2.vlKeyHex()});
+        Env env{*this, std::move(cfg), supported_amendments() | featureExport};
+        Account const alice{"alice"}, bob{"bob"}, carol{"carol"}, dave{"dave"},
+            erin{"erin"};
+        env.fund(XRP(10000), alice, bob, carol, dave, erin);
+        env.close();
+        unl::seedImportVLKeys(
+            env,
+            {{n0.vlMaster.first, 0},
+             {n1.vlMaster.first, 1},
+             {n2.vlMaster.first, 2}});
+        auto const nid = env.app().config().NETWORK_ID;
+        auto const kb = randomKeyPair(KeyType::ed25519).first;
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            registerExportKeys(view, {kb});
+            return true;
+        });
+        auto const closeTime = static_cast<std::uint32_t>(
+            env.closed()->info().closeTime.time_since_epoch().count());
+        auto const importFee = env.current()->fees().base * 10;
+
+        // `who`'s SignerListSet on `net`, at ledger `at` there, imported
+        auto const setup = [&](OtherNetwork const& net,
+                               Account const& who,
+                               std::uint32_t at,
+                               std::uint32_t sequence,
+                               TER want,
+                               bool empty = false) {
+            STTx list(ttSIGNER_LIST_SET, [&](STObject& o) {
+                o[sfAccount] = who.id();
+                o.setFieldAmount(sfFee, XRPAmount{1000});
+                o[sfSequence] = sequence;
+                o[sfOperationLimit] = nid;
+                o[sfSigningPubKey] = who.pk().slice();
+                // an empty list deletes the list there
+                if (!empty)
+                {
+                    o[sfSignerQuorum] = 1;
+                    o.setFieldArray(
+                        sfSignerEntries, signerEntries({calcAccountID(kb)}));
+                }
+            });
+            list.sign(who.pk(), who.sk());
+            env(import::import(who, net.xpop(list, at, closeTime)),
+                fee(importFee),
+                ter(want));
+        };
+        // the error export_setup answers with, none if it is not one
+        auto const rpcError = [&](Account const& who, std::uint32_t net) {
+            Json::Value p;
+            p[jss::account] = who.human();
+            p[jss::network_id] = net;
+            auto const r =
+                env.rpc("json", "export_setup", to_string(p))[jss::result];
+            return r.isMember(jss::error) ? r[jss::error].asString()
+                                          : std::string{};
+        };
+        auto const records = [&](Account const& who) {
+            return exportersOf(*env.current(), who.id()).size();
+        };
+
+        // alice's list on network 1 is the first
+        BEAST_EXPECT(rpcError(alice, 2).empty());
+        setup(n1, alice, 105, 2, tesSUCCESS);
+        BEAST_EXPECT(records(alice) == 1 && exporter(env, alice, 1));
+        // none on network 2, or on the XRPL, which is of 1024 or below too
+        BEAST_EXPECT(rpcError(alice, 2) == "invalidParams");
+        BEAST_EXPECT(rpcError(alice, 0) == "invalidParams");
+        BEAST_EXPECT(rpcError(bob, 2).empty());
+        setup(n2, alice, 105, 2, tefFAILURE);
+        BEAST_EXPECT(records(alice) == 1);
+        // the list she has is updated as before, and the rule does not ask
+        // where the list is for that
+        setup(n1, alice, 106, 3, tesSUCCESS);
+        BEAST_EXPECT(rpcError(alice, 1).empty());
+
+        // The XRPL's Import is not refused (it may carry a burn or keys) but
+        // records no list there. The other way round, the XRPL's list is the
+        // first and network 1 is refused.
+        setup(n0, alice, 107, 4, tesSUCCESS);
+        BEAST_EXPECT(records(alice) == 1 && !exporter(env, alice, 0));
+        setup(n0, bob, 107, 2, tesSUCCESS);
+        BEAST_EXPECT(exporter(env, bob, 0));
+        setup(n1, bob, 108, 3, tefFAILURE);
+        BEAST_EXPECT(records(bob) == 1);
+
+        // another account is another account
+        setup(n2, carol, 105, 2, tesSUCCESS);
+        BEAST_EXPECT(exporter(env, carol, 2));
+
+        // an empty list is recorded and counts: what was signed under the
+        // list that was there stays public
+        setup(n1, erin, 105, 2, tesSUCCESS, true);
+        if (auto const ex = exporter(env, erin, 1); BEAST_EXPECT(ex))
+            BEAST_EXPECT(
+                ex->isFieldPresent(sfExportSignerList) &&
+                ex->peekAtField(sfExportSignerList)
+                    .downcast<STObject>()
+                    .getFieldArray(sfSignerEntries)
+                    .empty());
+        setup(n2, erin, 105, 3, tefFAILURE);
+        BEAST_EXPECT(records(erin) == 1);
+
+        // above 1024 a transaction names its network: a list there does not
+        // take the first place of a network of 1024 or below
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            setSignerList(
+                view, dave.id(), signerEntries({calcAccountID(kb)}), 1, 2000);
+            return true;
+        });
+        setup(n1, dave, 105, 2, tesSUCCESS);
+        BEAST_EXPECT(records(dave) == 2 && exporter(env, dave, 1));
+        setup(n2, dave, 105, 3, tefFAILURE);
     }
 
     void
@@ -2863,10 +3163,13 @@ public:
         testSignerList();
         testSignAndFinal();
         testTicketPool();
+        testXportTicketApi();
         testExporterFlag();
         testAutomatic();
         testBackstop();
         testExporterUpdateImport();
+        testBlackholedExporterUpdate();
+        testOneLegacyNetworkPerAccount();
         testNetworks();
         testSetupOtherNetwork();
         testProofOtherNetwork();
