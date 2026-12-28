@@ -1749,15 +1749,17 @@ r.ripple.com:51235
             }
         }
 
-        // Test 6: pinned_type without online_delete (should throw)
+        // Test 6: pinned_type without online_delete (should throw). Plain
+        // type=rwdb defaults online_delete, but not once pinned_type is set.
+        for (std::string const type : {"NuDB", "rwdb"})
         {
             Config c;
             std::string toLoad =
                 "[node_db]\n"
-                "type=NuDB\n"
                 "path=main\n"
                 "pinned_type=NuDB\n"
                 "pinned_path=pinned\n";
+            toLoad += "type=" + type + "\n";
             c.setupControl(true, true, false);
             try
             {
