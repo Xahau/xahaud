@@ -84,6 +84,7 @@
 #include <exception>
 
 #include <algorithm>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -775,7 +776,7 @@ private:
     std::condition_variable mCond;
     std::mutex mMutex;
     DispatchState mDispatchState = DispatchState::none;
-    std::vector<TransactionStatus> mTransactions;
+    std::deque<TransactionStatus> mTransactions;
 
     StateAccounting accounting_;
 
@@ -1603,18 +1604,40 @@ NetworkOPsImp::transactionBatch()
     if (mDispatchState == DispatchState::running)
         return;
 
-    while (mTransactions.size())
+    if (mTransactions.empty())
     {
-        apply(lock);
+        mDispatchState = DispatchState::none;
+        return;
+    }
+
+    apply(lock);
+
+    if (!mTransactions.empty())
+    {
+        // Yield back to the JobQueue between bounded batches so higher-priority
+        // consensus and peer-fetch jobs are not starved behind a single
+        // jtBATCH.
+        if (m_job_queue.addJob(
+                jtBATCH, "transactionBatch", [this]() { transactionBatch(); }))
+        {
+            mDispatchState = DispatchState::scheduled;
+        }
     }
 }
 
 void
 NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 {
+    constexpr std::size_t maxApplyBatch = 256;
     std::vector<TransactionStatus> submit_held;
     std::vector<TransactionStatus> transactions;
-    mTransactions.swap(transactions);
+    auto const batchCount = std::min(mTransactions.size(), maxApplyBatch);
+    transactions.reserve(batchCount);
+    for (std::size_t i = 0; i < batchCount; ++i)
+    {
+        transactions.push_back(std::move(mTransactions.front()));
+        mTransactions.pop_front();
+    }
     XRPL_ASSERT(
         !transactions.empty(),
         "ripple::NetworkOPsImp::apply : non-empty transactions");
@@ -1876,11 +1899,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 
     if (!submit_held.empty())
     {
-        if (mTransactions.empty())
-            mTransactions.swap(submit_held);
-        else
-            for (auto& e : submit_held)
-                mTransactions.push_back(std::move(e));
+        for (auto& e : submit_held)
+            mTransactions.push_back(std::move(e));
     }
 
     mCond.notify_all();
