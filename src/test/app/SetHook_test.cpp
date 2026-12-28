@@ -16519,9 +16519,7 @@ public:
             }
         )[test.hook]"];
 
-        auto jvh = hso(hook_wasm);
-        jvh[jss::Flags] = hsfCOLLECT;
-        env(ripple::test::jtx::hook(alice, {{jvh}}, 0),
+        env(sethook(alice, {{hso(hook_wasm, hookflags(hsfCOLLECT))}}),
             M("install weak rollback state hook"),
             HSFEE);
         env.close();
