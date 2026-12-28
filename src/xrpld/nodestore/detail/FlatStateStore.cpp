@@ -57,33 +57,10 @@ char const* const walName = "state.wal";
 char const* const stagingSuffix = ".bulk";
 char const* const oldSuffix = ".old";
 
-inline void
-put32(std::uint8_t* p, std::uint32_t v)
-{
-    std::memcpy(p, &v, 4);
-}
-
-inline void
-put64(std::uint8_t* p, std::uint64_t v)
-{
-    std::memcpy(p, &v, 8);
-}
-
-inline std::uint32_t
-get32(std::uint8_t const* p)
-{
-    std::uint32_t v;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-
-inline std::uint64_t
-get64(std::uint8_t const* p)
-{
-    std::uint64_t v;
-    std::memcpy(&v, p, 8);
-    return v;
-}
+using flat::get32;
+using flat::get64;
+using flat::put32;
+using flat::put64;
 
 // Checksum of a record whose 8-byte check field sits at checkAt. The field
 // is hashed as zero.

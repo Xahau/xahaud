@@ -770,6 +770,10 @@ class FlatState_test : public beast::unit_test::suite
             }
             BEAST_EXPECT(env.closed()->info().seq == last.seq + 6);
             BEAST_EXPECT(env.balance(bob) < bobBalance);
+            // The resumed ledger is retained like any other recent one.
+            auto const resumed =
+                env.app().getLedgerMaster().getResidentLedgerBySeq(last.seq);
+            BEAST_EXPECT(resumed && resumed->info().hash == last.hash);
             auto const s = flat->stats();
             // Later flushes diff against the rebuilt ledger.
             BEAST_EXPECT(s.stateFlushes > 0);

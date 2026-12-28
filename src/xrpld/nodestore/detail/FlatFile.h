@@ -43,9 +43,9 @@ namespace flat {
 
 /** How hard a flush pushes data towards stable storage.
 
-    none  Never sync. The kernel writes back on its own schedule; a power
-          loss may lose recent commits (the store recovers to an older,
-          still consistent, ledger).
+    none  Never sync. The kernel writes back on its own schedule. Survives
+          a process crash; a power loss may leave the store inconsistent
+          and in need of a rebuild.
     data  fsync (fdatasync on Linux). Survives a process crash and, on
           Linux, a power loss.
     full  As data, but uses F_FULLFSYNC on macOS so the drive cache is
@@ -79,6 +79,37 @@ to_string(SyncMode m)
             return "full";
     }
     return "unknown";
+}
+
+// Unaligned access to the native (little-endian) integers in file records.
+// Shared here because a unity build may compile both stores together.
+
+inline void
+put32(std::uint8_t* p, std::uint32_t v)
+{
+    std::memcpy(p, &v, 4);
+}
+
+inline void
+put64(std::uint8_t* p, std::uint64_t v)
+{
+    std::memcpy(p, &v, 8);
+}
+
+inline std::uint32_t
+get32(std::uint8_t const* p)
+{
+    std::uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+inline std::uint64_t
+get64(std::uint8_t const* p)
+{
+    std::uint64_t v;
+    std::memcpy(&v, p, 8);
+    return v;
 }
 
 /** Write accounting for one class of file. */

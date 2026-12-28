@@ -152,7 +152,9 @@ SHAMapStoreImp::SHAMapStoreImp(
             config.LEDGER_HISTORY == std::numeric_limits<std::uint32_t>::max())
         {
             Throw<std::runtime_error>(
-                "RWDB null mode requires a finite ledger_history > 0");
+                isFlatBackend_
+                    ? "[node_db] type=flat requires a finite ledger_history > 0"
+                    : "RWDB null mode requires a finite ledger_history > 0");
         }
         if (isFlatBackend_)
         {
@@ -168,8 +170,8 @@ SHAMapStoreImp::SHAMapStoreImp(
         }
     }
 
-    // For RWDB, default online_delete to ledger_history only when the
-    // key is absent.  Clamp to the minimum so an implicit value never
+    // For RWDB and flat, default online_delete to ledger_history only when
+    // the key is absent.  Clamp to the minimum so an implicit value never
     // triggers the "online_delete must be at least …" throw.
     if (isNullBackend_ && !onlineDeleteConfigured)
     {

@@ -1137,16 +1137,17 @@ trustthesevalidators.gov
     }
 
     // Standalone forces ledger_history to zero, but [node_db] type=rwdb
-    // (the null node store) sizes its retained-ledger window from it and
-    // SHAMapStoreImp throws on zero. cfg/rippled.cfg ships exactly this
-    // configuration, and jtx never calls Config::setup, so pin it here.
+    // (the null node store) and type=flat size their retained-ledger window
+    // from it and SHAMapStoreImp throws on zero. cfg/rippled.cfg ships the
+    // rwdb configuration, and jtx never calls Config::setup, so pin it here.
     void
     testSetupStandaloneRwdb()
     {
         testcase("setup standalone rwdb keeps ledger_history");
 
-        for (std::string const type : {"rwdb", "NuDB"})
+        for (std::string const type : {"rwdb", "flat", "NuDB"})
         {
+            bool const resident = type != "NuDB";
             detail::RippledCfgGuard const cfg(
                 *this,
                 "testSetupStandaloneRwdb_" + type,
@@ -1161,8 +1162,9 @@ trustthesevalidators.gov
                 /* bSilent */ true,
                 /* bStandalone */ true);
             BEAST_EXPECT(config.standalone());
-            BEAST_EXPECT(config.nullBackend() == (type == "rwdb"));
-            BEAST_EXPECT(config.LEDGER_HISTORY == (type == "rwdb" ? 256 : 0));
+            BEAST_EXPECT(config.nullBackend() == resident);
+            BEAST_EXPECT(config.flatBackend() == (type == "flat"));
+            BEAST_EXPECT(config.LEDGER_HISTORY == (resident ? 256 : 0));
         }
     }
 
@@ -1743,6 +1745,30 @@ r.ripple.com:51235
             {
                 BEAST_EXPECT(
                     std::string(e.what()).find("type=rwdb") !=
+                    std::string::npos);
+            }
+        }
+
+        // Test 5b: type=flat persists no tree nodes either (should throw)
+        {
+            Config c;
+            std::string toLoad =
+                "[node_db]\n"
+                "type=flat\n"
+                "path=main\n"
+                "online_delete=256\n"
+                "pinned_type=NuDB\n"
+                "pinned_path=pinned\n";
+            c.setupControl(true, true, false);
+            try
+            {
+                c.loadFromString(toLoad);
+                fail("Expected exception for pinned_type with type=flat");
+            }
+            catch (std::runtime_error const& e)
+            {
+                BEAST_EXPECT(
+                    std::string(e.what()).find("type=flat") !=
                     std::string::npos);
             }
         }

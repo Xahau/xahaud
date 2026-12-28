@@ -1863,7 +1863,10 @@ ApplicationImp::resumeFromFlatStateLedger(std::shared_ptr<Ledger> const& ledger)
     m_ledgerMaster->setLedgerRangePresent(seq, seq);
     m_ledgerMaster->switchLCL(ledger);
     ledger->setValidated();
-    m_ledgerMaster->setFullLedger(ledger, true, false);
+    // Current, so that it joins the retained ledgers: nothing else keeps its
+    // state tree resident once the next flush moves on, and it cannot be
+    // loaded again.
+    m_ledgerMaster->setFullLedger(ledger, true, true);
     openLedger_.emplace(ledger, cachedSLEs_, logs_->journal("OpenLedger"));
 }
 
