@@ -27,7 +27,147 @@
 #include <xrpld/app/tx/apply.h>
 #include <xrpl/protocol/Feature.h>
 
+#include <cstring>
+#include <unordered_map>
+
 namespace ripple {
+
+namespace {
+
+// Single-threaded, lock-free read cache over an immutable Ledger used as the
+// base of OpenView during buildLedgerImpl. Caches both positive SLE reads and
+// negative misses (e.g. absent ltHOOK entries checked multiple times per tx),
+// avoiding repeated SHAMap traversals and SLE deserializations.
+class CachedBuildView final : public ReadView
+{
+    struct KeyHash
+    {
+        std::size_t
+        operator()(uint256 const& k) const noexcept
+        {
+            std::size_t h;
+            std::memcpy(&h, k.data(), sizeof(h));
+            return h;
+        }
+    };
+
+    Ledger const& base_;
+    mutable std::unordered_map<uint256, std::shared_ptr<SLE const>, KeyHash>
+        cache_;
+
+    std::shared_ptr<SLE const> const&
+    lookup(uint256 const& key) const
+    {
+        auto [it, inserted] = cache_.try_emplace(key, nullptr);
+        if (inserted)
+        {
+            if (auto const& item = base_.stateMap().peekItem(key))
+                it->second = std::make_shared<SLE>(
+                    SerialIter{item->slice()}, item->key());
+        }
+        return it->second;
+    }
+
+public:
+    explicit CachedBuildView(Ledger const& base) : base_(base)
+    {
+        cache_.reserve(4096);
+    }
+
+    bool
+    open() const override
+    {
+        return base_.open();
+    }
+
+    LedgerInfo const&
+    info() const override
+    {
+        return base_.info();
+    }
+
+    Fees const&
+    fees() const override
+    {
+        return base_.fees();
+    }
+
+    Rules const&
+    rules() const override
+    {
+        return base_.rules();
+    }
+
+    bool
+    exists(Keylet const& k) const override
+    {
+        auto const& sle = lookup(k.key);
+        return sle && k.check(*sle);
+    }
+
+    std::optional<key_type>
+    succ(
+        key_type const& key,
+        std::optional<key_type> const& last = std::nullopt) const override
+    {
+        return base_.succ(key, last);
+    }
+
+    std::shared_ptr<SLE const>
+    read(Keylet const& k) const override
+    {
+        if (k.key == beast::zero)
+            return base_.read(k);
+        auto const& sle = lookup(k.key);
+        if (!sle || !k.check(*sle))
+            return nullptr;
+        return sle;
+    }
+
+    std::unique_ptr<sles_type::iter_base>
+    slesBegin() const override
+    {
+        return base_.slesBegin();
+    }
+
+    std::unique_ptr<sles_type::iter_base>
+    slesEnd() const override
+    {
+        return base_.slesEnd();
+    }
+
+    std::unique_ptr<sles_type::iter_base>
+    slesUpperBound(uint256 const& key) const override
+    {
+        return base_.slesUpperBound(key);
+    }
+
+    std::unique_ptr<txs_type::iter_base>
+    txsBegin() const override
+    {
+        return base_.txsBegin();
+    }
+
+    std::unique_ptr<txs_type::iter_base>
+    txsEnd() const override
+    {
+        return base_.txsEnd();
+    }
+
+    bool
+    txExists(key_type const& key) const override
+    {
+        return base_.txExists(key);
+    }
+
+    tx_type
+    txRead(key_type const& key) const override
+    {
+        return base_.txRead(key);
+    }
+};
+
+}  // namespace
 
 /* Generic buildLedgerImpl that dispatches to ApplyTxs invocable with signature
     void(OpenView&, std::shared_ptr<Ledger> const&)
@@ -57,7 +197,8 @@ buildLedgerImpl(
     //   perform updates, extract changes
 
     {
-        OpenView accum(&*built);
+        CachedBuildView cachedBase(*built);
+        OpenView accum(&cachedBase);
         XRPL_ASSERT(
             !accum.open(), "ripple::buildLedgerImpl : valid ledger state");
         // The parent may have been acquired from the network (or replayed),

@@ -36,6 +36,7 @@
 #include <xrpld/app/misc/ValidatorKeys.h>
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/consensus/LedgerTiming.h>
+#include <xrpld/ledger/OpenView.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/predicates.h>
 #include <xrpl/basics/random.h>
@@ -340,29 +341,50 @@ RCLConsensus::Adaptor::onClose(
     initialSet->setUnbacked();
 
     // Build SHAMap containing all transactions in our open ledger.
-    // Each transaction is parsed from its serialization when the
-    // iterator is dereferenced -- the dereference happens before the
-    // loop body, so the try must surround `auto const tx = *it;` --
-    // and a transaction that cannot be read back would otherwise
-    // throw here and stop us syncing.
-    for (auto it = initialLedger->txs.begin(), end = initialLedger->txs.end();
-         it != end;
-         ++it)
+    // When backed by an OpenView (the normal case), copy the already
+    // serialized transaction bytes directly instead of deserializing every
+    // STTx and immediately re-serializing it under consensus lock.
+    if (auto const openView =
+            std::dynamic_pointer_cast<OpenView const>(initialLedger))
     {
-        try
+        openView->forEachRawTx(
+            [&](uint256 const& txID,
+                std::shared_ptr<Serializer const> const& txn) {
+                if (!txn)
+                    return;
+                JLOG(j_.trace()) << "Adding open ledger TX " << txID;
+                initialSet->addItem(
+                    SHAMapNodeType::tnTRANSACTION_NM,
+                    make_shamapitem(txID, txn->slice()));
+            });
+    }
+    else
+    {
+        // Each transaction is parsed from its serialization when the
+        // iterator is dereferenced -- the dereference happens before the
+        // loop body, so the try must surround `auto const tx = *it;` --
+        // and a transaction that cannot be read back would otherwise
+        // throw here and stop us syncing.
+        for (auto it = initialLedger->txs.begin(),
+                  end = initialLedger->txs.end();
+             it != end;
+             ++it)
         {
-            auto const tx = *it;
-            JLOG(j_.trace())
-                << "Adding open ledger TX " << tx.first->getTransactionID();
-            Serializer s(2048);
-            tx.first->add(s);
-            initialSet->addItem(
-                SHAMapNodeType::tnTRANSACTION_NM,
-                make_shamapitem(tx.first->getTransactionID(), s.slice()));
-        }
-        catch (std::exception const& ex)
-        {
-            JLOG(j_.warn()) << "Unreadable open ledger tx: " << ex.what();
+            try
+            {
+                auto const tx = *it;
+                JLOG(j_.trace())
+                    << "Adding open ledger TX " << tx.first->getTransactionID();
+                Serializer s(2048);
+                tx.first->add(s);
+                initialSet->addItem(
+                    SHAMapNodeType::tnTRANSACTION_NM,
+                    make_shamapitem(tx.first->getTransactionID(), s.slice()));
+            }
+            catch (std::exception const& ex)
+            {
+                JLOG(j_.warn()) << "Unreadable open ledger tx: " << ex.what();
+            }
         }
     }
 

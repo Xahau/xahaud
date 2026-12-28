@@ -252,6 +252,19 @@ public:
     tx_type
     txRead(key_type const& key) const override;
 
+    /** Visit each raw serialized transaction in this view without
+        deserializing STTx or metadata.
+    */
+    template <class Fn>
+    void
+    forEachRawTx(Fn&& fn) const
+    {
+        if (sameLedgerBase_)
+            sameLedgerBase_->forEachRawTx(fn);
+        for (auto const& item : txs_)
+            fn(item.first, item.second.txn);
+    }
+
     // RawView
 
     void
