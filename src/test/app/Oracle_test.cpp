@@ -452,7 +452,7 @@ private:
 
         {
             // deleting the account deletes the oracles
-            Env env(*this);
+            Env env(*this, supported_amendments() | featureDeletableAccounts);
             auto const alice = Account("alice");
             auto const acctDelFee{drops(env.current()->fees().increment)};
             env.fund(XRP(1'000), owner);

@@ -22,6 +22,7 @@
 #include <xrpl/protocol/jss.h>
 
 #include <test/jtx/WSClient.h>
+#include <test/jtx/hook.h>
 #include <test/rpc/GRPCTestClientBase.h>
 #include <xrpld/rpc/GRPCHandlers.h>
 #include <xrpl/hook/Misc.h>
@@ -202,22 +203,13 @@ public:
 
         uint256 const definitionNamespace{1};
         uint256 const accountNamespace{2};
-        auto const makeParameter = [](std::string const& name,
-                                      std::string const& value) {
-            Json::Value parameter;
-            parameter[jss::HookParameter][jss::HookParameterName] = name;
-            parameter[jss::HookParameter][jss::HookParameterValue] = value;
-            return parameter;
-        };
-
-        auto create = hso(genesis::AcceptHook);
-        create[jss::Flags] = hsfCOLLECT;
-        create[jss::HookName] = strHex(std::string{"ACCT"});
-        create[jss::HookNamespace] = to_string(definitionNamespace);
-        create[jss::HookParameters] = Json::arrayValue;
-        create[jss::HookParameters].append(makeParameter("AA", "BB"));
-        create[jss::HookParameters].append(makeParameter("CC", "DD"));
-        env(hook(alice, {{create, Json::Value{}}}, 0),
+        auto create =
+            hso(genesis::AcceptHook,
+                hookflags(hsfCOLLECT),
+                hookname(strHex(std::string{"ACCT"})),
+                hookparams({{"AA", "BB"}, {"CC", "DD"}}),
+                hookns(definitionNamespace));
+        env(sethook(alice, {{create, Json::Value{}}}),
             fee(XRP(1)),
             ter(tesSUCCESS));
         env.close();
@@ -281,21 +273,16 @@ public:
         BEAST_EXPECT(blankHook.isObject());
         BEAST_EXPECT(blankHook.size() == 0);
 
-        Json::Value update;
-        update[jss::HookHash] = to_string(hash);
-        update[jss::Flags] = hsfOVERRIDE;
-        update[jss::HookName] = strHex(std::string{"ACCT"});
-        update[jss::HookGrants] = Json::arrayValue;
-        update[jss::HookGrants][0U][jss::HookGrant][jss::HookHash] =
-            to_string(hash);
-        update[jss::HookNamespace] = to_string(accountNamespace);
-        update[jss::HookOnIncoming] = to_string(uint256{5});
-        update[jss::HookOnOutgoing] = to_string(uint256{6});
-        update[jss::HookCanEmit] = to_string(uint256{4});
-        update[jss::HookParameters] = Json::arrayValue;
-        update[jss::HookParameters].append(makeParameter("AA", ""));
-        update[jss::HookParameters].append(makeParameter("EE", "FF"));
-        env(hook(alice, {{update}}, 0), fee(XRP(1)), ter(tesSUCCESS));
+        Json::Value update = hso_install(
+            hash,
+            hookflags(hsfOVERRIDE),
+            hookname(strHex(std::string{"ACCT"})),
+            hookgrants({{hash}}),
+            hookon(uint256{5}, uint256{6}),
+            hookparams({{"AA", ""}, {"EE", "FF"}}),
+            hookns(accountNamespace),
+            hookcanemit(uint256{4}));
+        env(sethook(alice, {{update}}), fee(XRP(1)), ter(tesSUCCESS));
         env.close();
 
         accountInfo = env.rpc(
