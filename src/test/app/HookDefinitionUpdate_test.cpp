@@ -207,8 +207,8 @@ class HookDefinitionUpdate_test : public beast::unit_test::suite
         // V1 definition, created while the amendment is disabled
         auto const v1 = hookWithCbak;
         auto const v1Hash = wasmHash(v1);
-        env(hook(alice, {{hso(v1)}}, 0), fee(XRP(1)));
-        env(hook(carol, {{hso(v1)}}, 0), fee(XRP(1)));
+        env(sethook(alice, {{hso(v1)}}), fee(XRP(1)));
+        env(sethook(carol, {{hso(v1)}}), fee(XRP(1)));
         env.close();
 
         env.enableFeature(featureHookFeeV2);
@@ -220,9 +220,9 @@ class HookDefinitionUpdate_test : public beast::unit_test::suite
         auto const v2b = acceptHook(7, false);
         auto const v2aHash = wasmHash(v2a);
         auto const v2bHash = wasmHash(v2b);
-        env(hook(alice, {{{}, {hso(v2a)}, {hso(v2b)}}}, 0), fee(XRP(1)));
-        env(hook(bob, {{{hso(v2a)}, {hso(v2b)}}}, 0), fee(XRP(1)));
-        env(hook(dan, {{{hso(v2a)}, {hso(v2b)}}}, 0), fee(XRP(1)));
+        env(sethook(alice, {{{}, {hso(v2a)}, {hso(v2b)}}}), fee(XRP(1)));
+        env(sethook(bob, {{{hso(v2a)}, {hso(v2b)}}}), fee(XRP(1)));
+        env(sethook(dan, {{{hso(v2a)}, {hso(v2b)}}}), fee(XRP(1)));
         env.close();
 
         {
@@ -285,7 +285,7 @@ class HookDefinitionUpdate_test : public beast::unit_test::suite
         auto const first = hookWithCbak;
         auto const second = acceptHook(0, false);
         BEAST_EXPECT(first.size() != second.size());
-        env(hook(alice, {{{hso(first)}, {hso(second)}}}, 0), fee(XRP(1)));
+        env(sethook(alice, {{{hso(first)}, {hso(second)}}}), fee(XRP(1)));
         env.close();
 
         env.enableFeature(featureHookFeeV2);
@@ -308,7 +308,7 @@ class HookDefinitionUpdate_test : public beast::unit_test::suite
         // the sender has a hook that fires on this transaction type: its
         // fee is due on top
         auto const own = acceptHook(3, false);
-        env(hook(bob, {{hso(own)}}, 0), fee(XRP(1)));
+        env(sethook(bob, {{hso(own)}}), fee(XRP(1)));
         env.close();
         {
             auto const ownDef = env.le(keylet::hookDefinition(wasmHash(own)));
@@ -344,7 +344,7 @@ class HookDefinitionUpdate_test : public beast::unit_test::suite
 
         auto const withCbak = hookWithCbak;
         auto const withoutCbak = acceptHook(0, false);
-        env(hook(alice, {{{hso(withCbak)}, {hso(withoutCbak)}}}, 0),
+        env(sethook(alice, {{{hso(withCbak)}, {hso(withoutCbak)}}}),
             fee(XRP(1)));
         env.close();
 
@@ -419,7 +419,7 @@ class HookDefinitionUpdate_test : public beast::unit_test::suite
             env.fund(XRP(10000), alice, bob);
             env.close();
 
-            env(hook(alice, {{hso(hookCopyHex)}}, 0), fee(XRP(1)));
+            env(sethook(alice, {{hso(hookCopyHex)}}), fee(XRP(1)));
             env.close();
 
             auto const before = env.le(keylet::hookDefinition(hash));
@@ -592,7 +592,7 @@ class HookDefinitionUpdate_test : public beast::unit_test::suite
             ripple::Slice(hookWithCbak.data(), hookWithCbak.size()));
         auto const defKeylet = keylet::hookDefinition(hash);
 
-        env(hook(alice, {{hso(hookWithCbak)}}, 0), fee(XRP(1)));
+        env(sethook(alice, {{hso(hookWithCbak)}}), fee(XRP(1)));
         env.close();
 
         // base fee plus the execution fee of alice's hook chain
