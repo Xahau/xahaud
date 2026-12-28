@@ -24,6 +24,7 @@
 #include <xrpld/app/misc/Manifest.h>
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/app/tx/detail/Export.h>
+#include <xrpld/app/tx/detail/Import.h>
 #include <xrpld/app/tx/detail/Ingest.h>
 #include <xrpld/core/ConfigSections.h>
 #include <xrpld/overlay/Message.h>
@@ -57,9 +58,12 @@
     for its network and imports only what that network's lists prove.
 
     Inbound. The UNL is the newest validator list signed by a key trusted for
-    this network ([import_vl_keys] or UNLReport ImportVLKeys), from the peer
-    or vl_url. When a ledger has validations from 80% of it, its header and
-    whole transaction tree are fetched (which transactions used a shadow
+    this network (as the ledger's UNLReport ImportVLKeys records it; before
+    the ledger knows the key, an [import_vl_keys] line for this network),
+    from the peer or vl_url. Nothing built from a list is sent until the
+    ledger agrees: an Import as Import reads the key, an Ingest by the
+    ledger alone. When a ledger has validations from 80% of it, its header
+    and whole transaction tree are fetched (which transactions used a shadow
     ticket cannot be known in advance) and every transaction returning an
     export, or recording an exporter's activity, is imported. And once the
     ledger proven for the network (ltEXPORT_FEE) has stood for ingest_every
@@ -417,25 +421,37 @@ private:
         }
     }
 
+    // the network the validated ledger's UNLReport records for an import
+    // VL key, if it has the key
+    std::optional<std::uint32_t>
+    ledgerNetwork(PublicKey const& pk) const
+    {
+        auto const l = app_.getLedgerMaster().getValidatedLedger();
+        auto const unl = l ? l->read(keylet::UNLReport()) : nullptr;
+        if (unl && unl->isFieldPresent(sfImportVLKeys))
+            for (auto const& k : unl->getFieldArray(sfImportVLKeys))
+                if (PublicKey(k[sfPublicKey]) == pk)
+                    return k[~sfRemoteNetworkID].value_or(0);
+        return std::nullopt;
+    }
+
     // the key as Import will look it up, if it may sign an XPOP's VL
     std::optional<std::string>
     trusted(PublicKey const& pk) const
     {
         // and only if it is trusted for this relay's network: Import takes
         // a proof's network from the key that signed its list, so another
-        // network's list must never become this one's UNL
+        // network's list must never become this one's UNL. The ledger
+        // decides where it knows the key. Otherwise (a relay that starts
+        // before the node has synced must still take a list) the config
+        // does; what is built from the list is held back until the ledger
+        // agrees (ingest(), submitImport()).
+        if (auto const n = ledgerNetwork(pk))
+            return *n == cfg_.network() ? std::optional{strHex(pk)}
+                                        : std::nullopt;
         for (auto const& [hex, k] : app_.config().IMPORT_VL_KEYS)
-            if (k == pk)
-                return app_.config().importVLNetwork(hex) == cfg_.network()
-                    ? std::optional{hex}
-                    : std::nullopt;
-        auto const l = app_.getLedgerMaster().getValidatedLedger();
-        auto const unl = l ? l->read(keylet::UNLReport()) : nullptr;
-        if (unl && unl->isFieldPresent(sfImportVLKeys))
-            for (auto const& k : unl->getFieldArray(sfImportVLKeys))
-                if (PublicKey(k[sfPublicKey]) == pk &&
-                    k[~sfRemoteNetworkID].value_or(0) == cfg_.network())
-                    return strHex(pk);
+            if (k == pk && app_.config().importVLNetwork(hex) == cfg_.network())
+                return hex;
         return std::nullopt;
     }
 
@@ -451,12 +467,15 @@ private:
         auto const data = base64_decode(blob);
         auto const s = strUnHex(sig);
         auto const now = app_.timeKeeper().now().time_since_epoch().count();
+        // a list taken on the config's word whose key the ledger has since
+        // recorded for another network must not hold back one it trusts
+        auto const held = vlKey_ && !trusted(*vlKey_) ? 0 : vlSeq_;
         Json::Value list;
         if (!pk || !m->signingKey || !m->verify() || !s ||
             !verify(*m->signingKey, makeSlice(data), makeSlice(*s)) ||
             !Json::Reader().parse(data, list) || !list.isObject() ||
             !list[jss::validators].isArray() ||
-            list[jss::sequence].asUInt() <= vlSeq_ ||
+            list[jss::sequence].asUInt() <= held ||
             list[jss::expiration].asUInt() <= now ||
             list[jss::effective].asUInt() > now)
             return;
@@ -719,6 +738,17 @@ private:
         // rest of what is built here is in that form already.
         if (!vlKey_)
             return;
+        // Only if the ledger would take it: an Ingest is judged by the
+        // ledger's own UNLReport alone, and every node refuses one whose
+        // list's key is not on it for this network. (ingested_ stays, so a
+        // later ledger tries again.) This is the only place one is sent.
+        if (ledgerNetwork(*vlKey_) != cfg_.network())
+        {
+            JLOG(j_.debug()) << "not ingesting: the list's key is not on the "
+                                "ledger for network "
+                             << cfg_.network();
+            return;
+        }
         {
             auto& u = x[jss::validation][jss::unl];
             auto const sig = strUnHex(unl_[jss::signature].asString());
@@ -801,6 +831,7 @@ private:
         TxType type;
         uint256 txid;
         std::string xpop;
+        std::string vlKey;  // the publisher key of the list in xpop
         LedgerIndex since;  // the validated Xahau ledger when first seen
     };
     std::deque<Candidate> deferred_;
@@ -822,9 +853,22 @@ private:
             (c.type == ttTICKET_CREATE || c.type == ttSIGNER_LIST_SET);
     }
 
-    void
+    // false (nothing sent) if the ledger would not take a proof under its
+    // list's key as this network's, as Import reads it, config and ledger:
+    // the caller keeps the candidate and tries again later. The key is the
+    // one in its XPOP: the relay may hold another list by now. Both callers
+    // are the only places an Import is sent.
+    bool
     submitImport(Candidate const& c)
     {
+        if (auto const vl = app_.getLedgerMaster().getValidatedLedger(); !vl ||
+            Import::vlNetwork(app_.config(), *vl, c.vlKey) != cfg_.network())
+        {
+            JLOG(j_.debug()) << "not importing " << c.txid
+                             << ": the list's key is not trusted for network "
+                             << cfg_.network();
+            return false;
+        }
         auto const nid = app_.config().NETWORK_ID;
         // not a structured binding: the lambda below captures these
         PublicKey const& pk = relayKey().first;
@@ -843,6 +887,7 @@ private:
         app_.getOPs().submitTransaction(
             std::make_shared<STTx const>(std::move(imp)));
         JLOG(j_.info()) << "importing " << c.txid;
+        return true;
     }
 
     void
@@ -870,6 +915,7 @@ private:
                 t.getTxnType(),
                 t.getTransactionID(),
                 {},
+                unl_[jss::public_key].asString(),
                 app_.getLedgerMaster().getValidLedgerIndex()};
             if (!c.ticket && c.type != ttTICKET_CREATE &&
                 c.type != ttSIGNER_LIST_SET)
@@ -882,14 +928,12 @@ private:
             xt[jss::proof] = proof(l, l.info->txHash, item->key());
             c.xpop = to_string(x);
 
-            if (wanted(*view, c))
-            {
-                submitImport(c);
+            if (wanted(*view, c) && submitImport(c))
                 return;
-            }
-            // its ticket is not registered here yet: the Import of the
-            // TicketCreate that made it may still be in flight, or sit in an
-            // earlier XRPL ledger whose data arrived after this one
+            // held back by submitImport(), or its ticket is not registered
+            // here yet: the Import of the TicketCreate that made it may still
+            // be in flight, or sit in an earlier XRPL ledger whose data
+            // arrived after this one
             if (deferred_.size() >= deferMax)
                 deferred_.pop_front();
             deferred_.push_back(std::move(c));
@@ -1135,15 +1179,13 @@ private:
         }
 
         // XRPL transactions waiting for the Import that registers their
-        // ticket here; forgotten once that has had deferFor ledgers to land
+        // ticket here, or for the ledger to trust their list's key; forgotten
+        // once that has had deferFor ledgers to land
         auto const open = app_.openLedger().current();
         for (auto it = deferred_.begin(); it != deferred_.end();)
         {
-            if (wanted(*open, *it))
-            {
-                submitImport(*it);
+            if (wanted(*open, *it) && submitImport(*it))
                 it = deferred_.erase(it);
-            }
             else if (it->since + deferFor < seq)
                 it = deferred_.erase(it);
             else

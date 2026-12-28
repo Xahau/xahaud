@@ -281,26 +281,27 @@ Change::preclaim(PreclaimContext const& ctx)
                                     .downcast<STObject>();
             auto const pkBlob = inner.getFieldVL(sfPublicKey);
             std::string const strPk = strHex(makeSlice(pkBlob));
-            // featureExport: the vote is for a key and the network its
-            // lists govern, so both must be the ones we know: a key we
-            // trust for one network is not approved for another
-            bool const exportOn = ctx.view.rules().enabled(featureExport);
-            std::uint32_t const nid = inner[~sfRemoteNetworkID].value_or(0);
-            if (ctx.app.config().IMPORT_VL_KEYS.find(strPk) !=
-                ctx.app.config().IMPORT_VL_KEYS.end())
-            {
-                if (!exportOn)
-                    return tesSUCCESS;
-                return ctx.app.config().importVLNetwork(strPk) == nid
-                    ? TER{tesSUCCESS}
-                    : TER{telIMPORT_VL_KEY_NOT_RECOGNISED};
-            }
-
+            // Presence only, whatever network the vote names (featureExport:
+            // the network is the ledger's to record). A node that disagrees
+            // about a key's network says so by not voting for it; refusing
+            // the vote the others agreed on would only take it off the
+            // network.
             auto const pkType = publicKeyType(makeSlice(pkBlob));
+            bool const exportOn = ctx.view.rules().enabled(featureExport);
+            if (!exportOn &&
+                ctx.app.config().IMPORT_VL_KEYS.find(strPk) !=
+                    ctx.app.config().IMPORT_VL_KEYS.end())
+                return tesSUCCESS;
+
             if (!pkType)
                 return tefINTERNAL;
 
             PublicKey const pk(makeSlice(pkBlob));
+
+            if (exportOn)
+                for (auto const& [hex, k] : ctx.app.config().IMPORT_VL_KEYS)
+                    if (k == pk)
+                        return tesSUCCESS;
 
             // check on ledger
             if (auto const unlRep = ctx.view.read(keylet::UNLReport());
@@ -308,8 +309,7 @@ Change::preclaim(PreclaimContext const& ctx)
             {
                 auto const& vlKeys = unlRep->getFieldArray(sfImportVLKeys);
                 for (auto const& k : vlKeys)
-                    if (PublicKey(k[sfPublicKey]) == pk &&
-                        (!exportOn || k[~sfRemoteNetworkID].value_or(0) == nid))
+                    if (PublicKey(k[sfPublicKey]) == pk)
                         return tesSUCCESS;
             }
 
@@ -589,10 +589,9 @@ Change::applyUNLReport()
 
         // canonically order using std::set
         // (featureExport: an import VL key also carries the network whose
-        // lists it signs, absent for the XRPL. A key has one network: were
-        // it reported for two, a proof under it could be taken for either,
-        // so the first report of a key in a ledger stands and a later one
-        // naming another network changes nothing.)
+        // lists it signs, absent for the XRPL. A key has one network, and
+        // the latest vote applied names it: a report replaces the network
+        // recorded for the same key.)
         std::map<PublicKey, std::pair<AccountID, std::uint32_t>> ordered;
         for (auto const& obj : existing)
         {
@@ -619,12 +618,13 @@ Change::applyUNLReport()
             if (publicKeyType(makeSlice(pk)))
             {
                 PublicKey p(makeSlice(pk));
-                ordered.emplace(
-                    p,
-                    std::make_pair(
-                        calcAccountID(p),
-                        exportOn ? reported[~sfRemoteNetworkID].value_or(0)
-                                 : 0u));
+                std::uint32_t const nid =
+                    exportOn ? reported[~sfRemoteNetworkID].value_or(0) : 0u;
+                // only the network: a recorded entry keeps its account
+                if (auto const [it, fresh] = ordered.emplace(
+                        p, std::make_pair(calcAccountID(p), nid));
+                    !fresh)
+                    it->second.second = nid;
             }
         }
 

@@ -971,6 +971,13 @@ Config::loadFromString(std::string const& fileContents)
                         Throw<std::runtime_error>(
                             "Import VL Key '" + strPk +
                             "' was not a valid key type.");
+                    // one key, one network, whatever its spelling
+                    for (auto const& [hex, k] : IMPORT_VL_KEYS)
+                        if (k == PublicKey(makeSlice(*pkHex)) &&
+                            importVLNetwork(hex) != nid)
+                            Throw<std::runtime_error>(
+                                "Import VL Key '" + strPk +
+                                "' is listed for two different networks.");
                     IMPORT_VL_KEYS.emplace(strPk, makeSlice(*pkHex));
                     IMPORT_VL_NETWORKS.emplace(strPk, nid);
                 }

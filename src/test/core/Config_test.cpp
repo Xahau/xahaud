@@ -28,6 +28,7 @@
 #include <boost/filesystem.hpp>
 #include <boost/format.hpp>
 
+#include <cctype>
 #include <fstream>
 #include <iostream>
 #include <regex>
@@ -611,6 +612,27 @@ main
             BEAST_EXPECT(load(c, key + " 21338") == "");
             BEAST_EXPECT(c.IMPORT_VL_KEYS.count(key) == 1);
             BEAST_EXPECT(c.importVLNetwork(key) == 21338);
+        }
+        // one key, one network, whatever its spelling
+        {
+            std::string lower = key;
+            for (auto& ch : lower)
+                ch = std::tolower(static_cast<unsigned char>(ch));
+            // a line without an id names the XRPL (0), so it conflicts too
+            for (auto const& lines :
+                 {key + " 1\n" + lower + " 2",
+                  key + " 1\n" + key + " 2",
+                  key + "\n" + key + " 1",
+                  key + " 1\n" + lower})
+            {
+                Config c;
+                BEAST_EXPECT(
+                    load(c, lines).find("listed for two different networks") !=
+                    std::string::npos);
+            }
+            Config d;
+            BEAST_EXPECT(load(d, key + " 1\n" + lower + " 1") == "");
+            BEAST_EXPECT(d.IMPORT_VL_KEYS.size() == 2);
         }
         for (std::string const bad : {" testnet", " -1", " 1x", " 1 2"})
         {
