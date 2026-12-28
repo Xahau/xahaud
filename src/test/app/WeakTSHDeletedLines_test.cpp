@@ -185,8 +185,10 @@ private:
             env(fset(acc, asfTshCollect));
             env.close();
         }
-        env(hook(
-                acc, {{hso(TshHook, collect ? collectFlag : overrideFlag)}}, 0),
+        env(sethook(
+                acc,
+                {{hso(
+                    TshHook, hookflags(collect ? hsfCOLLECT : hsfOVERRIDE))}}),
             fee(XRP(2)),
             ter(tesSUCCESS));
         env.close();
@@ -465,14 +467,14 @@ private:
             // account flag set, hook installed without hsfCOLLECT
             env(fset(alice, asfTshCollect));
             env.close();
-            env(hook(alice, {{hso(TshHook, overrideFlag)}}, 0),
+            env(sethook(alice, {{hso(TshHook, hookflags(hsfOVERRIDE))}}),
                 fee(XRP(2)),
                 ter(tesSUCCESS));
         }
         else
         {
             // hook has hsfCOLLECT, account flag not set
-            env(hook(alice, {{hso(TshHook, collectFlag)}}, 0),
+            env(sethook(alice, {{hso(TshHook, hookflags(hsfCOLLECT))}}),
                 fee(XRP(2)),
                 ter(tesSUCCESS));
         }
