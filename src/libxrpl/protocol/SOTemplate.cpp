@@ -18,6 +18,8 @@
 //==============================================================================
 
 #include <xrpl/protocol/SOTemplate.h>
+#include <algorithm>
+#include <limits>
 
 namespace ripple {
 
@@ -52,17 +54,30 @@ SOTemplate::SOTemplate(
         //
         indices_[sField.getNum()] = i;
     }
-}
 
-int
-SOTemplate::getIndex(SField const& sField) const
-{
-    // The mapping table should be large enough for any possible field
-    //
-    if (sField.getNum() <= 0 || sField.getNum() >= indices_.size())
-        Throw<std::runtime_error>("Invalid field index for getIndex().");
+    if (elements_.size() > std::numeric_limits<std::uint16_t>::max())
+        Throw<std::runtime_error>("SOTemplate exceeds maximum element count.");
 
-    return indices_[sField.getNum()];
+    sortedIndicesAll_.reserve(elements_.size());
+    sortedIndicesSigning_.reserve(elements_.size());
+    for (std::size_t i = 0; i < elements_.size(); ++i)
+    {
+        SField const& sf = elements_[i].sField();
+        if (sf.shouldInclude(true))
+            sortedIndicesAll_.push_back(static_cast<std::uint16_t>(i));
+        if (sf.shouldInclude(false))
+            sortedIndicesSigning_.push_back(static_cast<std::uint16_t>(i));
+    }
+
+    auto const byFieldCode = [this](std::uint16_t lhs, std::uint16_t rhs) {
+        return elements_[lhs].sField().fieldCode <
+            elements_[rhs].sField().fieldCode;
+    };
+    std::sort(sortedIndicesAll_.begin(), sortedIndicesAll_.end(), byFieldCode);
+    std::sort(
+        sortedIndicesSigning_.begin(),
+        sortedIndicesSigning_.end(),
+        byFieldCode);
 }
 
 }  // namespace ripple

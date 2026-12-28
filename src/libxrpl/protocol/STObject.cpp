@@ -27,6 +27,9 @@
 #include <xrpl/protocol/STCurrency.h>
 #include <xrpl/protocol/STNumber.h>
 #include <xrpl/protocol/STObject.h>
+#include <algorithm>
+#include <array>
+#include <limits>
 
 namespace ripple {
 
@@ -47,9 +50,7 @@ STObject::STObject(SOTemplate const& type, SField const& name) : STBase(name)
 STObject::STObject(SOTemplate const& type, SerialIter& sit, SField const& name)
     : STBase(name)
 {
-    v_.reserve(type.size());
-    set(sit);
-    applyTemplate(type);  // May throw
+    setWithTemplate(sit, type);  // May throw
 }
 
 STObject::STObject(SerialIter& sit, SField const& name, int depth) noexcept(
@@ -135,55 +136,92 @@ STObject::set(const SOTemplate& type)
     }
 }
 
+namespace {
+
+[[noreturn]] void
+throwTemplateFieldErr(std::string const& field, char const* description)
+{
+    std::stringstream ss;
+    ss << "Field '" << field << "' " << description;
+    std::string text{ss.str()};
+    JLOG(debugLog().error()) << "STObject::applyTemplate failed: " << text;
+    Throw<STObject::FieldErr>(text);
+}
+
+}  // namespace
+
 void
 STObject::applyTemplate(const SOTemplate& type)
 {
-    auto throwFieldErr = [](std::string const& field, char const* description) {
-        std::stringstream ss;
-        ss << "Field '" << field << "' " << description;
-        std::string text{ss.str()};
-        JLOG(debugLog().error()) << "STObject::applyTemplate failed: " << text;
-        Throw<FieldErr>(text);
-    };
-
     mType = &type;
-    decltype(v_) v;
-    v.reserve(type.size());
-    for (auto const& e : type)
+    std::size_t const typeSize = type.size();
+
+    // Map each template slot to the first matching index in v_ (-1 if absent).
+    constexpr std::size_t kStackCap = 64;
+    std::array<int, kStackCap> stackSlots;
+    std::vector<int> heapSlots;
+    int* slots = nullptr;
+    if (typeSize <= kStackCap)
     {
-        auto const iter =
-            std::find_if(v_.begin(), v_.end(), [&](detail::STVar const& b) {
-                return b.get().getFName() == e.sField();
-            });
-        if (iter != v_.end())
+        stackSlots.fill(-1);
+        slots = stackSlots.data();
+    }
+    else
+    {
+        heapSlots.assign(typeSize, -1);
+        slots = heapSlots.data();
+    }
+
+    int firstDisallowed = -1;
+    for (std::size_t i = 0; i < v_.size(); ++i)
+    {
+        SField const& sf = v_[i].get().getFName();
+        int const idx = type.tryGetIndex(sf);
+        if (idx != -1 && slots[idx] == -1)
         {
-            if ((e.style() == soeDEFAULT) && iter->get().isDefault())
+            slots[idx] = static_cast<int>(i);
+        }
+        else if (!sf.isDiscardable() && firstDisallowed == -1)
+        {
+            firstDisallowed = static_cast<int>(i);
+        }
+    }
+
+    decltype(v_) v;
+    v.reserve(typeSize);
+    for (std::size_t t = 0; t < typeSize; ++t)
+    {
+        SOElement const& e = type[t];
+        int const srcIdx = slots[t];
+        if (srcIdx != -1)
+        {
+            auto& src = v_[srcIdx];
+            if ((e.style() == soeDEFAULT) && src.get().isDefault())
             {
-                throwFieldErr(
+                throwTemplateFieldErr(
                     e.sField().fieldName,
                     "may not be explicitly set to default.");
             }
-            v.emplace_back(std::move(*iter));
-            v_.erase(iter);
+            v.emplace_back(std::move(src));
         }
         else
         {
             if (e.style() == soeREQUIRED)
             {
-                throwFieldErr(e.sField().fieldName, "is required but missing.");
+                throwTemplateFieldErr(
+                    e.sField().fieldName, "is required but missing.");
             }
             v.emplace_back(detail::nonPresentObject, e.sField());
         }
     }
-    for (auto const& e : v_)
+
+    if (firstDisallowed != -1)
     {
-        // Anything left over in the object must be discardable
-        if (!e->getFName().isDiscardable())
-        {
-            throwFieldErr(
-                e->getFName().getName(), "found in disallowed location.");
-        }
+        throwTemplateFieldErr(
+            v_[firstDisallowed]->getFName().getName(),
+            "found in disallowed location.");
     }
+
     // Swap the template matching data in for the old data,
     // freeing any leftover junk
     v_.swap(v);
@@ -198,15 +236,201 @@ STObject::applyTemplateFromSField(SField const& sField)
         applyTemplate(*elements);  // May throw
 }
 
+bool
+STObject::setWithTemplate(
+    SerialIter& sit,
+    SOTemplate const& type,
+    int depth,
+    SField const* preParsedField,
+    std::uint16_t preParsedU16,
+    bool rejectEndOfObject)
+{
+    bool reachedEndOfObject = false;
+    std::size_t const typeSize = type.size();
+
+    mType = &type;
+    v_.clear();
+    v_.reserve(typeSize);
+    for (std::size_t i = 0; i < typeSize; ++i)
+        v_.emplace_back(detail::nonPresentObject, type[i].sField());
+
+    bool hasDuplicate = false;
+    SField const* firstDisallowed = nullptr;
+    std::vector<int> extraCodes;
+
+    if (preParsedField != nullptr)
+    {
+        int const idx = type.tryGetIndex(*preParsedField);
+        if (idx != -1)
+        {
+            v_[idx].emplace<STUInt16>(*preParsedField, preParsedU16);
+        }
+        else
+        {
+            extraCodes.push_back(preParsedField->fieldCode);
+            if (!preParsedField->isDiscardable())
+                firstDisallowed = preParsedField;
+        }
+    }
+
+    uint8_t nop_counter = 0;
+
+    // Consume data in the pipe until we run out or reach the end
+    while (!sit.empty())
+    {
+        int fieldType;
+        int field;
+
+        // Get the metadata for the next field
+        sit.getFieldID(fieldType, field);
+
+        // pass nops
+        if (fieldType == 9 && field == 9)
+        {
+            if (++nop_counter == 64)
+            {
+                JLOG(debugLog().error()) << "Too many NOPS";
+                Throw<std::runtime_error>("Too many NOPS");
+            }
+            continue;
+        }
+
+        // The object termination marker has been found and the termination
+        // marker has been consumed. Done deserializing.
+        if (fieldType == STI_OBJECT && field == 1)
+        {
+            reachedEndOfObject = true;
+            break;
+        }
+
+        if (fieldType == STI_ARRAY && field == 1)
+        {
+            JLOG(debugLog().error())
+                << "Encountered object with embedded end-of-array marker";
+            Throw<std::runtime_error>("Illegal end-of-array marker in object");
+        }
+
+        auto const& fn = SField::getField(fieldType, field);
+
+        if (fn.isInvalid())
+        {
+            JLOG(debugLog().error())
+                << "Unknown field: field_type=" << fieldType
+                << ", field_name=" << field;
+            std::stringstream ss;
+            ss << "Unknown field in Object t=" << fieldType << " f=" << field;
+
+            Throw<std::runtime_error>(ss.str().c_str());
+        }
+
+        int const idx = type.tryGetIndex(fn);
+        if (idx != -1 && v_[idx].get().getSType() == STI_NOTPRESENT)
+        {
+            if (fn.fieldType == STI_OBJECT)
+            {
+                if (SOTemplate const* innerTpl =
+                        InnerObjectFormats::getInstance()
+                            .findSOTemplateBySField(fn))
+                {
+                    if (depth + 1 > 10)
+                        Throw<std::runtime_error>(
+                            "Maximum nesting depth of STObject exceeded");
+                    v_[idx].emplace<STObject>(fn);
+                    static_cast<STObject&>(v_[idx].get())
+                        .setWithTemplate(sit, *innerTpl, depth + 1);
+                }
+                else
+                {
+                    v_[idx].emplace(sit, fn, depth + 1);
+                }
+            }
+            else
+            {
+                v_[idx].emplace(sit, fn, depth + 1);
+            }
+        }
+        else
+        {
+            // Either duplicate of a templated field or an untemplated field.
+            // Still parse it to preserve exact wire/inner-object error order.
+            detail::STVar tmp(sit, fn, depth + 1);
+            if (fn.fieldType == STI_OBJECT)
+            {
+                if (auto const obj = dynamic_cast<STObject*>(&tmp.get()))
+                    obj->applyTemplateFromSField(fn);  // May throw
+            }
+
+            if (idx != -1)
+            {
+                hasDuplicate = true;
+            }
+            else
+            {
+                extraCodes.push_back(fn.fieldCode);
+                if (!fn.isDiscardable() && firstDisallowed == nullptr)
+                    firstDisallowed = &fn;
+            }
+        }
+    }
+
+    if (!hasDuplicate && extraCodes.size() > 1)
+    {
+        std::sort(extraCodes.begin(), extraCodes.end());
+        if (std::adjacent_find(extraCodes.begin(), extraCodes.end()) !=
+            extraCodes.end())
+            hasDuplicate = true;
+    }
+
+    if (hasDuplicate)
+        Throw<std::runtime_error>("Duplicate field detected");
+
+    if (rejectEndOfObject && reachedEndOfObject)
+        Throw<std::runtime_error>("Transaction contains an object terminator");
+
+    // Validate template constraints in exact template order.
+    for (std::size_t t = 0; t < typeSize; ++t)
+    {
+        SOElement const& e = type[t];
+        STBase const& base = v_[t].get();
+        if (base.getSType() != STI_NOTPRESENT)
+        {
+            if ((e.style() == soeDEFAULT) && base.isDefault())
+            {
+                throwTemplateFieldErr(
+                    e.sField().fieldName,
+                    "may not be explicitly set to default.");
+            }
+        }
+        else if (e.style() == soeREQUIRED)
+        {
+            throwTemplateFieldErr(
+                e.sField().fieldName, "is required but missing.");
+        }
+    }
+
+    if (firstDisallowed != nullptr)
+    {
+        throwTemplateFieldErr(
+            firstDisallowed->getName(), "found in disallowed location.");
+    }
+
+    return reachedEndOfObject;
+}
+
 // return true = terminated with end-of-object
 bool
 STObject::set(SerialIter& sit, int depth)
 {
     bool reachedEndOfObject = false;
 
+    mType = nullptr;
     v_.clear();
+    if (depth == 0 && v_.capacity() < 16)
+        v_.reserve(16);
 
     uint8_t nop_counter = 0;
+    int prevFieldCode = std::numeric_limits<int>::min();
+    bool strictlyIncreasing = true;
 
     // Consume data in the pipe until we run out or reach the end
     while (!sit.empty())
@@ -255,25 +479,54 @@ STObject::set(SerialIter& sit, int depth)
             Throw<std::runtime_error>(ss.str().c_str());
         }
 
-        // Unflatten the field
-        v_.emplace_back(sit, fn, depth + 1);
+        if (strictlyIncreasing)
+        {
+            if (fn.fieldCode > prevFieldCode)
+                prevFieldCode = fn.fieldCode;
+            else
+                strictlyIncreasing = false;
+        }
 
-        // If the object type has a known SOTemplate then set it.
-        if (auto const obj = dynamic_cast<STObject*>(&(v_.back().get())))
-            obj->applyTemplateFromSField(fn);  // May throw
+        // Unflatten the field
+        if (fn.fieldType == STI_OBJECT)
+        {
+            if (SOTemplate const* innerTpl =
+                    InnerObjectFormats::getInstance().findSOTemplateBySField(
+                        fn))
+            {
+                if (depth + 1 > 10)
+                    Throw<std::runtime_error>(
+                        "Maximum nesting depth of STObject exceeded");
+                v_.emplace_back(detail::defaultObject, fn);
+                static_cast<STObject&>(v_.back().get())
+                    .setWithTemplate(sit, *innerTpl, depth + 1);
+            }
+            else
+            {
+                v_.emplace_back(sit, fn, depth + 1);
+            }
+        }
+        else
+        {
+            v_.emplace_back(sit, fn, depth + 1);
+        }
     }
 
     // We want to ensure that the deserialized object does not contain any
-    // duplicate fields. This is a key invariant:
-    auto const sf = getSortedFields(*this, withAllFields);
+    // duplicate fields. When fields arrive in strictly increasing fieldCode
+    // order (the canonical wire format), uniqueness is already guaranteed.
+    if (!strictlyIncreasing)
+    {
+        auto const sf = getSortedFields(*this, withAllFields);
 
-    auto const dup = std::adjacent_find(
-        sf.cbegin(), sf.cend(), [](STBase const* lhs, STBase const* rhs) {
-            return lhs->getFName() == rhs->getFName();
-        });
+        auto const dup = std::adjacent_find(
+            sf.cbegin(), sf.cend(), [](STBase const* lhs, STBase const* rhs) {
+                return lhs->getFName() == rhs->getFName();
+            });
 
-    if (dup != sf.cend())
-        Throw<std::runtime_error>("Duplicate field detected");
+        if (dup != sf.cend())
+            Throw<std::runtime_error>("Duplicate field detected");
+    }
 
     return reachedEndOfObject;
 }
@@ -860,37 +1113,116 @@ STObject::operator==(const STObject& obj) const
     return true;
 }
 
+namespace {
+
+inline void
+emitSerializedField(Serializer& s, STBase const& field)
+{
+    // When we serialize an object inside another object,
+    // the type associated by rule with this field name
+    // must be OBJECT, or the object cannot be deserialized
+    SerializedTypeID const sType{field.getSType()};
+    XRPL_ASSERT(
+        (sType != STI_OBJECT) || (field.getFName().fieldType == STI_OBJECT),
+        "ripple::STObject::add : valid field type");
+    field.addFieldID(s);
+    field.add(s);
+    if (sType == STI_ARRAY || sType == STI_OBJECT)
+        s.addFieldID(sType, 1);
+}
+
+}  // namespace
+
 void
 STObject::add(Serializer& s, WhichFields whichFields) const
 {
-    // Depending on whichFields, signing fields are either serialized or
-    // not.  Then fields are added to the Serializer sorted by fieldCode.
+    // Fast path for templated objects: iterate pre-sorted template indices
+    // directly with zero heap allocation and zero sorting.
+    if (mType != nullptr && v_.size() == mType->size())
+    {
+        auto const& indices = whichFields == withAllFields
+            ? mType->sortedIndicesAll()
+            : mType->sortedIndicesSigning();
+        for (std::uint16_t const idx : indices)
+        {
+            STBase const& field = v_[idx].get();
+            if (field.getSType() != STI_NOTPRESENT)
+                emitSerializedField(s, field);
+        }
+        return;
+    }
+
+    // Stack-allocated fast path for untemplated objects with <= 64 fields.
+    constexpr std::size_t kStackCap = 64;
+    if (v_.size() <= kStackCap)
+    {
+        std::array<STBase const*, kStackCap> fields;
+        std::size_t count = 0;
+        int prevCode = std::numeric_limits<int>::min();
+        bool sorted = true;
+
+        for (detail::STVar const& elem : v_)
+        {
+            STBase const& base = elem.get();
+            if ((base.getSType() != STI_NOTPRESENT) &&
+                base.getFName().shouldInclude(whichFields))
+            {
+                int const code = base.getFName().fieldCode;
+                if (code < prevCode)
+                    sorted = false;
+                prevCode = code;
+                fields[count++] = &base;
+            }
+        }
+
+        if (!sorted)
+        {
+            std::sort(
+                fields.begin(),
+                fields.begin() + count,
+                [](STBase const* lhs, STBase const* rhs) {
+                    return lhs->getFName().fieldCode <
+                        rhs->getFName().fieldCode;
+                });
+        }
+
+        for (std::size_t i = 0; i < count; ++i)
+            emitSerializedField(s, *fields[i]);
+        return;
+    }
+
+    // Fallback for unusually large untemplated objects.
     std::vector<STBase const*> const fields{
         getSortedFields(*this, whichFields)};
-
-    // insert sorted
     for (STBase const* const field : fields)
-    {
-        // When we serialize an object inside another object,
-        // the type associated by rule with this field name
-        // must be OBJECT, or the object cannot be deserialized
-        SerializedTypeID const sType{field->getSType()};
-        XRPL_ASSERT(
-            (sType != STI_OBJECT) ||
-                (field->getFName().fieldType == STI_OBJECT),
-            "ripple::STObject::add : valid field type");
-        field->addFieldID(s);
-        field->add(s);
-        if (sType == STI_ARRAY || sType == STI_OBJECT)
-            s.addFieldID(sType, 1);
-    }
+        emitSerializedField(s, *field);
 }
 
 std::vector<STBase const*>
 STObject::getSortedFields(STObject const& objToSort, WhichFields whichFields)
 {
     std::vector<STBase const*> sf;
+
+    if (objToSort.mType != nullptr &&
+        objToSort.v_.size() == objToSort.mType->size())
+    {
+        auto const& indices = whichFields == withAllFields
+            ? objToSort.mType->sortedIndicesAll()
+            : objToSort.mType->sortedIndicesSigning();
+        sf.reserve(indices.size());
+        for (std::uint16_t const idx : indices)
+        {
+            STBase const& base = objToSort.v_[idx].get();
+            if (base.getSType() != STI_NOTPRESENT)
+                sf.push_back(&base);
+        }
+        return sf;
+    }
+
     sf.reserve(objToSort.getCount());
+
+    int prevCode = std::numeric_limits<int>::min();
+    bool sorted = true;
 
     // Choose the fields that we need to sort.
     for (detail::STVar const& elem : objToSort.v_)
@@ -899,14 +1231,22 @@ STObject::getSortedFields(STObject const& objToSort, WhichFields whichFields)
         if ((base.getSType() != STI_NOTPRESENT) &&
             base.getFName().shouldInclude(whichFields))
         {
+            int const code = base.getFName().fieldCode;
+            if (code < prevCode)
+                sorted = false;
+            prevCode = code;
             sf.push_back(&base);
         }
     }
 
-    // Sort the fields by fieldCode.
-    std::sort(sf.begin(), sf.end(), [](STBase const* lhs, STBase const* rhs) {
-        return lhs->getFName().fieldCode < rhs->getFName().fieldCode;
-    });
+    // Sort the fields by fieldCode only when not already ordered.
+    if (!sorted)
+    {
+        std::sort(
+            sf.begin(), sf.end(), [](STBase const* lhs, STBase const* rhs) {
+                return lhs->getFName().fieldCode < rhs->getFName().fieldCode;
+            });
+    }
 
     return sf;
 }
