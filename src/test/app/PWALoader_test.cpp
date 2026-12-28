@@ -309,7 +309,7 @@ class PWALoader_test : public beast::unit_test::suite
     {
         testcase("account delete erases the loader");
         using namespace jtx;
-        Env env{*this};
+        Env env{*this, supported_amendments() | featureDeletableAccounts};
         Account const alice{"alice"}, bob{"bob"};
         env.fund(XRP(1000), alice, bob);
         env.close();

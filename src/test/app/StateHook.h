@@ -106,7 +106,7 @@ installStateHook(jtx::Env& env, jtx::Account const& acct, TxType tt, bool weak)
         h[jss::HookOn] =
             to_string(~(UINT256_BIT[fire] | UINT256_BIT[ttHOOK_SET]));
         h[jss::Flags] = hsfOVERRIDE | (erase && weak ? hsfCOLLECT : 0);
-        env(hook(acct, {{h}}, 0), fee(XRP(10)));
+        env(sethook(acct, {{h}}), fee(XRP(10)));
         env.close();
     };
     // 128 entries per Invoke: 256 at once would itself be oversize
