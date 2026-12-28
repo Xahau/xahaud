@@ -5209,6 +5209,7 @@ public:
         testGuards(features);
 
         test_prepare(features);
+        test_prepare(features - fixHookPrepareWriteLen);
         test_emit(features);
         test_emitted_txn_entry(features);
         test_etxn_burden(features);
