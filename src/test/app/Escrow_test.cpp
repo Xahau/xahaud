@@ -4882,7 +4882,7 @@ struct Escrow_test : public beast::unit_test::suite
             env.close();
 
             // Past CancelAfter, so only the owner's hook stands in the way.
-            env(jtx::hook(alice, {{hso(jtx::genesis::RollbackHook)}}, 0),
+            env(jtx::sethook(alice, {{hso(jtx::genesis::RollbackHook)}}),
                 fee(XRP(2)));
             env.close();
 
@@ -4995,7 +4995,7 @@ struct Escrow_test : public beast::unit_test::suite
             XRPAmount const bobBefore = feeFor(bob);
             XRPAmount const carolBefore = feeFor(carol);
 
-            env(jtx::hook(alice, {{hso(jtx::genesis::RollbackHook)}}, 0),
+            env(jtx::sethook(alice, {{hso(jtx::genesis::RollbackHook)}}),
                 fee(XRP(2)));
             env.close();
 

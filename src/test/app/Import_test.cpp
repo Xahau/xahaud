@@ -1635,6 +1635,61 @@ class Import_test : public beast::unit_test::suite
     }
 
     void
+    testGetXPOP(FeatureBitset features)
+    {
+        testcase("import utils - getXPOP");
+
+        using namespace test::jtx;
+
+        test::jtx::Env env{*this, network::makeNetworkVLConfig(21337, keys)};
+        auto const alice = Account("alice");
+        env.memoize(alice);
+
+        auto const makeTx = [&](Json::Value const& xpop) {
+            Json::Value tx = import::import(alice, xpop);
+            tx[jss::Sequence] = 0;
+            tx[jss::Fee] = 0;
+            return env.jt(tx, alice).stx;
+        };
+
+        // more transactions than getXPOP keeps, each with its own document
+        std::vector<std::shared_ptr<STTx const>> txs;
+        for (int i = 0; i < 20; ++i)
+        {
+            Json::Value xpop = import::loadXpop(ImportTCAccountSet::w_seed);
+            xpop[jss::ledger][jss::index] = i;
+            txs.push_back(makeTx(xpop));
+        }
+
+        // whether or not its document is still kept, every transaction reads
+        // as a fresh parse of its own blob, and repeated reads agree
+        for (int round = 0; round < 2; ++round)
+        {
+            for (auto const& tx : txs)
+            {
+                auto const fresh =
+                    syntaxCheckXPOP(tx->getFieldVL(sfBlob), env.journal);
+                auto const xpop = Import::getXPOP(*tx, env.journal);
+                BEAST_EXPECT(fresh && xpop && *xpop == *fresh);
+                BEAST_EXPECT(Import::getXPOP(*tx, env.journal) == xpop);
+            }
+        }
+
+        // a blob that fails the syntax check reads as null every time
+        auto const bad = makeTx(Json::objectValue);
+        BEAST_EXPECT(!Import::getXPOP(*bad, env.journal));
+        BEAST_EXPECT(!Import::getXPOP(*bad, env.journal));
+
+        // and has no inner transaction
+        auto const [inner, meta] = Import::getInnerTxn(*bad, env.journal);
+        BEAST_EXPECT(!inner && !meta);
+
+        // a transaction without a blob reads as null
+        STTx const noBlob(ttINVOKE, [](STObject&) {});
+        BEAST_EXPECT(!Import::getXPOP(noBlob, env.journal));
+    }
+
+    void
     testProofInnerNodeSpoof(FeatureBitset features)
     {
         testcase("import proof inner node spoof");
@@ -5354,6 +5409,9 @@ class Import_test : public beast::unit_test::suite
         using namespace test::jtx;
         using namespace std::literals;
 
+        // featureDeletableAccounts is not in supported_amendments().
+        features = features | featureDeletableAccounts;
+
         // Account Index from Import
         {
             for (std::uint32_t const withFeature : {0, 1, 2})
@@ -5516,16 +5574,15 @@ class Import_test : public beast::unit_test::suite
                 "80080B3D526F6C6C6261636B2E633A2043616C6C65642E0022526F6C6C6261"
                 "636B2E633A2043616C6C65642E2200526F6C6C6261636B3A20526F6C6C6261"
                 "636B21";
-            std::string ns_str =
-                "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECA"
-                "FE";
-            Json::Value jv =
-                ripple::test::jtx::hook(issuer, {{hso(createCodeHex)}}, 0);
-            jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
-            jv[jss::Hooks][0U][jss::Hook][jss::HookOn] =
-                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFDFFFFFFFFFFFFFFFFFFBFFF"
-                "FF";
-            env(jv, fee(1'000'000));
+            env(sethook(
+                    issuer,
+                    {{hso(
+                        createCodeHex,
+                        hookon(
+                            ~(UINT256_BIT[ttIMPORT] | UINT256_BIT[ttHOOK_SET])),
+                        hookns(uint256{"CAFECAFECAFECAFECAFECAFECAFECAFECAFECAF"
+                                       "ECAFECAFECAFECAFECAFECAFE"}))}}),
+                fee(1'000'000));
             env.close();
 
             auto const preAlice = env.balance(alice);
@@ -5582,7 +5639,9 @@ class Import_test : public beast::unit_test::suite
 
         {
             test::jtx::Env env{
-                *this, network::makeNetworkVLConfig(21337, keys)};
+                *this,
+                network::makeNetworkVLConfig(21337, keys),
+                supported_amendments() | featureDeletableAccounts};
 
             auto const feeDrops = env.current()->fees().base;
 
@@ -6687,6 +6746,7 @@ public:
         testSyntaxCheckProofObject(features);
         testSyntaxCheckXPOP(features);
         testProofInnerNodeSpoof(features);
+        testGetXPOP(features);
         testGetVLInfo(features);
         testEnabled(features);
         testInvalidPreflight(features);
