@@ -20,6 +20,7 @@
 #ifdef BEAST_ENHANCED_LOGGING
 
 #include <xrpl/beast/utility/EnhancedLogging.h>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <ostream>
@@ -96,6 +97,51 @@ should_show_location()
     }();
     return show;
 }
+
+namespace {
+
+// Strip the source root from a __FILE__ path. Kept local to this file because
+// SOURCE_ROOT_PATH is defined for this translation unit only.
+constexpr const char*
+strip_source_root(const char* file)
+{
+    // Handle relative paths from build/ directory (common with ccache)
+    // e.g., "../src/ripple/..." -> "ripple/..."
+    if (file && file[0] == '.' && file[1] == '.' && file[2] == '/' &&
+        file[3] == 's' && file[4] == 'r' && file[5] == 'c' && file[6] == '/')
+    {
+        return file + 7;  // skip "../src/"
+    }
+
+#ifdef SOURCE_ROOT_PATH
+    constexpr const char* sourceRoot = SOURCE_ROOT_PATH;
+    constexpr auto strlen_constexpr = [](const char* s) constexpr {
+        const char* p = s;
+        while (*p)
+            ++p;
+        return p - s;
+    };
+    constexpr auto strncmp_constexpr =
+        [](const char* a, const char* b, size_t n) constexpr {
+            for (size_t i = 0; i < n; ++i)
+            {
+                if (a[i] != b[i])
+                    return a[i] - b[i];
+                if (a[i] == '\0')
+                    break;
+            }
+            return 0;
+        };
+    constexpr size_t sourceRootLen = strlen_constexpr(sourceRoot);
+    return (strncmp_constexpr(file, sourceRoot, sourceRootLen) == 0)
+        ? file + sourceRootLen
+        : file;
+#else
+    return file;
+#endif
+}
+
+}  // namespace
 
 // Helper to write location string (no leading/trailing space)
 void
