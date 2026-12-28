@@ -9378,7 +9378,8 @@ public:
 
         // rippling through alice: her trust line with gw changes while she is
         // neither the sender nor the destination, so she only becomes a weak
-        // TSH through IOUIssuerWeakTSH (addWeakTSHFromBalanceChanges)
+        // TSH through addWeakTSHFromBalanceChanges (called from finishApply
+        // with IOUIssuerWeakTSH, and from Payment without it)
         {
             Account const gw{"gw"};
             Account const erin{"erin"};

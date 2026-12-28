@@ -1172,8 +1172,7 @@ public:
             env.close();
         }
 
-        // balances move in both directions over several ledgers, including
-        // a balance that crosses zero and an account left with no balance
+        // balances move in both directions over several ledgers
         for (int i = 0; i < 3; ++i)
         {
             env(pay(alice, bob, XRP(500)), fee(XRP(1)));
@@ -1189,7 +1188,13 @@ public:
             env(pay(carol, alice, XRP(100)), fee(XRP(1)));
             env.close();
         }
-        env(pay(alice, gw, gw["USD"](2000)));
+
+        // a trust line balance that drops to zero, then moves away from zero
+        env(pay(alice, gw, gw["USD"](2503)));
+        env.close();
+        env.require(balance(alice, gw["USD"](0)));
+        env.close();
+        env(pay(gw, alice, gw["USD"](503)));
         env.close();
 
         // a tec result: only the fee changes, after the view was reset
