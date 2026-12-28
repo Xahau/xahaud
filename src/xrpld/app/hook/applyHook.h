@@ -13,6 +13,7 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/digest.h>
 #include <any>
+#include <cassert>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -151,7 +152,8 @@ wasmParam(ExecutionMode mode)
             return 2;
     }
 
-    UNREACHABLE("wasmParam: invalid execution mode");
+    // plain assert: the instrumentation macros are not for constexpr functions
+    assert(false && "hook::wasmParam : invalid execution mode");
     return 0;
 }
 
