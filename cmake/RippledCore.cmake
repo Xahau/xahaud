@@ -89,6 +89,14 @@ target_link_libraries(xrpl.libxrpl.beast PUBLIC
   xrpl.imports.main
   xrpl.libpb
 )
+# Enhanced logging strips this prefix from __FILE__. Define it for the one
+# file that uses it, so the other compile commands do not depend on where the
+# source tree is checked out.
+set_source_files_properties(
+  src/libxrpl/beast/utility/src/beast_EnhancedLogging.cpp
+  PROPERTIES COMPILE_DEFINITIONS
+    "SOURCE_ROOT_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/src/\""
+)
 
 # Level 02
 add_module(xrpl basics)
