@@ -1698,6 +1698,16 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
         if (auto const l = m_ledgerMaster.getValidatedLedger())
             validatedLedgerIndex = l->info().seq;
 
+        struct PendingRelay
+        {
+            uint256 id;
+            std::shared_ptr<STTx const> stx;
+            std::set<Peer::id_t> toSkip;
+            bool deferred;
+        };
+        std::vector<PendingRelay> pendingRelays;
+        pendingRelays.reserve(transactions.size());
+
         auto newOL = app_.openLedger().current();
         for (TransactionStatus& e : transactions)
         {
@@ -1818,34 +1828,43 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 
                 if (toSkip && !isEmitted)
                 {
-                    protocol::TMTransaction tx;
-                    Serializer s;
-
-                    e.transaction->getSTransaction()->add(s);
-                    tx.set_rawtransaction(s.data(), s.size());
-                    tx.set_status(protocol::tsCURRENT);
-                    tx.set_receivetimestamp(
-                        app_.timeKeeper().now().time_since_epoch().count());
-                    tx.set_deferred(e.result == terQUEUED);
-                    // FIXME: This should be when we received it
-                    app_.overlay().relay(e.transaction->getID(), tx, *toSkip);
-
-                    // Also fan it out over the UDP Superhighway, if enabled.
-                    // shouldRelay() above ensures we do this at most once.
-                    app_.overlay().publishTxXUSH(
-                        s.slice(), e.transaction->getID());
-
+                    pendingRelays.push_back(PendingRelay{
+                        e.transaction->getID(),
+                        e.transaction->getSTransaction(),
+                        std::move(*toSkip),
+                        e.result == terQUEUED});
                     e.transaction->setBroadcast();
                 }
             }
 
-            if (validatedLedgerIndex)
+            if (e.local && validatedLedgerIndex)
             {
                 auto [fee, accountSeq, availableSeq] =
                     app_.getTxQ().getTxRequiredFeeAndSeq(
                         *newOL, e.transaction->getSTransaction());
                 e.transaction->setCurrentLedgerState(
                     *validatedLedgerIndex, fee, accountSeq, availableSeq);
+            }
+        }
+        newOL.reset();
+        masterLock.unlock();
+
+        if (!pendingRelays.empty())
+        {
+            auto const nowTs =
+                app_.timeKeeper().now().time_since_epoch().count();
+            for (auto const& pr : pendingRelays)
+            {
+                protocol::TMTransaction tx;
+                Serializer s;
+
+                pr.stx->add(s);
+                tx.set_rawtransaction(s.data(), s.size());
+                tx.set_status(protocol::tsCURRENT);
+                tx.set_receivetimestamp(nowTs);
+                tx.set_deferred(pr.deferred);
+                app_.overlay().relay(pr.id, tx, pr.toSkip);
+                app_.overlay().publishTxXUSH(s.slice(), pr.id);
             }
         }
     }
