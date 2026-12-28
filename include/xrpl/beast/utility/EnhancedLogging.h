@@ -20,8 +20,7 @@
 #ifndef BEAST_UTILITY_ENHANCEDLOGGING_H_INCLUDED
 #define BEAST_UTILITY_ENHANCEDLOGGING_H_INCLUDED
 
-#include <cstddef>  // for size_t
-#include <iosfwd>   // for std::ostream
+#include <iosfwd>  // for std::ostream
 
 namespace beast {
 namespace detail {
@@ -34,48 +33,6 @@ should_log_use_colors();
 // LOG_HIGHLIGHT_COLOR
 const char*
 get_log_highlight_color();
-
-// Strip source root path from __FILE__ at compile time
-// IMPORTANT: This MUST stay in the header as constexpr for compile-time
-// evaluation!
-constexpr const char*
-strip_source_root(const char* file)
-{
-    // Handle relative paths from build/ directory (common with ccache)
-    // e.g., "../src/ripple/..." -> "ripple/..."
-    if (file && file[0] == '.' && file[1] == '.' && file[2] == '/' &&
-        file[3] == 's' && file[4] == 'r' && file[5] == 'c' && file[6] == '/')
-    {
-        return file + 7;  // skip "../src/"
-    }
-
-#ifdef SOURCE_ROOT_PATH
-    constexpr const char* sourceRoot = SOURCE_ROOT_PATH;
-    constexpr auto strlen_constexpr = [](const char* s) constexpr {
-        const char* p = s;
-        while (*p)
-            ++p;
-        return p - s;
-    };
-    constexpr auto strncmp_constexpr =
-        [](const char* a, const char* b, size_t n) constexpr {
-            for (size_t i = 0; i < n; ++i)
-            {
-                if (a[i] != b[i])
-                    return a[i] - b[i];
-                if (a[i] == '\0')
-                    break;
-            }
-            return 0;
-        };
-    constexpr size_t sourceRootLen = strlen_constexpr(sourceRoot);
-    return (strncmp_constexpr(file, sourceRoot, sourceRootLen) == 0)
-        ? file + sourceRootLen
-        : file;
-#else
-    return file;
-#endif
-}
 
 // Check if location info should be shown - cached at startup
 bool
