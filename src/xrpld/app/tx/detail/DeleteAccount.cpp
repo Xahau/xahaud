@@ -357,6 +357,21 @@ DeleteAccount::preclaim(PreclaimContext const& ctx)
             return tecTOO_SOON;
     }
 
+    // And for credit notes. A re-created account has no sfLastNoteTime, so a
+    // note this account already paid, or retired by paying a later one, could
+    // be redeemed from it again until the note expires. Every such note has
+    // an IssueTime at most sfLastNoteTime and lives at most
+    // creditNoteMaxLifeMs, so once that long has passed all have expired.
+    if (auto const last = (*sleAccount)[~sfLastNoteTime])
+    {
+        std::uint64_t const close =
+            static_cast<std::uint64_t>(
+                ctx.view.parentCloseTime().time_since_epoch().count()) *
+            1000;
+        if (close < *last || close - *last < creditNoteMaxLifeMs)
+            return tecTOO_SOON;
+    }
+
     // do not allow the account to be removed if there are hooks installed or
     // one or more hook states when these fields are completely empty the field
     // is made absent so this test is sufficient these fields cannot be
