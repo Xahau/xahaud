@@ -744,7 +744,7 @@ Transactor::checkSeqProxy(
 
     // An export coming back is replay protected by its shadow ticket
     // (Import::preclaim), so it is likewise pinned to 0 and not consumed.
-    if (isLoopback(view.rules(), tx))
+    if (isExporterUpdate(view.rules(), tx))
         return tesSUCCESS;
 
     SeqProxy const a_seq = SeqProxy::sequence((*sle)[sfSequence]);
@@ -953,7 +953,7 @@ Transactor::consumeSeqProxy(SLE::pointer const& sleAccount)
     if (view().rules().enabled(featureOnChainManifests) &&
         ctx_.tx.getTxnType() == ttMANIFEST_SET)
         return tesSUCCESS;
-    if (isLoopback(view().rules(), ctx_.tx))
+    if (isExporterUpdate(view().rules(), ctx_.tx))
         return tesSUCCESS;
 
     // A time-sequenced transaction records its Time, which is what
@@ -2305,7 +2305,7 @@ Transactor::operator()()
         // First check if the Sending account has any hooks that can be fired
         // (an export coming back calls back the exporting hook instead)
         if (hooksOriginator && hooksOriginator->isFieldPresent(sfHooks) &&
-            !ctx_.isEmittedTxn() && !isLoopback(view().rules(), ctx_.tx))
+            !ctx_.isEmittedTxn() && !isExporterUpdate(view().rules(), ctx_.tx))
             result = executeHookChain(
                 hooksOriginator,
                 stateMap,
