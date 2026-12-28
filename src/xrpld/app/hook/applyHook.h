@@ -374,8 +374,6 @@ public:
         }
     };
 
-    // if an error occured return a string prefixed with `prefix` followed by
-    // the error description
     // Turn WasmEdge logging off exactly once per process, shared by
     // validateWasm() and executeWasm() so the global logger state is
     // initialized consistently whichever runs first.
@@ -386,6 +384,8 @@ public:
         std::call_once(wasmLogOnce, []() { WasmEdge_LogOff(); });
     }
 
+    // if an error occured return a string prefixed with `prefix` followed by
+    // the error description
     static std::optional<std::string>
     getWasmError(std::string prefix, WasmEdge_Result& res)
     {

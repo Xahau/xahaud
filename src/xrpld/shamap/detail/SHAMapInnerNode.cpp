@@ -30,6 +30,7 @@
 #include <xrpl/protocol/digest.h>
 
 #include <algorithm>
+#include <cstring>
 #include <iterator>
 #include <utility>
 
@@ -224,9 +225,7 @@ SHAMapInnerNode::updateHash()
         buf[2] = static_cast<unsigned char>((prefix >> 8) & 0xFF);
         buf[3] = static_cast<unsigned char>(prefix & 0xFF);
 
-        auto [_, hashes, children] = hashesAndChildren_.getHashesAndChildren();
-        (void)_;
-        (void)children;
+        auto const hashes = hashesAndChildren_.getHashes();
         iterNonEmptyChildIndexes([&](auto branchNum, auto indexNum) {
             std::memcpy(
                 buf + 4 + static_cast<std::size_t>(branchNum) * 32,

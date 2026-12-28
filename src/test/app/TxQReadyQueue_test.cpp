@@ -81,23 +81,6 @@ class TxQReadyQueue_test : public beast::unit_test::suite
         return env.app().getTxQ().getAccountTxs(account.id()).size();
     }
 
-    // Position of each account in the closed ledger's transaction order
-    // (first occurrence), for transactions sent by that account.
-    static std::map<AccountID, std::size_t>
-    ledgerOrder(jtx::Env& env)
-    {
-        std::map<AccountID, std::size_t> order;
-        std::size_t pos = 0;
-        for (auto const& [stx, meta] : env.closed()->txs)
-        {
-            std::size_t const idx =
-                meta ? meta->getFieldU32(sfTransactionIndex) : pos;
-            order.emplace(stx->getAccountID(sfAccount), idx);
-            ++pos;
-        }
-        return order;
-    }
-
     void
     testReadyHeadOrderingAndFeePriority()
     {
@@ -267,13 +250,13 @@ class TxQReadyQueue_test : public beast::unit_test::suite
         env.close();
         fillLedger(env, filler);
 
-        // alice front pays 20, her later tx pays 1000. The later tx must not
+        // alice front pays 20, her later tx pays 150. The later tx must not
         // be considered ready before the front tx is applied.
         auto const aliceSeq = env.seq(alice);
         env(noop(alice), seq(aliceSeq), fee(20), queuedTer);
         env(noop(alice), seq(aliceSeq + 1), fee(150), queuedTer);
-        // bob pays 500: after alice's front is applied, alice's 1000 must be
-        // promoted ahead of bob.
+        // bob pays 100, which goes ahead of alice's front; alice's 150 only
+        // becomes ready after that front is applied.
         env(noop(bob), fee(100), queuedTer);
         BEAST_EXPECT(queued(env) == 3);
 

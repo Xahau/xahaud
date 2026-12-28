@@ -61,7 +61,7 @@ private:
 
     /** Bitmask of child slots already populated with a non-null pointer.
         Allows lock-free concurrent reads without spinlock cache-line
-       contention.
+        contention.
     */
     mutable std::atomic<std::uint16_t> loadedMask_ = 0;
 

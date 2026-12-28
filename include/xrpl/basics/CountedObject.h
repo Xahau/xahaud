@@ -2,6 +2,7 @@
 #define RIPPLE_BASICS_COUNTEDOBJECT_H_INCLUDED
 
 #include <xrpl/beast/type_name.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>

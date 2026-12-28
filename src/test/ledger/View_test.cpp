@@ -329,6 +329,68 @@ class View_test : public beast::unit_test::suite
         BEAST_EXPECT(!v0.exists(k(4)));
     }
 
+    // Exercise the overlay used by OpenLedger::modify
+    void
+    testSameLedgerOverlay()
+    {
+        testcase("Same-ledger overlay");
+
+        using namespace jtx;
+        Env env(*this);
+        wipe(env.app().openLedger());
+        auto const insertTx = [](OpenView& view, uint256 const& id) {
+            view.rawTxInsert(id, std::make_shared<Serializer>(), nullptr);
+        };
+
+        auto const open = env.current();
+        OpenView base(*open);
+        base.rawInsert(sle(1, 1));
+        base.rawInsert(sle(2, 2));
+        base.rawInsert(sle(4, 4));
+        insertTx(base, uint256(10));
+        auto const baseCount = base.txCount();
+
+        OpenView overlay(same_ledger_overlay, base);
+        BEAST_EXPECT(overlay.open() == base.open());
+        BEAST_EXPECT(overlay.seq() == base.seq());
+        BEAST_EXPECT(overlay.info().parentHash == base.info().parentHash);
+        BEAST_EXPECT(overlay.txCount() == baseCount);
+        BEAST_EXPECT(overlay.txExists(uint256(10)));
+
+        overlay.rawErase(sle(2, 2));
+        overlay.rawInsert(sle(3, 3));
+        overlay.rawReplace(sle(4, 5));
+        insertTx(overlay, uint256(11));
+
+        auto const checkModified = [&](OpenView const& v) {
+            BEAST_EXPECT(v.txCount() == baseCount + 1);
+            BEAST_EXPECT(v.txExists(uint256(10)));
+            BEAST_EXPECT(v.txExists(uint256(11)));
+            BEAST_EXPECT(!v.exists(k(2)));
+            if (BEAST_EXPECT(v.exists(k(3))))
+                BEAST_EXPECT(seq(v.read(k(3))) == 3);
+            if (BEAST_EXPECT(v.exists(k(4))))
+                BEAST_EXPECT(seq(v.read(k(4))) == 5);
+            succ(v, 0, 1);
+            succ(v, 1, 3);
+            succ(v, 3, 4);
+            succ(v, 4, std::nullopt);
+        };
+        checkModified(overlay);
+
+        // The base does not see the overlay's changes.
+        BEAST_EXPECT(base.txCount() == baseCount);
+        BEAST_EXPECT(!base.txExists(uint256(11)));
+        BEAST_EXPECT(base.exists(k(2)));
+        BEAST_EXPECT(!base.exists(k(3)));
+        BEAST_EXPECT(seq(base.read(k(4))) == 4);
+
+        // Applying to a copy of the base gives the same result.
+        OpenView next(base);
+        overlay.apply(next);
+        checkModified(next);
+    }
+
     // Verify contextual information
     void
     testContext()
@@ -1098,6 +1160,7 @@ class View_test : public beast::unit_test::suite
         testMeta();
         testMetaSucc();
         testStacked();
+        testSameLedgerOverlay();
         testContext();
         testSles();
         testUpperAndLowerBound();

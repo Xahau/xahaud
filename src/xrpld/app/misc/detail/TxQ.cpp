@@ -1483,15 +1483,15 @@ TxQ::processClosedLedger(Application& app, ReadView const& view, bool timeLeap)
 /*
     How the txs are moved from the queue to the new open ledger.
 
-    1. Iterate over the txs from highest fee level to lowest.
+    1. Iterate over the ready txs (byReady_: each account's first
+        tx, plus all of its ticketed txs) from highest fee level
+        to lowest.
         For each tx:
-        a) Is this the first tx in the queue for this account?
-            No: Skip this tx. We'll come back to it later.
-            Yes: Continue to the next sub-step.
-        b) Is the tx fee level less than the current required
+        a) Is the tx fee level less than the current required
                 fee level?
             Yes: Stop iterating. Continue to the next step.
-            No: Try to apply the transaction. Did it apply?
+            No: Try to apply the transaction, with mutex_ released.
+                Did it apply?
                 Yes: Take it out of the queue. Continue with
                     the next appropriate candidate (see below).
                 No: Did it get a tef, tem, or tel, or has it
@@ -1501,13 +1501,14 @@ TxQ::processClosedLedger(Application& app, ReadView const& view, bool timeLeap)
                         with the next appropriate candidate
                         (see below).
                     No: Leave it in the queue, track the retries,
-                        and continue iterating.
+                        and continue iterating. It is not ready
+                        again until the next call.
     2. Return indicator of whether the open ledger was modified.
 
     "Appropriate candidate" is defined as the tx that has the
         highest fee level of:
         * the tx for the current account with the next sequence.
-        * the next tx in the queue, simply ordered by fee.
+        * the next ready tx in the queue, simply ordered by fee.
 */
 bool
 TxQ::accept(Application& app, OpenView& view)
@@ -1686,7 +1687,6 @@ TxQ::accept(Application& app, OpenView& view)
                              << transToken(txnResult) << ". Remove from queue.";
 
             eraseCandidate(account, accountIter);
-            ledgerChanged = true;
         }
         else if (
             isTefFailure(txnResult) || isTemMalformed(txnResult) ||
@@ -1798,17 +1798,18 @@ TxQ::accept(Application& app, OpenView& view)
             app, view, workTxID, workFlags, workPf, pfUpdated, j_);
         lock.lock();
 
+        // The view was modified even if the queue entry is gone by now.
+        if (didApply)
+            ledgerChanged = true;
+
         auto acctIt = byAccount_.find(workAccount);
         if (acctIt == byAccount_.end())
             continue;
         auto txIt = acctIt->second.transactions.find(workSeqProxy);
         // Re-validate (account, SeqProxy, txID) after re-locking. A concurrent
         // simulate (tapDRY_RUN) can replace or remove the queue entry while
-        // the mutex is released; if the original tx already applied,
-        // ledgerChanged stays true and the replacement remains queued for a
-        // later ledger.
-        if (didApply)
-            ledgerChanged = true;
+        // the mutex is released. A replacement is a candidate in its own
+        // right, so leave its handling to a later iteration.
         if (txIt == acctIt->second.transactions.end() ||
             txIt->second.txID != workTxID)
             continue;

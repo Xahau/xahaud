@@ -26,6 +26,9 @@
 #include <xrpl/basics/chrono.h>
 #include <xrpl/beast/container/aged_unordered_map.h>
 
+#include <array>
+#include <memory>
+#include <mutex>
 #include <optional>
 
 namespace ripple {
