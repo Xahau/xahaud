@@ -493,8 +493,9 @@ public:
                 section.set("normal_consensus_increase_percent", "0");
                 return cfg;
             }),
-            supported_amendments() - featureXahauGenesis -
-                fixProvisionalDoubleThreading - fixHookAPI20251128};
+            (supported_amendments() | featureDeletableAccounts) -
+                featureXahauGenesis - fixProvisionalDoubleThreading -
+                fixHookAPI20251128};
 
         Json::Value jv;
         jv[jss::ledger_index] = "current";
