@@ -339,6 +339,13 @@ private:
     void
     bootstrapManifests();
 
+    /** Bring the trusted validators, the quorum and the negative UNL up to
+        date. beginConsensus() does this for each round; a [lite_mode] node
+        runs none after startup, so its heartbeat does it instead.
+    */
+    void
+    refreshLiteTrust();
+
 public:
     bool
     beginConsensus(
@@ -1086,6 +1093,7 @@ NetworkOPsImp::processHeartbeatTimer()
             CLOG(clog.ss())
                 << "lite mode, validated ledger age " << age.count() << "s. ";
             lock.unlock();
+            refreshLiteTrust();
             bootstrapManifests();
             setHeartbeatTimer();
             return;
@@ -1437,6 +1445,37 @@ NetworkOPsImp::bootstrapManifests()
             JLOG(m_journal.warn()) << "Could not start reading manifests from "
                                    << "ledger " << hash << ": " << e.what();
         }
+    }
+}
+
+void
+NetworkOPsImp::refreshLiteTrust()
+{
+    // The last validated ledger, or the genesis ledger before there is one.
+    auto const ledger = m_ledgerMaster.getClosedLedger();
+    if (!ledger)
+        return;
+
+    // The negative UNL is a system key of the watch set, so it is held. The
+    // on-ledger manifests are not: rotations and revocations reach a lite
+    // node by peer gossip and in the published validator lists.
+    if (ledger->rules().enabled(featureNegativeUNL))
+        app_.validators().setNegativeUNL(ledger->negativeUNL());
+
+    TrustChanges const changes = app_.validators().updateTrusted(
+        app_.getValidations().getCurrentNodeIDs(),
+        ledger->info().closeTime,
+        *this,
+        app_.overlay(),
+        app_.getHashRouter());
+
+    app_.validatorManifests().pin(app_.validators().getTrustedMasterKeys());
+
+    if (!changes.added.empty() || !changes.removed.empty())
+    {
+        app_.getValidations().trustChanged(changes.added, changes.removed);
+        app_.getAmendmentTable().trustChanged(
+            app_.validators().getQuorumKeys().second);
     }
 }
 

@@ -29,6 +29,7 @@
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/app/rdb/Wallet.h>
 #include <xrpld/consensus/LedgerTiming.h>
+#include <xrpld/core/Config.h>
 #include <xrpld/core/JobQueue.h>
 #include <xrpld/core/TimeKeeper.h>
 #include <xrpld/overlay/Overlay.h>
@@ -230,10 +231,14 @@ handleNewValidation(
     // Resolving now also means this validation is classified in the round it
     // arrived in rather than written off along with every other one until the
     // trusted set is next recomputed.
+    //
+    // Not on a [lite_mode] node: it does not hold the paths to the manifests,
+    // and the read would throw and cost it the validation.
     auto& manifests = app.validatorManifests();
 
     std::shared_ptr<ReadView const> view;
-    if (manifests.getMasterKey(signingKey) == signingKey)
+    if (!app.config().liteMode() &&
+        manifests.getMasterKey(signingKey) == signingKey)
     {
         view = app.openLedger().current();
         if (view && !view->rules().enabled(featureOnChainManifests))

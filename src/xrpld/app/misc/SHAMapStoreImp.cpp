@@ -915,10 +915,15 @@ SHAMapStoreImp::clearPrior(LedgerIndex lastRotated)
 SHAMapStoreImp::HealthResult
 SHAMapStoreImp::healthWait()
 {
+    // A [lite_mode] node runs no consensus and so never goes past TRACKING.
+    // Waiting for FULL there would stop the SQL cleanup for good.
+    OperatingMode const healthyMode = app_.config().liteMode()
+        ? OperatingMode::TRACKING
+        : OperatingMode::FULL;
     auto age = ledgerMaster_->getValidatedLedgerAge();
     OperatingMode mode = netOPs_->getOperatingMode();
     std::unique_lock lock(mutex_);
-    while (!stop_ && (mode != OperatingMode::FULL || age > ageThreshold_))
+    while (!stop_ && (mode < healthyMode || age > ageThreshold_))
     {
         lock.unlock();
         JLOG(journal_.warn()) << "Waiting " << recoveryWaitTime_.count()

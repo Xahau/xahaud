@@ -124,6 +124,36 @@ class LiteWatch_test : public beast::unit_test::suite
     }
 
     void
+    testFull()
+    {
+        testcase("full");
+
+        using namespace jtx;
+        Account const alice{"alice"};
+
+        Env env{*this};
+        LiteWatch watch{liteConfig({}), env.journal};
+
+        for (std::uint64_t i = 1; watch.size() < LiteWatch::maxKeys; ++i)
+        {
+            if (!BEAST_EXPECT(watch.watchKey(uint256{i})))
+                return;
+        }
+        BEAST_EXPECT(!watch.watchKey(uint256{0xFFFFFFFFull}));
+
+        // An account whose root does not fit is refused, not half watched.
+        BEAST_EXPECT(!watch.watchAccount(alice));
+        BEAST_EXPECT(!watch.isWatchedAccount(alice));
+
+        // Once there is room it can be asked for again.
+        BEAST_EXPECT(watch.unwatchKey(uint256{1}));
+        BEAST_EXPECT(watch.watchAccount(alice));
+        BEAST_EXPECT(watch.isWatchedAccount(alice));
+        BEAST_EXPECT(watch.isWatched(keylet::account(alice).key));
+        BEAST_EXPECT(watch.size() == LiteWatch::maxKeys);
+    }
+
+    void
     testUnwatchScope()
     {
         testcase("unwatch scope");
@@ -337,6 +367,7 @@ public:
     {
         testConfigLines();
         testWatchSet();
+        testFull();
         testUnwatchScope();
         testDiscover();
         testPartialSync();

@@ -961,14 +961,13 @@ InboundLedger::liteTrigger(
     }
 
     // Grow the watch set by what this ledger's transactions did to the
-    // watched accounts. Reading the complete transaction map is what
-    // getMissingNodes() just did, so the lock can be released for it.
+    // watched accounts. The lock is kept: another trigger let in here would
+    // walk the state paths without the keys this is about to add, and could
+    // complete the ledger without the objects it created.
     if (mHaveTransactions && !mLiteDiscovered && !failed_)
     {
         mLiteDiscovered = true;
-        sl.unlock();
         auto const added = app_.getLiteWatch().discover(*mLedger);
-        sl.lock();
 
         if (added != 0)
         {

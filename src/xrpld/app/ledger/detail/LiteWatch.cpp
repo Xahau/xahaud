@@ -123,13 +123,19 @@ bool
 LiteWatch::watchAccount(AccountID const& id, Tier tier)
 {
     std::lock_guard lock(mutex_);
-    bool const added = accounts_.insert(id).second;
     auto const reason = "account " + toBase58(id);
+    auto const rootKey = keylet::account(id).key;
 
     // The root, and the Hook object that lists the hooks installed on it:
     // the base fee of anything the account sends depends on those, and a
     // submit autofilling its fee reads them.
-    bool const root = addLocked(keylet::account(id).key, tier, reason);
+    bool const root = addLocked(rootKey, tier, reason);
+
+    // Full: do not record an account whose root is not watched.
+    if (!keys_.contains(rootKey))
+        return false;
+
+    bool const added = accounts_.insert(id).second;
     bool const hook = addLocked(keylet::hook(id).key, tier, reason);
     return root || hook || added;
 }
@@ -413,10 +419,24 @@ LiteWatch::discover(ReadView const& ledger)
         return 0;
 
     std::size_t added = 0;
-    for (auto const& [tx, meta] : ledger.txs)
+
+    // A transaction is parsed when the iterator is dereferenced, and one with
+    // fields this build does not know throws. The caller is a job that must
+    // not throw, and the other transactions are still worth reading, so the
+    // try surrounds the dereference.
+    for (auto it = ledger.txs.begin(), end = ledger.txs.end(); it != end; ++it)
     {
-        if (tx && meta)
-            added += discover(*tx, *meta, ledger.seq());
+        try
+        {
+            auto const& [tx, meta] = *it;
+            if (tx && meta)
+                added += discover(*tx, *meta, ledger.seq());
+        }
+        catch (std::exception const& e)
+        {
+            JLOG(j_.warn()) << "Lite mode: unreadable transaction in ledger "
+                            << ledger.seq() << ": " << e.what();
+        }
     }
     return added;
 }

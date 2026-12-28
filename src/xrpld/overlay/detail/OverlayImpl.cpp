@@ -665,9 +665,13 @@ OverlayImpl::onManifests(
     auto const& journal = from->pjournal();
 
     // Once manifests are published on-ledger, gossip is checked against the
-    // ledger before it is believed: that is where a revocation lives.
+    // ledger before it is believed: that is where a revocation lives. A
+    // [lite_mode] node does not hold the paths to the manifests, and reading
+    // them would throw out of this job.
     std::shared_ptr<ReadView const> view = app_.openLedger().current();
-    if (view && !view->rules().enabled(featureOnChainManifests))
+    if (view &&
+        (app_.config().liteMode() ||
+         !view->rules().enabled(featureOnChainManifests)))
         view.reset();
 
     protocol::TMManifests relay;
