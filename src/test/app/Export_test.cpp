@@ -2090,6 +2090,131 @@ class Export_test : public beast::unit_test::suite
     }
 
     void
+    testOneLegacyNetworkPerAccount()
+    {
+        testcase("one network of 1024 or below per account");
+        using namespace jtx;
+
+        // networks 0 (the XRPL), 1 and 2 refuse a NetworkID, so what the
+        // UNL signs for one cannot be told from what it signs for another
+        OtherNetwork n0, n1, n2;
+        auto cfg = network::makeNetworkVLConfig(
+            21337, {n0.vlKeyHex(), n1.vlKeyHex(), n2.vlKeyHex()});
+        Env env{*this, std::move(cfg), supported_amendments() | featureExport};
+        Account const alice{"alice"}, bob{"bob"}, carol{"carol"}, dave{"dave"},
+            erin{"erin"};
+        env.fund(XRP(10000), alice, bob, carol, dave, erin);
+        env.close();
+        unl::seedImportVLKeys(
+            env,
+            {{n0.vlMaster.first, 0},
+             {n1.vlMaster.first, 1},
+             {n2.vlMaster.first, 2}});
+        auto const nid = env.app().config().NETWORK_ID;
+        auto const kb = randomKeyPair(KeyType::ed25519).first;
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            registerExportKeys(view, {kb});
+            return true;
+        });
+        auto const closeTime = static_cast<std::uint32_t>(
+            env.closed()->info().closeTime.time_since_epoch().count());
+        auto const importFee = env.current()->fees().base * 10;
+
+        // `who`'s SignerListSet on `net`, at ledger `at` there, imported
+        auto const setup = [&](OtherNetwork const& net,
+                               Account const& who,
+                               std::uint32_t at,
+                               std::uint32_t sequence,
+                               TER want,
+                               bool empty = false) {
+            STTx list(ttSIGNER_LIST_SET, [&](STObject& o) {
+                o[sfAccount] = who.id();
+                o.setFieldAmount(sfFee, XRPAmount{1000});
+                o[sfSequence] = sequence;
+                o[sfOperationLimit] = nid;
+                o[sfSigningPubKey] = who.pk().slice();
+                // an empty list deletes the list there
+                if (!empty)
+                {
+                    o[sfSignerQuorum] = 1;
+                    o.setFieldArray(
+                        sfSignerEntries, signerEntries({calcAccountID(kb)}));
+                }
+            });
+            list.sign(who.pk(), who.sk());
+            env(import::import(who, net.xpop(list, at, closeTime)),
+                fee(importFee),
+                ter(want));
+        };
+        // the error export_setup answers with, none if it is not one
+        auto const rpcError = [&](Account const& who, std::uint32_t net) {
+            Json::Value p;
+            p[jss::account] = who.human();
+            p[jss::network_id] = net;
+            auto const r =
+                env.rpc("json", "export_setup", to_string(p))[jss::result];
+            return r.isMember(jss::error) ? r[jss::error].asString()
+                                          : std::string{};
+        };
+        auto const records = [&](Account const& who) {
+            return exportersOf(*env.current(), who.id()).size();
+        };
+
+        // alice's list on network 1 is the first
+        BEAST_EXPECT(rpcError(alice, 2).empty());
+        setup(n1, alice, 105, 2, tesSUCCESS);
+        BEAST_EXPECT(records(alice) == 1 && exporter(env, alice, 1));
+        // none on network 2, or on the XRPL, which is of 1024 or below too
+        BEAST_EXPECT(rpcError(alice, 2) == "invalidParams");
+        BEAST_EXPECT(rpcError(alice, 0) == "invalidParams");
+        BEAST_EXPECT(rpcError(bob, 2).empty());
+        setup(n2, alice, 105, 2, tefFAILURE);
+        BEAST_EXPECT(records(alice) == 1);
+        // the list she has is updated as before, and the rule does not ask
+        // where the list is for that
+        setup(n1, alice, 106, 3, tesSUCCESS);
+        BEAST_EXPECT(rpcError(alice, 1).empty());
+
+        // The XRPL's Import is not refused (it may carry a burn or keys) but
+        // records no list there. The other way round, the XRPL's list is the
+        // first and network 1 is refused.
+        setup(n0, alice, 107, 4, tesSUCCESS);
+        BEAST_EXPECT(records(alice) == 1 && !exporter(env, alice, 0));
+        setup(n0, bob, 107, 2, tesSUCCESS);
+        BEAST_EXPECT(exporter(env, bob, 0));
+        setup(n1, bob, 108, 3, tefFAILURE);
+        BEAST_EXPECT(records(bob) == 1);
+
+        // another account is another account
+        setup(n2, carol, 105, 2, tesSUCCESS);
+        BEAST_EXPECT(exporter(env, carol, 2));
+
+        // an empty list is recorded and counts: what was signed under the
+        // list that was there stays public
+        setup(n1, erin, 105, 2, tesSUCCESS, true);
+        if (auto const ex = exporter(env, erin, 1); BEAST_EXPECT(ex))
+            BEAST_EXPECT(
+                ex->isFieldPresent(sfExportSignerList) &&
+                ex->peekAtField(sfExportSignerList)
+                    .downcast<STObject>()
+                    .getFieldArray(sfSignerEntries)
+                    .empty());
+        setup(n2, erin, 105, 3, tefFAILURE);
+        BEAST_EXPECT(records(erin) == 1);
+
+        // above 1024 a transaction names its network: a list there does not
+        // take the first place of a network of 1024 or below
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            setSignerList(
+                view, dave.id(), signerEntries({calcAccountID(kb)}), 1, 2000);
+            return true;
+        });
+        setup(n1, dave, 105, 2, tesSUCCESS);
+        BEAST_EXPECT(records(dave) == 2 && exporter(env, dave, 1));
+        setup(n2, dave, 105, 3, tefFAILURE);
+    }
+
+    void
     testNetworks()
     {
         testcase("other networks");
@@ -3044,6 +3169,7 @@ public:
         testBackstop();
         testExporterUpdateImport();
         testBlackholedExporterUpdate();
+        testOneLegacyNetworkPerAccount();
         testNetworks();
         testSetupOtherNetwork();
         testProofOtherNetwork();

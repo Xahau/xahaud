@@ -103,6 +103,16 @@ doExportSetup(RPC::JsonContext& context)
         ? params[jss::network_id].asUInt()
         : Import::soleNetwork(*ledger);
 
+    // the ledger would not record the list (Import: listedOnOtherLegacyNetwork)
+    if (account)
+        if (auto const ex = ledger->read(keylet::exporter(*account, nid));
+            (!ex || !ex->isFieldPresent(sfExportSignerList)) &&
+            listedOnOtherLegacyNetwork(*ledger, *account, nid))
+            return RPC::make_error(
+                rpcINVALID_PARAMS,
+                "This account already has a signer list recorded on another "
+                "network of 1024 or below; use a different account.");
+
     auto const unl = ledger->read(keylet::UNLReport());
     result["export_keys_seq"] = unl ? (*unl)[~sfExportKeysSeq].value_or(0) : 0;
 

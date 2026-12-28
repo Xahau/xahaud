@@ -43,7 +43,15 @@ class ValidatorKeys;
     ledger records it (sfRemoteNetworkID) and strips the field for ids of
     1024 and below, which refuse it. All state is per network: the ltEXPORTER,
     shadow tickets and ltEXPORT_FEE. What comes back names its network by the
-    validator list that proves it (Import::vlNetwork).
+    validator list that proves it (Import::vlNetwork). A signed transaction
+    does not say which network it is for once NetworkID is stripped, so an
+    account may have its signer list recorded on only one network of 1024 or
+    below (the first, whatever list it is, even an empty one: the record
+    is never removed, so the first cannot be changed; use another account for
+    another network). This only keeps the UNL from signing for a second such
+    network; what the account makes its signer list on another network is
+    beyond the ledger, and the same list there would make a transaction signed
+    for the first valid there too. See listedOnOtherLegacyNetwork.
 
     Export keys. Each UNLReport validator nominates an ed25519 export key,
     with a proof of possession, in its flag ledger validations. The UNL
@@ -539,6 +547,24 @@ isExporter(SLE const& ex)
 /** The ltEXPORTERs of `account`, one per network it holds a record on */
 std::vector<std::shared_ptr<SLE const>>
 exportersOf(ReadView const& view, AccountID const& account);
+
+/** Whether `account` has a signer list recorded on a network of 1024 or
+    below other than `net` (an empty one counts: what was signed under it
+    stays public). Those networks refuse a NetworkID, so a transaction the UNL
+    signed for one of them could be sent to another where the account has the
+    same list, if the tickets overlap. Always false for `net` above 1024,
+    whose transactions carry their NetworkID.
+
+    This is all the rule guarantees: that the UNL signs for no second such
+    network. It cannot stop the account setting the same list on another
+    network itself, where what was signed for the first would then be valid.
+    Records are never removed, so an empty list, or a list that is not the
+    UNL's, counts too, and the first network cannot be changed. */
+bool
+listedOnOtherLegacyNetwork(
+    ReadView const& view,
+    AccountID const& account,
+    std::uint32_t net);
 
 /** The ltEXPORTER of `account` on network `nid`, made if absent (in its
     owner directory, counted against its reserve). `acc` is updated by the
