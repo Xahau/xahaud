@@ -35,6 +35,7 @@
 // in include/xrpl/protocol/Feature.h.
 
 XRPL_FIX    (UNLReportReset,             Supported::yes, VoteBehavior::DefaultNo)
+XRPL_FIX    (HookPrepareWriteLen,        Supported::yes, VoteBehavior::DefaultYes)
 XRPL_FIX    (ClaimRewardTime,            Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (RemarkIOUEscrow,            Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (NamedHooksAgainAsWeak,      Supported::yes, VoteBehavior::DefaultNo)
@@ -129,7 +130,7 @@ XRPL_FIX    (1781,                       Supported::yes, VoteBehavior::DefaultYe
 XRPL_FEATURE(RequireFullyCanonicalSig,   Supported::yes, VoteBehavior::DefaultYes)
 // fixQualityUpperBound should be activated before FlowCross
 XRPL_FIX    (QualityUpperBound,          Supported::yes, VoteBehavior::DefaultYes)
-XRPL_FEATURE(DeletableAccounts,          Supported::yes, VoteBehavior::DefaultNo)
+XRPL_FEATURE(DeletableAccounts,          Supported::no,  VoteBehavior::DefaultNo)
 XRPL_FIX    (PayChanRecipientOwnerDir,   Supported::yes, VoteBehavior::DefaultYes)
 XRPL_FIX    (CheckThreading,             Supported::yes, VoteBehavior::DefaultYes)
 XRPL_FIX    (MasterKeyAsRegularKey,      Supported::yes, VoteBehavior::DefaultYes)
