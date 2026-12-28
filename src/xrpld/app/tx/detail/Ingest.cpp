@@ -488,7 +488,7 @@ Ingest::preclaim(PreclaimContext const& ctx)
         std::uint64_t const last = (*sle)[sfParentCloseTime];
         if (last != now)
         {
-            // one sample a minute, and only ever of a newer ledger
+            // one sample per spacing, and only ever of a newer ledger
             if (now < last + spacing)
                 return tefALREADY;
             if (seq <= (*sle)[sfLedgerSequence])
