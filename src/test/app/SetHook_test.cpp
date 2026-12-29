@@ -16955,6 +16955,386 @@ public:
         }
     }
 
+    // fixHookCanEmitInstall: when SetHook installs a definition into a hook
+    // slot (by HookHash, or a CreateCode whose definition already exists), the
+    // HookCanEmit it stores on the hook must be judged against the NEW
+    // definition. Before the fix the slot's previous definition supplied the
+    // comparison value whenever the new definition had no sfHookCanEmit, so a
+    // request equal to the old definition's value was dropped and the hook ran
+    // with the built-in default (which allows a Payment) instead.
+    // HookCanEmit is active low like HookOn: bit 0 (ttPAYMENT) set refuses a
+    // Payment, bit 3 (ttACCOUNT_SET) set refuses an AccountSet.
+    static constexpr char const* const kNoPayment =
+        "0000000000000000000000000000000000000000000000000000000000000001";
+    static constexpr char const* const kNoAccountSet =
+        "0000000000000000000000000000000000000000000000000000000000000008";
+
+    static uint256
+    hashOf(std::vector<uint8_t> const& w)
+    {
+        return sha512Half_s(Slice(w.data(), w.size()));
+    }
+
+    static uint256
+    h256(char const* hex)
+    {
+        uint256 v;
+        (void)v.parseHex(hex);
+        return v;
+    }
+
+    static void
+    submit(
+        test::jtx::Env& env,
+        test::jtx::Account const& acc,
+        Json::Value const& hso,
+        TER expected = tesSUCCESS)
+    {
+        using namespace test::jtx;
+        env(sethook(acc, {{hso}}), fee(100'000'000), ter(expected));
+        env.close();
+    }
+
+    // Definition A: accept_wasm, created with HookCanEmit = kNoPayment.
+    // Definition B: rollback_wasm, created without HookCanEmit.
+    // Each is created on its own account so it stays on ledger.
+    void
+    createDefinitions(test::jtx::Env& env)
+    {
+        using namespace test::jtx;
+        Account const makerA{"makerA"};
+        Account const makerB{"makerB"};
+        env.fund(XRP(10000), makerA, makerB);
+        env.close();
+
+        Json::Value a = hso(accept_wasm, hookflags(hsfOVERRIDE));
+        a[jss::HookCanEmit] = kNoPayment;
+        submit(env, makerA, a);
+        submit(env, makerB, hso(rollback_wasm, hookflags(hsfOVERRIDE)));
+
+        auto const defA = env.le(keylet::hookDefinition(hashOf(accept_wasm)));
+        auto const defB = env.le(keylet::hookDefinition(hashOf(rollback_wasm)));
+        if (!BEAST_EXPECT(defA && defB))
+            return;
+        if (!BEAST_EXPECT(defA->isFieldPresent(sfHookCanEmit)))
+            return;
+        BEAST_EXPECT(defA->getFieldH256(sfHookCanEmit) == h256(kNoPayment));
+        if (!BEAST_EXPECT(!defB->isFieldPresent(sfHookCanEmit)))
+            return;
+    }
+
+    static Json::Value
+    installByHash(
+        uint256 const& hash,
+        std::optional<char const*> canEmit,
+        bool override)
+    {
+        Json::Value iv;
+        iv[jss::HookHash] = to_string(hash);
+        if (override)
+            iv[jss::Flags] = hsfOVERRIDE;
+        if (canEmit)
+            iv[jss::HookCanEmit] = *canEmit;
+        return iv;
+    }
+
+    struct Slot
+    {
+        std::optional<uint256> stored;  // sfHookCanEmit on the hook, if any
+        uint256 effective;              // what emit() is checked against
+    };
+
+    Slot
+    slot0(test::jtx::Env& env, test::jtx::Account const& acc)
+    {
+        auto const hookSLE = env.le(keylet::hook(acc.id()));
+        if (!BEAST_EXPECT(hookSLE))
+            return {};
+        auto const& hooks = hookSLE->getFieldArray(sfHooks);
+        if (!BEAST_EXPECT(hooks.size() >= 1))
+            return {};
+        auto const& h = hooks[0];
+        if (!BEAST_EXPECT(h.isFieldPresent(sfHookHash)))
+            return {};
+        auto const def =
+            env.le(keylet::hookDefinition(h.getFieldH256(sfHookHash)));
+        if (!BEAST_EXPECT(def))
+            return {};
+        Slot s;
+        if (h.isFieldPresent(sfHookCanEmit))
+            s.stored = h.getFieldH256(sfHookCanEmit);
+        // the same function Transactor uses before running a hook
+        s.effective = hook::getHookCanEmit(h, def);
+        return s;
+    }
+
+    void
+    testEmptySlot(FeatureBitset features)
+    {
+        testcase("install into an empty slot");
+        using namespace test::jtx;
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env.fund(XRP(10000), alice, bob, carol);
+        env.close();
+
+        // new definition without the field, request kNoPayment: stored
+        submit(
+            env,
+            alice,
+            installByHash(hashOf(rollback_wasm), kNoPayment, false));
+        {
+            auto const s = slot0(env, alice);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+
+        // new definition with the field, request equal to it: nothing
+        // stored, the definition supplies it
+        submit(env, bob, installByHash(hashOf(accept_wasm), kNoPayment, false));
+        {
+            auto const s = slot0(env, bob);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(s.effective == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+
+        // new definition with the field, a different request: stored
+        submit(
+            env,
+            carol,
+            installByHash(hashOf(accept_wasm), kNoAccountSet, false));
+        {
+            auto const s = slot0(env, carol);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(!hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+    }
+
+    void
+    testReplaceWithDefinitionWithoutField(FeatureBitset features)
+    {
+        testcase("replace with a definition that has no HookCanEmit");
+        using namespace test::jtx;
+        bool const fixed = features[fixHookCanEmitInstall];
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env.fund(XRP(10000), alice, bob, carol);
+        env.close();
+
+        for (auto const& acc : {alice, bob, carol})
+        {
+            // the slot holds definition A, which refuses a Payment
+            submit(env, acc, installByHash(hashOf(accept_wasm), {}, false));
+            auto const s = slot0(env, acc);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+
+        // replace A with B asking for exactly A's value (the bug)
+        submit(
+            env, alice, installByHash(hashOf(rollback_wasm), kNoPayment, true));
+        {
+            auto const s = slot0(env, alice);
+            if (fixed)
+            {
+                BEAST_EXPECT(s.stored && *s.stored == h256(kNoPayment));
+                BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+            }
+            else
+            {
+                // pre-fix: the request is dropped and B runs with the
+                // built-in default, which allows a Payment
+                BEAST_EXPECT(!s.stored);
+                BEAST_EXPECT(s.effective == UINT256_BIT[ttHOOK_SET]);
+                BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            }
+        }
+
+        // replace A with B asking for a different value: stored either way
+        submit(
+            env,
+            bob,
+            installByHash(hashOf(rollback_wasm), kNoAccountSet, true));
+        {
+            auto const s = slot0(env, bob);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(!hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+
+        // replace A with B and no request: B's (built-in) default either way
+        submit(env, carol, installByHash(hashOf(rollback_wasm), {}, true));
+        {
+            auto const s = slot0(env, carol);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(s.effective == UINT256_BIT[ttHOOK_SET]);
+        }
+    }
+
+    void
+    testReplaceWithDefinitionWithField(FeatureBitset features)
+    {
+        testcase("replace with a definition that has HookCanEmit");
+        using namespace test::jtx;
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        for (auto const& acc : {alice, bob})
+        {
+            // the slot holds definition B with a stored per-hook value
+            submit(
+                env,
+                acc,
+                installByHash(hashOf(rollback_wasm), kNoAccountSet, false));
+            auto const s = slot0(env, acc);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+        }
+
+        // replace B with A asking for A's own value: nothing stored, A
+        // supplies it
+        submit(
+            env, alice, installByHash(hashOf(accept_wasm), kNoPayment, true));
+        {
+            auto const s = slot0(env, alice);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(s.effective == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+
+        // replace B with A asking for another value: stored
+        submit(
+            env, bob, installByHash(hashOf(accept_wasm), kNoAccountSet, true));
+        {
+            auto const s = slot0(env, bob);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(!hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+    }
+
+    void
+    testUpdateKeepsDefinition(FeatureBitset features)
+    {
+        testcase("update that keeps the definition");
+        using namespace test::jtx;
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        // definition with the field
+        submit(env, alice, installByHash(hashOf(accept_wasm), {}, false));
+        {
+            Json::Value iv;
+            iv[jss::HookCanEmit] = kNoAccountSet;
+            submit(env, alice, iv);
+            auto const s = slot0(env, alice);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(!hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+        {
+            // back to the definition's own value: the field is removed
+            Json::Value iv;
+            iv[jss::HookCanEmit] = kNoPayment;
+            submit(env, alice, iv);
+            auto const s = slot0(env, alice);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+
+        // definition without the field
+        submit(env, bob, installByHash(hashOf(rollback_wasm), {}, false));
+        {
+            Json::Value iv;
+            iv[jss::HookCanEmit] = kNoPayment;
+            submit(env, bob, iv);
+            auto const s = slot0(env, bob);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+    }
+
+    void
+    testCreateFallsThroughToInstall(FeatureBitset features)
+    {
+        testcase("create of an existing definition over a filled slot");
+        using namespace test::jtx;
+        bool const fixed = features[fixHookCanEmitInstall];
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+
+        submit(env, alice, installByHash(hashOf(accept_wasm), {}, false));
+
+        // CreateCode for B, which already exists: SetHook falls through to
+        // the install path with the slot's old definition A still loaded
+        Json::Value iv = hso(rollback_wasm, hookflags(hsfOVERRIDE));
+        iv[jss::HookCanEmit] = kNoPayment;
+        submit(env, alice, iv);
+
+        auto const s = slot0(env, alice);
+        auto const hookSLE = env.le(keylet::hook(alice.id()));
+        if (!BEAST_EXPECT(hookSLE))
+            return;
+        BEAST_EXPECT(
+            hookSLE->getFieldArray(sfHooks)[0].getFieldH256(sfHookHash) ==
+            hashOf(rollback_wasm));
+        if (fixed)
+        {
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+        else
+        {
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+        }
+    }
+
+    void
+    testHookCanEmitInstall(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        // Only meaningful while HookCanEmit itself is enabled; the
+        // SetHook1 instance runs with featureHookCanEmit disabled.
+        if (!features[featureHookCanEmit])
+            return;
+        for (auto const& f :
+             {features - fixHookCanEmitInstall,
+              features | fixHookCanEmitInstall})
+        {
+            testEmptySlot(f);
+            testReplaceWithDefinitionWithoutField(f);
+            testReplaceWithDefinitionWithField(f);
+            testUpdateKeepsDefinition(f);
+            testCreateFallsThroughToInstall(f);
+        }
+    }
+
     // fixNamedHooksAgainAsWeak: a hook that calls hook_again() in its strong
     // execution is executed again as weak after the transaction has applied.
     // Only the hook position that made the request may be run again. Before the
@@ -17227,6 +17607,8 @@ public:
         testParams(features);
         testGrants(features);
         testHookCanEmit(features);
+
+        testHookCanEmitInstall(features);
 
         testDelete(features);
         testInstall(features);
