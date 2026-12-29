@@ -55,7 +55,8 @@ static constexpr auto softMaxReplyNodes = 8192;
 static constexpr auto hardMaxReplyNodes = 12288;
 
 /** The cap on the bytes of node data in a single reply. A reply stops taking
-    nodes once it reaches this, so it exceeds it by at most one node. */
+    nodes once it reaches this, so it exceeds it by at most one node. A
+    TMGetObjectByHash reply also counts the index echoed with each object. */
 static constexpr std::size_t softMaxReplyBytes{megabytes(8)};
 
 /**
@@ -67,6 +68,11 @@ static constexpr auto sendqIntervals = 4;
  * How many messages on a send queue before we refuse queries
  */
 static constexpr auto dropSendQueue = 192;
+
+/** How many bytes of messages on a send queue before we refuse queries. Replies
+    vary widely in size, so `dropSendQueue` alone does not bound the memory they
+    hold. This is room for eight full replies (`softMaxReplyBytes`). */
+static constexpr std::size_t dropSendQueueBytes{megabytes(64)};
 
 /**
  * How many messages we consider reasonable sustained on a send queue
@@ -138,21 +144,22 @@ constexpr std::size_t kReadBufferBytes = 16384;
  * free tier covers them at zero cost. Beyond that, each lookup is billed:
  * 'misses' cost much more than 'hits' because a miss does a node store seek
  * while a hit is usually served from cache. On top of that, a size-band
- * surcharge kicks in for larger requests so an attacker who crams a
- * single message with thousands of hashes blows past
- * `Resource::kDropThreshold` and gets disconnected.
+ * surcharge kicks in for larger requests, so a peer that keeps sending
+ * them passes `Resource::dropThreshold` and gets disconnected.
  *
- * The numbers below are picked to keep three things true given
- * `kDropThreshold = 25000`:
+ * The resource manager compares the threshold (25000) with the decaying sum
+ * of charges divided by `Resource::decayWindowSeconds` (32), so a peer is
+ * dropped once charges made close together reach 800000. Counting the
+ * feeModerateBurdenPeer (250) each request is charged on admission:
  *
- *   - Honest traffic (<= 8 objects per request) is free.
- *   - A single all-miss request at `kHardMaxReplyNodes` (12288) costs
- *     more than the drop threshold, so an attacker gets dropped in one
- *     message.
- *   - A peer spamming 1024-object hit-only requests gets dropped in
- *     ~19 messages — fast enough to be useful, slow enough that an
- *     honest peer momentarily sending oversized requests has time to
- *     back off.
+ *   - Honest traffic (<= 8 objects per request) costs only the 250.
+ *   - An all-miss request at `hardMaxReplyNodes` (12288) costs 99426, so
+ *     the 9th in a burst drops the peer.
+ *   - A 1024-object hit-only request costs 1358, so about 590 in a burst
+ *     drop the peer.
+ *
+ * These costs do not depend on how large the objects are, so a reply is also
+ * charged by its size (`PeerImp::computeReplyBytesFee`).
  */
 
 /**
@@ -175,11 +182,7 @@ static constexpr auto kCostPerLookupHit = 1;
  *
  * A miss does a node store disk seek; a hit usually comes from cache.
  * The 8x ratio is an order-of-magnitude guess at the latency gap on
- * SSD-backed nodes, not a measured number. The math only requires this
- * to be at least 2 — any smaller and a full-miss request at the hard
- * cap wouldn't trip the drop threshold. 8 leaves headroom: if
- * `kDropThreshold` goes up or `kHardMaxReplyNodes` comes down, the
- * drop-on-attack property still holds without a code change.
+ * SSD-backed nodes, not a measured number.
  */
 static constexpr auto kCostPerLookupMiss = 8;
 

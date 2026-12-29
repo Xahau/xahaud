@@ -336,6 +336,7 @@ PeerImp::send(std::shared_ptr<Message> const& m)
     }
 
     send_queue_.push(m);
+    sendQueueBytes_ += m->getBufferSize();
 
     if (sendq_size != 0)
         return;
@@ -1122,6 +1123,7 @@ PeerImp::onWriteMessage(error_code ec, std::size_t bytes_transferred)
     XRPL_ASSERT(
         !send_queue_.empty(),
         "ripple::PeerImp::onWriteMessage : non-empty send buffer");
+    sendQueueBytes_ -= send_queue_.front()->getBufferSize();
     send_queue_.pop();
     if (!send_queue_.empty())
     {
@@ -2612,7 +2614,9 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMValidation> const& m)
         if (!isTrusted && app_.config().RELAY_UNTRUSTED_VALIDATIONS == -1)
             return;
 
-        auto key = sha512Half(makeSlice(m->validation()));
+        // Key on the canonical serialization, as RCLConsensus does for our own
+        // validations, so every encoding of a validation has the same key.
+        auto key = sha512Half(makeSlice(val->getSerialized()));
 
         if (auto [added, relayed] =
                 app_.getHashRouter().addSuppressionPeerWithStatus(key, id_);
@@ -2685,7 +2689,8 @@ PeerImp::onMessage(std::shared_ptr<protocol::TMGetObjectByHash> const& m)
     if (packet.query())
     {
         // this is a query
-        if (send_queue_.size() >= Tuning::dropSendQueue)
+        if (send_queue_.size() >= Tuning::dropSendQueue ||
+            sendQueueBytes_ >= Tuning::dropSendQueueBytes)
         {
             JLOG(p_journal_.debug()) << "GetObject: Large send queue";
             return;
@@ -2863,6 +2868,14 @@ PeerImp::processGetObjectByHash(
     // Legacy mode: echo seq, no cap, no differential charge.
     bool const legacy = app_.config().LEGACY_GET_OBJECT_BY_HASH;
 
+    // Replies to earlier requests may have filled the send queue since this
+    // one was admitted.
+    if (sendQueueBytes_ >= Tuning::dropSendQueueBytes)
+    {
+        JLOG(p_journal_.debug()) << "GetObj: Large send queue";
+        return;
+    }
+
     protocol::TMGetObjectByHash reply;
     reply.set_query(false);
     reply.set_type(packet.type());
@@ -2888,13 +2901,26 @@ PeerImp::processGetObjectByHash(
         ? requested
         : std::min<int>(requested, Tuning::hardMaxReplyNodes);
 
+    // A hash listed more than once is served once, and the reply stops growing
+    // once it holds softMaxReplyBytes. Hashes left out for either reason are
+    // billed as misses below. Legacy mode has neither limit.
+    auto repeats = RepeatFilter<uint256>{
+        legacy ? 0 : static_cast<std::size_t>(iterLimit)};
+    auto budget = Budget{Tuning::softMaxReplyBytes};
+
     for (int i = 0; i < iterLimit; ++i)
     {
+        if (!legacy && budget.isExhausted())
+            break;
+
         auto const& obj = packet.objects(i);
         if (!obj.has_hash() || !stringIsUint256Sized(obj.hash()))
             continue;
 
         uint256 const hash = uint256{obj.hash()};
+        if (!legacy && !repeats.insert(hash))
+            continue;
+
         // VFALCO TODO Move this someplace more sensible so we don't
         //             need to inject the NodeStore interfaces.
         std::uint32_t const seq{obj.has_ledgerseq() ? obj.ledgerseq() : 0};
@@ -2961,6 +2987,8 @@ PeerImp::processGetObjectByHash(
                 newObj.set_index(obj.nodeid());
             if (obj.has_ledgerseq())
                 newObj.set_ledgerseq(obj.ledgerseq());
+            // The index is echoed from the request, so it counts too.
+            budget.spend(dataSize + newObj.index().size());
         }
     }
 
@@ -2968,6 +2996,10 @@ PeerImp::processGetObjectByHash(
     // step (if any) back to strand_, so it is safe to call from this
     // JobQueue worker thread.
     if (!legacy)
+    {
+        if (repeats.hasRepeats())
+            charge(
+                Resource::feeUselessData, "TMGetObjectByHash: repeated hashes");
         charge(
             // We pass `requested` directly here, instead of actual lookups
             // done. Which could be std::min(packet.objects_size(),
@@ -2975,10 +3007,19 @@ PeerImp::processGetObjectByHash(
             // to charge as per the request size, to discourage large requests.
             computeGetObjectByHashFee(requested, reply.objects_size()),
             "processed get object by hash request");
+    }
 
-    JLOG(p_journal_.trace())
-        << "GetObj: " << reply.objects_size() << " of " << requested;
-    send(std::make_shared<Message>(reply, protocol::mtGET_OBJECTS));
+    JLOG(p_journal_.trace()) << "GetObj: " << reply.objects_size() << " of "
+                             << requested << ", " << budget.spent() << " bytes";
+
+    auto const message =
+        std::make_shared<Message>(reply, protocol::mtGET_OBJECTS);
+    if (legacy)
+        send(message);
+    else
+        // The per-object charge does not depend on how large the objects are,
+        // so the reply is also charged by its size.
+        sendChargedReply(message, "TMGetObjectByHash: reply size");
 }
 
 void
@@ -3778,7 +3819,8 @@ PeerImp::processLedgerRequest(std::shared_ptr<protocol::TMGetLedger> const& m)
     }
     else
     {
-        if (send_queue_.size() >= Tuning::dropSendQueue)
+        if (send_queue_.size() >= Tuning::dropSendQueue ||
+            sendQueueBytes_ >= Tuning::dropSendQueueBytes)
         {
             JLOG(p_journal_.debug())
                 << "processLedgerRequest: Large send queue";
