@@ -257,7 +257,9 @@ DOCKERFILE_EOF
     echo "docker stop --time=15 \"$CONTAINER_NAME\" || echo 'Failed to stop container or container not running'" >>"$JOB_CLEANUP_SCRIPT"
     docker run -di --user 0:$(id -g) --name $CONTAINER_NAME -v $OUT_DIR:/data/builds -v $(pwd):/io -v "$CACHE_VOLUME_NAME":/cache --network host "$IMAGE_NAME" bash
     docker exec -i $CONTAINER_NAME bash -c "source /opt/rh/gcc-toolset-13/enable && bash -x /io/build-full.sh '$GITHUB_REPOSITORY' '$GITHUB_SHA' '$BUILD_CORES' '$GITHUB_RUN_NUMBER'"
-    docker stop $CONTAINER_NAME
+    # The build has finished and the container's bash (PID 1) ignores SIGTERM,
+    # so a grace period only delays the SIGKILL that ends it either way.
+    docker stop --time=0 $CONTAINER_NAME
   fi
 fi
 

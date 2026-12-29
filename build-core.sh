@@ -62,8 +62,10 @@ cd release-build &&
 echo "=== Installing dependencies ===" &&
 # m4 is a tool_requires of autoconf (pulled in by libcurl's autoreconf step).
 # ConanCenter's prebuilt m4 needs glibc >= 2.33 and cannot run on the glibc
-# 2.28 of this image, so always build it from source here.
-conan install .. --output-folder . --build missing --build="m4/*" --settings build_type=$BUILD_TYPE \
+# 2.28 of this image. The glibc tag in the Conan profile (release-builder.sh)
+# keeps it from matching, so --build missing builds m4 from source once and
+# reuses it. If that tag is ever removed, add --build="m4/*" back here.
+conan install .. --output-folder . --build missing --settings build_type=$BUILD_TYPE \
   -o with_wasmedge=False -o tool_requires_b2=True &&
 cmake .. -G Ninja \
   -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
@@ -75,7 +77,7 @@ cmake .. -G Ninja \
   -Dtests=TRUE &&
 ccache -z &&
 ccache -p &&
-ninja -j $3 && echo "=== Re-running final link with verbose output ===" && rm -f rippled && ninja -v rippled &&
+ninja -j $3 && echo "=== Final link command ===" && ninja -t commands rippled | tail -1 &&
 ccache -s &&
 strip -s rippled &&
 mv rippled xahaud &&
