@@ -3460,6 +3460,311 @@ public:
                     ter(temMALFORMED));
             }
 
+            // fixHookFloatDeterminism: reject raw IEEE-754 float types/opcodes
+            // and SIMD vector opcodes under the amendment while keeping
+            // pre-amendment replay behavior and pure integer hooks intact.
+            {
+                auto buildWithBody =
+                    [](std::vector<uint8_t> const& globalSection,
+                       std::vector<uint8_t> const& locals,
+                       std::vector<uint8_t> const& bodyInstrs) {
+                        std::vector<uint8_t> wasm = {
+                            0x00,
+                            0x61,
+                            0x73,
+                            0x6D,
+                            0x01,
+                            0x00,
+                            0x00,
+                            0x00,
+                            // type: (i32, i32) -> i32; (i32) -> i64
+                            0x01,
+                            0x0C,
+                            0x02,
+                            0x60,
+                            0x02,
+                            0x7F,
+                            0x7F,
+                            0x01,
+                            0x7F,
+                            0x60,
+                            0x01,
+                            0x7F,
+                            0x01,
+                            0x7E,
+                            // import: env._g
+                            0x02,
+                            0x0A,
+                            0x01,
+                            0x03,
+                            'e',
+                            'n',
+                            'v',
+                            0x02,
+                            '_',
+                            'g',
+                            0x00,
+                            0x00,
+                            // function: one function of type 1
+                            0x03,
+                            0x02,
+                            0x01,
+                            0x01,
+                            // memory: 1 page
+                            0x05,
+                            0x03,
+                            0x01,
+                            0x00,
+                            0x01};
+                        wasm.insert(
+                            wasm.end(),
+                            globalSection.begin(),
+                            globalSection.end());
+                        wasm.insert(
+                            wasm.end(),
+                            {// export: hook = func 1
+                             0x07,
+                             0x08,
+                             0x01,
+                             0x04,
+                             'h',
+                             'o',
+                             'o',
+                             'k',
+                             0x00,
+                             0x01});
+                        // code section: 1 function
+                        std::vector<uint8_t> funcBody;
+                        funcBody.insert(
+                            funcBody.end(), locals.begin(), locals.end());
+                        funcBody.insert(
+                            funcBody.end(),
+                            bodyInstrs.begin(),
+                            bodyInstrs.end());
+                        funcBody.push_back(0x0B);  // end
+                        wasm.push_back(0x0A);      // code section id
+                        wasm.push_back(
+                            static_cast<uint8_t>(2 + funcBody.size()));
+                        wasm.push_back(0x01);  // 1 func
+                        wasm.push_back(static_cast<uint8_t>(funcBody.size()));
+                        wasm.insert(
+                            wasm.end(), funcBody.begin(), funcBody.end());
+                        return wasm;
+                    };
+
+                auto const wl =
+                    hook_api::getImportWhitelist(env.current()->rules());
+                uint64_t const preRules =
+                    hook_api::getGuardRulesVersion(env.current()->rules()) &
+                    ~static_cast<uint64_t>(hook_api::GuardRuleNoFloat);
+                uint64_t const postRules =
+                    preRules | hook_api::GuardRuleNoFloat;
+
+                // 1. Valid integer hook with sign-extension opcodes (0xA7,
+                //    0xAC, 0xC0) and i32 global passes under GuardRuleNoFloat.
+                {
+                    auto const wasm = buildWithBody(
+                        // global: 1 immutable i32 = 0
+                        {0x06, 0x06, 0x01, 0x7F, 0x00, 0x41, 0x00, 0x0B},
+                        {0x01, 0x01, 0x7F},  // 1 i32 local
+                        {0x42,
+                         0x00,    // i64.const 0
+                         0xA7,    // i32.wrap_i64
+                         0xC0,    // i32.extend8_s
+                         0xAC});  // i64.extend_i32_s
+                    std::stringstream log;
+                    BEAST_EXPECT(validateGuards(wasm, log, "", wl, postRules));
+                }
+
+                // 2. f64.const 0.0 / 0.0 + i64.reinterpret_f64 (NaN bit split)
+                //    passes pre-amendment and is rejected post-amendment.
+                {
+                    auto const wasm = buildWithBody(
+                        {},
+                        {0x00},
+                        {0x44, 0, 0, 0, 0, 0, 0, 0, 0,  // f64.const 0.0
+                         0x44, 0, 0, 0, 0, 0, 0, 0, 0,  // f64.const 0.0
+                         0xA3,                          // f64.div
+                         0xBD});                        // i64.reinterpret_f64
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", wl, preRules));
+                    BEAST_EXPECT(
+                        !validateGuards(wasm, logPost, "", wl, postRules));
+                }
+
+                // 3. f64 and f32 local declarations rejected post-amendment.
+                for (uint8_t type = 0x7C; type <= 0x7D; ++type)
+                {
+                    auto const wasm =
+                        buildWithBody({}, {0x01, 0x01, type}, {0x42, 0x00});
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", wl, preRules));
+                    BEAST_EXPECT(
+                        !validateGuards(wasm, logPost, "", wl, postRules));
+                }
+
+                // 4. f64, f32 and v128 globals rejected post-amendment, as is a
+                //    float initializer on an i32 global.
+                // clang-format off
+                std::vector<std::vector<uint8_t>> const badGlobals = {
+                    {0x7C, 0x00, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x0B},  // f64
+                    {0x7D, 0x00, 0x43, 0, 0, 0, 0, 0x0B},              // f32
+                    {0x7B, 0x00, 0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0,
+                     0, 0, 0, 0, 0, 0, 0, 0, 0x0B},                    // v128
+                    {0x7F, 0x00, 0x43, 0, 0, 0, 0, 0x0B}};  // i32 = f32.const
+                // clang-format on
+                for (auto const& global : badGlobals)
+                {
+                    std::vector<uint8_t> section = {
+                        0x06, static_cast<uint8_t>(1 + global.size()), 0x01};
+                    section.insert(section.end(), global.begin(), global.end());
+                    auto const wasm =
+                        buildWithBody(section, {0x00}, {0x42, 0x00});
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", wl, preRules));
+                    BEAST_EXPECT(
+                        !validateGuards(wasm, logPost, "", wl, postRules));
+                }
+
+                // 5. Saturating float truncation (0xFC 0x00) rejected
+                //    post-amendment.
+                {
+                    auto const wasm = buildWithBody(
+                        {},
+                        {0x00},
+                        {0x43,
+                         0,
+                         0,
+                         0,
+                         0,  // f32.const 0.0
+                         0xFC,
+                         0x00,    // i32.trunc_sat_f32_s
+                         0xAC});  // i64.extend_i32_s
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", wl, preRules));
+                    BEAST_EXPECT(
+                        !validateGuards(wasm, logPost, "", wl, postRules));
+                }
+
+                // 6. SIMD vector instruction (0xFD 0x0C v128.const) rejected
+                //    post-amendment.
+                {
+                    auto const wasm = buildWithBody(
+                        {}, {0x00}, {0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0,
+                                     0,    0,    0, 0, 0, 0, 0, 0, 0,
+                                     0x1A,  // drop
+                                     0x42, 0x00});
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", wl, preRules));
+                    BEAST_EXPECT(
+                        !validateGuards(wasm, logPost, "", wl, postRules));
+                }
+
+                // 7. End-to-end SetHook tx with fixHookFloatDeterminism enabled
+                //    rejects float hook with temMALFORMED.
+                {
+                    Env envFloat{*this, features | fixHookFloatDeterminism};
+                    envFloat.fund(XRP(10000), alice);
+                    auto const wasm = buildWithBody(
+                        {}, {0x00}, {0x44, 0, 0, 0, 0, 0, 0, 0, 0,    0x44,
+                                     0,    0, 0, 0, 0, 0, 0, 0, 0xA3, 0xBD});
+                    envFloat(
+                        sethook(alice, {{hso(wasm)}}),
+                        M("Reject float hook under fixHookFloatDeterminism"),
+                        HSFEE,
+                        ter(temMALFORMED));
+                    BEAST_EXPECT(
+                        hook_api::getGuardRulesVersion(
+                            envFloat.current()->rules()) &
+                        hook_api::GuardRuleNoFloat);
+
+                    // the same hook is still accepted without the amendment
+                    Env envPre{*this, features - fixHookFloatDeterminism};
+                    envPre.fund(XRP(10000), alice);
+                    envPre(
+                        sethook(alice, {{hso(wasm)}}),
+                        M("Accept float hook before fixHookFloatDeterminism"),
+                        HSFEE);
+                    BEAST_EXPECT(
+                        !(hook_api::getGuardRulesVersion(
+                              envPre.current()->rules()) &
+                          hook_api::GuardRuleNoFloat));
+                }
+
+                // The guard checker does not type check, so a lone instruction
+                // is enough to exercise it. Pad with nops to clear the minimum
+                // hook size.
+                auto const checkBody = [&](std::vector<uint8_t> body,
+                                           bool allowedPost) {
+                    body.insert(body.end(), 8, 0x01);
+                    auto const wasm = buildWithBody({}, {0x00}, body);
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", wl, preRules));
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPost, "", wl, postRules)
+                            .has_value() == allowedPost);
+                };
+
+                // 8. Every numeric opcode without an immediate: only the
+                //    integer ones are allowed post-amendment.
+                for (int op = 0x45; op <= 0xC4; ++op)
+                {
+                    bool const isInteger = op <= 0x5A ||
+                        (op >= 0x67 && op <= 0x8A) || op == 0xA7 ||
+                        op == 0xAC || op == 0xAD || op >= 0xC0;
+                    checkBody({static_cast<uint8_t>(op)}, isInteger);
+                }
+
+                // 9. Saturating truncations.
+                for (uint8_t op = 0; op <= 7; ++op)
+                    checkBody({0xFC, op}, false);
+
+                // 10. Loads and stores: f32.load, f64.load, f32.store and
+                //     f64.store are rejected.
+                for (uint8_t op = 0x28; op <= 0x3E; ++op)
+                {
+                    bool const isFloat =
+                        op == 0x2A || op == 0x2B || op == 0x38 || op == 0x39;
+                    checkBody({op, 0x00, 0x00}, !isFloat);
+                }
+
+                // 11. Block result types and typed select: v128, f64, f32,
+                //     i64, i32.
+                for (uint8_t type = 0x7B; type <= 0x7F; ++type)
+                {
+                    bool const isInteger = type >= 0x7E;
+                    checkBody({0x02, type, 0x0B}, isInteger);
+                    checkBody({0x1C, 0x01, type}, isInteger);
+                }
+                // v128, f64 and f32 block types spelled as a two byte signed
+                // LEB128 are rejected too. A type index is still allowed.
+                for (uint8_t type = 0xFB; type <= 0xFD; ++type)
+                    checkBody({0x02, type, 0x7F, 0x0B}, false);
+                checkBody({0x02, 0x01, 0x0B}, true);
+
+                // 12. A global section that ends the binary while claiming one
+                //     more global than it holds is rejected as truncated.
+                {
+                    std::vector<uint8_t> globals = {0x06, 0x15, 0x05};
+                    for (int g = 0; g < 4; ++g)
+                        globals.insert(
+                            globals.end(), {0x7F, 0x00, 0x41, 0x00, 0x0B});
+                    auto wasm = buildWithBody(globals, {0x00}, {0x42, 0x00});
+                    // 43 bytes precede the global section
+                    wasm.resize(43 + globals.size());
+                    std::stringstream log;
+                    BEAST_EXPECT(!validateGuards(wasm, log, "", wl, postRules));
+                    BEAST_EXPECT(
+                        log.str().find("Hook truncated") != std::string::npos);
+                }
+            }
+
             // LEB128 lengths/counts that would wrap negative when truncated to
             // signed 32-bit int must be rejected immediately without looping.
             // The reason is checked too: a binary under 63 bytes is refused
@@ -3562,6 +3867,9 @@ public:
                 return wasm;
             };
 
+            // GuardRuleNoFloat refuses every vector instruction before its
+            // opcode is read, so it is left out here to reach the opcode check.
+            // The SetHook transactions below still run under all of the rules.
             auto const validate = [&](std::vector<uint8_t> const& wasm,
                                       std::stringstream& log) {
                 return validateGuards(
@@ -3569,7 +3877,8 @@ public:
                     log,
                     "",
                     hook_api::getImportWhitelist(env.current()->rules()),
-                    hook_api::getGuardRulesVersion(env.current()->rules()));
+                    hook_api::getGuardRulesVersion(env.current()->rules()) &
+                        ~static_cast<uint64_t>(hook_api::GuardRuleNoFloat));
             };
 
             // control: nop, nop, i64.const 0, end. Declared size is correct.

@@ -88,10 +88,11 @@ parseLeb128(
 inline int64_t
 parseSignedLeb128(
     std::vector<unsigned char> const& buf,
-    int start_offset,
-    int* end_offset)
+    std::size_t start_offset,
+    std::size_t* end_offset)
 {
-    uint64_t val = 0, shift = 0, i = start_offset;
+    uint64_t val = 0, shift = 0;
+    std::size_t i = start_offset;
 
     while (i < buf.size())
     {
@@ -119,6 +120,24 @@ parseSignedLeb128(
         return static_cast<int64_t>(val);
     }
     return 0;
+}
+
+inline int64_t
+parseSignedLeb128(
+    std::vector<unsigned char> const& buf,
+    int start_offset,
+    int* end_offset)
+{
+    if (start_offset < 0)
+        throw std::length_error{"leb128 negative offset"};
+    std::size_t end = static_cast<std::size_t>(start_offset);
+    int64_t const val =
+        parseSignedLeb128(buf, static_cast<std::size_t>(start_offset), &end);
+    if (end > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::overflow_error{"leb128 offset overflow"};
+    if (end != static_cast<std::size_t>(start_offset))
+        *end_offset = static_cast<int>(end);
+    return val;
 }
 
 // this macro will return temMALFORMED if i ever exceeds the end of the hook
@@ -418,6 +437,11 @@ check_guard(
 
             // discard the block return type
             uint8_t block_type = wasm[i];
+            if ((rulesVersion & hook_api::GuardRuleNoFloat) &&
+                (block_type == 0x7CU || block_type == 0x7DU ||
+                 block_type == 0x7BU))
+                GUARD_ERROR(
+                    "Floating-point and SIMD block types are not allowed.");
             if ((block_type >= 0x7CU && block_type <= 0x7FU) ||
                 block_type == 0x7BU || block_type == 0x70U ||
                 block_type == 0x7BU || block_type == 0x40U ||
@@ -427,7 +451,12 @@ check_guard(
             }
             else
             {
-                SIGNED_LEB();
+                // A type index, which is never negative. A negative value here
+                // can be a value type spelled in more than one byte, e.g.
+                // FC 7F for f64, which the check above does not see.
+                int64_t const type_idx = SIGNED_LEB();
+                if ((rulesVersion & hook_api::GuardRuleNoFloat) && type_idx < 0)
+                    GUARD_ERROR("Invalid block type.");
             }
 
             uint32_t iteration_bound =
@@ -668,6 +697,11 @@ check_guard(
                 {
                     REQUIRE(1);
                     uint8_t v = wasm[i];
+                    if ((rulesVersion & hook_api::GuardRuleNoFloat) &&
+                        (v == 0x7CU || v == 0x7DU || v == 0x7BU))
+                        GUARD_ERROR(
+                            "Floating-point and SIMD select types are not "
+                            "allowed.");
                     if ((v >= 0x7BU && v <= 0x7FU) || v == 0x70U || v == 0x6FU)
                     {
                         // fine
@@ -763,6 +797,10 @@ check_guard(
             }
             else if (fc_type <= 7)  // numeric instructions
             {
+                if (rulesVersion & hook_api::GuardRuleNoFloat)
+                    GUARD_ERROR(
+                        "Floating-point truncation instructions are not "
+                        "allowed.");
                 // do nothing, these have no parameters
             }
             else
@@ -776,6 +814,12 @@ check_guard(
         {
             if (DEBUG_GUARD_VERBOSE)
                 printf("Guard checker - memory instruction at %d [%x]\n", i, i);
+
+            if ((rulesVersion & hook_api::GuardRuleNoFloat) &&
+                (instr == 0x2AU || instr == 0x2BU || instr == 0x38U ||
+                 instr == 0x39U))
+                GUARD_ERROR(
+                    "Floating-point memory instructions are not allowed.");
 
             REQUIRE(1);
             LEB();
@@ -825,6 +869,9 @@ check_guard(
             if (DEBUG_GUARD_VERBOSE)
                 printf("Guard checker - f32.const at %d [%x]\n", i, i);
 
+            if (rulesVersion & hook_api::GuardRuleNoFloat)
+                GUARD_ERROR("Floating-point instructions are not allowed.");
+
             REQUIRE(4);
             ADVANCE(4);
             continue;
@@ -834,6 +881,9 @@ check_guard(
         {
             if (DEBUG_GUARD_VERBOSE)
                 printf("Guard checker - f64.const at %d [%x]\n", i, i);
+
+            if (rulesVersion & hook_api::GuardRuleNoFloat)
+                GUARD_ERROR("Floating-point instructions are not allowed.");
 
             REQUIRE(8);
             ADVANCE(8);
@@ -847,6 +897,19 @@ check_guard(
                 printf(
                     "Guard checker - numeric instruction at %d [%x]\n", i, i);
 
+            // Reject IEEE-754 float comparisons (0x5B..0x66), float arithmetic
+            // (0x8B..0xA6), float-to-int truncations (0xA8..0xAB, 0xAE..0xB1),
+            // int-to-float / float conversions (0xB2..0xBB), and float/int
+            // bit-reinterpretations (0xBC..0xBF). Pure integer ops including
+            // i32.wrap_i64 (0xA7), i64.extend_i32_s/u (0xAC..0xAD), and
+            // integer sign-extension ops (0xC0..0xC4) remain allowed.
+            if ((rulesVersion & hook_api::GuardRuleNoFloat) &&
+                ((instr >= 0x5BU && instr <= 0x66U) ||
+                 (instr >= 0x8BU && instr <= 0xA6U) ||
+                 (instr >= 0xA8U && instr <= 0xABU) ||
+                 (instr >= 0xAEU && instr <= 0xBFU)))
+                GUARD_ERROR("Floating-point instructions are not allowed.");
+
             // these have no arguments
             continue;
         }
@@ -856,6 +919,9 @@ check_guard(
         {
             if (DEBUG_GUARD_VERBOSE)
                 printf("Guard checker - vector instruction at %d [%x]\n", i, i);
+
+            if (rulesVersion & hook_api::GuardRuleNoFloat)
+                GUARD_ERROR("SIMD vector instructions are not allowed.");
 
             REQUIRE(1);
             uint64_t v = LEB();
@@ -1059,7 +1125,12 @@ check_code_section(
             }
             local_count += group_size;
 
-            if (!(wasm[i] >= 0x7C && wasm[i] <= 0x7F))
+            bool const floatDisallowed =
+                (rulesVersion & hook_api::GuardRuleNoFloat) != 0;
+            bool const validLocal = floatDisallowed
+                ? (wasm[i] == 0x7EU || wasm[i] == 0x7FU)
+                : (wasm[i] >= 0x7CU && wasm[i] <= 0x7FU);
+            if (!validLocal)
             {
                 GUARDLOG(hook::log::TYPE_INVALID)
                     << "Invalid local type. "
@@ -1649,6 +1720,59 @@ validateGuards(
                     has_memory = true;
             }
         }
+        else if (
+            section_type == 6 &&
+            (rulesVersion & hook_api::GuardRuleNoFloat))  // global section
+        {
+            uint64_t const global_count = parseLeb128(wasm, i, &i);
+            CHECK_SHORT_HOOK();
+            for (uint64_t g = 0; g < global_count; ++g)
+            {
+                uint8_t const val_type = wasm[i++];
+                CHECK_SHORT_HOOK();
+                if (val_type == 0x7DU || val_type == 0x7CU || val_type == 0x7BU)
+                {
+                    GUARDLOG(hook::log::TYPE_INVALID)
+                        << "Invalid global type (floating-point and SIMD "
+                           "globals are not allowed). "
+                        << "Global: " << g << " Offset: " << i << "\n";
+                    return {};
+                }
+                i++;  // mutability byte
+                CHECK_SHORT_HOOK();
+                // Parse constant init expression until 0x0B (end)
+                while (i < wasm.size() && wasm[i] != 0x0BU)
+                {
+                    uint8_t const init_op = wasm[i++];
+                    CHECK_SHORT_HOOK();
+                    if (init_op == 0x41U || init_op == 0x42U)
+                    {
+                        parseSignedLeb128(wasm, i, &i);
+                        CHECK_SHORT_HOOK();
+                    }
+                    else if (init_op == 0x23U || init_op == 0xD2U)
+                    {
+                        parseLeb128(wasm, i, &i);
+                        CHECK_SHORT_HOOK();
+                    }
+                    else if (init_op == 0xD0U)
+                    {
+                        i++;
+                        CHECK_SHORT_HOOK();
+                    }
+                    else
+                    {
+                        GUARDLOG(hook::log::TYPE_INVALID)
+                            << "Invalid global initializer opcode. "
+                            << "Global: " << g << " Offset: " << i << "\n";
+                        return {};
+                    }
+                }
+                CHECK_SHORT_HOOK();
+                i++;  // consume 0x0B end
+                CHECK_SHORT_HOOK();
+            }
+        }
 
         i = next_section;
         continue;
@@ -1862,8 +1986,11 @@ validateGuards(
                 {
                     uint64_t const param_type = parseLeb128(wasm, i, &i);
                     CHECK_SHORT_HOOK();
+                    bool const floatDisallowed =
+                        (rulesVersion & hook_api::GuardRuleNoFloat) != 0;
                     if (param_type == 0x7FU || param_type == 0x7EU ||
-                        param_type == 0x7DU || param_type == 0x7CU)
+                        (!floatDisallowed &&
+                         (param_type == 0x7DU || param_type == 0x7CU)))
                     {
                         // pass, this is fine
                     }
@@ -1937,8 +2064,11 @@ validateGuards(
                 {
                     uint64_t const result_type = parseLeb128(wasm, i, &i);
                     CHECK_SHORT_HOOK();
+                    bool const floatDisallowed =
+                        (rulesVersion & hook_api::GuardRuleNoFloat) != 0;
                     if (result_type == 0x7F || result_type == 0x7E ||
-                        result_type == 0x7D || result_type == 0x7C)
+                        (!floatDisallowed &&
+                         (result_type == 0x7D || result_type == 0x7C)))
                     {
                         // pass, this is fine
                     }
