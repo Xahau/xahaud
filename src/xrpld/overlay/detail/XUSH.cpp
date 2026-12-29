@@ -408,5 +408,117 @@ Reassembler::erase(Map::iterator it)
     partials_.erase(it);
 }
 
+//------------------------------------------------------------------------------
+
+SourceLimiter::SourceLimiter(double rate, double burst, std::size_t maxSources)
+    : rate_(rate), burst_(burst), maxSources_(maxSources)
+{
+}
+
+beast::IP::Address
+SourceLimiter::key(beast::IP::Address const& address)
+{
+    if (!address.is_v6())
+        return address;
+
+    auto const v6 = address.to_v6();
+    if (v6.is_v4_mapped())
+        return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, v6);
+
+    // One /64 is one source: a host is usually given a whole /64.
+    auto bytes = v6.to_bytes();
+    std::fill(bytes.begin() + 8, bytes.end(), 0);
+    return boost::asio::ip::address_v6(bytes);
+}
+
+void
+SourceLimiter::refill(Bucket& bucket, clock_type::time_point now) const
+{
+    if (now > bucket.last)
+    {
+        std::chrono::duration<double> const elapsed = now - bucket.last;
+        bucket.tokens =
+            std::min(burst_, bucket.tokens + elapsed.count() * rate_);
+        bucket.last = now;
+    }
+}
+
+SourceLimiter::Map::iterator
+SourceLimiter::find(
+    beast::IP::Address const& address,
+    clock_type::time_point now)
+{
+    auto const k = key(address);
+    if (auto it = buckets_.find(k); it != buckets_.end())
+    {
+        refill(it->second, now);
+        return it;
+    }
+
+    // A sweep visits every source, so a full table is swept at most once per
+    // sweepInterval rather than for each datagram from a new source.
+    if (buckets_.size() >= maxSources_ && now >= nextSweep_)
+    {
+        nextSweep_ = now + sweepInterval;
+        for (auto it = buckets_.begin(); it != buckets_.end();)
+        {
+            refill(it->second, now);
+            if (it->second.tokens >= burst_)
+                it = buckets_.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    if (buckets_.size() >= maxSources_)
+        return buckets_.end();
+
+    return buckets_.emplace(k, Bucket{burst_, now}).first;
+}
+
+bool
+SourceLimiter::admit(
+    beast::IP::Address const& source,
+    clock_type::time_point now)
+{
+    std::lock_guard lock(mutex_);
+    auto const it = find(source, now);
+    if (it == buckets_.end() || it->second.tokens < 1.0)
+        return false;
+    it->second.tokens -= 1.0;
+    return true;
+}
+
+void
+SourceLimiter::penalize(
+    beast::IP::Address const& source,
+    int cost,
+    clock_type::time_point now)
+{
+    if (cost <= 0)
+        return;
+    std::lock_guard lock(mutex_);
+    auto const it = find(source, now);
+    if (it == buckets_.end())
+        return;
+    it->second.tokens = std::max(defaultFloor, it->second.tokens - cost);
+    it->second.penalties += static_cast<std::uint64_t>(cost);
+}
+
+std::uint64_t
+SourceLimiter::penalties(beast::IP::Address const& source) const
+{
+    std::lock_guard lock(mutex_);
+    auto const it = buckets_.find(key(source));
+    return it == buckets_.end() ? 0 : it->second.penalties;
+}
+
+std::size_t
+SourceLimiter::size() const
+{
+    std::lock_guard lock(mutex_);
+    return buckets_.size();
+}
+
 }  // namespace xush
 }  // namespace ripple

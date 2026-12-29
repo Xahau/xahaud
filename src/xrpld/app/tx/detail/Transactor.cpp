@@ -439,6 +439,23 @@ Transactor::preflightSigValidated(PreflightContext const& ctx)
     return tesSUCCESS;
 }
 
+// Whether the sending account's hook chain executes on, and is charged to, a
+// transaction that was not emitted.
+//
+// A SetManifest is authorized by the manifest's own keys, not by the account.
+// Its envelope is unsigned and consumes no account sequence, so what keeps it
+// from applying twice is the manifest sequence it stores (see
+// SetManifest::preclaim). A hook that rejected it would claim the fee without
+// storing anything, leaving the same transaction valid in later ledgers. Nor
+// can its canonical Fee be raised to cover a hook chain. So with
+// fixManifestHooks the account's hooks do not execute on it.
+static bool
+executesOriginatorHooks(Rules const& rules, STTx const& tx)
+{
+    return tx.getTxnType() != ttMANIFEST_SET ||
+        !rules.enabled(fixManifestHooks);
+}
+
 XRPAmount
 Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
 {
@@ -504,7 +521,7 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
 
             burden = emitDetails.getFieldU64(sfEmitBurden);
         }
-        else
+        else if (executesOriginatorHooks(view.rules(), tx))
             hookExecutionFee += calculateHookChainFee(
                 view, tx, keylet::hook(tx.getAccountID(sfAccount)), true);
 
@@ -2358,7 +2375,8 @@ Transactor::operator()()
 
         // First check if the Sending account has any hooks that can be fired
         if (hooksOriginator && hooksOriginator->isFieldPresent(sfHooks) &&
-            !ctx_.isEmittedTxn())
+            !ctx_.isEmittedTxn() &&
+            executesOriginatorHooks(view().rules(), ctx_.tx))
             result = executeHookChain(
                 hooksOriginator,
                 stateMap,

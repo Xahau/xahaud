@@ -42,6 +42,7 @@
 
 #include <functional>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -1224,6 +1225,104 @@ struct SetManifest_test : public beast::unit_test::suite
         BEAST_EXPECT(cache.applyLedgerDirectory(*env.closed()) == 0);
     }
 
+    /** The account's own hooks do not execute on its manifest.
+
+        The transaction's authority is the manifest's, and only a stored
+        manifest sequence keeps it from applying twice, so with
+        fixManifestHooks it does not depend on the account's hook chain.
+    */
+    void
+    testAccountHooks(FeatureBitset features)
+    {
+        bool const fixed = features[fixManifestHooks];
+        testcase(
+            std::string("account hooks, fixManifestHooks ") +
+            (fixed ? "on" : "off"));
+        using namespace jtx;
+
+        // (module
+        //   (import "env" "_g" (func $_g (param i32 i32) (result i32)))
+        //   (import "env" "rollback"
+        //     (func $rollback (param i32 i32 i64) (result i64)))
+        //   (memory 1)
+        //   (func $hook (param i32) (result i64)
+        //     (drop (call $_g (i32.const 1) (i32.const 1)))
+        //     (call $rollback (i32.const 0) (i32.const 0) (i64.const 0)))
+        //   (export "memory" (memory 0))
+        //   (export "hook" (func $hook)))
+        static std::vector<std::uint8_t> const rollbackWasm = {
+            0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U,
+            0x13U, 0x03U, 0x60U, 0x02U, 0x7FU, 0x7FU, 0x01U, 0x7FU, 0x60U,
+            0x03U, 0x7FU, 0x7FU, 0x7EU, 0x01U, 0x7EU, 0x60U, 0x01U, 0x7FU,
+            0x01U, 0x7EU, 0x02U, 0x19U, 0x02U, 0x03U, 0x65U, 0x6EU, 0x76U,
+            0x02U, 0x5FU, 0x67U, 0x00U, 0x00U, 0x03U, 0x65U, 0x6EU, 0x76U,
+            0x08U, 0x72U, 0x6FU, 0x6CU, 0x6CU, 0x62U, 0x61U, 0x63U, 0x6BU,
+            0x00U, 0x01U, 0x03U, 0x02U, 0x01U, 0x02U, 0x05U, 0x03U, 0x01U,
+            0x00U, 0x01U, 0x07U, 0x11U, 0x02U, 0x06U, 0x6DU, 0x65U, 0x6DU,
+            0x6FU, 0x72U, 0x79U, 0x02U, 0x00U, 0x04U, 0x68U, 0x6FU, 0x6FU,
+            0x6BU, 0x00U, 0x02U, 0x0AU, 0x13U, 0x01U, 0x11U, 0x00U, 0x41U,
+            0x01U, 0x41U, 0x01U, 0x10U, 0x00U, 0x1AU, 0x41U, 0x00U, 0x41U,
+            0x00U, 0x42U, 0x00U, 0x10U, 0x01U, 0x0BU,
+        };
+
+        Env env{*this, makeConfig(), features};
+
+        auto const master = Account("master", KeyType::ed25519);
+        auto const ephemeral = Account("ephemeral", KeyType::ed25519);
+        env.fund(XRP(1000), master);
+        env.close();
+
+        auto const manifest = makeManifest(master, ephemeral, 1);
+        auto const tx = envelope(env, manifest, master.id());
+        auto const manifestFee = (*tx)[sfFee].xrp();
+        auto const baseFee = calculateBaseFee(*env.current(), *tx);
+
+        // Rejects every transaction it executes on.
+        env(sethook(master, {{hso(rollbackWasm)}}),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+        env.close();
+        env(noop(master), fee(XRP(1)), ter(tecHOOK_REJECTED));
+        env.close();
+
+        auto const balance = [&] {
+            return env.closed()
+                ->read(keylet::account(master.id()))
+                ->getFieldAmount(sfBalance)
+                .xrp();
+        };
+
+        // The hook chain is charged for only if it executes.
+        auto const hookedFee = calculateBaseFee(*env.current(), *tx);
+        BEAST_EXPECT(fixed ? hookedFee == baseFee : hookedFee > baseFee);
+
+        auto const before = balance();
+        auto const first = engineResult(submit(env, manifest));
+        env.close();
+        auto const after = balance();
+        BEAST_EXPECT(after == before - manifestFee);
+
+        if (!fixed)
+        {
+            BEAST_EXPECT(first == "tecHOOK_REJECTED");
+            BEAST_EXPECT(!env.le(keylet::manifest(master.pk())));
+            return;
+        }
+
+        // Applied, once.
+        BEAST_EXPECT(first == "tesSUCCESS");
+        BEAST_EXPECT(env.le(keylet::manifest(master.pk())));
+        BEAST_EXPECT(env.le(keylet::manifest(ephemeral.pk())));
+
+        BEAST_EXPECT(
+            engineResult(submit(env, manifest)) == "tefPAST_MANIFEST_SEQ");
+        env.close();
+        BEAST_EXPECT(balance() == after);
+
+        // Hooks still execute on the account's other transactions.
+        env(noop(master), fee(XRP(1)), ter(tecHOOK_REJECTED));
+    }
+
     void
     testDisabled(FeatureBitset features)
     {
@@ -1268,6 +1367,8 @@ public:
         testGossipSelection(sa);
         testLedgerOutranksGossip(sa);
         testDirectory(sa);
+        testAccountHooks(sa - fixManifestHooks);
+        testAccountHooks(sa);
         testDisabled(sa);
     }
 };

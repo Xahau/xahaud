@@ -63,11 +63,12 @@ namespace ripple {
 namespace test {
 
 // A recursive resolver stand-in: answers TXT queries for
-// "_xahau-pwa.<host>" from a table, on its own thread.
+// "_xahau-pwa.<host>" from a table, on its own thread. Mode::large answers
+// are truncated over UDP and served over TCP, padded past 4096 bytes.
 class FakeDNS
 {
 public:
-    enum class Mode { answer, nxdomain, servfail };
+    enum class Mode { answer, nxdomain, servfail, large };
     struct Entry
     {
         Mode mode = Mode::answer;
@@ -80,8 +81,14 @@ public:
               boost::asio::ip::udp::endpoint(
                   boost::asio::ip::make_address(getEnvLocalhostAddr()),
                   0))
+        , acceptor_(
+              io_,
+              boost::asio::ip::tcp::endpoint(
+                  socket_.local_endpoint().address(),
+                  socket_.local_endpoint().port()))
     {
         receive();
+        accept();
         thread_ = std::thread([this] { io_.run(); });
     }
 
@@ -90,6 +97,7 @@ public:
         boost::asio::post(io_, [this] {
             boost::system::error_code ec;
             socket_.close(ec);
+            acceptor_.close(ec);
         });
         thread_.join();
     }
@@ -127,28 +135,58 @@ private:
             [this](boost::system::error_code ec, std::size_t n) {
                 if (ec)
                     return;
-                answer(n);
+                auto const r = answer(buf_.data(), n, false);
+                if (!r.empty())
+                    socket_.send_to(boost::asio::buffer(r), from_, 0, ec);
                 receive();
             });
     }
 
     void
-    answer(std::size_t n)
+    accept()
+    {
+        acceptor_.async_accept([this](
+                                   boost::system::error_code ec,
+                                   boost::asio::ip::tcp::socket s) {
+            if (ec)
+                return;
+            // One query, each message preceded by its length.
+            std::array<std::uint8_t, 2> len{};
+            boost::asio::read(s, boost::asio::buffer(len), ec);
+            std::vector<std::uint8_t> q(ec ? 0 : len[0] * 256 + len[1]);
+            if (!ec)
+                boost::asio::read(s, boost::asio::buffer(q), ec);
+            auto r = ec ? std::vector<std::uint8_t>{}
+                        : answer(q.data(), q.size(), true);
+            if (!r.empty())
+            {
+                len[0] = static_cast<std::uint8_t>(r.size() >> 8);
+                len[1] = static_cast<std::uint8_t>(r.size() & 0xff);
+                r.insert(r.begin(), len.begin(), len.end());
+                boost::asio::write(s, boost::asio::buffer(r), ec);
+            }
+            accept();
+        });
+    }
+
+    // The response to a query, empty if there is none.
+    std::vector<std::uint8_t>
+    answer(std::uint8_t const* query, std::size_t n, bool tcp)
     {
         std::size_t pos = 12;
         std::vector<std::string> labels;
-        while (pos < n && buf_[pos] != 0)
+        while (pos < n && query[pos] != 0)
         {
-            auto const len = buf_[pos];
+            auto const len = query[pos];
             if (pos + 1 + len > n)
-                return;
+                return {};
             labels.emplace_back(
-                reinterpret_cast<char const*>(&buf_[pos + 1]), len);
+                reinterpret_cast<char const*>(&query[pos + 1]), len);
             pos += 1 + len;
         }
         pos += 1 + 4;
         if (pos > n || labels.size() < 2 || labels.front() != "_xahau-pwa")
-            return;
+            return {};
         std::string host;
         for (std::size_t i = 1; i < labels.size(); ++i)
             host += (i > 1 ? "." : "") + labels[i];
@@ -160,15 +198,17 @@ private:
             if (auto it = table_.find(host); it != table_.end())
                 e = it->second;
         }
-        std::vector<std::uint8_t> r(buf_.begin(), buf_.begin() + pos);
-        r[2] = 0x81;
+        bool const truncated = e.mode == Mode::large && !tcp;
+        bool const padded = e.mode == Mode::large && tcp;
+        std::vector<std::uint8_t> r(query, query + pos);
+        r[2] = truncated ? 0x83 : 0x81;
         r[3] = 0x80 |
             (e.mode == Mode::nxdomain       ? 3
                  : e.mode == Mode::servfail ? 2
                                             : 0);
-        auto const an = e.mode == Mode::answer ? e.txt.size() : 0;
+        auto const an = e.mode == Mode::answer || padded ? e.txt.size() : 0;
         r[6] = 0;
-        r[7] = static_cast<std::uint8_t>(an);
+        r[7] = static_cast<std::uint8_t>(an + (padded ? 1 : 0));
         r[8] = r[9] = r[10] = r[11] = 0;
         auto put16 = [&](std::uint16_t x) {
             r.push_back(static_cast<std::uint8_t>(x >> 8));
@@ -186,12 +226,28 @@ private:
             r.push_back(static_cast<std::uint8_t>(e.txt[i].size()));
             r.insert(r.end(), e.txt[i].begin(), e.txt[i].end());
         }
-        boost::system::error_code ec;
-        socket_.send_to(boost::asio::buffer(r), from_, 0, ec);
+        if (padded)
+        {
+            // One more TXT RR, of 20 strings of 255 characters.
+            r.push_back(0xC0);
+            r.push_back(12);
+            put16(16);
+            put16(1);
+            put16(0);
+            put16(300);
+            put16(20 * 256);
+            for (int i = 0; i < 20; ++i)
+            {
+                r.push_back(255);
+                r.insert(r.end(), 255, 'x');
+            }
+        }
+        return r;
     }
 
     boost::asio::io_context io_;
     boost::asio::ip::udp::socket socket_;
+    boost::asio::ip::tcp::acceptor acceptor_;
     boost::asio::ip::udp::endpoint from_;
     std::array<std::uint8_t, 2048> buf_{};
     std::thread thread_;
@@ -1366,6 +1422,12 @@ class PWAServe_test : public beast::unit_test::suite,
         BEAST_EXPECT(o["blocked"] == "1");
         BEAST_EXPECT(o["dns_pending"].asString() != "0");
         BEAST_EXPECT(info(env)[jss::ports][0u]["custom_domains"] == true);
+
+        // An answer larger than the lookup's buffer is a failed lookup, even
+        // if the part that fits names a consenting account.
+        dns.set("large.app.example.org", {M::large, {alice.human()}});
+        BEAST_EXPECT(until("large.app.example.org").result_int() == 503);
+        BEAST_EXPECT(info(env)["outcomes"]["dns_failed"] == "2");
     }
 
     void
