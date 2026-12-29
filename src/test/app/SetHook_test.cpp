@@ -22,6 +22,7 @@
 #include <test/jtx/hook.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/tx/detail/SetHook.h>
+#include <xrpl/basics/StringUtilities.h>
 #include <xrpl/hook/Enum.h>
 #include <xrpl/hook/Guard.h>
 #include <xrpl/json/json_reader.h>
@@ -3458,6 +3459,80 @@ public:
                     HSFEE,
                     ter(temMALFORMED));
             }
+
+            // LEB128 lengths/counts that would wrap negative when truncated to
+            // signed 32-bit int must be rejected immediately without looping.
+            // The reason is checked too: a binary under 63 bytes is refused
+            // before any of these are read.
+            auto const rejects = [&](std::string const& wasmHex,
+                                     std::string const& reason) {
+                auto const wasm = *strUnHex(wasmHex);
+                std::stringstream log;
+                BEAST_EXPECT(!validate(wasm, log));
+                BEAST_EXPECTS(
+                    log.str().find(reason) != std::string::npos, log.str());
+
+                Json::Value jv;
+                jv[jss::Account] = alice.human();
+                jv[jss::TransactionType] = jss::SetHook;
+                jv[jss::Hooks] = Json::Value{Json::arrayValue};
+                jv[jss::Hooks][0u][jss::Hook] = hso(wasm);
+                env(jv, M(reason), HSFEE, ter(temMALFORMED));
+            };
+
+            std::string const pad(128, '0');
+            std::string const header = "0061736D01000000";
+            // type, import env._g, function, memory
+            std::string const base = header +
+                "010C0260027F7F017F60017F017E"
+                "020A0103656E76025F670000"
+                "03020101"
+                "0503010001";
+            // export: hook = func 1
+            std::string const code = base + "07080104686F6F6B0001";
+
+            // section_length = 0xFFFFFFF8
+            rejects(header + "01F8FFFFFF0F" + pad, "section length exceeds");
+            // export_count = 0x7FFFFFFF, name_len = 0xFFFFFFFE
+            rejects(base + "070BFFFFFFFF07FEFFFFFF0F00" + pad, "export count");
+            // export_count = 1, name_len = 0xFFFFFFFE
+            rejects(base + "070701FEFFFFFF0F00" + pad, "export name exceeds");
+            // func_count = 0x7FFFFFFF, code_size = 0xFFFFFFFA
+            rejects(code + "0A0CFFFFFFFF07FAFFFFFF0F000B", "body count");
+            // func_count = 1, code_size = 0xFFFFFFFA
+            rejects(code + "0A0801FAFFFFFF0F000B", "body size is invalid");
+            // code_size = 1, but one local is declared
+            rejects(code + "0A08010101017F01010B", "local declarations");
+            // the binary ends after the locals, with no function expression
+            rejects(code + "0A09010703017F017F017F", "Hook truncated");
+            // br_table with a label count of 0xFFFFFFFF
+            rejects(
+                code + "0A0D010B0041000EFFFFFFFF0F000B",
+                "br_table label count");
+            // br_table with 5 labels: more than its own body has bytes left,
+            // but few enough to be read out of the next body
+            rejects(
+                code + "0A1002070041000E05000B0600010101010B",
+                "br_table label count");
+            // import_count = 0xFFFFFFFF
+            rejects(header + "0206FFFFFFFF0F" + pad, "import count exceeds");
+            // function_count = 0xFFFFFFFF
+            rejects(header + "0306FFFFFFFF0F" + pad, "function count exceeds");
+            // code: 2 nops, i64.const 0
+            std::string const body = "0A08010600010142000B";
+            // hook = func 0, which is the _g import: subtracting the import
+            // count from it must not wrap around
+            rejects(
+                base + "07080104686F6F6B0000" + body,
+                "did not have a corresponding type");
+            // type_count = 0xFFFFFFFF, read once the other sections have
+            // passed. The code section is needed for that: a binary that ends
+            // with its export section is refused as truncated.
+            std::string const types = header + "010C0260027F7F017F60017F017E";
+            rejects(
+                header + "0116FFFFFFFF0F" + std::string(34, '0') +
+                    code.substr(types.size()) + body,
+                "type count exceeds");
         }
 
         {

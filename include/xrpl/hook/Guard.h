@@ -3,6 +3,7 @@
 #include "Enum.h"
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,10 +35,11 @@ using GuardLog =
 inline uint64_t
 parseLeb128(
     std::vector<unsigned char> const& buf,
-    int start_offset,
-    int* end_offset)
+    std::size_t start_offset,
+    std::size_t* end_offset)
 {
-    uint64_t val = 0, shift = 0, i = start_offset;
+    uint64_t val = 0, shift = 0;
+    std::size_t i = start_offset;
 
     while (i < buf.size())
     {
@@ -61,6 +63,24 @@ parseLeb128(
         return val;
     }
     return 0;
+}
+
+inline uint64_t
+parseLeb128(
+    std::vector<unsigned char> const& buf,
+    int start_offset,
+    int* end_offset)
+{
+    if (start_offset < 0)
+        throw std::length_error{"leb128 negative offset"};
+    std::size_t end = static_cast<std::size_t>(start_offset);
+    uint64_t const val =
+        parseLeb128(buf, static_cast<std::size_t>(start_offset), &end);
+    if (end > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::overflow_error{"leb128 offset overflow"};
+    if (end != static_cast<std::size_t>(start_offset))
+        *end_offset = static_cast<int>(end);
+    return val;
 }
 
 // As for parseLeb128. The value is sign extended from the top of its last
@@ -334,8 +354,15 @@ check_guard(
             guard_func_idx,
             last_import_idx);
 
-    if (end_offset <= 0)
-        end_offset = wasm.size();
+    if (end_offset == 0)
+        end_offset = static_cast<int>(wasm.size());
+    if (start_offset < 0 || end_offset < 0 || start_offset > end_offset ||
+        static_cast<std::size_t>(end_offset) > wasm.size())
+    {
+        GUARDLOG(hook::log::SHORT_HOOK)
+            << "Malformed transaction: Hook function bounds invalid.\n";
+        return {};
+    }
     int block_depth = 0;
 
     // the root node is constructed in a unique ptr, which will cause its
@@ -519,6 +546,18 @@ check_guard(
             // not narrowed to int: a count that came out negative would skip
             // labels that the VM reads
             uint64_t const vec_count = LEB();
+            // Each label is at least one byte, so a count larger than what is
+            // left of the body can never be valid. Refuse it here rather than
+            // reading labels out of whatever follows the body.
+            if (i > end_offset ||
+                vec_count > static_cast<uint64_t>(end_offset - i))
+            {
+                GUARDLOG(hook::log::SHORT_HOOK)
+                    << "Malformed transaction: Hook truncated or otherwise "
+                       "invalid. Hook br_table label count exceeds function "
+                       "body.\n";
+                return {};
+            }
             for (uint64_t v = 0; v < vec_count; ++v)
             {
                 REQUIRE(1);
@@ -966,6 +1005,10 @@ check_code_section(
     // RH TODO: parse anywhere else an expr is allowed in wasm and
     // enforce rules there too these are the functions
     uint64_t const func_count = LEB();
+    if (i > section_end || func_count > static_cast<uint64_t>(section_end - i))
+        CODE_SECTION_ERROR(
+            "Hook function body count exceeds the remaining bytes of the code "
+            "section.");
 
     for (; j < func_count; ++j)
     {
@@ -977,8 +1020,8 @@ check_code_section(
         if (i > section_end ||
             code_size > static_cast<uint64_t>(section_end - i))
             CODE_SECTION_ERROR(
-                "Function declares a size that runs past the end of the code "
-                "section.");
+                "Hook function body size is invalid: it runs past the end of "
+                "the code section.");
 
         int const code_end = i + static_cast<int>(code_size);
 
@@ -987,6 +1030,9 @@ check_code_section(
             CODE_SECTION_ERROR("Function body is empty.");
 
         uint64_t const local_groups = LEB();
+        if (i > code_end || local_groups > static_cast<uint64_t>(code_end - i))
+            CODE_SECTION_ERROR("Hook local declarations exceed function body.");
+
         uint64_t local_count = 0;
         for (uint64_t k = 0; k < local_groups; ++k)
         {
@@ -1027,7 +1073,9 @@ check_code_section(
 
         // a body always has at least the `end` that closes it
         if (i >= code_end)
-            CODE_SECTION_ERROR("Function body has no instructions.");
+            CODE_SECTION_ERROR(
+                "Hook truncated or otherwise invalid. Function body has no "
+                "instructions.");
 
         // execution to here means we are up to the actual expr for the
         // codesec/function
@@ -1163,28 +1211,28 @@ validateGuards(
 
     // these will store the function type indicies of hook and cbak if
     // hook and cbak are found in the export section
-    std::optional<int> hook_func_idx;
-    std::optional<int> cbak_func_idx;
+    std::optional<uint64_t> hook_func_idx;
+    std::optional<uint64_t> cbak_func_idx;
 
     // this maps function ids to type ids, used for looking up the type of cbak
     // and hook as established inside the wasm binary.
-    std::map<int, int> func_type_map;
+    std::map<uint64_t, uint64_t> func_type_map;
     std::map<
-        int /* type idx */,
+        uint64_t /* type idx */,
         std::map<int /* import index */, std::string /* api name */>>
         import_type_map;
 
     // now we check for guards... first check if _g is imported
     int guard_import_number = -1;
     int last_import_number = -1;
-    int import_count = 0;
+    uint64_t import_count = 0;
     int last_section_type = 0;
     bool has_memory = false;  // a memory of at least one page was declared
-    for (int i = 8, j = 0; i < wasm.size();)
+    for (std::size_t i = 8, j = 0; i < wasm.size();)
     {
-        if (j == i)
+        if (i <= j)
         {
-            // if the loop iterates twice with the same value for i then
+            // if the loop does not make strict forward progress then
             // it's an infinite loop edge case
             GUARDLOG(hook::log::WASM_PARSE_LOOP)
                 << "Malformed transaction: Hook is invalid WASM binary."
@@ -1218,30 +1266,29 @@ validateGuards(
 
         last_section_type = section_type;
 
-        uint64_t const section_bytes = parseLeb128(wasm, i, &i);
+        uint64_t const section_length = parseLeb128(wasm, i, &i);
         CHECK_SHORT_HOOK();
 
         // The section must lie inside the module. The second pass relies on
         // this too: it walks the same sections.
-        if (section_bytes > wasm.size() - i)
+        if (section_length > wasm.size() - i)
         {
             GUARDLOG(hook::log::SHORT_HOOK)
-                << "Malformed transaction: Hook truncated or otherwise "
-                   "invalid. Section runs past the end of the hook.\n";
+                << "Malformed transaction: Hook section length exceeds binary "
+                   "size.\n";
             return {};
         }
 
-        int section_length = static_cast<int>(section_bytes);
-        // int section_start = i;
-
         if (DEBUG_GUARD_VERBOSE)
             printf(
-                "WASM binary analysis -- upto %d: section %d with length %d\n",
+                "WASM binary analysis -- upto %zu: section %d with length "
+                "%llu\n",
                 i,
                 section_type,
-                section_length);
+                static_cast<unsigned long long>(section_length));
 
-        int next_section = i + section_length;
+        std::size_t const next_section =
+            i + static_cast<std::size_t>(section_length);
 
         if (section_type == 2)  // import section
         {
@@ -1249,7 +1296,7 @@ validateGuards(
             // is imported and which import# it is
             import_count = parseLeb128(wasm, i, &i);
             CHECK_SHORT_HOOK();
-            if (import_count <= 0)
+            if (import_count == 0)
             {
                 GUARDLOG(hook::log::IMPORTS_MISSING)
                     << "Malformed transaction. "
@@ -1259,14 +1306,21 @@ validateGuards(
                     << "\n";
                 return {};
             }
+            if (import_count > wasm.size() - i)
+            {
+                GUARDLOG(hook::log::SHORT_HOOK)
+                    << "Malformed transaction: Hook import count exceeds "
+                       "remaining bytes.\n";
+                return {};
+            }
 
             // process each import one by one
             int func_upto = 0;  // not all imports are functions so we need an
                                 // indep counter for these
-            for (int j = 0; j < import_count; ++j)
+            for (uint64_t imp = 0; imp < import_count; ++imp)
             {
                 // first check module name
-                int mod_length = parseLeb128(wasm, i, &i);
+                uint64_t const mod_length = parseLeb128(wasm, i, &i);
                 CHECK_SHORT_HOOK();
                 if (mod_length < 1 || mod_length > (wasm.size() - i))
                 {
@@ -1279,8 +1333,8 @@ validateGuards(
                 }
 
                 if (std::string_view(
-                        (const char*)(wasm.data() + i), (size_t)mod_length) !=
-                    "env")
+                        (const char*)(wasm.data() + i),
+                        static_cast<std::size_t>(mod_length)) != "env")
                 {
                     GUARDLOG(hook::log::IMPORT_MODULE_ENV)
                         << "Malformed transaction. "
@@ -1290,11 +1344,11 @@ validateGuards(
                     return {};
                 }
 
-                i += mod_length;
+                i += static_cast<std::size_t>(mod_length);
                 CHECK_SHORT_HOOK();
 
                 // next get import name
-                int name_length = parseLeb128(wasm, i, &i);
+                uint64_t const name_length = parseLeb128(wasm, i, &i);
                 CHECK_SHORT_HOOK();
                 if (name_length < 1 || name_length > (wasm.size() - i))
                 {
@@ -1307,9 +1361,10 @@ validateGuards(
                 }
 
                 std::string import_name{
-                    (const char*)(wasm.data() + i), (size_t)name_length};
+                    (const char*)(wasm.data() + i),
+                    static_cast<std::size_t>(name_length)};
 
-                i += name_length;
+                i += static_cast<std::size_t>(name_length);
                 CHECK_SHORT_HOOK();
 
                 // next get import type
@@ -1326,7 +1381,7 @@ validateGuards(
                 // execution to here means it's a function import
                 i++;
                 CHECK_SHORT_HOOK();
-                int type_idx = parseLeb128(wasm, i, &i);
+                uint64_t const type_idx = parseLeb128(wasm, i, &i);
                 CHECK_SHORT_HOOK();
 
                 auto it = import_whitelist.find(import_name);
@@ -1379,9 +1434,9 @@ validateGuards(
         }
         else if (section_type == 7)  // export section
         {
-            int export_count = parseLeb128(wasm, i, &i);
+            uint64_t const export_count = parseLeb128(wasm, i, &i);
             CHECK_SHORT_HOOK();
-            if (export_count <= 0)
+            if (export_count == 0)
             {
                 GUARDLOG(hook::log::EXPORTS_MISSING)
                     << "Malformed transaction. "
@@ -1390,21 +1445,32 @@ validateGuards(
                     << "\n";
                 return {};
             }
-
-            for (int j = 0; j < export_count; ++j)
+            if (export_count > wasm.size() - i)
             {
-                int name_len = parseLeb128(wasm, i, &i);
+                GUARDLOG(hook::log::SHORT_HOOK)
+                    << "Malformed transaction: Hook export count exceeds "
+                       "remaining bytes.\n";
+                return {};
+            }
+
+            for (uint64_t exp_idx = 0; exp_idx < export_count; ++exp_idx)
+            {
+                uint64_t const name_len = parseLeb128(wasm, i, &i);
                 CHECK_SHORT_HOOK();
-                // Only compare the name if all four bytes are in bounds. A
-                // name running past the end is rejected as a short hook below
-                // either way, so this does not change which hooks are valid.
-                if (name_len == 4 &&
-                    static_cast<std::size_t>(i) + 4 <= wasm.size())
+                if (name_len > wasm.size() - i)
+                {
+                    GUARDLOG(hook::log::SHORT_HOOK)
+                        << "Malformed transaction: Hook export name exceeds "
+                           "remaining bytes.\n";
+                    return {};
+                }
+                // the check above means all four bytes are in bounds here
+                if (name_len == 4)
                 {
                     if (wasm[i] == 'h' && wasm[i + 1] == 'o' &&
                         wasm[i + 2] == 'o' && wasm[i + 3] == 'k')
                     {
-                        i += name_len;
+                        i += static_cast<std::size_t>(name_len);
                         CHECK_SHORT_HOOK();
                         if (wasm[i] != 0)
                         {
@@ -1426,7 +1492,7 @@ validateGuards(
                     if (wasm[i] == 'c' && wasm[i + 1] == 'b' &&
                         wasm[i + 2] == 'a' && wasm[i + 3] == 'k')
                     {
-                        i += name_len;
+                        i += static_cast<std::size_t>(name_len);
                         CHECK_SHORT_HOOK();
                         if (wasm[i] != 0)
                         {
@@ -1445,7 +1511,10 @@ validateGuards(
                     }
                 }
 
-                i += name_len + 1;
+                i += static_cast<std::size_t>(name_len);
+                CHECK_SHORT_HOOK();
+                i++;  // export kind
+                CHECK_SHORT_HOOK();
                 parseLeb128(wasm, i, &i);
                 CHECK_SHORT_HOOK();
             }
@@ -1463,9 +1532,9 @@ validateGuards(
         }
         else if (section_type == 3)  // function section
         {
-            int function_count = parseLeb128(wasm, i, &i);
+            uint64_t const function_count = parseLeb128(wasm, i, &i);
             CHECK_SHORT_HOOK();
-            if (function_count <= 0)
+            if (function_count == 0)
             {
                 GUARDLOG(hook::log::FUNCS_MISSING)
                     << "Malformed transaction. "
@@ -1474,14 +1543,24 @@ validateGuards(
                     << "\n";
                 return {};
             }
-
-            for (int j = 0; j < function_count; ++j)
+            if (function_count > wasm.size() - i)
             {
-                int type_idx = parseLeb128(wasm, i, &i);
+                GUARDLOG(hook::log::SHORT_HOOK)
+                    << "Malformed transaction: Hook function count exceeds "
+                       "remaining bytes.\n";
+                return {};
+            }
+
+            for (uint64_t fn = 0; fn < function_count; ++fn)
+            {
+                uint64_t const type_idx = parseLeb128(wasm, i, &i);
                 CHECK_SHORT_HOOK();
                 if (DEBUG_GUARD)
-                    printf("Function map: func %d -> type %d\n", j, type_idx);
-                func_type_map[j] = type_idx;
+                    printf(
+                        "Function map: func %llu -> type %llu\n",
+                        static_cast<unsigned long long>(fn),
+                        static_cast<unsigned long long>(type_idx));
+                func_type_map[fn] = type_idx;
             }
         }
         else if (section_type == 4)  // table section
@@ -1610,6 +1689,17 @@ validateGuards(
     // be able to look them up in the functions section. this is a rule of the
     // webassembly spec note that at this point in execution we are guarenteed
     // these are populated
+    if (*hook_func_idx < import_count ||
+        (cbak_func_idx && *cbak_func_idx < import_count))
+    {
+        GUARDLOG(hook::log::FUNC_TYPELESS)
+            << "Malformed transaction. "
+            << "hook or cbak functions did not have a corresponding type in "
+               "WASM binary."
+            << "\n";
+        return {};
+    }
+
     *hook_func_idx -= import_count;
 
     if (cbak_func_idx)
@@ -1627,7 +1717,7 @@ validateGuards(
         return {};
     }
 
-    int hook_type_idx = func_type_map[*hook_func_idx];
+    uint64_t const hook_type_idx = func_type_map[*hook_func_idx];
 
     // cbak function is optional so if it exists it has a type otherwise it is
     // skipped in checks
@@ -1646,19 +1736,41 @@ validateGuards(
     // second pass... where we check all the guard function calls follow the
     // guard rules minimal other validation in this pass because first pass
     // caught most of it
-    for (int i = 8; i < wasm.size();)
+    for (std::size_t i = 8, prev_i = 0; i < wasm.size();)
     {
+        if (i <= prev_i)
+        {
+            GUARDLOG(hook::log::WASM_PARSE_LOOP)
+                << "Malformed transaction: Hook is invalid WASM binary.\n";
+            return {};
+        }
+        prev_i = i;
+
         int section_type = wasm[i++];
-        int section_length = parseLeb128(wasm, i, &i);
+        uint64_t const section_length = parseLeb128(wasm, i, &i);
         CHECK_SHORT_HOOK();
-        // int section_start = i;
-        int next_section = i + section_length;
+        if (section_length > wasm.size() - i)
+        {
+            GUARDLOG(hook::log::SHORT_HOOK)
+                << "Malformed transaction: Hook section length exceeds binary "
+                   "size.\n";
+            return {};
+        }
+        std::size_t const next_section =
+            i + static_cast<std::size_t>(section_length);
 
         if (section_type == 1)  // type section
         {
-            int type_count = parseLeb128(wasm, i, &i);
+            uint64_t const type_count = parseLeb128(wasm, i, &i);
             CHECK_SHORT_HOOK();
-            for (int j = 0; j < type_count; ++j)
+            if (type_count > wasm.size() - i)
+            {
+                GUARDLOG(hook::log::SHORT_HOOK)
+                    << "Malformed transaction: Hook type count exceeds "
+                       "remaining bytes.\n";
+                return {};
+            }
+            for (uint64_t j = 0; j < type_count; ++j)
             {
                 if (wasm[i++] != 0x60)
                 {
@@ -1723,7 +1835,7 @@ validateGuards(
                     return {};
                 }
 
-                int param_count = parseLeb128(wasm, i, &i);
+                uint64_t const param_count = parseLeb128(wasm, i, &i);
                 CHECK_SHORT_HOOK();
                 if (j == hook_type_idx)
                 {
@@ -1746,9 +1858,9 @@ validateGuards(
                     return {};
                 }
 
-                for (int k = 0; k < param_count; ++k)
+                for (uint64_t k = 0; k < param_count; ++k)
                 {
-                    int param_type = parseLeb128(wasm, i, &i);
+                    uint64_t const param_type = parseLeb128(wasm, i, &i);
                     CHECK_SHORT_HOOK();
                     if (param_type == 0x7FU || param_type == 0x7EU ||
                         param_type == 0x7DU || param_type == 0x7CU)
@@ -1767,14 +1879,17 @@ validateGuards(
 
                     if (DEBUG_GUARD)
                         printf(
-                            "Function type idx: %d, hook_func_idx: %d, "
-                            "cbak_func_idx: %d "
-                            "param_count: %d param_type: %x\n",
-                            j,
-                            *hook_func_idx,
-                            (cbak_func_idx ? *cbak_func_idx : -1),
-                            param_count,
-                            param_type);
+                            "Function type idx: %llu, hook_func_idx: %llu, "
+                            "cbak_func_idx: %lld "
+                            "param_count: %llu param_type: %llx\n",
+                            static_cast<unsigned long long>(j),
+                            static_cast<unsigned long long>(*hook_func_idx),
+                            static_cast<long long>(
+                                cbak_func_idx
+                                    ? static_cast<int64_t>(*cbak_func_idx)
+                                    : -1),
+                            static_cast<unsigned long long>(param_count),
+                            static_cast<unsigned long long>(param_type));
 
                     // hook and cbak parameter check here
                     if (j == hook_type_idx)
@@ -1800,7 +1915,7 @@ validateGuards(
                     }
                 }
 
-                int result_count = parseLeb128(wasm, i, &i);
+                uint64_t const result_count = parseLeb128(wasm, i, &i);
                 CHECK_SHORT_HOOK();
 
                 // this needs a reliable hook cleaner otherwise it will catch
@@ -1818,9 +1933,9 @@ validateGuards(
                 // this can only ever be 1 in production, but in testing it may
                 // also be 0 or >1 so for completeness this loop is here but can
                 // be taken out in prod
-                for (int k = 0; k < result_count; ++k)
+                for (uint64_t k = 0; k < result_count; ++k)
                 {
-                    int result_type = parseLeb128(wasm, i, &i);
+                    uint64_t const result_type = parseLeb128(wasm, i, &i);
                     CHECK_SHORT_HOOK();
                     if (result_type == 0x7F || result_type == 0x7E ||
                         result_type == 0x7D || result_type == 0x7C)
@@ -1839,14 +1954,17 @@ validateGuards(
 
                     if (DEBUG_GUARD)
                         printf(
-                            "Function type idx: %d, hook_func_idx: %d, "
-                            "cbak_func_idx: %d "
-                            "result_count: %d result_type: %x\n",
-                            j,
-                            *hook_func_idx,
-                            (cbak_func_idx ? *cbak_func_idx : -1),
-                            result_count,
-                            result_type);
+                            "Function type idx: %llu, hook_func_idx: %llu, "
+                            "cbak_func_idx: %lld "
+                            "result_count: %llu result_type: %llx\n",
+                            static_cast<unsigned long long>(j),
+                            static_cast<unsigned long long>(*hook_func_idx),
+                            static_cast<long long>(
+                                cbak_func_idx
+                                    ? static_cast<int64_t>(*cbak_func_idx)
+                                    : -1),
+                            static_cast<unsigned long long>(result_count),
+                            static_cast<unsigned long long>(result_type));
 
                     // hook and cbak return type check here
                     if (j == hook_type_idx)
@@ -1879,10 +1997,20 @@ validateGuards(
         }
         else if (section_type == 10)  // code section
         {
+            // check_code_section works in int offsets
+            if (next_section >
+                static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            {
+                GUARDLOG(hook::log::SHORT_HOOK)
+                    << "Malformed transaction: Hook code section exceeds "
+                       "maximum supported offset.\n";
+                return {};
+            }
+
             if (!check_code_section(
                     wasm,
-                    i,
-                    next_section,
+                    static_cast<int>(i),
+                    static_cast<int>(next_section),
                     guard_import_number,
                     last_import_number,
                     guardLog,
