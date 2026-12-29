@@ -1202,6 +1202,11 @@ TxQ::apply(
     if (!pcresult.likelyToClaimFee)
         return {pcresult.ter, false};
 
+    // A dry run must leave the queue as it found it. Everything above only
+    // reads the queue, everything below may modify it.
+    if (flags & tapDRY_RUN)
+        return {telCAN_NOT_QUEUE, false};
+
     // Too low of a fee should get caught by preclaim
     XRPL_ASSERT(feeLevelPaid >= baseLevel, "ripple::TxQ::apply : minimum fee");
 
