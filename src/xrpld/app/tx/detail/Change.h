@@ -52,6 +52,16 @@ public:
     static TER
     preclaim(PreclaimContext const& ctx);
 
+    /** featureRNG: the commitment a validator registers for a secret it will
+        reveal later. With fixRNGContributions it is bound to the validator's
+        public key, so it only counts for that validator.
+    */
+    static uint256
+    entropyCommitment(
+        Rules const& rules,
+        Slice const& publicKey,
+        uint256 const& secret);
+
 private:
     void
     activateTrustLinesToSelfFix();
