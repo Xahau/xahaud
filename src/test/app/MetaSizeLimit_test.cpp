@@ -20,7 +20,8 @@
 // Transaction metadata by serialized size: what happens when it exceeds
 // Serializer::kMaxValueOfLengthFor3ByteHeader. SetHook (10 hooks, every field
 // at its maximum length) and hook state are used only because they make large
-// metadata with few nodes.
+// metadata with few nodes. testWeakEntryLimit covers the other limit, the
+// number of ledger entries (oversizeMetaDataCap).
 
 #include <test/app/StateHook.h>
 #include <test/jtx.h>
@@ -588,6 +589,114 @@ class MetaSizeLimit_test : public beast::unit_test::suite
         BEAST_EXPECT(!inAccountTx(bob));
     }
 
+    // Transaction size by number of ledger entries (oversizeMetaDataCap): an
+    // OfferCreate that is within the limit until the weak hook of the issuer
+    // runs. The open ledger builds no metadata, so there the number of entries
+    // is the only limit that applies.
+    //
+    // Entries changed by the OfferCreate:
+    //   4 per maker (offer, account, trust line, owner directory)   4760
+    //   order book directory pages, 2 x 19                            38
+    //   taker's account and trust line                                 2
+    //   taker's strong hook: 256 state entries, 8 directory pages    264
+    // which is 5064. The issuer's weak hook adds 256 state entries, 8
+    // directory pages and the issuer's account: 5329.
+    void
+    testWeakEntryLimit(FeatureBitset features)
+    {
+        bool const fixed = features[fixOversizeFeeClaim];
+        testcase(
+            std::string("entry limit exceeded by a weak hook, ") +
+            (fixed ? "with" : "without") + " fixOversizeFeeClaim");
+        using namespace jtx;
+        Env env{*this, features};
+        Account const gw{"gateway"}, taker{"taker"};
+        auto const USD = gw["USD"];
+        env.fund(XRP(1000000), gw, taker);
+        env.close();
+        env(trust(taker, USD(10000)));
+        env.close();
+
+        // Two qualities, each below the number of offers one step may consume.
+        int const perQuality = 595;
+        int const makers = 2 * perQuality;
+        // Closing a ledger reorders its transactions and retries them only a
+        // few times, so the trust lines go into earlier ledgers than the
+        // payments and offers that need them. Otherwise some offers could be
+        // unfunded in the closed ledger.
+        for (int i = 0; i < makers; ++i)
+        {
+            Account const maker{"maker" + std::to_string(i)};
+            env.fund(XRP(10000), maker);
+            env(trust(maker, USD(10)));
+            if (i % 50 == 49)
+                env.close();
+        }
+        env.close();
+        for (int i = 0; i < makers; ++i)
+        {
+            Account const maker{"maker" + std::to_string(i)};
+            env(pay(gw, maker, USD(2)));
+            env(offer(maker, XRP(i < perQuality ? 1 : 2), USD(1)));
+            if (i % 50 == 49)
+                env.close();
+        }
+        env.close();
+        BEAST_EXPECT(installStateHook(env, taker, ttOFFER_CREATE, false));
+        BEAST_EXPECT(installStateHook(env, gw, ttOFFER_CREATE, true));
+
+        auto const stateCount = [&](Account const& acct) {
+            return env.le(acct)->getFieldU32(sfHookStateCount);
+        };
+        auto const xrp = [&] {
+            return env.le(taker)->getFieldAmount(sfBalance).xrp();
+        };
+        auto const xrpBefore = xrp();
+        auto const seqBefore = env.seq(taker);
+        auto const checkFeeClaim = [&] {
+            BEAST_EXPECT(env.balance(taker, USD) == USD(0));
+            BEAST_EXPECT(xrp() == xrpBefore - XRPAmount{100'000'000});
+            BEAST_EXPECT(env.seq(taker) == seqBefore + 1);
+            BEAST_EXPECT(stateCount(taker) == 256);
+            BEAST_EXPECT(stateCount(gw) == 256);
+        };
+
+        auto const jt =
+            env.jt(offer(taker, USD(makers), XRP(3 * makers)), fee(XRP(100)));
+
+        // with tapFAIL_HARD a tec result is not applied at all
+        {
+            OpenView view{*env.current()};
+            auto const txCount = view.txCount();
+            auto const res = ripple::apply(
+                env.app(), view, *jt.stx, tapFAIL_HARD, env.journal);
+            BEAST_EXPECT(res.ter == tecOVERSIZE);
+            BEAST_EXPECT(res.applied == !fixed);
+            BEAST_EXPECT(view.txCount() == txCount + (fixed ? 0 : 1));
+        }
+
+        env(jt, ter(tecOVERSIZE));
+        if (fixed)
+            checkFeeClaim();
+        else
+        {
+            BEAST_EXPECT(env.balance(taker, USD) == USD(makers));
+            BEAST_EXPECT(stateCount(taker) == 0);
+            BEAST_EXPECT(stateCount(gw) == 0);
+        }
+
+        // The closed ledger is a fee claim either way: with the amendment
+        // because of the number of entries, without it because the metadata is
+        // also over the VL limit.
+        BEAST_EXPECT(env.close());
+        checkFeeClaim();
+        auto const meta =
+            env.closed()->txRead(jt.stx->getTransactionID()).second;
+        if (BEAST_EXPECT(meta))
+            BEAST_EXPECT(
+                meta->getFieldU8(sfTransactionResult) == TERtoInt(tecOVERSIZE));
+    }
+
 public:
     void
     run() override
@@ -597,6 +706,9 @@ public:
             testOversize(install);
         testCronOversize();
         testStrongOversize();
+        auto const sa = jtx::supported_amendments();
+        for (auto const& features : {sa - fixOversizeFeeClaim, sa})
+            testWeakEntryLimit(features);
     }
 };
 

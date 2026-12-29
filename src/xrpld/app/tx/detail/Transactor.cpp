@@ -2822,7 +2822,33 @@ Transactor::finishApply(
                     weakResult.exitType == hook_api::ExitType::ACCEPT);
 
         if (ctx_.size() > oversizeMetaDataCap)
-            result = tecOVERSIZE;
+        {
+            if (!view().rules().enabled(fixOversizeFeeClaim))
+            {
+                result = tecOVERSIZE;
+            }
+            else if (view().flags() & tapFAIL_HARD)
+            {
+                // As above, with tapFAIL_HARD a tec result must not do
+                // anything.
+                discardView();
+                result = tecOVERSIZE;
+                applied = false;
+            }
+            else
+            {
+                // fixOversizeFeeClaim: a tec result only claims a fee, so
+                // roll back the transaction along with what its hooks wrote.
+                std::tie(result, fee) = resetToFeeClaim(tecOVERSIZE, fee);
+                applied = isTecClaim(result);
+
+                // The reset also restored the emission entry removed above.
+                // An emitted transaction that only claims a fee still has to
+                // leave the emission directory.
+                if (applied)
+                    hook::removeEmissionEntry(ctx_);
+            }
+        }
     }
 
     std::optional<TxMeta> metadata;
