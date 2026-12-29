@@ -34,6 +34,7 @@
 // If you add an amendment here, then do not forget to increment `numFeatures`
 // in include/xrpl/protocol/Feature.h.
 
+XRPL_FIX    (NFTokenAcceptFunds,         Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (PayChanIssuerClose,         Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (IOUPaymentAuth,             Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (LockedTransferFreeze,       Supported::yes, VoteBehavior::DefaultNo)

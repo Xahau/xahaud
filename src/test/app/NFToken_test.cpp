@@ -5976,6 +5976,140 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
     }
 
     void
+    testIOUWithLockedBalance(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        using namespace std::chrono_literals;
+
+        testcase("Payments with IOU transfer fees and a locked balance");
+
+        enum class Mode { buyOffer, sellOffer, brokered, brokeredWithFee };
+
+        // The buyer holds XAU 1000, has part of it locked in an escrow, and
+        // buys an NFT for XAU 500 plus the IOU transfer fee. The ledger stores
+        // both balances negated if the buyer is the high account of the line.
+        // With a broker fee the price is split into two payments: XAU 100 to
+        // the broker, then XAU 400 to the minter.
+        auto const testPurchase = [this](
+                                      FeatureBitset const& feats,
+                                      Mode mode,
+                                      double transferRate,
+                                      int locked,
+                                      bool removeLimit,
+                                      TER const& expected,
+                                      int balanceAfter,
+                                      bool buyerHigh = true) {
+            Env env{*this, feats};
+
+            Account const minter{"minter"};
+            Account const buyer{buyerHigh ? "alice2" : "carol0"};
+            Account const gw{buyerHigh ? "gw0" : "gw1"};
+            Account const broker{"broker"};
+            IOU const gwXAU(gw["XAU"]);
+            BEAST_EXPECT((buyer.id() > gw.id()) == buyerHigh);
+
+            env.fund(XRP(1000), gw, minter, buyer, broker);
+            env.close();
+            env(trust(minter, gwXAU(2000)));
+            env(trust(buyer, gwXAU(2000)));
+            env(trust(broker, gwXAU(2000)));
+            env.close();
+            env(pay(gw, buyer, gwXAU(1000)));
+            env(pay(gw, broker, gwXAU(1000)));
+            env(rate(gw, transferRate));
+            env.close();
+            if (removeLimit)
+            {
+                env(trust(buyer, gwXAU(0)));
+                env.close();
+            }
+
+            uint256 const nftID =
+                token::getNextID(env, minter, 0, tfTransferable);
+            env(token::mint(minter), txflags(tfTransferable));
+            env.close();
+
+            uint256 const buyOffer =
+                keylet::nftoffer(buyer, env.seq(buyer)).key;
+            if (mode != Mode::sellOffer)
+                env(token::createOffer(buyer, nftID, gwXAU(500)),
+                    token::owner(minter));
+            uint256 const sellOffer =
+                keylet::nftoffer(minter, env.seq(minter)).key;
+            int const askPrice = mode == Mode::brokeredWithFee ? 400 : 500;
+            if (mode != Mode::buyOffer)
+                env(token::createOffer(minter, nftID, gwXAU(askPrice)),
+                    txflags(tfSellNFToken));
+            env.close();
+
+            auto const escrowSeq = env.seq(buyer);
+            env(escrow(buyer, broker, gwXAU(locked)),
+                finish_time(env.now() + 1s));
+            env.close();
+
+            if (mode == Mode::buyOffer)
+                env(token::acceptBuyOffer(minter, buyOffer), ter(expected));
+            else if (mode == Mode::sellOffer)
+                env(token::acceptSellOffer(buyer, sellOffer), ter(expected));
+            else if (mode == Mode::brokered)
+                env(token::brokerOffers(broker, buyOffer, sellOffer),
+                    ter(expected));
+            else
+                env(token::brokerOffers(broker, buyOffer, sellOffer),
+                    token::brokerFee(gwXAU(100)),
+                    ter(expected));
+            env.close();
+            BEAST_EXPECT(env.balance(buyer, gwXAU) == gwXAU(balanceAfter));
+
+            // The escrow can be finished if the buyer still holds its tokens.
+            if (balanceAfter >= locked)
+            {
+                env(finish(broker, buyer, escrowSeq));
+                env.close();
+                BEAST_EXPECT(
+                    env.balance(buyer, gwXAU) == gwXAU(balanceAfter - locked));
+            }
+        };
+
+        // Leave out the invariant so that only the transactor is tested.
+        FeatureBitset const without =
+            features - fixIOULockedBalanceInvariant - fixNFTokenAcceptFunds;
+        FeatureBitset const with = without | fixNFTokenAcceptFunds;
+
+        for (auto const mode :
+             {Mode::buyOffer,
+              Mode::sellOffer,
+              Mode::brokered,
+              Mode::brokeredWithFee})
+        {
+            // The price is spendable, but the price plus the fee is not.
+            testPurchase(without, mode, 1.02, 500, false, tesSUCCESS, 490);
+            testPurchase(
+                with, mode, 1.02, 500, false, tecINSUFFICIENT_FUNDS, 1000);
+
+            // The payment would empty a trust line that has no limit.
+            testPurchase(
+                with, mode, 2.0, 500, true, tecINSUFFICIENT_FUNDS, 1000);
+
+            // The price plus the fee is exactly what is spendable.
+            testPurchase(with, mode, 1.02, 490, false, tesSUCCESS, 490);
+        }
+
+        // The same checks with the buyer as the low account of the line.
+        testPurchase(
+            with,
+            Mode::buyOffer,
+            1.02,
+            500,
+            false,
+            tecINSUFFICIENT_FUNDS,
+            1000,
+            false);
+        testPurchase(
+            with, Mode::buyOffer, 1.02, 490, false, tesSUCCESS, 490, false);
+    }
+
+    void
     testBrokeredSaleToSelf(FeatureBitset features)
     {
         // There was a bug that if an account had...
@@ -8203,6 +8337,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
         testNftXxxOffers(features);
         testFixNFTokenNegOffer(features);
         testIOUWithTransferFee(features);
+        testIOUWithLockedBalance(features);
         testBrokeredSaleToSelf(features);
         testFixNFTokenRemint(features);
         testFeatMintWithOffer(features);

@@ -324,7 +324,33 @@ NFTokenAcceptOffer::pay(
             return ter;
     }
 
+    // Returns the given amount field of the sender's trust line, in the
+    // sender's terms, or zero if the line or the field is absent.
+    auto const lineAmount = [&](SField const& field) {
+        auto const line = view().read(keylet::line(from, amount.issue()));
+        if (!line || !line->isFieldPresent(field))
+            return amount.zeroed();
+        STAmount value = line->getFieldAmount(field);
+        if (from > amount.getIssuer())
+            value.negate();
+        return value;
+    };
+
+    // Read the locked balance before sending, because a payment that empties
+    // the trust line can delete it.
+    bool const checkLocked = view().rules().enabled(fixNFTokenAcceptFunds) &&
+        !amount.native() && from != amount.getIssuer();
+    STAmount const locked =
+        checkLocked ? lineAmount(sfLockedBalance) : amount.zeroed();
+
     auto const result = accountSend(view(), from, to, amount, j_);
+
+    // The sender also pays any IOU transfer fee, which preclaim does not
+    // include. What is left must still cover the locked balance. accountFunds
+    // can't tell, because it reports zero when the lock exceeds the balance.
+    if (isTesSuccess(result) && locked > beast::zero &&
+        lineAmount(sfBalance) < locked)
+        return tecINSUFFICIENT_FUNDS;
 
     // After this amendment, if any payment would cause a non-IOU-issuer to
     // have a negative balance, or an IOU-issuer to have a positive balance in
