@@ -53,6 +53,13 @@ OpenLedger::current() const
     return current_;
 }
 
+Rules
+OpenLedger::currentRules() const
+{
+    std::lock_guard lock(current_mutex_);
+    return current_->rules();
+}
+
 std::shared_ptr<OpenView const>
 OpenLedger::current_unsafe() const
 {
@@ -64,15 +71,24 @@ OpenLedger::modify(modify_type const& f)
 {
     std::lock_guard lock1(modify_mutex_);
     // Execute against a lightweight 4 KB overlay over *current_ so unchanged
-    // calls (e.g. terQUEUED, preclaim failures, fee misses) avoid the O(N)
-    // deep copy of current_'s tx and state maps.
+    // calls (e.g. terQUEUED, preclaim failures, fee misses) avoid any copy.
     OpenView overlay(same_ledger_overlay, *current_);
     auto const changed = f(overlay, j_);
     if (changed)
     {
+        std::unique_lock lock2(current_mutex_);
+        if (current_.use_count() == 1)
+        {
+            // No external reader holds a snapshot of *current_: apply the
+            // overlay delta in-place in O(B log N) instead of O(N) deep-copying
+            // the entire open ledger's txs_ and items_ maps on every batch.
+            overlay.apply(*current_);
+            return true;
+        }
+        lock2.unlock();
         auto next = std::make_shared<OpenView>(*current_);
         overlay.apply(*next);
-        std::lock_guard lock2(current_mutex_);
+        lock2.lock();
         current_ = std::move(next);
     }
     return changed;

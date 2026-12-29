@@ -1628,7 +1628,7 @@ NetworkOPsImp::transactionBatch()
 void
 NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 {
-    constexpr std::size_t maxApplyBatch = 256;
+    constexpr std::size_t maxApplyBatch = 1024;
     std::vector<TransactionStatus> submit_held;
     std::vector<TransactionStatus> transactions;
     auto const batchCount = std::min(mTransactions.size(), maxApplyBatch);
@@ -1655,8 +1655,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
         // OpenLedger::modify_mutex_ so cryptographic & structural checks do not
         // serialize RPC/P2P submit. TxQ::apply reuses these results when the
         // rules and flags still match.
-        auto const snapView = app_.openLedger().current();
-        Rules const snapRules = snapView->rules();
+        Rules const snapRules = app_.openLedger().currentRules();
         bool const fixCanonicalize = snapRules.enabled(fixSTAmountCanonicalize);
         bool const fixUnivNumber = snapRules.enabled(fixUniversalNumber);
         std::vector<std::optional<PreflightResult>> preflights(
@@ -1874,21 +1873,31 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 
         if (!pendingRelays.empty())
         {
-            auto const nowTs =
-                app_.timeKeeper().now().time_since_epoch().count();
-            for (auto const& pr : pendingRelays)
-            {
-                protocol::TMTransaction tx;
-                Serializer s;
+            // Dispatch P2P relay serialization off the single-threaded apply
+            // critical section so the next batch and waiting RPC callers can
+            // proceed immediately.
+            auto relays = std::make_shared<std::vector<PendingRelay>>(
+                std::move(pendingRelays));
+            m_job_queue.addJob(
+                jtBATCH,
+                "relayTransactionBatch",
+                [this, relays = std::move(relays)]() {
+                    auto const nowTs =
+                        app_.timeKeeper().now().time_since_epoch().count();
+                    for (auto const& pr : *relays)
+                    {
+                        protocol::TMTransaction tx;
+                        Serializer s;
 
-                pr.stx->add(s);
-                tx.set_rawtransaction(s.data(), s.size());
-                tx.set_status(protocol::tsCURRENT);
-                tx.set_receivetimestamp(nowTs);
-                tx.set_deferred(pr.deferred);
-                app_.overlay().relay(pr.id, tx, pr.toSkip);
-                app_.overlay().publishTxXUSH(s.slice(), pr.id);
-            }
+                        pr.stx->add(s);
+                        tx.set_rawtransaction(s.data(), s.size());
+                        tx.set_status(protocol::tsCURRENT);
+                        tx.set_receivetimestamp(nowTs);
+                        tx.set_deferred(pr.deferred);
+                        app_.overlay().relay(pr.id, tx, pr.toSkip);
+                        app_.overlay().publishTxXUSH(s.slice(), pr.id);
+                    }
+                });
         }
     }
 
@@ -3390,10 +3399,21 @@ NetworkOPsImp::pubProposedTransaction(
     if (hook::isEmittedTxn(*transaction))
         return;
 
-    MultiApiJson jvObj =
-        transJson(transaction, result, false, ledger, std::nullopt);
-
+    bool hasRT = false;
+    bool hasRTAcct = false;
     {
+        std::lock_guard sl(mSubLock);
+        hasRT = !mStreamMaps[sRTTransactions].empty();
+        hasRTAcct = !mSubRTAccount.empty();
+    }
+    if (!hasRT && !hasRTAcct)
+        return;
+
+    if (hasRT)
+    {
+        MultiApiJson jvObj =
+            transJson(transaction, result, false, ledger, std::nullopt);
+
         std::lock_guard sl(mSubLock);
 
         auto it = mStreamMaps[sRTTransactions].begin();
@@ -3415,7 +3435,8 @@ NetworkOPsImp::pubProposedTransaction(
         }
     }
 
-    pubProposedAccountTransaction(ledger, transaction, result);
+    if (hasRTAcct)
+        pubProposedAccountTransaction(ledger, transaction, result);
 }
 
 void
