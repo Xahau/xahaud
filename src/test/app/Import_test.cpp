@@ -25,6 +25,7 @@
 #include <xrpld/app/misc/AmendmentTable.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/ImportHelpers.h>
+#include <xrpld/app/tx/apply.h>
 #include <xrpld/app/tx/detail/Import.h>
 #include <xrpld/core/ConfigSections.h>
 #include <xrpld/ledger/Dir.h>
@@ -6684,6 +6685,7 @@ class Import_test : public beast::unit_test::suite
         using namespace test::jtx;
 
         auto const alice = Account("alice");
+        auto const bob = Account("bob");
         auto const carol = Account("carol");
 
         for (bool const hasRegularKey : {true, false})
@@ -6706,24 +6708,36 @@ class Import_test : public beast::unit_test::suite
 
                     // make room for the credit in the ledger header
                     env(noop(Account("masterpassphrase")), fee(10'000'000'000));
-                    env.fund(XRP(1000), alice, carol);
+                    env.fund(XRP(1000), alice, bob, carol);
                     env.close();
                     if (hasRegularKey)
-                        env(regkey(alice, carol));
+                        env(regkey(alice, bob));
                     if (hasSigners)
-                        env(signers(alice, 1, {{carol, 1}}));
+                        env(signers(alice, 2, {{bob, 1}, {carol, 1}}));
                     env(fset(alice, asfDisableMaster), sig(alice));
                     env.close();
 
-                    env(import::import(
-                            alice,
-                            import::loadXpop(
-                                removeRegularKey
-                                    ? ImportTCSetRegularKey::w_seed_empty
-                                    : ImportTCSignerListSet::w_seed_empty)),
-                        sig(alice),
-                        fee(feeDrops * 10),
-                        ter(tesSUCCESS));
+                    // signed with a current key, as the import requires
+                    if (hasRegularKey)
+                        env(import::import(
+                                alice,
+                                import::loadXpop(
+                                    removeRegularKey
+                                        ? ImportTCSetRegularKey::
+                                              w_regular_key_empty
+                                        : ImportTCSignerListSet::
+                                              w_regular_key_empty)),
+                            sig(bob),
+                            fee(feeDrops * 10),
+                            ter(tesSUCCESS));
+                    else
+                        env(import::import(
+                                alice,
+                                import::loadXpop(
+                                    ImportTCSignerListSet::w_signers_empty)),
+                            msig(bob, carol),
+                            fee(feeDrops * 30),
+                            ter(tesSUCCESS));
                     env.close();
 
                     // the last key is kept, any other is removed
@@ -6739,6 +6753,351 @@ class Import_test : public beast::unit_test::suite
                         (removeRegularKey ? hasSigners : kept));
                 }
             }
+        }
+    }
+
+    void
+    testImportSigner(FeatureBitset features)
+    {
+        testcase("import signer");
+
+        using namespace test::jtx;
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        Account const dave{"dave"};
+        Account const elsa{"elsa"};
+
+        // make room in the ledger header for what the imports create
+        auto const burnHeader = [](Env& env) {
+            env(noop(Account("masterpassphrase")), fee(10'000'000'000));
+            env.close();
+        };
+        // the signature of an import made with the given keys
+        enum class Signer { master, regular, multi };
+        auto const submit = [&](Env& env,
+                                std::string const& xpop,
+                                Signer signer,
+                                TER const& expected) {
+            auto const baseFee = env.current()->fees().base * 10;
+            auto const tx = import::import(alice, import::loadXpop(xpop));
+            if (signer == Signer::multi)
+                env(tx, msig(bob, carol), fee(3 * baseFee), ter(expected));
+            else
+                env(tx,
+                    sig(signer == Signer::master ? alice : bob),
+                    fee(baseFee),
+                    ter(expected));
+            env.close();
+        };
+        auto const regularKey = [&](Env& env) -> std::optional<AccountID> {
+            return (*env.le(alice))[~sfRegularKey];
+        };
+        auto const signerAccounts = [&](Env& env) {
+            std::set<AccountID> accounts;
+            if (auto const sle = env.le(keylet::signers(alice)))
+                for (auto const& entry : sle->getFieldArray(sfSignerEntries))
+                    accounts.insert(entry.getAccountID(sfAccount));
+            return accounts;
+        };
+
+        // The keys alice has here before the import
+        struct Keys
+        {
+            std::string name;
+            std::optional<Account> regular;
+            std::vector<signer> list;
+            std::uint32_t quorum = 0;
+        };
+        Keys const none{"no keys", {}, {}};
+        Keys const regularBob{"regular key bob", bob, {}};
+        Keys const regularDave{"regular key dave", dave, {}};
+        Keys const listBobCarol{
+            "signer list bob+carol", {}, {{bob, 1}, {carol, 1}}, 2};
+        Keys const listBobDave{
+            "signer list bob+dave", {}, {{bob, 1}, {dave, 1}}, 2};
+        Keys const listQuorum3{
+            "signer list of quorum 3",
+            {},
+            {{bob, 1}, {carol, 1}, {dave, 1}},
+            3};
+
+        // While the master key is enabled, any key of the source network can
+        // claim the account. Once it is disabled, only a key alice has here
+        // can.
+        struct Case
+        {
+            Signer signer;
+            Keys keys;
+            bool disableMaster;
+            TER expected;
+        };
+        std::vector<Case> const cases{
+            // the master key
+            {Signer::master, regularDave, false, tesSUCCESS},
+            {Signer::master, regularDave, true, tefMASTER_DISABLED},
+            // bob, as the regular key
+            {Signer::regular, none, false, tesSUCCESS},
+            {Signer::regular, regularBob, false, tesSUCCESS},
+            {Signer::regular, regularBob, true, tesSUCCESS},
+            {Signer::regular, regularDave, false, tesSUCCESS},
+            {Signer::regular, regularDave, true, tefBAD_AUTH},
+            {Signer::regular, listBobDave, false, tesSUCCESS},
+            {Signer::regular, listBobDave, true, tefBAD_AUTH},
+            // bob and carol, as signers
+            {Signer::multi, none, false, tesSUCCESS},
+            {Signer::multi, listBobCarol, false, tesSUCCESS},
+            {Signer::multi, listBobCarol, true, tesSUCCESS},
+            {Signer::multi, listBobDave, false, tesSUCCESS},
+            {Signer::multi, listBobDave, true, tefBAD_SIGNATURE},
+            {Signer::multi, listQuorum3, false, tesSUCCESS},
+            {Signer::multi, listQuorum3, true, tefBAD_QUORUM},
+            {Signer::multi, regularDave, false, tesSUCCESS},
+            {Signer::multi, regularDave, true, tefNOT_MULTI_SIGNING},
+        };
+
+        // What each fixture installs
+        struct Fixture
+        {
+            std::string const& xpop;
+            std::optional<AccountID> regular;
+            std::set<AccountID> list;
+        };
+        std::map<Signer, std::vector<Fixture>> const fixtures{
+            {Signer::master,
+             {{ImportTCSetRegularKey::w_seed, bob.id(), {}},
+              {ImportTCSignerListSet::w_seed, {}, {bob.id(), carol.id()}}}},
+            {Signer::regular,
+             {{ImportTCSetRegularKey::w_regular_key, carol.id(), {}},
+              {ImportTCSignerListSet::w_regular_key,
+               {},
+               {carol.id(), dave.id()}}}},
+            {Signer::multi,
+             {{ImportTCSetRegularKey::w_signers, dave.id(), {}},
+              {ImportTCSignerListSet::w_signers, {}, {dave.id(), elsa.id()}}}}};
+
+        for (auto const& c : cases)
+        {
+            for (auto const& fixture : fixtures.at(c.signer))
+            {
+                Env env{
+                    *this, network::makeNetworkVLConfig(21337, keys), features};
+                burnHeader(env);
+                env.fund(XRP(1000), alice, bob, carol, dave, elsa);
+                env.close();
+                if (c.keys.regular)
+                    env(regkey(alice, *c.keys.regular));
+                if (!c.keys.list.empty())
+                    env(signers(alice, c.keys.quorum, c.keys.list));
+                if (c.disableMaster)
+                    env(fset(alice, asfDisableMaster), sig(alice));
+                env.close();
+
+                auto const accountBefore = env.le(alice);
+                auto const listBefore = env.le(keylet::signers(alice));
+                auto const coinsBefore = env.current()->info().drops;
+
+                submit(env, fixture.xpop, c.signer, c.expected);
+
+                std::string const what = c.keys.name +
+                    (c.disableMaster ? ", master disabled" : "") +
+                    (fixture.regular ? ", SetRegularKey" : ", SignerListSet");
+
+                if (isTesSuccess(c.expected))
+                {
+                    if (fixture.regular)
+                        expect(regularKey(env) == fixture.regular, what);
+                    else
+                        expect(signerAccounts(env) == fixture.list, what);
+                    continue;
+                }
+
+                // a refused import leaves the keys, balance, Sequence and
+                // ImportSequence as they were
+                auto const listAfter = env.le(keylet::signers(alice));
+                expect(*env.le(alice) == *accountBefore, what);
+                expect(!listAfter == !listBefore, what);
+                if (listAfter && listBefore)
+                    expect(*listAfter == *listBefore, what);
+                expect(env.current()->info().drops == coinsBefore, what);
+            }
+        }
+
+        // An account created by an import: the first import is not checked, the
+        // following ones are, so the order of a migration matters. bob is the
+        // regular key on the source network.
+        auto const createAccount =
+            [&](Env& env, std::string const& xpop, Account const& signer) {
+                burnHeader(env);
+                env.fund(XRP(1000), bob, carol, dave);
+                env.memoize(alice);
+                env.close();
+                Json::Value tx = import::import(alice, import::loadXpop(xpop));
+                tx[jss::Sequence] = 0;
+                tx[jss::Fee] = 0;
+                env(tx, sig(signer), ter(tesSUCCESS));
+                env.close();
+            };
+
+        // signer list first: bob is not a key here, so bob cannot import more
+        {
+            Env env{*this, network::makeNetworkVLConfig(21337, keys), features};
+            createAccount(env, ImportTCSignerListSet::w_regular_key, bob);
+            BEAST_EXPECT(env.le(alice)->isFlag(lsfDisableMaster));
+            BEAST_EXPECT(
+                (signerAccounts(env) ==
+                 std::set<AccountID>{carol.id(), dave.id()}));
+
+            submit(
+                env,
+                ImportTCSetRegularKey::w_regular_key,
+                Signer::regular,
+                tefBAD_AUTH);
+            BEAST_EXPECT(!regularKey(env));
+        }
+
+        // regular key first: bob is a key here and can import the signer list
+        {
+            Env env{*this, network::makeNetworkVLConfig(21337, keys), features};
+            createAccount(env, ImportTCSetRegularKey::w_seed, alice);
+            BEAST_EXPECT(regularKey(env) == bob.id());
+            env(noop(alice), sig(bob));
+            env(fset(alice, asfDisableMaster), sig(alice));
+            env.close();
+
+            submit(
+                env,
+                ImportTCSignerListSet::w_regular_key,
+                Signer::regular,
+                tesSUCCESS);
+            BEAST_EXPECT(
+                (signerAccounts(env) ==
+                 std::set<AccountID>{carol.id(), dave.id()}));
+        }
+    }
+
+    void
+    testImportFee(FeatureBitset features)
+    {
+        testcase("import fee");
+
+        using namespace test::jtx;
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        Account const dave{"dave"};
+
+        for (bool const multi : {false, true})
+        {
+            for (bool const disableMaster : {false, true})
+            {
+                // whether the signer has a key of alice here
+                for (bool const current : {false, true})
+                {
+                    // 0: the required fee, 1: a drop more, 2: most of the
+                    // balance, 3: more than the balance, in a closed ledger
+                    for (int const amount : {0, 1, 2, 3})
+                    {
+                        Env env{
+                            *this,
+                            network::makeNetworkVLConfig(21337, keys),
+                            features};
+                        env(noop(Account("masterpassphrase")),
+                            fee(10'000'000'000));
+                        env.fund(XRP(1000), alice, bob, carol, dave);
+                        env.close();
+                        if (!current)
+                            env(regkey(alice, dave));
+                        else if (multi)
+                            env(signers(alice, 2, {{bob, 1}, {carol, 1}}));
+                        else
+                            env(regkey(alice, bob));
+                        if (disableMaster)
+                            env(fset(alice, asfDisableMaster), sig(alice));
+                        env.close();
+
+                        XRPAmount const required =
+                            env.current()->fees().base * (multi ? 30 : 10);
+                        XRPAmount const paid = amount == 0 ? required
+                            : amount == 1 ? required + XRPAmount{1}
+                            : amount == 2 ? XRP(900).value().xrp()
+                                          : XRP(2000).value().xrp();
+
+                        auto const xpop = import::loadXpop(
+                            multi ? ImportTCAccountSet::w_signers
+                                  : ImportTCAccountSet::w_regular_key);
+                        auto const tx = import::import(alice, xpop);
+                        auto const refused = multi ? TER{tefNOT_MULTI_SIGNING}
+                                                   : TER{tefBAD_AUTH};
+                        bool const refuse = !current && amount > 0;
+
+                        auto const before = env.le(alice);
+
+                        if (amount == 3)
+                        {
+                            // a closed ledger claims what balance there is
+                            auto const jt = multi
+                                ? env.jt(tx, msig(bob, carol), fee(paid))
+                                : env.jt(tx, sig(bob), fee(paid));
+                            auto const parent =
+                                env.app().getLedgerMaster().getClosedLedger();
+                            auto const next = std::make_shared<Ledger>(
+                                *parent, env.app().timeKeeper().closeTime());
+                            OpenView accum(&*next);
+                            auto const result = ripple::apply(
+                                env.app(),
+                                accum,
+                                *jt.stx,
+                                tapNONE,
+                                env.journal);
+                            BEAST_EXPECT(
+                                result.ter ==
+                                (refuse ? refused : TER{tecINSUFF_FEE}));
+                            BEAST_EXPECT(result.applied == !refuse);
+                            auto const balance =
+                                accum.read(keylet::account(alice))
+                                    ->getFieldAmount(sfBalance);
+                            BEAST_EXPECT(
+                                balance ==
+                                (refuse ? before->getFieldAmount(sfBalance)
+                                        : STAmount{0}));
+                            continue;
+                        }
+
+                        auto const expected =
+                            refuse ? refused : TER{tesSUCCESS};
+                        if (multi)
+                            env(tx, msig(bob, carol), fee(paid), ter(expected));
+                        else
+                            env(tx, sig(bob), fee(paid), ter(expected));
+                        env.close();
+
+                        if (refuse)
+                            BEAST_EXPECT(*env.le(alice) == *before);
+                        else
+                            BEAST_EXPECT(env.le(alice)->isFieldPresent(
+                                sfImportSequence));
+                    }
+                }
+            }
+        }
+
+        // the limit applies to a claim as well
+        {
+            Env env{*this, network::makeNetworkVLConfig(21337, keys), features};
+            env(noop(Account("masterpassphrase")), fee(10'000'000'000));
+            env.fund(XRP(1000), alice, bob, carol);
+            env.close();
+            XRPAmount const required = env.current()->fees().base * 10;
+            auto const tx = import::import(
+                alice, import::loadXpop(ImportTCSetRegularKey::w_regular_key));
+            env(tx, sig(bob), fee(XRP(900)), ter(tefBAD_AUTH));
+            env(tx, sig(bob), fee(required), ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(
+                env.le(alice)->getAccountID(sfRegularKey) == carol.id());
         }
     }
 
@@ -7337,6 +7696,8 @@ public:
         testKeylessAccount(features - fixImportKeying);
         testKeyRemoval(features);
         testKeyRemoval(features - fixImportKeying);
+        testImportSigner(features);
+        testImportFee(features);
         testGetVLWindow(features);
         testVLWindowClock(features);
         testInnerResult(features);

@@ -869,8 +869,19 @@ hook::setHookState(
     ripple::uint256 const& key,
     ripple::Slice const& data)
 {
-    auto& view = applyCtx.view();
-    auto j = applyCtx.app.journal("View");
+    return setHookState(
+        applyCtx.view(), applyCtx.app.journal("View"), acc, ns, key, data);
+}
+
+TER
+hook::setHookState(
+    ripple::ApplyView& view,
+    beast::Journal const& j,
+    ripple::AccountID const& acc,
+    ripple::uint256 const& ns,
+    ripple::uint256 const& key,
+    ripple::Slice const& data)
+{
     auto const sleAccount = view.peek(ripple::keylet::account(acc));
 
     if (!sleAccount)
@@ -1412,6 +1423,18 @@ hook::finalizeHookState(
     ripple::uint256 const& txnID,
     std::set<ripple::AccountID>* written)
 {
+    return finalizeHookState(
+        stateMap, applyCtx, applyCtx.view(), txnID, written);
+}
+
+ripple::TER
+hook::finalizeHookState(
+    HookStateMap const& stateMap,
+    ripple::ApplyContext& applyCtx,
+    ripple::ApplyView& view,
+    ripple::uint256 const& txnID,
+    std::set<ripple::AccountID>* written)
+{
     auto const& j = applyCtx.app.journal("View");
     uint16_t changeCount = 0;
 
@@ -1445,10 +1468,9 @@ hook::finalizeHookState(
                     // deleting an entry that does not exist leaves the
                     // ledger unchanged, so it does not count as a write
                     bool const changesLedger = !written || !blob.empty() ||
-                        applyCtx.view().exists(
-                            ripple::keylet::hookState(acc, key, ns));
+                        view.exists(ripple::keylet::hookState(acc, key, ns));
 
-                    TER result = setHookState(applyCtx, acc, ns, key, slice);
+                    TER result = setHookState(view, j, acc, ns, key, slice);
 
                     if (!isTesSuccess(result))
                     {

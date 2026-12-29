@@ -373,9 +373,7 @@ accountHolds(
 
             // rounded down, so that spending it cannot reach the lock
             STAmount const spendableBalance =
-                view.rules().enabled(fixEscrowLockedBalance)
-                ? addRounded(amount, -lockedBalance, Number::downward)
-                : amount - lockedBalance;
+                addRounded(amount, -lockedBalance, Number::downward);
 
             // RH NOTE: this is defensively programmed, it should never fire
             // if something bad does happen the trustline acts as a frozen line.

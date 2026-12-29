@@ -2062,10 +2062,6 @@ ValidLockedBalance::finalize(
     if (!view.rules().enabled(fixIOULockedBalanceInvariant))
         return true;
 
-    // before fixEscrowLockedBalance only the last line visited is checked
-    if (!view.rules().enabled(fixEscrowLockedBalance) && lines_.size() > 1)
-        lines_.erase(lines_.begin(), lines_.end() - 1);
-
     for (auto const& [locked, balance] : lines_)
     {
         if ((!locked.negative() && locked > balance) ||

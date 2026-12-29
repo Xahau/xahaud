@@ -498,7 +498,7 @@ holdsOnlyLockedBalance(
     Currency const& currency,
     STAmount const& spendable)
 {
-    if (spendable.signum() > 0 || !sb.rules().enabled(fixEscrowLockedBalance))
+    if (spendable.signum() > 0)
         return false;
 
     auto const sle = sb.read(keylet::line(src, dst, currency));

@@ -263,6 +263,16 @@ setHookState(
     ripple::uint256 const& key,
     ripple::Slice const& data);
 
+// as above, writing to `view` instead of the view of an ApplyContext
+ripple::TER
+setHookState(
+    ripple::ApplyView& view,
+    beast::Journal const& j,
+    ripple::AccountID const& acc,
+    ripple::uint256 const& ns,
+    ripple::uint256 const& key,
+    ripple::Slice const& data);
+
 // write hook execution metadata and remove emitted transaction ledger entries
 ripple::TER
 finalizeHookResult(
@@ -278,6 +288,18 @@ ripple::TER
 finalizeHookState(
     HookStateMap const&,
     ripple::ApplyContext&,
+    ripple::uint256 const&,
+    std::set<ripple::AccountID>* written = nullptr);
+
+// As above, writing to `view` instead of the view of the ApplyContext. It
+// stops at the first entry the ledger refuses and leaves the entries before
+// it written, so a caller that cannot afford half a state map passes a
+// Sandbox here and applies it only if this returns tesSUCCESS.
+ripple::TER
+finalizeHookState(
+    HookStateMap const&,
+    ripple::ApplyContext&,
+    ripple::ApplyView& view,
     ripple::uint256 const&,
     std::set<ripple::AccountID>* written = nullptr);
 

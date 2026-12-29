@@ -810,6 +810,14 @@ Change::activateXahauGenesis()
         int hookCount = 0;
         uint32_t hookReserve = 0;
 
+        // The genesis hooks are fixed bytecode compiled into the server, and
+        // one of them declares a local that is not an integer. Exempt them from
+        // the float rule (fixHookFloatDeterminism), or a network that starts
+        // with it enabled would get no governance or reward hook.
+        auto const guardRules =
+            hook_api::getGuardRulesVersion(ctx_.view().rules()) &
+            ~static_cast<std::uint64_t>(hook_api::GuardRuleNoFloat);
+
         for (auto const& [hookOn, wasmBytes, params] : genesis_hooks)
         {
             std::ostringstream loggerStream;
@@ -818,7 +826,7 @@ Change::activateXahauGenesis()
                 loggerStream,
                 "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
                 hook_api::getImportWhitelist(ctx_.view().rules()),
-                hook_api::getGuardRulesVersion(ctx_.view().rules()));
+                guardRules);
 
             if (!result)
             {

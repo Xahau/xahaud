@@ -602,16 +602,13 @@ isTrustDefault(
 
 /** Add two issued amounts, rounding the result in the given direction.
 
-    With fixEscrowLockedBalance, sfLockedBalance is rounded up and whatever is
-    released from it, or may be spent beside it, is rounded down. The locked
-    balance therefore never falls below the total of the escrows and payment
-    channels it backs, and cannot reach zero while one of them holds value.
+    sfLockedBalance is rounded up and whatever is released from it, or may be
+    spent beside it, is rounded down. The locked balance therefore never falls
+    below the total of the escrows and payment channels it backs, and cannot
+    reach zero while one of them holds value.
 */
 inline STAmount
-addRounded(
-    STAmount const& lhs,
-    STAmount const& rhs,
-    Number::rounding_mode mode)
+addRounded(STAmount const& lhs, STAmount const& rhs, Number::rounding_mode mode)
 {
     NumberRoundModeGuard const guard{mode};
     Number const sum = static_cast<Number>(lhs) + static_cast<Number>(rhs);
@@ -663,11 +660,8 @@ trustAdjustLockedBalance(
         high ? sleLine->getFieldAmount(sfHighLimit).getIssuer()
              : lowLimit.getIssuer()};
 
-    bool const fixLocked = view.rules().enabled(fixEscrowLockedBalance);
-
     // adding to an existing channel locks without changing the count
-    bool const locking =
-        deltaLockCount == 1 || (fixLocked && deltaAmt > beast::zero);
+    bool const locking = deltaLockCount == 1 || deltaAmt > beast::zero;
 
     // check for freezes & auth
     {
@@ -689,20 +683,18 @@ trustAdjustLockedBalance(
     // pull the TL balance from the account's perspective
     STAmount balance = high ? -(*sleLine)[sfBalance] : (*sleLine)[sfBalance];
 
-    // With fixEscrowLockedBalance a release is allowed whatever the balance, it
-    // moves no tokens. Before the amendment a payment could draw a locked
-    // balance down to zero or below.
-    bool const needsBalance = !fixLocked || locking;
+    // A release is allowed whatever the balance, it moves no tokens. A payment
+    // used to be able to draw a locked balance down to zero or below.
 
     // this would mean somehow the issuer is trying to lock balance
-    if (balance < beast::zero && needsBalance)
+    if (balance < beast::zero && locking)
         return tecINTERNAL;
 
     if (deltaAmt == beast::zero)
         return tesSUCCESS;
 
     // can't lock or unlock a zero balance
-    if (balance == beast::zero && needsBalance)
+    if (balance == beast::zero && locking)
     {
         JLOG(j.trace()) << "trustAdjustLockedBalance failed, zero balance";
         return tecUNFUNDED_PAYMENT;
@@ -718,14 +710,13 @@ trustAdjustLockedBalance(
         priorLockCount = sleLine->getFieldU32(sfLockCount);
 
     uint32_t finalLockCount = priorLockCount + deltaLockCount;
-    STAmount finalLockedBalance = fixLocked
-        ? addRounded(priorLockedBalance, deltaAmt, Number::upward)
-        : priorLockedBalance + deltaAmt;
+    STAmount finalLockedBalance =
+        addRounded(priorLockedBalance, deltaAmt, Number::upward);
 
-    if (fixLocked && !locking)
+    if (!locking)
     {
         // A release must not fail because the stored lock or count fell short
-        // before the amendment, so both stop at zero.
+        // in the past, so both stop at zero.
         if (deltaLockCount < 0 && priorLockCount == 0)
             finalLockCount = 0;
         if (finalLockedBalance < beast::zero)
@@ -740,7 +731,7 @@ trustAdjustLockedBalance(
 
         // rounding up can by itself push the lock above the balance when the
         // amounts are too far apart, so report the precision loss first
-        if (fixLocked && precisionLoss)
+        if (precisionLoss)
             return tecPRECISION_LOSS;
 
         if (finalLockedBalance > balance)
@@ -754,18 +745,15 @@ trustAdjustLockedBalance(
         if (finalLockedBalance < beast::zero)
             return tecINTERNAL;
 
-        if (precisionLoss)
-            return tecPRECISION_LOSS;
-
         // sanity check possible overflows on the lock counter
         if ((deltaLockCount > 0 && priorLockCount > finalLockCount) ||
             (deltaLockCount < 0 && priorLockCount < finalLockCount) ||
             (deltaLockCount == 0 && priorLockCount != finalLockCount))
             return tecOVERSIZE;
 
-        // The channel being added to may have lost its lock before the
-        // amendment. Count it again, or the tokens would not be locked.
-        if (fixLocked && finalLockCount == 0)
+        // The channel being added to may have lost its lock in the past.
+        // Count it again, or the tokens would not be locked.
+        if (finalLockCount == 0)
             finalLockCount = 1;
     }
 
@@ -804,8 +792,8 @@ trustAdjustLockedBalance(
     If parties contains more than 1 entry then any party with noRipple
     on issuer side is a bar to xfer.
     If lockedSource is set, it is the party whose already locked balance is
-    being delivered. With fixLockedTransferFreeze only the issuer's freeze
-    flags are a bar for that party, not the flags set on its own side.
+    being delivered. Only the issuer's freeze flags are a bar for that party,
+    not the flags set on its own side.
 */
 template <class V>
 [[nodiscard]] TER
@@ -865,9 +853,8 @@ trustTransferAllowed(
         // isDeepFrozen considers the flags on both sides of the line. A deep
         // freeze by the issuer always comes with a regular freeze, so for the
         // locked source it is still caught by the issuer freeze check below.
-        bool const skipDeepFreeze = lockHandling == lhUNLOCKING_RETURN ||
-            (lockedSource == p &&
-             view.rules().enabled(fixLockedTransferFreeze));
+        bool const skipDeepFreeze =
+            lockHandling == lhUNLOCKING_RETURN || lockedSource == p;
 
         if (!skipDeepFreeze &&
             isDeepFrozen(view, p, issue.currency, issue.account))
@@ -1087,20 +1074,10 @@ trustTransferLockedBalance(
         if (!sleSrcLine)
             return tecNO_LINE;
 
-        // With fixEscrowLockedBalance a lock that fell short before the
-        // amendment does not block the transfer, as long as the tokens are
-        // still in the line's balance.
-        bool const fixLocked = view.rules().enabled(fixEscrowLockedBalance);
+        // A lock that fell short in the past does not block the transfer, as
+        // long as the tokens are still in the line's balance.
         bool const hasLock = sleSrcLine->isFieldPresent(sfLockedBalance) &&
             sleSrcLine->isFieldPresent(sfLockCount);
-
-        // can't transfer a locked balance that does not exist
-        if (!hasLock && !fixLocked)
-        {
-            JLOG(j.trace()) << "trustTransferLockedBalance could not find "
-                               "sfLockedBalance/sfLockCount on source line";
-            return tecINSUFFICIENT_FUNDS;
-        }
 
         // decrement source balance
         {
@@ -1117,7 +1094,7 @@ trustTransferLockedBalance(
             }
 
             // check they have sufficient funds
-            if (amount > (fixLocked ? priorBalance : priorLockedBalance))
+            if (amount > priorBalance)
             {
                 JLOG(j.trace())
                     << "trustTransferLockedBalance insufficient funds: "
@@ -1129,27 +1106,21 @@ trustTransferLockedBalance(
 
             // both are rounded the same way, so that the balance continues to
             // cover the lock
-            STAmount finalBalance = fixLocked
-                ? addRounded(priorBalance, -amount, Number::upward)
-                : priorBalance - amount;
+            STAmount finalBalance =
+                addRounded(priorBalance, -amount, Number::upward);
 
-            STAmount finalLockedBalance = fixLocked
-                ? addRounded(priorLockedBalance, -amount, Number::upward)
-                : priorLockedBalance - amount;
+            STAmount finalLockedBalance =
+                addRounded(priorLockedBalance, -amount, Number::upward);
 
             uint32_t finalLockCount = priorLockCount + deltaLockCount;
 
-            if (fixLocked)
-            {
-                if (deltaLockCount < 0 && priorLockCount == 0)
-                    finalLockCount = 0;
-                if (finalLockedBalance < beast::zero)
-                    finalLockedBalance = beast::zero;
-            }
+            if (deltaLockCount < 0 && priorLockCount == 0)
+                finalLockCount = 0;
+            if (finalLockedBalance < beast::zero)
+                finalLockedBalance = beast::zero;
 
             // check if there is significant precision loss
-            if (!isAddable(priorBalance, amount) ||
-                (!fixLocked && !isAddable(priorLockedBalance, amount)))
+            if (!isAddable(priorBalance, amount))
                 return tecPRECISION_LOSS;
 
             // sanity check possible overflows on the lock counter

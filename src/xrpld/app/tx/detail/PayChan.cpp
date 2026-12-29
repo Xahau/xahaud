@@ -117,8 +117,8 @@ namespace ripple {
 
 /** The earliest time a channel may expire if its owner asks to close it now.
 
-    With fixPayChanSettleDelay a sum that does not fit in 32 bits is capped at
-    the largest representable time.
+    A sum that does not fit in 32 bits is capped at the largest representable
+    time.
 */
 static std::uint32_t
 settleTime(ReadView const& view, std::uint32_t settleDelay)
@@ -127,8 +127,7 @@ settleTime(ReadView const& view, std::uint32_t settleDelay)
         view.info().parentCloseTime.time_since_epoch().count();
     constexpr auto maxTime = std::numeric_limits<std::uint32_t>::max();
 
-    if (view.rules().enabled(fixPayChanSettleDelay) &&
-        settleDelay > maxTime - closeTime)
+    if (settleDelay > maxTime - closeTime)
         return maxTime;
 
     return closeTime + settleDelay;
@@ -143,7 +142,7 @@ closeChannel(
 {
     AccountID const src = (*slep)[sfAccount];
     STAmount amount = (*slep)[sfAmount] - (*slep)[sfBalance];
-    if (!isXRP(amount) && view.rules().enabled(fixEscrowLockedBalance))
+    if (!isXRP(amount))
         amount = addRounded(
             (*slep)[sfAmount], -(*slep)[sfBalance], Number::downward);
 
@@ -516,13 +515,12 @@ PayChanFund::doApply()
     auto const txAccount = ctx_.tx[sfAccount];
     auto const expiration = (*slep)[~sfExpiration];
     bool const isIssuer = amount.getIssuer() == txAccount;
-    bool const fixLocked = ctx_.view().rules().enabled(fixEscrowLockedBalance);
 
-    // With fixEscrowLockedBalance sfLockCount is the number of escrows and
-    // channels that hold value, so only refilling an empty channel adds one.
+    // sfLockCount is the number of escrows and channels that hold value, so
+    // only refilling an empty channel adds one.
     bool const channelEmpty =
         slep->getFieldAmount(sfAmount) == slep->getFieldAmount(sfBalance);
-    int const deltaLockCount = fixLocked && !channelEmpty ? 0 : 1;
+    int const deltaLockCount = channelEmpty ? 1 : 0;
 
     // Funds can only be added in the asset the channel holds.
     // The check further down is skipped when the sender issues the amount
@@ -644,9 +642,8 @@ PayChanFund::doApply()
             // large to record a top-up that the trust line can still lock.
             // Closing the channel would then not release those tokens.
             if (STAmount const chanFunds = slep->getFieldAmount(sfAmount);
-                fixLocked &&
-                (!isAddable(chanFunds, amount) ||
-                 addRounded(chanFunds, amount, Number::downward) == chanFunds))
+                !isAddable(chanFunds, amount) ||
+                addRounded(chanFunds, amount, Number::downward) == chanFunds)
                 return tecPRECISION_LOSS;
 
             TER const result = trustAdjustLockedBalance(
@@ -667,7 +664,7 @@ PayChanFund::doApply()
     }
 
     // an issued amount must not be recorded as more than was locked for it
-    if (fixLocked && !isXRP(amount))
+    if (!isXRP(amount))
         (*slep)[sfAmount] =
             addRounded((*slep)[sfAmount], amount, Number::downward);
     else
@@ -864,9 +861,7 @@ PayChanClaim::doApply()
         }
 
         (*slep)[sfBalance] = ctx_.tx[sfBalance];
-        bool const fixLocked =
-            ctx_.view().rules().enabled(fixEscrowLockedBalance);
-        STAmount const reqDelta = fixLocked && !isXRP(reqBalance)
+        STAmount const reqDelta = !isXRP(reqBalance)
             ? addRounded(reqBalance, -chanBalance, Number::downward)
             : reqBalance - chanBalance;
         XRPL_ASSERT(
@@ -904,7 +899,7 @@ PayChanClaim::doApply()
                 sled,
                 reqDelta,
                 // a fully claimed channel no longer holds value
-                fixLocked && reqBalance == chanFunds ? -1 : 0,
+                reqBalance == chanFunds ? -1 : 0,
                 lockedRate,
                 ctx_.journal,
                 WetRun);

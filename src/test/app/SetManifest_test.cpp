@@ -1231,16 +1231,13 @@ struct SetManifest_test : public beast::unit_test::suite
     /** The account's own hooks do not execute on its manifest.
 
         The transaction's authority is the manifest's, and only a stored
-        manifest sequence keeps it from applying twice, so with
-        fixManifestHooks it does not depend on the account's hook chain.
+        manifest sequence keeps it from applying twice, so it does
+        not depend on the account's hook chain.
     */
     void
     testAccountHooks(FeatureBitset features)
     {
-        bool const fixed = features[fixManifestHooks];
-        testcase(
-            std::string("account hooks, fixManifestHooks ") +
-            (fixed ? "on" : "off"));
+        testcase("account hooks");
         using namespace jtx;
 
         // (module
@@ -1295,22 +1292,15 @@ struct SetManifest_test : public beast::unit_test::suite
                 .xrp();
         };
 
-        // The hook chain is charged for only if it executes.
+        // The hook chain does not execute, so it is not charged for.
         auto const hookedFee = calculateBaseFee(*env.current(), *tx);
-        BEAST_EXPECT(fixed ? hookedFee == baseFee : hookedFee > baseFee);
+        BEAST_EXPECT(hookedFee == baseFee);
 
         auto const before = balance();
         auto const first = engineResult(submit(env, manifest));
         env.close();
         auto const after = balance();
         BEAST_EXPECT(after == before - manifestFee);
-
-        if (!fixed)
-        {
-            BEAST_EXPECT(first == "tecHOOK_REJECTED");
-            BEAST_EXPECT(!env.le(keylet::manifest(master.pk())));
-            return;
-        }
 
         // Applied, once.
         BEAST_EXPECT(first == "tesSUCCESS");
@@ -1326,21 +1316,17 @@ struct SetManifest_test : public beast::unit_test::suite
         env(noop(master), fee(XRP(1)), ter(tecHOOK_REJECTED));
     }
 
-    /** With fixManifestOnePerLedger a master key gets one manifest per ledger,
-        open or closed, plus a revocation. */
+    /** A master key gets one manifest per ledger, open or closed, plus a
+        revocation. */
     void
     testOnePerLedger(FeatureBitset features)
     {
-        bool const fixed = features[fixManifestOnePerLedger];
-        testcase(
-            std::string("one per ledger, fixManifestOnePerLedger ") +
-            (fixed ? "on" : "off"));
+        testcase("one per ledger");
         using namespace jtx;
 
         Env env{*this, makeConfig(), features};
         auto const revoke = std::numeric_limits<std::uint32_t>::max();
-        TER const second =
-            fixed ? TER{telMANIFEST_ONE_PER_LEDGER} : TER{tesSUCCESS};
+        TER const second = telMANIFEST_ONE_PER_LEDGER;
 
         auto const master = Account("master", KeyType::ed25519);
         auto const other = Account("other", KeyType::ed25519);
@@ -1402,7 +1388,7 @@ struct SetManifest_test : public beast::unit_test::suite
 
         BEAST_EXPECT(applyClosed(2) == tesSUCCESS);
         BEAST_EXPECT(applyClosed(3) == second);
-        BEAST_EXPECT(storedSeq() == (fixed ? 2u : 3u));
+        BEAST_EXPECT(storedSeq() == 2u);
         BEAST_EXPECT(applyClosed(revoke) == tesSUCCESS);
         BEAST_EXPECT(storedSeq() == revoke);
     }
@@ -1451,9 +1437,7 @@ public:
         testGossipSelection(sa);
         testLedgerOutranksGossip(sa);
         testDirectory(sa);
-        testAccountHooks(sa - fixManifestHooks);
         testAccountHooks(sa);
-        testOnePerLedger(sa - fixManifestOnePerLedger);
         testOnePerLedger(sa);
         testDisabled(sa);
     }

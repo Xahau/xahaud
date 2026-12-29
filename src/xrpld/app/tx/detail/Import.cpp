@@ -955,6 +955,39 @@ Import::preflight(PreflightContext const& ctx)
     return tesSUCCESS;
 }
 
+NotTEC
+Import::checkCurrentSigner(PreclaimContext const& ctx)
+{
+    return ctx.tx.getSigningPubKey().empty() ? checkMultiSign(ctx)
+                                             : checkSingleSign(ctx);
+}
+
+TER
+Import::checkFee(PreclaimContext const& ctx, XRPAmount baseFee)
+{
+    // A key that is only accepted on the source network may import, but the
+    // Fee is paid by the account here. Without a signature this ledger accepts
+    // for the account, no more than the required fee may be spent, or such a
+    // key could burn the balance. This comes before the balance check, as
+    // tecINSUFF_FEE claims whatever balance there is.
+    //
+    // The limit is the fee before load scaling: load is local to a server, and
+    // this must have the same result on all of them.
+    if (auto const fee = ctx.tx[sfFee]; fee.native() && fee.xrp() > baseFee &&
+        ctx.view.exists(keylet::account(ctx.tx[sfAccount])))
+    {
+        if (auto const result = checkCurrentSigner(ctx); !isTesSuccess(result))
+        {
+            JLOG(ctx.j.warn()) << "Import: fee above " << to_string(baseFee)
+                               << " not signed by a current key of "
+                               << ctx.tx[sfAccount] << ", bailing.";
+            return result;
+        }
+    }
+
+    return Transactor::checkFee(ctx, baseFee);
+}
+
 TER
 Import::preclaim(PreclaimContext const& ctx)
 {
@@ -1061,6 +1094,32 @@ Import::preclaim(PreclaimContext const& ctx)
                 << ctx.tx[sfAccount] << ", bailing.";
             return tefIMPORT_BLACKHOLED;
         } while (0);
+    }
+
+    // checkSign() passes every Import, and preflight only requires the outer
+    // and inner transactions to use the same keys. That is deliberate: whoever
+    // controls an account on the source network can claim the same account here
+    // by importing its keys, also over keys that were set here.
+    //
+    // Disabling the master key here ends that. From then on, only a signature
+    // this ledger would accept for any other transaction may change the
+    // account's keys: the regular key, or a quorum of the signer list. Else a
+    // key that was replaced here, but is still accepted on the source network,
+    // could take the account back. An account that has neither has no such key,
+    // so there is nothing to check against.
+    if ((tt == ttSIGNER_LIST_SET || tt == ttREGULAR_KEY_SET) && sle &&
+        sle->isFlag(lsfDisableMaster) &&
+        (sle->isFieldPresent(sfRegularKey) ||
+         ctx.view.exists(keylet::signers(ctx.tx[sfAccount]))))
+    {
+        auto const result = checkCurrentSigner(ctx);
+        if (!isTesSuccess(result))
+        {
+            JLOG(ctx.j.warn())
+                << "Import: key import not signed by a current key of "
+                << ctx.tx[sfAccount] << ", bailing.";
+            return result;
+        }
     }
 
     if (sle && sle->isFieldPresent(sfImportSequence))

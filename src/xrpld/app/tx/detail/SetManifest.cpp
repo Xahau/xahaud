@@ -279,8 +279,7 @@ SetManifest::preclaim(PreclaimContext const& ctx)
             // manifest is good in a later ledger: here it is not relayed,
             // charged or included. A revocation is exempt. It is final, so
             // there can only be one, and it must not have to wait.
-            if (ctx.view.rules().enabled(fixManifestOnePerLedger) &&
-                !newManifest->revoked() &&
+            if (!newManifest->revoked() &&
                 sleOld->getFieldU32(sfPreviousTxnLgrSeq) == ctx.view.seq())
             {
                 JLOG(ctx.j.debug())

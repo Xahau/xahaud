@@ -614,61 +614,45 @@ struct PayChan_test : public beast::unit_test::suite
         using namespace jtx;
         using namespace std::literals::chrono_literals;
 
-        for (bool const withFix : {false, true})
-        {
-            FeatureBitset const amendments = withFix
-                ? features | fixPayChanSettleDelay
-                : features - fixPayChanSettleDelay;
-            Env env{*this, amendments};
-            auto const alice = Account("alice");
-            auto const bob = Account("bob");
-            env.fund(XRP(10000), alice, bob);
-            env.close();
+        Env env{*this, features};
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        env.fund(XRP(10000), alice, bob);
+        env.close();
 
-            std::uint32_t const maxTime =
-                std::numeric_limits<std::uint32_t>::max();
-            auto const pk = alice.pk();
-            auto const chan = channel(alice, bob, env.seq(alice));
-            env(paychan::create(
-                alice, bob, XRP(1000), NetClock::duration{maxTime}, pk));
-            env.close();
-            BEAST_EXPECT(channelExists(*env.current(), chan));
+        std::uint32_t const maxTime = std::numeric_limits<std::uint32_t>::max();
+        auto const pk = alice.pk();
+        auto const chan = channel(alice, bob, env.seq(alice));
+        env(paychan::create(
+            alice, bob, XRP(1000), NetClock::duration{maxTime}, pk));
+        env.close();
+        BEAST_EXPECT(channelExists(*env.current(), chan));
 
-            auto const parentCloseTime = env.current()->info().parentCloseTime;
-            std::uint32_t const closeTime =
-                parentCloseTime.time_since_epoch().count();
+        auto const parentCloseTime = env.current()->info().parentCloseTime;
 
-            // With the fix, the expiration cannot be earlier than the settle
-            // delay allows. Without it, the minimum wraps into the past.
-            TER const expected =
-                withFix ? TER{temBAD_EXPIRATION} : TER{tesSUCCESS};
-            env(paychan::fund(
-                    alice,
-                    chan,
-                    XRP(1),
-                    NetClock::time_point{parentCloseTime + 100s}),
-                ter(expected));
+        // the expiration cannot be earlier than the settle delay allows
+        env(paychan::fund(
+                alice,
+                chan,
+                XRP(1),
+                NetClock::time_point{parentCloseTime + 100s}),
+            ter(temBAD_EXPIRATION));
 
-            // When the owner closes, the expiration is capped at the largest
-            // representable time. Without the fix, it wraps into the past.
-            env(paychan::claim(alice, chan), txflags(tfClose));
-            std::int64_t const expiration = withFix ? maxTime : closeTime - 1;
-            BEAST_EXPECT(channelExpiration(*env.current(), chan) == expiration);
-            env.close();
+        // When the owner closes, the expiration is capped at the largest
+        // representable time instead of wrapping into the past.
+        env(paychan::claim(alice, chan), txflags(tfClose));
+        BEAST_EXPECT(channelExpiration(*env.current(), chan) == maxTime);
+        env.close();
 
-            // The owner can only close the channel now if the time wrapped
-            env(paychan::claim(alice, chan), txflags(tfClose));
-            BEAST_EXPECT(channelExists(*env.current(), chan) == withFix);
+        // so the owner cannot close the channel yet
+        env(paychan::claim(alice, chan), txflags(tfClose));
+        BEAST_EXPECT(channelExists(*env.current(), chan));
 
-            if (withFix)
-            {
-                // receiver can still claim
-                STAmount const amt = XRP(500);
-                auto const sig = signClaimAuth(pk, alice.sk(), chan, amt);
-                env(paychan::claim(bob, chan, amt, amt, Slice(sig), pk));
-                BEAST_EXPECT(channelBalance(*env.current(), chan) == amt);
-            }
-        }
+        // receiver can still claim
+        STAmount const amt = XRP(500);
+        auto const sig = signClaimAuth(pk, alice.sk(), chan, amt);
+        env(paychan::claim(bob, chan, amt, amt, Slice(sig), pk));
+        BEAST_EXPECT(channelBalance(*env.current(), chan) == amt);
     }
 
     void
@@ -5815,13 +5799,9 @@ struct PayChan_test : public beast::unit_test::suite
         }
 
         // test Deep Freeze set by the holders on their own side of the line
-        for (bool const withFix : {false, true})
         {
             // Env Setup
-            Env env{
-                *this,
-                withFix ? features | fixLockedTransferFreeze
-                        : features - fixLockedTransferFreeze};
+            Env env{*this, features};
             env.fund(XRP(10000), alice, bob, gw);
             env.close();
             env(trust(alice, USD(100000)));
@@ -5870,13 +5850,12 @@ struct PayChan_test : public beast::unit_test::suite
             env(trust(bob, USD(100000), tfClearFreeze | tfClearDeepFreeze));
             env.close();
 
-            // with the fix alice's own deep freeze is not a bar to the claim
+            // alice's own deep freeze is not a bar to the claim
             auto const preAlice = env.balance(alice, USD.issue());
             auto const preBob = env.balance(bob, USD.issue());
-            claimChannel(withFix ? TER(tesSUCCESS) : TER(tecFROZEN));
-            auto const moved = withFix ? delta : USD(0);
-            BEAST_EXPECT(env.balance(alice, USD.issue()) == preAlice - moved);
-            BEAST_EXPECT(env.balance(bob, USD.issue()) == preBob + moved);
+            claimChannel(tesSUCCESS);
+            BEAST_EXPECT(env.balance(alice, USD.issue()) == preAlice - delta);
+            BEAST_EXPECT(env.balance(bob, USD.issue()) == preBob + delta);
         }
     }
 
@@ -6046,17 +6025,14 @@ struct PayChan_test : public beast::unit_test::suite
             BEAST_EXPECT(postLocked == USD(0));
 
             // the line can lock 1 again, but the channel amount is too large to
-            // record it. without the amendment it is locked all the same, and
-            // closing the channel does not release it
-            bool const fixed = features[fixEscrowLockedBalance];
+            // record it, so it is not locked either
             env(pay(gw, alice, USD(1)));
             env.close();
-            env(paychan::fund(alice, chan, USD(1)),
-                ter(fixed ? TER{tecPRECISION_LOSS} : TER{tesSUCCESS}));
+            env(paychan::fund(alice, chan, USD(1)), ter(tecPRECISION_LOSS));
             env.close();
             BEAST_EXPECT(channelAmount(*env.current(), chan) == chanAmt);
             postLocked = -lockedAmount(env, alice, gw, USD);
-            BEAST_EXPECT(postLocked == (fixed ? USD(0) : USD(1)));
+            BEAST_EXPECT(postLocked == USD(0));
         }
         // test min create precision loss
         {
@@ -6105,9 +6081,7 @@ struct PayChan_test : public beast::unit_test::suite
         using namespace test::jtx;
         using namespace std::literals;
 
-        bool const fixed = features[fixEscrowLockedBalance];
-        testcase << "IOU Lock Count " << (fixed ? "with" : "without")
-                 << " fixEscrowLockedBalance";
+        testcase("IOU Lock Count");
 
         auto const alice = Account("alice");
         auto const bob = Account("bob");
@@ -6139,18 +6113,17 @@ struct PayChan_test : public beast::unit_test::suite
         expectLock(USD(2000), 2);
 
         // adding to a channel that holds value does not change the count
-        // (without the amendment every top-up adds one)
         env(paychan::fund(alice, chan1, USD(1000)));
-        expectLock(USD(3000), fixed ? 2 : 3);
+        expectLock(USD(3000), 2);
 
         // a fully claimed channel is no longer counted, until it is refilled
         env(paychan::claim(alice, chan1, USD(2000).value(), USD(2000).value()));
-        expectLock(USD(1000), fixed ? 1 : 3);
+        expectLock(USD(1000), 1);
         env(paychan::fund(alice, chan1, USD(500)));
-        expectLock(USD(1500), fixed ? 2 : 4);
+        expectLock(USD(1500), 2);
 
         env(paychan::claim(bob, chan1), txflags(tfClose));
-        expectLock(USD(1000), fixed ? 1 : 3);
+        expectLock(USD(1000), 1);
         env(paychan::claim(bob, chan2), txflags(tfClose));
         expectLock(USD(0), 0);
     }
@@ -6167,12 +6140,12 @@ struct PayChan_test : public beast::unit_test::suite
         auto const gw = Account{"gateway"};
         auto const USD = gw["USD"];
 
-        Env env(*this, features - fixEscrowLockedBalance);
+        Env env(*this, features);
         env.fund(XRP(10000), alice, bob, gw);
         env.close();
         env.trust(USD(10000000), alice, bob);
         env.close();
-        env(pay(gw, alice, USD(1000001)));
+        env(pay(gw, alice, USD(1)));
         env.close();
 
         auto const create = [&](STAmount const& amount) {
@@ -6187,34 +6160,30 @@ struct PayChan_test : public beast::unit_test::suite
             return sle->isFieldPresent(sfLockCount) ? (*sle)[sfLockCount] : 0;
         };
 
-        // rounding wipes the lock while chan3 is still open
-        auto const chan1 = create(USD(1000000));
-        auto const chan2 =
-            create(STAmount{USD.issue(), std::uint64_t{1000099}, -11});
-        env(paychan::claim(bob, chan1), txflags(tfClose));
-        env.close();
-        env(pay(alice, bob, USD(1000000)));
-        env.close();
-        auto const chan3 =
-            create(STAmount{USD.issue(), std::uint64_t{99}, -11});
-        env(paychan::claim(bob, chan2), txflags(tfClose));
-        env.close();
-        BEAST_EXPECT(channelExists(*env.current(), chan3));
+        auto const chan = create(STAmount{USD.issue(), std::uint64_t{99}, -11});
+        BEAST_EXPECT(lockCount() == 1);
+
+        // Rounding used to wipe the lock while a channel was still open. That
+        // cannot happen any more, so remove it from the open ledger directly.
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            auto const line = std::make_shared<SLE>(
+                *view.read(keylet::line(alice, gw, USD.currency)));
+            line->makeFieldAbsent(sfLockedBalance);
+            line->makeFieldAbsent(sfLockCount);
+            view.rawReplace(line);
+            return true;
+        });
+        BEAST_EXPECT(channelExists(*env.current(), chan));
         BEAST_EXPECT(lockCount() == 0);
 
-        env.enableFeature(fixEscrowLockedBalance);
-        env.close();
-
-        // tokens added to chan3 after the amendment are locked
-        env(paychan::fund(alice, chan3, USD(1)));
-        env.close();
+        // tokens added to the channel are locked
+        env(paychan::fund(alice, chan, USD(1)));
         BEAST_EXPECT(lockCount() == 1);
         BEAST_EXPECT(-lockedAmount(env, alice, gw, USD) == USD(1));
 
         // closing it releases them, although it holds more than was locked
-        env(paychan::claim(bob, chan3), txflags(tfClose));
-        env.close();
-        BEAST_EXPECT(!channelExists(*env.current(), chan3));
+        env(paychan::claim(bob, chan), txflags(tfClose));
+        BEAST_EXPECT(!channelExists(*env.current(), chan));
         BEAST_EXPECT(lockCount() == 0);
         BEAST_EXPECT(lockedAmount(env, alice, gw, USD) == USD(0));
     }
@@ -6380,11 +6349,8 @@ public:
         testIOUWithFeats(all - featureClawback);
         testIOUWithFeats(all);
         testDepositAuthCreds(all);
-        testIOUPrecisionLoss(all - fixEscrowLockedBalance);
-        testIOULockCount(all - fixEscrowLockedBalance);
         testIOULockCount(all);
-        // the lock is only lost with the arithmetic used before
-        // fixUniversalNumber
+        testIOUFundLostLock(all);
         testIOUFundLostLock(all - fixUniversalNumber);
     }
 };
