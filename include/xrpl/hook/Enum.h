@@ -250,7 +250,7 @@ enum hook_log_code : uint16_t {
     HOOK_CBAK_DIFF_TYPES =
         82,  // hook and cbak function definitions were different
     PARAMETERS_NAME_REPEATED = 83,
-    NESTING_LIMIT = 84,  // the hook nested blocks/loops/ifs beyond 16 levels
+    NESTING_LIMIT = 84,  // the hook nested blocks/loops/ifs beyond the limit
     SECTIONS_OUT_OF_SEQUENCE =
         85,  // the wasm contained sections out of sequence
     CUSTOM_SECTION_DISALLOWED =

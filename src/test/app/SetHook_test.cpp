@@ -4047,6 +4047,98 @@ public:
                     ter(temMALFORMED));
             }
         }
+
+        {
+            // The block nesting limit is enforced while the code is parsed. It
+            // is 16 levels, or 32 with fixGuardDepth32.
+
+            // hook() is `depth` nested empty blocks, with `inner` placed in
+            // the innermost one, and returns 0
+            auto const build = [](int depth,
+                                  std::vector<uint8_t> const& inner) {
+                std::vector<uint8_t> body = {0x00};  // no locals
+                for (int i = 0; i < depth; ++i)
+                    body.insert(body.end(), {0x02, 0x40});
+                body.insert(body.end(), inner.begin(), inner.end());
+                body.insert(body.end(), depth, 0x0B);
+                body.insert(body.end(), {0x42, 0x00, 0x0B});
+
+                std::vector<uint8_t> wasm = {
+                    0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,  // header
+                    0x01, 0x0C, 0x02,                         // type: 2 types
+                    0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F,       // (i32,i32)->i32
+                    0x60, 0x01, 0x7F, 0x01, 0x7E,             // (i32)->i64
+                    0x02, 0x0A, 0x01, 0x03, 'e',  'n',  'v',  // import: env
+                    0x02, '_',  'g',  0x00, 0x00,             // _g, type 0
+                    0x03, 0x02, 0x01, 0x01,                   // function
+                    0x05, 0x03, 0x01, 0x00, 0x01,             // memory
+                    0x07, 0x08, 0x01, 0x04, 'h',  'o',  'o',  'k',  // export
+                    0x00, 0x01,  // hook = func 1
+                    0x0A,        // code
+                };
+                // both lengths fit in a single LEB128 byte
+                wasm.push_back(static_cast<uint8_t>(body.size() + 2));
+                wasm.push_back(0x01);
+                wasm.push_back(static_cast<uint8_t>(body.size()));
+                wasm.insert(wasm.end(), body.begin(), body.end());
+                return wasm;
+            };
+
+            std::string const nestingError =
+                "Maximum allowable depth of blocks reached";
+
+            for (bool const withFix : {false, true})
+            {
+                auto const f = withFix ? features | fixGuardDepth32
+                                       : features - fixGuardDepth32;
+                Env env{*this, f};
+                env.fund(XRP(10000), alice);
+
+                int const limit = withFix ? 32 : 16;
+
+                auto const validate = [&](std::vector<uint8_t> const& wasm,
+                                          std::stringstream& log) {
+                    return validateGuards(
+                        wasm,
+                        log,
+                        "",
+                        hook_api::getImportWhitelist(env.current()->rules()),
+                        hook_api::getGuardRulesVersion(env.current()->rules()));
+                };
+
+                // control: nesting up to the limit is accepted
+                {
+                    std::stringstream log;
+                    BEAST_EXPECT(validate(build(limit, {}), log));
+                }
+
+                // one level more is rejected
+                {
+                    auto const wasm = build(limit + 1, {});
+                    std::stringstream log;
+                    BEAST_EXPECT(!validate(wasm, log));
+                    BEAST_EXPECT(
+                        log.str().find(nestingError) != std::string::npos);
+
+                    env(sethook(alice, {{hso(wasm)}}),
+                        M("Must not exceed the block nesting limit"),
+                        HSFEE,
+                        ter(temMALFORMED));
+                }
+
+                // parsing stops at the block that exceeds the limit: the
+                // unknown opcode inside it is never reached
+                {
+                    std::stringstream log;
+                    BEAST_EXPECT(!validate(build(limit + 1, {0x06}), log));
+                    BEAST_EXPECT(
+                        log.str().find(nestingError) != std::string::npos);
+                    BEAST_EXPECT(
+                        log.str().find("Unknown instruction") ==
+                        std::string::npos);
+                }
+            }
+        }
     }
 
     void

@@ -384,6 +384,8 @@ check_guard(
     }
     int block_depth = 0;
 
+    int const max_level = (rulesVersion & hook_api::GuardRuleDepth32) ? 32 : 16;
+
     // the root node is constructed in a unique ptr, which will cause its
     // destructor to be called when the function exits. The destructor of the
     // root node will free all heap allocated descendants.
@@ -515,6 +517,18 @@ check_guard(
 
                 if (guard_count++ > MAX_GUARD_CALLS)
                     GUARD_ERROR("Too many guard calls! Limit is 1024");
+            }
+
+            // enforce the nesting limit while parsing, so that the depth of
+            // the block tree is always bounded
+            if (block_depth >= max_level)
+            {
+                GUARDLOG(hook::log::NESTING_LIMIT)
+                    << "GuardCheck "
+                    << "Maximum allowable depth of blocks reached ("
+                    << max_level
+                    << " levels). Flatten your loops and conditions!.\n";
+                return {};
             }
 
             current = current->add_child(iteration_bound, i);
@@ -999,9 +1013,6 @@ check_guard(
         return 0;
 
     bool recursion_limit_reached = false;
-    int max_level = 16;
-    if (rulesVersion & hook_api::GuardRuleDepth32)
-        max_level = 32;
     uint64_t wce =
         compute_wce(&(*root), 0, max_level, &recursion_limit_reached);
     if (recursion_limit_reached)
