@@ -1271,8 +1271,12 @@ ValidatorList::applyList(
             }
         }
 
-        // Standardize the list order by sorting
+        // Standardize the list order by sorting, and remove repeated keys so
+        // that each publisher counts at most once per key in keyListings_
         std::sort(publisherList.begin(), publisherList.end());
+        publisherList.erase(
+            std::unique(publisherList.begin(), publisherList.end()),
+            publisherList.end());
     }
     // If this publisher has ever sent a more updated version than the one
     // in this file, keep it. This scenario is unlikely, but legal.

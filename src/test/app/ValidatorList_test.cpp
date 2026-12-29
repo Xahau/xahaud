@@ -4127,6 +4127,102 @@ private:
         }
     }
 
+    void
+    testRepeatedKeys()
+    {
+        testcase("Repeated keys in a publisher list");
+
+        using namespace std::chrono_literals;
+
+        jtx::Env env(*this);
+        ManifestCache pubManifests;
+        ManifestCache valManifests;
+        auto trustedKeys = std::make_unique<ValidatorList>(
+            valManifests,
+            pubManifests,
+            env.timeKeeper(),
+            env.app().config().legacy("database_path"),
+            env.journal);
+
+        struct Publisher
+        {
+            PublicKey masterPublic;
+            std::pair<PublicKey, SecretKey> signingKeys;
+            std::string manifest;
+        };
+
+        std::vector<Publisher> publishers;
+        std::vector<std::string> cfgPublishers;
+        for (int i = 0; i < 3; ++i)
+        {
+            auto const secret = randomSecretKey();
+            auto const masterPublic = derivePublicKey(KeyType::ed25519, secret);
+            auto const signingKeys = randomKeyPair(KeyType::secp256k1);
+            auto const manifest = base64_encode(makeManifestString(
+                masterPublic,
+                secret,
+                signingKeys.first,
+                signingKeys.second,
+                1));
+            publishers.push_back({masterPublic, signingKeys, manifest});
+            cfgPublishers.push_back(strHex(masterPublic));
+        }
+
+        BEAST_EXPECT(trustedKeys->load({}, {}, cfgPublishers));
+        BEAST_EXPECT(trustedKeys->getListThreshold() == 2);
+
+        auto const validUntil = env.timeKeeper().now() + 3600s;
+
+        auto applyAndUpdate = [&](Publisher const& publisher,
+                                  std::vector<Validator> const& validators,
+                                  std::size_t sequence) {
+            auto const blob = makeList(
+                validators, sequence, validUntil.time_since_epoch().count());
+            auto const sig = signList(blob, publisher.signingKeys);
+            checkResult(
+                trustedKeys->applyLists(
+                    publisher.manifest,
+                    1,
+                    {{blob, sig, {}}},
+                    "testRepeatedKeys.test"),
+                publisher.masterPublic,
+                ListDisposition::accepted,
+                ListDisposition::accepted);
+            trustedKeys->updateTrusted(
+                {},
+                env.timeKeeper().now(),
+                env.app().getOPs(),
+                env.app().overlay(),
+                env.app().getHashRouter());
+        };
+
+        auto const repeated = randomValidator();
+        auto const other = randomValidator();
+
+        // A key repeated by one publisher is listed, but counts only once
+        // toward the list threshold
+        applyAndUpdate(publishers[0], {repeated, other, repeated}, 1);
+        BEAST_EXPECT(trustedKeys->listed(repeated.masterPublic));
+        BEAST_EXPECT(trustedKeys->listed(other.masterPublic));
+        BEAST_EXPECT(!trustedKeys->trusted(repeated.masterPublic));
+        BEAST_EXPECT(!trustedKeys->trusted(other.masterPublic));
+
+        // A second publisher listing the key meets the threshold
+        applyAndUpdate(publishers[1], {repeated}, 1);
+        BEAST_EXPECT(trustedKeys->trusted(repeated.masterPublic));
+        BEAST_EXPECT(!trustedKeys->trusted(other.masterPublic));
+
+        // Dropping the key from the first list leaves only one listing
+        applyAndUpdate(publishers[0], {other}, 2);
+        BEAST_EXPECT(trustedKeys->listed(repeated.masterPublic));
+        BEAST_EXPECT(!trustedKeys->trusted(repeated.masterPublic));
+
+        // Dropping the key from the second list removes the last listing
+        applyAndUpdate(publishers[1], {other}, 2);
+        BEAST_EXPECT(!trustedKeys->listed(repeated.masterPublic));
+        BEAST_EXPECT(trustedKeys->trusted(other.masterPublic));
+    }
+
 public:
     void
     run() override
@@ -4141,6 +4237,7 @@ public:
         testSha512Hash();
         testBuildMessages();
         testQuorumDisabled();
+        testRepeatedKeys();
     }
 };  // namespace test
 
