@@ -890,6 +890,44 @@ private:
         BEAST_EXPECT(env.closed()->txs.begin() == env.closed()->txs.end());
     }
 
+    // A txn that emits and then only claims a fee, because the destination's
+    // strong hook makes its metadata oversize. The emitted txn is dropped with
+    // the rest of its effects, and with fixOversizeFeeClaim the metadata does
+    // not list it either.
+    void
+    testOversizeEmission(FeatureBitset const& features)
+    {
+        bool const fixed = features[fixOversizeFeeClaim];
+        testcase(
+            std::string("emission of an oversize txn, ") +
+            (fixed ? "with" : "without") + " fixOversizeFeeClaim");
+        using namespace jtx;
+        Env env{*this, features};
+        Account const alice{"alice"}, bob{"bob"};
+        env.fund(XRP(10000), alice);
+        env.fund(XRP(1000000), bob);
+        env.close();
+        installEmitHook(env, alice);
+        BEAST_EXPECT(installStateHook(env, bob, ttINVOKE, false));
+
+        env(invoke::invoke(alice),
+            invoke::dest(bob),
+            invoke::blob(emitBlob(pay(alice, bob, XRP(1)))),
+            fee(XRP(100)));
+        env.close();
+
+        auto const meta = env.meta();
+        if (!BEAST_EXPECT(meta))
+            return;
+        BEAST_EXPECT(
+            meta->getFieldU8(sfTransactionResult) == TERtoInt(tecOVERSIZE));
+        // both hooks ran
+        if (BEAST_EXPECT(meta->isFieldPresent(sfHookExecutions)))
+            BEAST_EXPECT(meta->getFieldArray(sfHookExecutions).size() == 2);
+        BEAST_EXPECT(meta->isFieldPresent(sfHookEmissions) == !fixed);
+        BEAST_EXPECT(dirIsEmpty(*env.closed(), keylet::emittedDir()));
+    }
+
     // Emits an Invoke carrying `name` as its HookName
     void
     emitHookName(
@@ -1071,7 +1109,10 @@ public:
         using namespace test::jtx;
         testCreateLedgerEntry(supported_amendments());
         testEmittedOversize();
-        testEmittedHookName(supported_amendments());
+        auto const sa = supported_amendments();
+        testOversizeEmission(sa - fixOversizeFeeClaim);
+        testOversizeEmission(sa);
+        testEmittedHookName(sa);
     }
 };
 

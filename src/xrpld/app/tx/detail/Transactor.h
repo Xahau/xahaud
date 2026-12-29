@@ -371,6 +371,26 @@ private:
     std::pair<TER, XRPAmount>
     resetToFeeClaim(TER result, XRPAmount fee);
 
+    /**
+     * Replace the transaction's effects with those of a tecOVERSIZE result.
+     *
+     * That is a fee claim or, under fixOversizeFeeClaim, for a
+     * pseudo-transaction its own effect without that of any Hook.
+     *
+     * @param fee the fee the transaction specified.
+     *
+     * @return tecOVERSIZE and the fee actually charged, or a tef code when
+     *         the transaction cannot be applied (see resetToFeeClaim).
+     */
+    std::pair<TER, XRPAmount>
+    resetOversize(XRPAmount fee);
+
+    // Discard every change made to the view, but keep the record of the Hook
+    // executions for the metadata. Before fixOversizeFeeClaim the record of
+    // the (discarded) emissions is kept as well.
+    void
+    discardViewKeepHookMetaData();
+
     TER
     consumeSeqProxy(SLE::pointer const& sleAccount);
     TER

@@ -464,16 +464,20 @@ class MetaSizeLimit_test : public beast::unit_test::suite
 
     // The 256 state entries the hook erases would make the metadata exceed
     // the VL limit: a weak hook on a ttCRON pseudo-transaction. A
-    // pseudo-transaction has no account to claim a fee from, so it is not
-    // applied at all: the cron stays as it was and is tried again in every
-    // ledger.
+    // pseudo-transaction has no account to claim a fee from. With
+    // fixOversizeFeeClaim it is applied without the effects of its hooks.
+    // Without, it is not applied at all: the cron stays as it was and is tried
+    // again in every ledger.
     void
-    testCronOversize()
+    testCronOversize(FeatureBitset features)
     {
-        testcase("oversize ttCRON");
+        bool const fixed = features[fixOversizeFeeClaim];
+        testcase(
+            std::string("oversize ttCRON, ") + (fixed ? "with" : "without") +
+            " fixOversizeFeeClaim");
         using namespace jtx;
         using namespace std::literals;
-        Env env{*this, supported_amendments()};
+        Env env{*this, features};
         Account const alice{"alice"};
         env.fund(XRP(1000000), alice);
         env.close();
@@ -490,15 +494,37 @@ class MetaSizeLimit_test : public beast::unit_test::suite
         auto const cronBefore =
             env.closed()->read(keylet::account(alice))->getFieldH256(sfCron);
 
-        env.close(100s);
+        env.close(110s);
+        int applied = 0;
         for (int i = 0; i < 3; ++i)
         {
-            BEAST_EXPECT(!findTx(env, ttCRON));
+            if (auto const id = findTx(env, ttCRON))
+            {
+                ++applied;
+                auto const meta = env.closed()->txRead(*id).second;
+                if (BEAST_EXPECT(meta))
+                {
+                    BEAST_EXPECT(
+                        meta->getFieldU8(sfTransactionResult) ==
+                        TERtoInt(tecOVERSIZE));
+                    // the hook ran, its effects were dropped
+                    BEAST_EXPECT(meta->isFieldPresent(sfHookExecutions));
+                    BEAST_EXPECT(size(*meta) < 2000);
+                }
+            }
             auto const acct = env.closed()->read(keylet::account(alice));
-            BEAST_EXPECT(acct->getFieldH256(sfCron) == cronBefore);
             BEAST_EXPECT(acct->getFieldU32(sfHookStateCount) == 256);
             env.close();
         }
+
+        // applied once, which moves the cron on to its next start time
+        BEAST_EXPECT(applied == (fixed ? 1 : 0));
+        auto const cronAfter =
+            env.closed()->read(keylet::account(alice))->getFieldH256(sfCron);
+        BEAST_EXPECT((cronAfter != cronBefore) == fixed);
+        BEAST_EXPECT(
+            env.closed()->exists(Keylet{ltCRON, cronBefore}) == !fixed);
+        BEAST_EXPECT(env.closed()->exists(Keylet{ltCRON, cronAfter}));
     }
 
     // The same hook as a strong hook on the sender's Payment: tecOVERSIZE,
@@ -704,11 +730,13 @@ public:
         testFresh();
         for (bool const install : {false, true})
             testOversize(install);
-        testCronOversize();
         testStrongOversize();
         auto const sa = jtx::supported_amendments();
         for (auto const& features : {sa - fixOversizeFeeClaim, sa})
+        {
+            testCronOversize(features);
             testWeakEntryLimit(features);
+        }
     }
 };
 

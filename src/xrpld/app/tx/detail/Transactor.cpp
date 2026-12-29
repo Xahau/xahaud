@@ -1530,17 +1530,30 @@ removeDeletedTrustLines(
     }
 }
 
-/** Reset the context, discarding any changes made and adjust the fee */
-std::pair<TER, XRPAmount>
-Transactor::reset(XRPAmount fee)
+void
+Transactor::discardViewKeepHookMetaData()
 {
     ApplyViewImpl& avi = dynamic_cast<ApplyViewImpl&>(ctx_.view());
     std::vector<STObject> executions;
     std::vector<STObject> emissions;
     avi.copyHookMetaData(executions, emissions);
     discardView();
+
+    // fixOversizeFeeClaim: the emitted transactions were discarded with the
+    // view, so the metadata must not list them. The Hooks did execute, so
+    // their executions stay.
+    if (view().rules().enabled(fixOversizeFeeClaim))
+        emissions.clear();
+
     ApplyViewImpl& avi2 = dynamic_cast<ApplyViewImpl&>(ctx_.view());
     avi2.setHookMetaData(std::move(executions), std::move(emissions));
+}
+
+/** Reset the context, discarding any changes made and adjust the fee */
+std::pair<TER, XRPAmount>
+Transactor::reset(XRPAmount fee)
+{
+    discardViewKeepHookMetaData();
 
     auto const txnAcct =
         view().peek(keylet::account(ctx_.tx.getAccountID(sfAccount)));
@@ -1593,6 +1606,27 @@ Transactor::resetToFeeClaim(TER result, XRPAmount fee)
         return {tefINVARIANT_FAILED, resetFee};
 
     return {result, resetFee};
+}
+
+std::pair<TER, XRPAmount>
+Transactor::resetOversize(XRPAmount fee)
+{
+    if (!view().rules().enabled(fixOversizeFeeClaim) || !isPseudoTx(ctx_.tx))
+        return resetToFeeClaim(tecOVERSIZE, fee);
+
+    // A pseudo-transaction has no account to claim a fee from, and one that is
+    // not applied is generated again for the next ledger. All of its Hooks run
+    // after its own effect (the owner's weak Hooks for ttCRON, the callback for
+    // ttEMIT_FAILURE), so redo that effect alone.
+    discardViewKeepHookMetaData();
+
+    if (TER const result = apply(); !isTesSuccess(result))
+        return {tefINTERNAL, beast::zero};
+
+    if (ctx_.checkInvariants(tecOVERSIZE, beast::zero) != tecOVERSIZE)
+        return {tefINVARIANT_FAILED, beast::zero};
+
+    return {tecOVERSIZE, beast::zero};
 }
 
 TER
@@ -2839,7 +2873,7 @@ Transactor::finishApply(
             {
                 // fixOversizeFeeClaim: a tec result only claims a fee, so
                 // roll back the transaction along with what its hooks wrote.
-                std::tie(result, fee) = resetToFeeClaim(tecOVERSIZE, fee);
+                std::tie(result, fee) = resetOversize(fee);
                 applied = isTecClaim(result);
 
                 // The reset also restored the emission entry removed above.
@@ -2876,14 +2910,15 @@ Transactor::finishApply(
         if (outcome.metaDataTooLarge)
         {
             // The metadata does not fit in a transaction entry, so nothing was
-            // written. Replace the result with a tecOVERSIZE fee claim from a
-            // plain reset.
+            // written. Replace the result with tecOVERSIZE: a fee claim from a
+            // plain reset or, under fixOversizeFeeClaim, a pseudo-transaction
+            // without the effects of its Hooks.
             //
             // tapFAIL_HARD is not re-checked here. It is only ever set on the
             // open-ledger submission path, and metadata is only built on a
             // closed ledger or in a dry run, so this branch cannot run with
             // it.
-            std::tie(result, fee) = resetToFeeClaim(tecOVERSIZE, fee);
+            std::tie(result, fee) = resetOversize(fee);
             if (result != tecOVERSIZE)
             {
                 JLOG(j_.trace()) << "not applied " << transToken(result);
