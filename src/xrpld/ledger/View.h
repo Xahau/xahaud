@@ -1103,9 +1103,10 @@ trustTransferLockedBalance(
             if (amount > (fixLocked ? priorBalance : priorLockedBalance))
             {
                 JLOG(j.trace())
-                    << "trustTransferLockedBalance amount > lockedBalance: "
+                    << "trustTransferLockedBalance insufficient funds: "
                     << "amount=" << amount
-                    << " lockedBalance=" << priorLockedBalance;
+                    << " lockedBalance=" << priorLockedBalance
+                    << " balance=" << priorBalance;
                 return tecINSUFFICIENT_FUNDS;
             }
 

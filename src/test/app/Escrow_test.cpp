@@ -4340,6 +4340,251 @@ struct Escrow_test : public beast::unit_test::suite
     }
 
     void
+    testIOULockedBalanceRounding(FeatureBitset features)
+    {
+        bool const fixed = features[fixEscrowLockedBalance];
+        bool const number = features[fixUniversalNumber];
+        testcase << "IOU Locked Balance Rounding "
+                 << (fixed ? "with" : "without") << " fixEscrowLockedBalance, "
+                 << (number ? "with" : "without") << " fixUniversalNumber";
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const carol = Account("carol");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+
+        // 133.33333333333333 does not fit in the precision of an amount
+        STAmount const third{USD.issue(), std::uint64_t{3333333333333333}, -14};
+
+        auto const setup = [&](Env& env) {
+            env.fund(XRP(10000), alice, bob, carol, gw);
+            env.close();
+            env.trust(USD(10000), alice, bob, carol);
+            env.close();
+            env(pay(gw, alice, USD(1000)));
+            env.close();
+        };
+
+        auto const hasLock = [&](Env& env) {
+            return env.le(keylet::line(alice, gw, USD.currency))
+                ->isFieldPresent(sfLockedBalance);
+        };
+
+        // alice sends everything that is not locked
+        auto const spendAll = [&](Env& env) {
+            STAmount const spendable = accountHolds(
+                *env.current(),
+                alice,
+                USD.currency,
+                gw,
+                fhZERO_IF_FROZEN,
+                env.journal);
+            env(pay(alice, gw, spendable));
+            env.close();
+        };
+
+        // an escrow can be finished after another lock is released
+        {
+            Env env{*this, features};
+            setup(env);
+
+            auto const seq = env.seq(alice);
+            env(escrow(alice, bob, third),
+                condition(cb1),
+                cancel_time(env.now() + 1000s));
+            env.close();
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::unchecked(chan)));
+
+            if (fixed)
+                spendAll(env);
+
+            env(finish(bob, alice, seq),
+                condition(cb1),
+                fulfillment(fb1),
+                fee(1500),
+                ter(fixed ? TER{tesSUCCESS} : TER{tecINSUFFICIENT_FUNDS}));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)) == fixed);
+            env.require(balance(bob, fixed ? third : STAmount{USD.issue(), 0}));
+            BEAST_EXPECT(hasLock(env) == !fixed);
+
+            // an escrow whose lock is already short can be finished once the
+            // amendment activates
+            if (!fixed)
+            {
+                env.enableFeature(fixEscrowLockedBalance);
+                env.close();
+                env(finish(bob, alice, seq),
+                    condition(cb1),
+                    fulfillment(fb1),
+                    fee(1500));
+                env.close();
+                BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)));
+                env.require(balance(bob, third));
+                BEAST_EXPECT(!hasLock(env));
+            }
+        }
+
+        // an escrow can be cancelled after another lock is released
+        {
+            Env env{*this, features};
+            setup(env);
+
+            auto const seq = env.seq(alice);
+            auto const cancelAfter = env.now() + 100s;
+            env(escrow(alice, bob, third),
+                condition(cb1),
+                cancel_time(cancelAfter));
+            env.close();
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close(cancelAfter + 60s);
+
+            // without fixUniversalNumber such a small difference is zero
+            bool const cancels = fixed || !number;
+            env(cancel(alice, alice, seq),
+                ter(cancels ? TER{tesSUCCESS} : TER{tecINTERNAL}));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)) == cancels);
+            env.require(balance(alice, USD(1000)));
+            BEAST_EXPECT(hasLock(env) == !cancels);
+        }
+
+        // a lock that is tiny next to the line balance is kept when another
+        // lock is released, and its escrow can still be cancelled after
+        // everything else on the line has been spent
+        if (fixed)
+        {
+            Env env{*this, features};
+            setup(env);
+
+            STAmount const tiny{USD.issue(), std::uint64_t{1}, -10};
+
+            auto const seq = env.seq(alice);
+            auto const cancelAfter = env.now() + 100s;
+            env(escrow(alice, bob, tiny),
+                condition(cb1),
+                cancel_time(cancelAfter));
+            env.close();
+            BEAST_EXPECT(hasLock(env));
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close();
+            BEAST_EXPECT(hasLock(env));
+
+            spendAll(env);
+            env.require(balance(alice, tiny));
+            env.close(cancelAfter + 60s);
+
+            env(cancel(alice, alice, seq));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)));
+            BEAST_EXPECT(!hasLock(env));
+        }
+
+        // a partly claimed channel releases no more than it locked
+        {
+            Env env{*this, features};
+            setup(env);
+
+            auto const seq = env.seq(alice);
+            env(escrow(alice, bob, USD(10)),
+                condition(cb1),
+                cancel_time(env.now() + 1000s));
+            env.close();
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
+            env.close();
+            // The channel's remainder of 96.99999999999994 is exact, but the
+            // locked total of 106.99999999999994 does not fit and must not be
+            // rounded down.
+            STAmount const claimed{
+                USD.issue(), std::uint64_t{3000000000000060}, -15};
+            env(paychan::claim(alice, chan, claimed, claimed));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::unchecked(chan)));
+
+            if (fixed)
+                spendAll(env);
+
+            // without fixUniversalNumber both are rounded up
+            bool const finishes = fixed || !number;
+            env(finish(bob, alice, seq),
+                condition(cb1),
+                fulfillment(fb1),
+                fee(1500),
+                ter(finishes ? TER{tesSUCCESS} : TER{tecINSUFFICIENT_FUNDS}));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)) == finishes);
+            env.require(balance(bob, finishes ? USD(10) : USD(0)));
+            BEAST_EXPECT(hasLock(env) == !finishes);
+        }
+
+        // a topped up channel releases no more than it locked
+        {
+            Env env{*this, features};
+            setup(env);
+
+            // The locked total stays exact, but the channel's own total of
+            // 166.66666666666666 does not fit and must not be rounded up.
+            STAmount const escrowed{
+                USD.issue(), std::uint64_t{1000000000000004}, -14};
+            STAmount const initial{
+                USD.issue(), std::uint64_t{6666666666666666}, -14};
+
+            auto const seq = env.seq(alice);
+            env(escrow(alice, bob, escrowed),
+                condition(cb1),
+                cancel_time(env.now() + 1000s));
+            env.close();
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, initial, 100s, alice.pk()));
+            env.close();
+            env(paychan::fund(alice, chan, USD(100)));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::unchecked(chan)));
+
+            if (fixed)
+                spendAll(env);
+
+            // without fixUniversalNumber the channel total is truncated
+            bool const finishes = fixed || !number;
+            env(finish(bob, alice, seq),
+                condition(cb1),
+                fulfillment(fb1),
+                fee(1500),
+                ter(finishes ? TER{tesSUCCESS} : TER{tecINSUFFICIENT_FUNDS}));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)) == finishes);
+            env.require(
+                balance(bob, finishes ? escrowed : STAmount{USD.issue(), 0}));
+            // the top-up does not keep the lock on the line for good
+            BEAST_EXPECT(hasLock(env) == !finishes);
+        }
+    }
+
+    void
     testIOULockedBalance(FeatureBitset features)
     {
         using namespace test::jtx;
@@ -5343,6 +5588,11 @@ public:
         testCredentials(all);
         testDestinationCancel(legacy);
         testDestinationCancel(all);
+        for (auto const& features : {all, all - fixUniversalNumber})
+        {
+            testIOULockedBalanceRounding(features - fixEscrowLockedBalance);
+            testIOULockedBalanceRounding(features);
+        }
         // fixUniversalNumber selects the arithmetic used for issued amounts,
         // and the invariant would mask the results being tested
         FeatureBitset const locked{
