@@ -115,8 +115,6 @@ else ()
         -Wno-deprecated
       >
       $<$<NOT:$<CONFIG:Debug>>:-fno-strict-aliasing>
-      # tweak gcc optimization for debug
-      $<$<AND:$<BOOL:${is_gcc}>,$<CONFIG:Debug>>:-O0>
       # Add debug symbols to release config
       $<$<CONFIG:Release>:-g>)
   target_link_libraries (common
