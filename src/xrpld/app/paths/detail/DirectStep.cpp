@@ -376,7 +376,16 @@ DirectIOfferCrossingStep::quality(ReadView const&, QualityDirection qDir) const
 std::pair<IOUAmount, DebtDirection>
 DirectIPaymentStep::maxFlow(ReadView const& sb, IOUAmount const&) const
 {
-    return maxPaymentFlow(sb);
+    auto const result = maxPaymentFlow(sb);
+
+    // Redeeming never needs authorization, but issuing does. This has to be
+    // evaluated on every pass, not only in check(), because a step can switch
+    // from redeeming to issuing while the payment executes.
+    if (issues(result.second) && sb.rules().enabled(fixIOUPaymentAuth) &&
+        !isTesSuccess(requireAuth(sb, Issue{currency_, src_}, dst_)))
+        return {IOUAmount(beast::zero), DebtDirection::issues};
+
+    return result;
 }
 
 std::pair<IOUAmount, DebtDirection>
@@ -418,9 +427,16 @@ DirectIPaymentStep::check(
 
         auto const authField = (src_ > dst_) ? lsfHighAuth : lsfLowAuth;
 
+        // With fixIOUPaymentAuth an unauthorized line can only be used while
+        // src redeems, whatever the current balance is.
+        auto const needsAuth = [&]() -> bool {
+            if (ctx.view.rules().enabled(fixIOUPaymentAuth))
+                return issues(maxPaymentFlow(ctx.view).second);
+            return (*sleLine)[sfBalance] == beast::zero;
+        };
+
         if (((*sleSrc)[sfFlags] & lsfRequireAuth) &&
-            !((*sleLine)[sfFlags] & authField) &&
-            (*sleLine)[sfBalance] == beast::zero)
+            !((*sleLine)[sfFlags] & authField) && needsAuth())
         {
             JLOG(j_.warn())
                 << "DirectStepI: can't receive IOUs from issuer without auth."
