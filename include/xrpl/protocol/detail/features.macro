@@ -34,6 +34,7 @@
 // If you add an amendment here, then do not forget to increment `numFeatures`
 // in include/xrpl/protocol/Feature.h.
 
+XRPL_FIX    (ImportKeying,               Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (IOUSelfEscrow,              Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (NFTokenAcceptAuth,          Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (HookPrepareWriteLen,        Supported::yes, VoteBehavior::DefaultYes)

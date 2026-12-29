@@ -1029,6 +1029,14 @@ Import::preclaim(PreclaimContext const& ctx)
                     rk != ACCOUNT_TWO)
                     break;
             }
+            else if (
+                ctx.view.rules().enabled(fixImportKeying) &&
+                sle->isFieldPresent(sfImportSequence))
+            {
+                // an Import can leave the account without any key, in which
+                // case importing a key is how the account gets one
+                break;
+            }
 
             // if a signer list is set then it's not blackholed
             auto const signerListKeylet = keylet::signers(ctx.tx[sfAccount]);
@@ -1126,6 +1134,18 @@ Import::doSignerList(std::shared_ptr<SLE>& sle, STTx const& stpTrans)
     if (quorum == 0)
     {
         // delete operation
+
+        // as in SetSignerList, the master key must be enabled or a regular
+        // key present
+        if (view().rules().enabled(fixImportKeying) &&
+            sle->isFlag(lsfDisableMaster) && !sle->isFieldPresent(sfRegularKey))
+        {
+            JLOG(ctx_.journal.warn())
+                << "Import: SignerListSet destroy without an alternative key, "
+                   "skipping. acc: "
+                << id;
+            return;
+        }
 
         TER result =
             SetSignerList::removeFromLedger(ctx_.app, sb, id, ctx_.journal);
@@ -1247,6 +1267,20 @@ Import::doRegularKey(std::shared_ptr<SLE>& sle, STTx const& stpTrans)
         // delete op
         JLOG(ctx_.journal.trace()) << "Import: clearing SetRegularKey "
                                    << " acc: " << id;
+
+        // as in SetRegularKey, the master key must be enabled or a signer list
+        // present
+        if (view().rules().enabled(fixImportKeying) &&
+            sle->isFlag(lsfDisableMaster) &&
+            !view().exists(keylet::signers(id)))
+        {
+            JLOG(ctx_.journal.warn())
+                << "Import: SetRegularKey clear without an alternative key, "
+                   "skipping. acc: "
+                << id;
+            return;
+        }
+
         if (sle->isFieldPresent(sfRegularKey))
             sle->makeFieldAbsent(sfRegularKey);
         return;

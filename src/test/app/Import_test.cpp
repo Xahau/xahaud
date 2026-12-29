@@ -6565,6 +6565,173 @@ class Import_test : public beast::unit_test::suite
                 fee(feeDrops * 10),
                 sig(alice));
             env.close();
+
+            // fixImportKeying only reopens imported accounts with no regular
+            // key, so this one stays blackholed
+            auto const sle = env.le(alice);
+            BEAST_REQUIRE(sle);
+            BEAST_EXPECT(sle->isFieldPresent(sfImportSequence));
+            env(import::import(
+                    alice,
+                    import::loadXpop(ImportTCSetRegularKey::w_regular_key)),
+                ter(tefIMPORT_BLACKHOLED),
+                fee(feeDrops * 10),
+                sig(Account("bob")));
+            env.close();
+        }
+    }
+
+    void
+    testKeylessAccount(FeatureBitset features)
+    {
+        bool const withFix = features[fixImportKeying];
+        testcase(
+            std::string("keyless account imports a key ") +
+            (withFix ? "with" : "without") + " fixImportKeying");
+
+        using namespace test::jtx;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const carol = Account("carol");
+        auto const dave = Account("dave");
+
+        // Creates alice with the master key disabled and no other key
+        auto const createKeyless = [&](Env& env, std::string const& xpop) {
+            // make room for the credit in the ledger header
+            env(noop(Account("masterpassphrase")), fee(10'000'000'000));
+            env.fund(XRP(1000), carol, dave);
+            env.close();
+            env.memoize(alice);
+            env.memoize(bob);
+
+            Json::Value tx = import::import(alice, import::loadXpop(xpop));
+            tx[jss::Sequence] = 0;
+            tx[jss::Fee] = 0;
+            env(tx, alice, sig(bob), ter(tesSUCCESS));
+            env.close();
+
+            auto const sle = env.le(alice);
+            BEAST_REQUIRE(sle);
+            BEAST_EXPECT(sle->isFlag(lsfDisableMaster));
+            BEAST_EXPECT(!sle->isFieldPresent(sfRegularKey));
+            BEAST_EXPECT(!env.le(keylet::signers(alice)));
+        };
+
+        for (auto const& first :
+             {ImportTCAccountSet::w_regular_key,
+              ImportTCSetRegularKey::w_regular_key_empty})
+        {
+            // SetRegularKey
+            {
+                Env env{
+                    *this, network::makeNetworkVLConfig(21337, keys), features};
+                auto const feeDrops = env.current()->fees().base;
+                createKeyless(env, first);
+
+                env(import::import(
+                        alice,
+                        import::loadXpop(ImportTCSetRegularKey::w_regular_key)),
+                    sig(bob),
+                    fee(feeDrops * 10),
+                    withFix ? ter(tesSUCCESS) : ter(tefIMPORT_BLACKHOLED));
+                env.close();
+
+                env(noop(alice),
+                    sig(carol),
+                    fee(feeDrops),
+                    withFix ? ter(tesSUCCESS) : ter(tefBAD_AUTH));
+            }
+
+            // SignerListSet
+            {
+                Env env{
+                    *this, network::makeNetworkVLConfig(21337, keys), features};
+                auto const feeDrops = env.current()->fees().base;
+                createKeyless(env, first);
+
+                env(import::import(
+                        alice,
+                        import::loadXpop(ImportTCSignerListSet::w_regular_key)),
+                    sig(bob),
+                    fee(feeDrops * 10),
+                    withFix ? ter(tesSUCCESS) : ter(tefIMPORT_BLACKHOLED));
+                env.close();
+
+                env(noop(alice),
+                    msig(carol, dave),
+                    fee(feeDrops * 3),
+                    withFix ? ter(tesSUCCESS) : ter(tefNOT_MULTI_SIGNING));
+            }
+        }
+    }
+
+    void
+    testKeyRemoval(FeatureBitset features)
+    {
+        bool const withFix = features[fixImportKeying];
+        testcase(
+            std::string("import key removal ") +
+            (withFix ? "with" : "without") + " fixImportKeying");
+
+        using namespace test::jtx;
+
+        auto const alice = Account("alice");
+        auto const carol = Account("carol");
+
+        for (bool const hasRegularKey : {true, false})
+        {
+            for (bool const hasSigners : {true, false})
+            {
+                if (!hasRegularKey && !hasSigners)
+                    continue;
+
+                for (bool const removeRegularKey : {true, false})
+                {
+                    if (removeRegularKey ? !hasRegularKey : !hasSigners)
+                        continue;
+
+                    Env env{
+                        *this,
+                        network::makeNetworkVLConfig(21337, keys),
+                        features};
+                    auto const feeDrops = env.current()->fees().base;
+
+                    // make room for the credit in the ledger header
+                    env(noop(Account("masterpassphrase")), fee(10'000'000'000));
+                    env.fund(XRP(1000), alice, carol);
+                    env.close();
+                    if (hasRegularKey)
+                        env(regkey(alice, carol));
+                    if (hasSigners)
+                        env(signers(alice, 1, {{carol, 1}}));
+                    env(fset(alice, asfDisableMaster), sig(alice));
+                    env.close();
+
+                    env(import::import(
+                            alice,
+                            import::loadXpop(
+                                removeRegularKey
+                                    ? ImportTCSetRegularKey::w_seed_empty
+                                    : ImportTCSignerListSet::w_seed_empty)),
+                        sig(alice),
+                        fee(feeDrops * 10),
+                        ter(tesSUCCESS));
+                    env.close();
+
+                    // the last key is kept, any other is removed
+                    bool const kept = withFix && !(hasRegularKey && hasSigners);
+                    auto const sle = env.le(alice);
+                    BEAST_REQUIRE(sle);
+                    BEAST_EXPECT(sle->isFieldPresent(sfImportSequence));
+                    BEAST_EXPECT(
+                        sle->isFieldPresent(sfRegularKey) ==
+                        (removeRegularKey ? kept : hasRegularKey));
+                    BEAST_EXPECT(
+                        !!env.le(keylet::signers(alice)) ==
+                        (removeRegularKey ? hasSigners : kept));
+                }
+            }
         }
     }
 
@@ -6766,6 +6933,10 @@ public:
         testMinMax(features);
         testHalving(features - featureOwnerPaysFee);
         testBlackhole(features);
+        testKeylessAccount(features);
+        testKeylessAccount(features - fixImportKeying);
+        testKeyRemoval(features);
+        testKeyRemoval(features - fixImportKeying);
         testGetVLWindow(features);
         testVLWindowClock(features);
     }
