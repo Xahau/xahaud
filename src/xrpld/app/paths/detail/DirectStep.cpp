@@ -470,15 +470,44 @@ DirectIOfferCrossingStep::check(
 
 //------------------------------------------------------------------------------
 
+// accountHolds reports only the spendable part of a line that carries an
+// sfLockedBalance. Once that part is used up, src can neither redeem the rest
+// nor issue to dst: src still holds dst's tokens, so issuing would draw the
+// line balance down through the locked amount.
+static bool
+holdsOnlyLockedBalance(
+    ReadView const& sb,
+    AccountID const& src,
+    AccountID const& dst,
+    Currency const& currency,
+    STAmount const& spendable)
+{
+    if (spendable.signum() > 0 || !sb.rules().enabled(fixEscrowLockedBalance))
+        return false;
+
+    auto const sle = sb.read(keylet::line(src, dst, currency));
+    if (!sle || !sle->isFieldPresent(sfLockedBalance))
+        return false;
+
+    STAmount balance = sle->getFieldAmount(sfBalance);
+    if (src > dst)
+        balance.negate();
+    return balance.signum() > 0;
+}
+
 template <class TDerived>
 std::pair<IOUAmount, DebtDirection>
 DirectStepI<TDerived>::maxPaymentFlow(ReadView const& sb) const
 {
-    auto const srcOwed = toAmount<IOUAmount>(
-        accountHolds(sb, src_, currency_, dst_, fhIGNORE_FREEZE, j_));
+    auto const held =
+        accountHolds(sb, src_, currency_, dst_, fhIGNORE_FREEZE, j_);
+    auto const srcOwed = toAmount<IOUAmount>(held);
 
     if (srcOwed.signum() > 0)
         return {srcOwed, DebtDirection::redeems};
+
+    if (holdsOnlyLockedBalance(sb, src_, dst_, currency_, held))
+        return {IOUAmount{beast::zero}, DebtDirection::redeems};
 
     // srcOwed is negative or zero
     return {
@@ -496,6 +525,8 @@ DirectStepI<TDerived>::debtDirection(ReadView const& sb, StrandDirection dir)
 
     auto const srcOwed =
         accountHolds(sb, src_, currency_, dst_, fhIGNORE_FREEZE, j_);
+    if (holdsOnlyLockedBalance(sb, src_, dst_, currency_, srcOwed))
+        return DebtDirection::redeems;
     return srcOwed.signum() > 0 ? DebtDirection::redeems
                                 : DebtDirection::issues;
 }

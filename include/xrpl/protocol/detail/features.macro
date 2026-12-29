@@ -34,6 +34,7 @@
 // If you add an amendment here, then do not forget to increment `numFeatures`
 // in include/xrpl/protocol/Feature.h.
 
+XRPL_FIX    (EscrowLockedBalance,        Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (HookCanEmitInstall,         Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (HookFloatDeterminism,       Supported::yes, VoteBehavior::DefaultNo)
 XRPL_FIX    (NamedHooksValidation,       Supported::yes, VoteBehavior::DefaultYes)

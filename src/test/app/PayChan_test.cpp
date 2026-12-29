@@ -5853,13 +5853,18 @@ struct PayChan_test : public beast::unit_test::suite
             auto postLocked = -lockedAmount(env, alice, gw, USD);
             BEAST_EXPECT(postLocked == USD(0));
 
-            // alice can fund again
+            // the line can lock 1 again, but the channel amount is too large to
+            // record it. without the amendment it is locked all the same, and
+            // closing the channel does not release it
+            bool const fixed = features[fixEscrowLockedBalance];
             env(pay(gw, alice, USD(1)));
             env.close();
-            env(paychan::fund(alice, chan, USD(1)));
+            env(paychan::fund(alice, chan, USD(1)),
+                ter(fixed ? TER{tecPRECISION_LOSS} : TER{tesSUCCESS}));
             env.close();
+            BEAST_EXPECT(channelAmount(*env.current(), chan) == chanAmt);
             postLocked = -lockedAmount(env, alice, gw, USD);
-            BEAST_EXPECT(postLocked == USD(1));
+            BEAST_EXPECT(postLocked == (fixed ? USD(0) : USD(1)));
         }
         // test min create precision loss
         {
@@ -5900,6 +5905,126 @@ struct PayChan_test : public beast::unit_test::suite
             env(paychan::claim(
                 bob, chan, reqBal, authAmt, Slice(sig), alice.pk()));
         }
+    }
+
+    void
+    testIOULockCount(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        bool const fixed = features[fixEscrowLockedBalance];
+        testcase << "IOU Lock Count " << (fixed ? "with" : "without")
+                 << " fixEscrowLockedBalance";
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+
+        Env env(*this, features);
+        env.fund(XRP(10000), alice, bob, gw);
+        env.close();
+        env.trust(USD(100000), alice, bob);
+        env.close();
+        env(pay(gw, alice, USD(10000)));
+        env.close();
+
+        auto const expectLock = [&](STAmount const& locked,
+                                    std::uint32_t count) {
+            env.close();
+            auto const sle = env.le(keylet::line(alice, gw, USD.currency));
+            BEAST_EXPECT(-lockedAmount(env, alice, gw, USD) == locked);
+            BEAST_EXPECT(sle->isFieldPresent(sfLockCount) == (count != 0));
+            if (count != 0)
+                BEAST_EXPECT((*sle)[sfLockCount] == count);
+        };
+
+        auto const chan1 = channel(alice, bob, env.seq(alice));
+        env(paychan::create(alice, bob, USD(1000), 100s, alice.pk()));
+        auto const chan2 = channel(alice, bob, env.seq(alice));
+        env(paychan::create(alice, bob, USD(1000), 100s, alice.pk()));
+        expectLock(USD(2000), 2);
+
+        // adding to a channel that holds value does not change the count
+        // (without the amendment every top-up adds one)
+        env(paychan::fund(alice, chan1, USD(1000)));
+        expectLock(USD(3000), fixed ? 2 : 3);
+
+        // a fully claimed channel is no longer counted, until it is refilled
+        env(paychan::claim(alice, chan1, USD(2000).value(), USD(2000).value()));
+        expectLock(USD(1000), fixed ? 1 : 3);
+        env(paychan::fund(alice, chan1, USD(500)));
+        expectLock(USD(1500), fixed ? 2 : 4);
+
+        env(paychan::claim(bob, chan1), txflags(tfClose));
+        expectLock(USD(1000), fixed ? 1 : 3);
+        env(paychan::claim(bob, chan2), txflags(tfClose));
+        expectLock(USD(0), 0);
+    }
+
+    void
+    testIOUFundLostLock(FeatureBitset features)
+    {
+        testcase("IOU Fund Lost Lock");
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+
+        Env env(*this, features - fixEscrowLockedBalance);
+        env.fund(XRP(10000), alice, bob, gw);
+        env.close();
+        env.trust(USD(10000000), alice, bob);
+        env.close();
+        env(pay(gw, alice, USD(1000001)));
+        env.close();
+
+        auto const create = [&](STAmount const& amount) {
+            auto const chan = channel(alice, bob, env.seq(alice));
+            env(paychan::create(alice, bob, amount, 100s, alice.pk()));
+            env.close();
+            return chan;
+        };
+
+        auto const lockCount = [&]() -> std::uint32_t {
+            auto const sle = env.le(keylet::line(alice, gw, USD.currency));
+            return sle->isFieldPresent(sfLockCount) ? (*sle)[sfLockCount] : 0;
+        };
+
+        // rounding wipes the lock while chan3 is still open
+        auto const chan1 = create(USD(1000000));
+        auto const chan2 =
+            create(STAmount{USD.issue(), std::uint64_t{1000099}, -11});
+        env(paychan::claim(bob, chan1), txflags(tfClose));
+        env.close();
+        env(pay(alice, bob, USD(1000000)));
+        env.close();
+        auto const chan3 =
+            create(STAmount{USD.issue(), std::uint64_t{99}, -11});
+        env(paychan::claim(bob, chan2), txflags(tfClose));
+        env.close();
+        BEAST_EXPECT(channelExists(*env.current(), chan3));
+        BEAST_EXPECT(lockCount() == 0);
+
+        env.enableFeature(fixEscrowLockedBalance);
+        env.close();
+
+        // tokens added to chan3 after the amendment are locked
+        env(paychan::fund(alice, chan3, USD(1)));
+        env.close();
+        BEAST_EXPECT(lockCount() == 1);
+        BEAST_EXPECT(-lockedAmount(env, alice, gw, USD) == USD(1));
+
+        // closing it releases them, although it holds more than was locked
+        env(paychan::claim(bob, chan3), txflags(tfClose));
+        env.close();
+        BEAST_EXPECT(!channelExists(*env.current(), chan3));
+        BEAST_EXPECT(lockCount() == 0);
+        BEAST_EXPECT(lockedAmount(env, alice, gw, USD) == USD(0));
     }
 
     void
@@ -6062,6 +6187,12 @@ public:
         testIOUWithFeats(all - featureClawback);
         testIOUWithFeats(all);
         testDepositAuthCreds(all);
+        testIOUPrecisionLoss(all - fixEscrowLockedBalance);
+        testIOULockCount(all - fixEscrowLockedBalance);
+        testIOULockCount(all);
+        // the lock is only lost with the arithmetic used before
+        // fixUniversalNumber
+        testIOUFundLostLock(all - fixUniversalNumber);
     }
 };
 

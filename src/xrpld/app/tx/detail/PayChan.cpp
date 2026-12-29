@@ -142,7 +142,10 @@ closeChannel(
     beast::Journal j)
 {
     AccountID const src = (*slep)[sfAccount];
-    auto const amount = (*slep)[sfAmount] - (*slep)[sfBalance];
+    STAmount amount = (*slep)[sfAmount] - (*slep)[sfBalance];
+    if (!isXRP(amount) && view.rules().enabled(fixEscrowLockedBalance))
+        amount = addRounded(
+            (*slep)[sfAmount], -(*slep)[sfBalance], Number::downward);
 
     std::shared_ptr<SLE> sleLine;
 
@@ -505,6 +508,13 @@ PayChanFund::doApply()
     auto const txAccount = ctx_.tx[sfAccount];
     auto const expiration = (*slep)[~sfExpiration];
     bool const isIssuer = amount.getIssuer() == txAccount;
+    bool const fixLocked = ctx_.view().rules().enabled(fixEscrowLockedBalance);
+
+    // With fixEscrowLockedBalance sfLockCount is the number of escrows and
+    // channels that hold value, so only refilling an empty channel adds one.
+    bool const channelEmpty =
+        slep->getFieldAmount(sfAmount) == slep->getFieldAmount(sfBalance);
+    int const deltaLockCount = fixLocked && !channelEmpty ? 0 : 1;
 
     // Funds can only be added in the asset the channel holds.
     // The check further down is skipped when the sender issues the amount
@@ -546,7 +556,12 @@ PayChanFund::doApply()
                 (*slep)[sfAccount], amount.getIssuer(), amount.getCurrency()));
 
             TER const result = trustAdjustLockedBalance(
-                ctx_.view(), sleLine, amount, 1, ctx_.journal, DryRun);
+                ctx_.view(),
+                sleLine,
+                amount,
+                deltaLockCount,
+                ctx_.journal,
+                DryRun);
 
             JLOG(ctx_.journal.trace())
                 << "PayChanFund::doApply trustAdjustLockedBalance(dry) result="
@@ -617,8 +632,22 @@ PayChanFund::doApply()
         // issuer does not need to lock anything
         if (!isIssuer)
         {
+            // sfAmount includes everything already claimed, so it can be too
+            // large to record a top-up that the trust line can still lock.
+            // Closing the channel would then not release those tokens.
+            if (STAmount const chanFunds = slep->getFieldAmount(sfAmount);
+                fixLocked &&
+                (!isAddable(chanFunds, amount) ||
+                 addRounded(chanFunds, amount, Number::downward) == chanFunds))
+                return tecPRECISION_LOSS;
+
             TER const result = trustAdjustLockedBalance(
-                ctx_.view(), sleLine, amount, 1, ctx_.journal, WetRun);
+                ctx_.view(),
+                sleLine,
+                amount,
+                deltaLockCount,
+                ctx_.journal,
+                WetRun);
 
             JLOG(ctx_.journal.trace())
                 << "PayChanFund::doApply trustAdjustLockedBalance(wet) result="
@@ -629,7 +658,12 @@ PayChanFund::doApply()
         }
     }
 
-    (*slep)[sfAmount] = (*slep)[sfAmount] + ctx_.tx[sfAmount];
+    // an issued amount must not be recorded as more than was locked for it
+    if (fixLocked && !isXRP(amount))
+        (*slep)[sfAmount] =
+            addRounded((*slep)[sfAmount], amount, Number::downward);
+    else
+        (*slep)[sfAmount] = (*slep)[sfAmount] + ctx_.tx[sfAmount];
     ctx_.view().update(slep);
 
     return tesSUCCESS;
@@ -822,7 +856,11 @@ PayChanClaim::doApply()
         }
 
         (*slep)[sfBalance] = ctx_.tx[sfBalance];
-        STAmount const reqDelta = reqBalance - chanBalance;
+        bool const fixLocked =
+            ctx_.view().rules().enabled(fixEscrowLockedBalance);
+        STAmount const reqDelta = fixLocked && !isXRP(reqBalance)
+            ? addRounded(reqBalance, -chanBalance, Number::downward)
+            : reqBalance - chanBalance;
         XRPL_ASSERT(
             reqDelta >= beast::zero,
             "ripple::PayChanClaim::doApply : minimum balance delta");
@@ -857,7 +895,8 @@ PayChanClaim::doApply()
                 sleSrcAcc,
                 sled,
                 reqDelta,
-                0,
+                // a fully claimed channel no longer holds value
+                fixLocked && reqBalance == chanFunds ? -1 : 0,
                 lockedRate,
                 ctx_.journal,
                 WetRun);

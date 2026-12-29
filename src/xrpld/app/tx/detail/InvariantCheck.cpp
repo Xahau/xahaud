@@ -2048,10 +2048,7 @@ ValidLockedBalance::visitEntry(
 {
     if (after && after->getType() == ltRIPPLE_STATE &&
         after->isFieldPresent(sfLockedBalance))
-    {
-        iouIOULockedBalanceAfter_ = (*after)[sfLockedBalance];
-        iouIOUBalanceAfter_ = (*after)[sfBalance];
-    }
+        lines_.emplace_back((*after)[sfLockedBalance], (*after)[sfBalance]);
 }
 
 bool
@@ -2065,12 +2062,14 @@ ValidLockedBalance::finalize(
     if (!view.rules().enabled(fixIOULockedBalanceInvariant))
         return true;
 
-    if (iouIOULockedBalanceAfter_)
+    // before fixEscrowLockedBalance only the last line visited is checked
+    if (!view.rules().enabled(fixEscrowLockedBalance) && lines_.size() > 1)
+        lines_.erase(lines_.begin(), lines_.end() - 1);
+
+    for (auto const& [locked, balance] : lines_)
     {
-        if ((!iouIOULockedBalanceAfter_->negative() &&
-             *iouIOULockedBalanceAfter_ > *iouIOUBalanceAfter_) ||
-            (iouIOULockedBalanceAfter_->negative() &&
-             *iouIOULockedBalanceAfter_ < *iouIOUBalanceAfter_))
+        if ((!locked.negative() && locked > balance) ||
+            (locked.negative() && locked < balance))
         {
             JLOG(j.fatal()) << "Invariant failed: IOU locked balance is "
                                "greater than balance";

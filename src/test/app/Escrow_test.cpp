@@ -4340,6 +4340,155 @@ struct Escrow_test : public beast::unit_test::suite
     }
 
     void
+    testIOULockedBalance(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        bool const fixed = features[fixEscrowLockedBalance];
+        testcase << "IOU Locked Balance " << (fixed ? "with" : "without")
+                 << " fixEscrowLockedBalance";
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const carol = Account("carol");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+
+        auto const setup = [&](Env& env, STAmount const& funds) {
+            env.fund(XRP(10000), alice, bob, carol, gw);
+            env.close();
+            env.trust(USD(10000000), alice, bob, carol);
+            env.close();
+            env(pay(gw, alice, funds));
+            env.close();
+        };
+
+        auto const create = [&](Env& env,
+                                Account const& dest,
+                                STAmount const& amount) {
+            auto const seq = env.seq(alice);
+            env(escrow(alice, dest, amount), finish_time(env.now() + 1s));
+            env.close();
+            return seq;
+        };
+
+        auto const lockCount = [&](Env& env) -> std::uint32_t {
+            auto const sle = env.le(keylet::line(alice, gw, USD.currency));
+            return sle->isFieldPresent(sfLockCount) ? (*sle)[sfLockCount] : 0;
+        };
+
+        // the lock is kept while any escrow is open, even when the escrows
+        // differ in size by more than the precision of an amount
+        {
+            Env env{*this, features};
+            setup(env, USD(1000001));
+
+            STAmount const small{USD.issue(), std::uint64_t{1000099}, -11};
+            STAmount const smaller{USD.issue(), std::uint64_t{99}, -11};
+
+            auto const seq1 = create(env, carol, USD(1000000));
+            auto const seq2 = create(env, carol, small);
+            BEAST_EXPECT(lockCount(env) == 2);
+            env(cancel(carol, alice, seq1));
+            env.close();
+            env(pay(alice, carol, USD(1000000)));
+            env.close();
+
+            auto const seq3 = create(env, carol, smaller);
+            BEAST_EXPECT(lockCount(env) == 2);
+            env(cancel(carol, alice, seq2));
+            env.close();
+            // seq3 is still open
+            BEAST_EXPECT(lockCount(env) == (fixed ? 1u : 0u));
+
+            env(pay(carol, alice, USD(10)));
+            env.close();
+            auto const seq4 = create(env, bob, USD(10));
+            BEAST_EXPECT(lockCount(env) == (fixed ? 2u : 1u));
+            env(cancel(carol, alice, seq3));
+            env.close();
+            BEAST_EXPECT(lockCount(env) == (fixed ? 1u : 0u));
+
+            // the tokens in the last escrow are not spendable
+            env(pay(alice, carol, USD(10)),
+                ter(fixed ? TER{tecPATH_PARTIAL} : TER{tesSUCCESS}));
+            env.close();
+            env(finish(bob, alice, seq4),
+                ter(fixed ? TER{tesSUCCESS} : TER{tecINSUFFICIENT_FUNDS}));
+            env.close();
+            BEAST_EXPECT(env.balance(bob, USD) == (fixed ? USD(10) : USD(0)));
+            BEAST_EXPECT(lockCount(env) == 0);
+            BEAST_EXPECT(lockedAmount(env, alice, gw, USD) == USD(0));
+        }
+
+        // the spendable part of a balance never includes locked tokens
+        {
+            Env env{*this, features};
+            setup(env, USD(1000000));
+
+            STAmount const amount{
+                USD.issue(), std::uint64_t{9000000000000099}, -11};
+            auto const seq = create(env, bob, amount);
+            env(pay(alice, carol, USD(910000)),
+                ter(fixed ? TER{tecPATH_PARTIAL} : TER{tesSUCCESS}));
+            env.close();
+            env(finish(bob, alice, seq),
+                ter(fixed ? TER{tesSUCCESS} : TER{tecINTERNAL}));
+            env.close();
+            BEAST_EXPECT(
+                env.balance(bob, USD).value() ==
+                (fixed ? amount : STAmount{USD.issue(), 0}));
+        }
+
+        // a trust limit set by the issuer does not make locked tokens spendable
+        {
+            Env env{*this, features};
+            setup(env, USD(100));
+
+            auto const seq = create(env, bob, USD(100));
+            env(trust(gw, alice["USD"](1000)));
+            env.close();
+            env(pay(alice, gw, USD(50)), ter(std::ignore));
+            BEAST_EXPECT(isTesSuccess(env.ter()) == !fixed);
+            env.close();
+            env(finish(bob, alice, seq),
+                ter(fixed ? TER{tesSUCCESS} : TER{tecINTERNAL}));
+            env.close();
+            BEAST_EXPECT(env.balance(bob, USD) == (fixed ? USD(100) : USD(0)));
+        }
+
+        // an escrow can be cancelled after its line was overdrawn before the
+        // amendment
+        {
+            FeatureBitset const before{
+                features - fixEscrowLockedBalance -
+                fixIOULockedBalanceInvariant};
+            Env env{*this, before};
+            setup(env, USD(100));
+
+            auto const seq = create(env, bob, USD(100));
+            env(trust(gw, alice["USD"](1000)));
+            env.close();
+            env(pay(alice, gw, USD(150)));
+            env.close();
+            BEAST_EXPECT(env.balance(alice, USD) == USD(-50));
+
+            if (fixed)
+            {
+                env.enableFeature(fixEscrowLockedBalance);
+                env.close();
+            }
+
+            env(cancel(bob, alice, seq),
+                ter(fixed ? TER{tesSUCCESS} : TER{tecINTERNAL}));
+            env.close();
+            BEAST_EXPECT(lockCount(env) == (fixed ? 0u : 1u));
+            BEAST_EXPECT(env.balance(alice, USD) == USD(-50));
+        }
+    }
+
+    void
     testIOUClawback(FeatureBitset features)
     {
         testcase("IOU Clawback");
@@ -5194,6 +5343,13 @@ public:
         testCredentials(all);
         testDestinationCancel(legacy);
         testDestinationCancel(all);
+        // fixUniversalNumber selects the arithmetic used for issued amounts,
+        // and the invariant would mask the results being tested
+        FeatureBitset const locked{
+            all - fixUniversalNumber - fixIOULockedBalanceInvariant};
+        testIOULockedBalance(locked - fixEscrowLockedBalance);
+        testIOULockedBalance(locked);
+        testIOULockedBalance(all);
     }
 };
 
