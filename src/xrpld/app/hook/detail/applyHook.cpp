@@ -9,6 +9,7 @@
 #include <xrpld/app/tx/detail/NFTokenUtils.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/Slice.h>
+#include <xrpl/hook/Guard.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/Protocol.h>
@@ -1093,6 +1094,31 @@ hook::apply(
         .api_ = nullptr};
 
     auto const& j = applyCtx.app.journal("View");
+
+    // The guard checker used to take the size of each function from the wasm,
+    // while the VM runs each function up to the `end` that closes it. A hook
+    // set with an understated size carries instructions the checker never
+    // saw, to which none of its rules were applied. SetHook now refuses such
+    // a hook, and this stops one that is already in the ledger from being
+    // run. It fails the way a hook the VM cannot load does.
+    bool structureValid = false;
+    try
+    {
+        structureValid = validateCodeStructure(wasm);
+    }
+    catch (std::exception const&)
+    {
+        // malformed leb128
+    }
+
+    if (!structureValid)
+    {
+        JLOG(j.warn()) << "HookError[" << HC_ACC()
+                       << "]: Hook code section is malformed, not executing. "
+                       << "HookHash: " << hookHash;
+        hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
+        return hookCtx.result;
+    }
 
     HookExecutor executor{hookCtx};
 

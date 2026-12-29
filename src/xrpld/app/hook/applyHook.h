@@ -355,7 +355,20 @@ public:
             if (!conf)
                 return;
             WasmEdge_ConfigureStatisticsSetInstructionCounting(conf, true);
+            // Every instruction costs 1 in the default cost table and the
+            // hook api functions are registered at no cost, so the cost of an
+            // execution is its instruction count.
+            WasmEdge_ConfigureStatisticsSetCostMeasuring(conf, true);
             ctx = WasmEdge_VMCreate(conf, NULL);
+            if (!ctx)
+                return;
+            // Guards are enforced by the guard checker when a hook is set.
+            // This is the backstop for a hook the checker was wrong about:
+            // the VM ends the execution with an error at the limit, which is
+            // handled as any other WASM_ERROR.
+            WasmEdge_StatisticsSetCostLimit(
+                WasmEdge_VMGetStatisticsContext(ctx),
+                hook_api::max_execution_instructions);
         }
 
         bool

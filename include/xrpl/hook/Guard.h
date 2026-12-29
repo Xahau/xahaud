@@ -1,3 +1,5 @@
+#ifndef HOOK_GUARD_INCLUDED
+#define HOOK_GUARD_INCLUDED 1
 #include "Enum.h"
 #include <functional>
 #include <iostream>
@@ -181,10 +183,22 @@ struct WasmBlkInf
         return child;
     }
 
+    // Not recursive: blocks may be nested tens of thousands deep before the
+    // nesting limit is applied, and freeing them one stack frame per level
+    // can run a small stack (a coroutine, a non-main thread) out of space.
     ~WasmBlkInf()
     {
-        for (WasmBlkInf* child : children)
-            delete child;
+        std::vector<WasmBlkInf*> pending;
+        pending.swap(children);
+        while (!pending.empty())
+        {
+            WasmBlkInf* blk = pending.back();
+            pending.pop_back();
+            pending.insert(
+                pending.end(), blk->children.begin(), blk->children.end());
+            blk->children.clear();
+            delete blk;
+        }
     }
 };
 
@@ -272,6 +286,15 @@ compute_wce(
 // expr under analysis begins and end_offset is where it ends returns {worst
 // case instruction count} if valid or {} if invalid may throw overflow_error,
 // length_error
+//
+// The VM does not hold a function body to its declared size: it reads
+// instructions until the `end` that closes the body, wherever that is. So the
+// body is only accepted if that `end` is the last byte before end_offset,
+// which makes what is checked here exactly what the VM will run.
+//
+// With structureOnly set, only that is checked: instructions are decoded so
+// the end of the body can be found, but none of the guard rules are applied
+// and no worst case is computed (0 is returned). See validateCodeStructure.
 inline std::optional<uint64_t>
 check_guard(
     std::vector<uint8_t> const& wasm,
@@ -291,12 +314,14 @@ check_guard(
      * might have unforeseen consequences, without also rolling back further
      * changes that are fine.
      */
-    uint64_t rulesVersion = 0
-
-)
+    uint64_t rulesVersion = 0,
+    bool structureOnly = false)
 {
 #define MAX_GUARD_CALLS 1024
     uint32_t guard_count = 0;
+
+    // set once the `end` closing the function body is found at end_offset
+    bool closed = false;
 
     if (DEBUG_GUARD)
         printf(
@@ -315,7 +340,7 @@ check_guard(
 
     // the root node is constructed in a unique ptr, which will cause its
     // destructor to be called when the function exits. The destructor of the
-    // root node will recursively free all heap allocated children.
+    // root node will free all heap allocated descendants.
     // WasmBlkInf(uint32_t iteration_bound_, uint32_t instruction_count_,
     //        WasmBlkInf* parent_, uint32_t start_byte_, bool is_root_ = false)
     //        :
@@ -380,7 +405,7 @@ check_guard(
 
             uint32_t iteration_bound =
                 (current->parent == 0 ? 1 : current->iteration_bound);
-            if (instr == 0x03U)
+            if (instr == 0x03U && !structureOnly)
             {
                 // now look for the guard call
                 // this comprises 3 web assembly instructions, as per below
@@ -449,8 +474,11 @@ check_guard(
 
             block_depth--;
             current = current->parent;
-            if (current == 0 && block_depth == -1 && (i >= end_offset))
+            if (current == 0 && block_depth == -1 && (i == end_offset))
+            {
+                closed = true;
                 break;  // codesec end
+            }
             else if (current == 0)
             {
                 GUARD_ERROR("Illegal block end (current==0)");
@@ -488,8 +516,10 @@ check_guard(
                 printf(
                     "Guard checker - br_table instruction at %d [%x]\n", i, i);
 
-            int vec_count = LEB();
-            for (int v = 0; v < vec_count; ++v)
+            // not narrowed to int: a count that came out negative would skip
+            // labels that the VM reads
+            uint64_t const vec_count = LEB();
+            for (uint64_t v = 0; v < vec_count; ++v)
             {
                 REQUIRE(1);
                 LEB();
@@ -510,6 +540,9 @@ check_guard(
         {
             REQUIRE(1);
             uint64_t callee_idx = LEB();
+            if (structureOnly)
+                continue;
+
             // disallow calling of user defined functions inside a hook
             if (last_import_idx < 0 ||
                 callee_idx > static_cast<uint64_t>(last_import_idx))
@@ -536,6 +569,16 @@ check_guard(
 
         if (instr == 0x11U)  // call indirect
         {
+            if (structureOnly)
+            {
+                // type index, table index
+                REQUIRE(1);
+                LEB();
+                REQUIRE(1);
+                LEB();
+                continue;
+            }
+
             GUARDLOG(hook::log::CALL_INDIRECT)
                 << "GuardCheck "
                 << "Call indirect detected and is disallowed in hooks "
@@ -637,8 +680,9 @@ check_guard(
                 // an amount of work chosen at runtime, which the instruction
                 // count cannot account for. Hooks cannot make indirect calls,
                 // so they have no use for them.
-                if (fc_type == 12 || fc_type == 14 || fc_type == 15 ||
-                    fc_type == 17)
+                if (!structureOnly &&
+                    (fc_type == 12 || fc_type == 14 || fc_type == 15 ||
+                     fc_type == 17))
                     GUARD_ERROR(
                         "Table.init, table.copy, table.grow and table.fill "
                         "instructions are not allowed.");
@@ -663,7 +707,8 @@ check_guard(
             }
             else if (fc_type == 10)  // memory.copy
             {
-                if (rulesVersion & hook_api::GuardRuleFix20250131)
+                if (!structureOnly &&
+                    (rulesVersion & hook_api::GuardRuleFix20250131))
                     GUARD_ERROR("Memory.copy instruction is not allowed.");
 
                 REQUIRE(2);
@@ -671,7 +716,8 @@ check_guard(
             }
             else if (fc_type == 11)  // memory.fill
             {
-                if (rulesVersion & hook_api::GuardRuleFix20250131)
+                if (!structureOnly &&
+                    (rulesVersion & hook_api::GuardRuleFix20250131))
                     GUARD_ERROR("Memory.fill instruction is not allowed.");
 
                 ADVANCE(1);
@@ -708,7 +754,7 @@ check_guard(
 
             REQUIRE(1);
 
-            if (instr == 0x40U)  // disallow memory.grow
+            if (instr == 0x40U && !structureOnly)  // disallow memory.grow
             {
                 GUARDLOG(hook::log::MEMORY_GROW)
                     << "GuardCheck "
@@ -775,6 +821,13 @@ check_guard(
             REQUIRE(1);
             uint64_t v = LEB();
 
+            // No vector instruction is numbered above 0xFF. The VM keeps
+            // opcodes in 16 bits, so a larger number can wrap around to an
+            // unrelated instruction, e.g. 0x310 to call (0x10), which would
+            // then be run without having been checked as one.
+            if (v > 0xFFU)
+                GUARD_ERROR("Illegal 0xFD instruction");
+
             // 92 and 93 are v128.load32_zero and v128.load64_zero. They take
             // a memarg like the other loads, and reading on without consuming
             // it leaves the checker parsing immediates as instructions, out
@@ -822,6 +875,24 @@ check_guard(
         }
     }
 
+    // Leaving the loop any other way means the body ran up to end_offset
+    // without the `end` that closes it: either blocks are still open or the
+    // last instruction runs across end_offset. The VM would carry on reading,
+    // and executing, whatever follows.
+    if (!closed)
+    {
+        GUARDLOG(hook::log::CODE_SIZE_INVALID)
+            << "GuardCheck "
+            << "Function body does not end where its declared size says it "
+               "does "
+            << "codesec: " << codesec << " hook byte offset: " << end_offset
+            << "\n";
+        return {};
+    }
+
+    if (structureOnly)
+        return 0;
+
     bool recursion_limit_reached = false;
     int max_level = 16;
     if (rulesVersion & hook_api::GuardRuleDepth32)
@@ -853,6 +924,190 @@ check_guard(
         return {};
     }
     return wce;
+}
+
+// Checks every function body of a code section. `i` is the offset of the
+// function count and section_end is one past the last byte of the section,
+// which the caller has checked lies inside the module. onFunction is called
+// with the index and worst case instruction count of each function that
+// passes. Returns false if the section is invalid. May throw overflow_error,
+// length_error.
+//
+// The VM reads the bodies back to back, taking each one to end at the `end`
+// that closes it and ignoring the size it declares. The bodies are therefore
+// required to fill the section exactly, each one ending where it says it
+// does, so that no byte of the section is skipped over here and run there.
+inline bool
+check_code_section(
+    std::vector<uint8_t> const& wasm,
+    int i,
+    int section_end,
+    int guard_func_idx,
+    int last_import_idx,
+    GuardLog guardLog,
+    std::string guardLogAccStr,
+    uint64_t rulesVersion,
+    bool structureOnly,
+    std::function<void(int, uint64_t)> const& onFunction)
+{
+#define CODE_SECTION_ERROR(msg)                                        \
+    {                                                                  \
+        GUARDLOG(hook::log::CODE_SIZE_INVALID)                         \
+            << "Malformed transaction. " << (msg) << " Codesec: " << j \
+            << " Offset: " << i << "\n";                               \
+        return {};                                                     \
+    }
+
+    uint64_t j = 0;
+
+    if (i >= section_end)
+        CODE_SECTION_ERROR("Hook code section is empty.");
+
+    // RH TODO: parse anywhere else an expr is allowed in wasm and
+    // enforce rules there too these are the functions
+    uint64_t const func_count = LEB();
+
+    for (; j < func_count; ++j)
+    {
+        if (i >= section_end)
+            CODE_SECTION_ERROR(
+                "Hook code section ends before the last of its functions.");
+
+        uint64_t const code_size = LEB();
+        if (i > section_end ||
+            code_size > static_cast<uint64_t>(section_end - i))
+            CODE_SECTION_ERROR(
+                "Function declares a size that runs past the end of the code "
+                "section.");
+
+        int const code_end = i + static_cast<int>(code_size);
+
+        // parse locals
+        if (i >= code_end)
+            CODE_SECTION_ERROR("Function body is empty.");
+
+        uint64_t const local_groups = LEB();
+        uint64_t local_count = 0;
+        for (uint64_t k = 0; k < local_groups; ++k)
+        {
+            if (i >= code_end)
+                CODE_SECTION_ERROR(
+                    "Function locals run past the declared size of the body.");
+
+            uint64_t const group_size = LEB();
+
+            if (i >= code_end)
+                CODE_SECTION_ERROR(
+                    "Function locals run past the declared size of the body.");
+
+            // The VM allocates every local each time the function is entered,
+            // whether or not it is used, at no cost to the hook.
+            if (group_size > hook_api::max_function_locals - local_count)
+            {
+                GUARDLOG(hook::log::LOCALS_EXCESS)
+                    << "Malformed transaction. "
+                    << "Hook function declares more than "
+                    << hook_api::max_function_locals << " locals. "
+                    << "Codesec: " << j << "\n";
+                return {};
+            }
+            local_count += group_size;
+
+            if (!(wasm[i] >= 0x7C && wasm[i] <= 0x7F))
+            {
+                GUARDLOG(hook::log::TYPE_INVALID)
+                    << "Invalid local type. "
+                    << "Codesec: " << j << " "
+                    << "Local: " << k << " "
+                    << "Offset: " << i << "\n";
+                return {};
+            }
+            i++;
+        }
+
+        // a body always has at least the `end` that closes it
+        if (i >= code_end)
+            CODE_SECTION_ERROR("Function body has no instructions.");
+
+        // execution to here means we are up to the actual expr for the
+        // codesec/function
+
+        auto valid = check_guard(
+            wasm,
+            static_cast<int>(j),
+            i,
+            code_end,
+            guard_func_idx,
+            last_import_idx,
+            guardLog,
+            guardLogAccStr,
+            rulesVersion,
+            structureOnly);
+
+        if (!valid)
+            return {};
+
+        onFunction(static_cast<int>(j), *valid);
+
+        // check_guard only passes a body that ends exactly here
+        i = code_end;
+    }
+
+    if (i != section_end)
+        CODE_SECTION_ERROR(
+            "Hook code section continues after the last of its functions.");
+
+    return true;
+
+#undef CODE_SECTION_ERROR
+}
+
+// Checks that an installed hook's code section is laid out the way the guard
+// checker requires: every function body ends where its declared size says it
+// does, the bodies fill the section, and no function declares more than
+// max_function_locals locals. None of the other rules are applied, so that a
+// hook set under an earlier version of the rules is not affected.
+//
+// This is run before a hook is executed. validateGuards did not enforce any
+// of this in the past, which let a hook hide instructions from every one of
+// its rules by understating the size of a function. Returns false if the hook
+// must not be run. May throw overflow_error, length_error.
+inline bool
+validateCodeStructure(std::vector<uint8_t> const& wasm)
+{
+    GuardLog guardLog;
+    std::string guardLogAccStr;
+
+    for (int i = 8; i < wasm.size();)
+    {
+        int const section_type = wasm[i++];
+        if (i >= wasm.size())
+            return false;
+
+        uint64_t const section_bytes = LEB();
+        if (section_bytes > wasm.size() - i)
+            return false;
+
+        int const next_section = i + static_cast<int>(section_bytes);
+
+        if (section_type == 10 &&
+            !check_code_section(
+                wasm,
+                i,
+                next_section,
+                -1,
+                -1,
+                guardLog,
+                guardLogAccStr,
+                0,
+                true,
+                [](int, uint64_t) {}))
+            return false;
+
+        i = next_section;
+    }
+
+    return true;
 }
 
 // RH TODO: reprogram this function to use REQUIRE/ADVANCE
@@ -963,8 +1218,20 @@ validateGuards(
 
         last_section_type = section_type;
 
-        int section_length = parseLeb128(wasm, i, &i);
+        uint64_t const section_bytes = parseLeb128(wasm, i, &i);
         CHECK_SHORT_HOOK();
+
+        // The section must lie inside the module. The second pass relies on
+        // this too: it walks the same sections.
+        if (section_bytes > wasm.size() - i)
+        {
+            GUARDLOG(hook::log::SHORT_HOOK)
+                << "Malformed transaction: Hook truncated or otherwise "
+                   "invalid. Section runs past the end of the hook.\n";
+            return {};
+        }
+
+        int section_length = static_cast<int>(section_bytes);
         // int section_start = i;
 
         if (DEBUG_GUARD_VERBOSE)
@@ -1612,74 +1879,23 @@ validateGuards(
         }
         else if (section_type == 10)  // code section
         {
-            // RH TODO: parse anywhere else an expr is allowed in wasm and
-            // enforce rules there too these are the functions
-            int func_count = parseLeb128(wasm, i, &i);
-            CHECK_SHORT_HOOK();
-
-            for (int j = 0; j < func_count; ++j)
-            {
-                // parse locals
-                int code_size = parseLeb128(wasm, i, &i);
-                CHECK_SHORT_HOOK();
-                int code_end = i + code_size;
-                int local_count = parseLeb128(wasm, i, &i);
-                CHECK_SHORT_HOOK();
-                for (int k = 0; k < local_count; ++k)
-                {
-                    /*int array_size = */
-                    parseLeb128(wasm, i, &i);
-                    CHECK_SHORT_HOOK();
-                    if (!(wasm[i] >= 0x7C && wasm[i] <= 0x7F))
-                    {
-                        GUARDLOG(hook::log::TYPE_INVALID)
-                            << "Invalid local type. "
-                            << "Codesec: " << j << " "
-                            << "Local: " << k << " "
-                            << "Offset: " << i << "\n";
-                        return {};
-                    }
-                    i++;
-                    CHECK_SHORT_HOOK();
-                }
-
-                if (i == code_end)
-                    continue;  // allow empty functions
-
-                // execution to here means we are up to the actual expr for the
-                // codesec/function
-
-                auto valid = check_guard(
+            if (!check_code_section(
                     wasm,
-                    j,
                     i,
-                    code_end,
+                    next_section,
                     guard_import_number,
                     last_import_number,
                     guardLog,
                     guardLogAccStr,
-                    rulesVersion);
-
-                if (!valid)
-                    return {};
-
-                if (hook_func_idx && *hook_func_idx == j)
-                    maxInstrCountHook = *valid;
-                else if (cbak_func_idx && *cbak_func_idx == j)
-                    maxInstrCountCbak = *valid;
-                else
-                {
-                    if (DEBUG_GUARD)
-                        printf(
-                            "code section: %d not hook_func_idx: %d or "
-                            "cbak_func_idx: %d\n",
-                            j,
-                            *hook_func_idx,
-                            (cbak_func_idx ? *cbak_func_idx : -1));
-                    //   assert(false);
-                }
-                i = code_end;
-            }
+                    rulesVersion,
+                    false,
+                    [&](int j, uint64_t wce) {
+                        if (hook_func_idx && *hook_func_idx == j)
+                            maxInstrCountHook = wce;
+                        else if (cbak_func_idx && *cbak_func_idx == j)
+                            maxInstrCountCbak = wce;
+                    }))
+                return {};
         }
         i = next_section;
     }
@@ -1688,3 +1904,5 @@ validateGuards(
 
     return std::pair<uint64_t, uint64_t>{maxInstrCountHook, maxInstrCountCbak};
 }
+
+#endif

@@ -3459,6 +3459,210 @@ public:
                     ter(temMALFORMED));
             }
         }
+
+        {
+            // The VM runs each function up to the `end` that closes it and
+            // ignores the size the function declares, so the checker must
+            // refuse any function that does not end where it says it does.
+            // Otherwise the bytes after the declared size are run without
+            // ever having been checked. None of these are executed here.
+            auto const build = [](std::vector<uint8_t> const& code) {
+                // clang-format off
+                std::vector<uint8_t> wasm = {
+                    0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,  // header
+                    0x01, 0x0C, 0x02,                    // type: 2 types
+                    0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F,  // (i32,i32)->i32
+                    0x60, 0x01, 0x7F, 0x01, 0x7E,        // (i32)->i64
+                    0x02, 0x0A, 0x01,                    // import: env._g
+                    0x03, 'e',  'n',  'v',  0x02, '_',  'g',  0x00, 0x00,
+                    0x03, 0x02, 0x01, 0x01,        // function: 1 of type 1
+                    0x05, 0x03, 0x01, 0x00, 0x01,  // memory: one page
+                    0x07, 0x08, 0x01, 0x04, 'h',  'o',  'o',  'k',  // export
+                    0x00, 0x01,                                     // func 1
+                    0x0A,  // code section, its length and contents follow
+                };
+                // clang-format on
+                wasm.push_back(static_cast<uint8_t>(code.size()));
+                wasm.insert(wasm.end(), code.begin(), code.end());
+                return wasm;
+            };
+
+            auto const validate = [&](std::vector<uint8_t> const& wasm,
+                                      std::stringstream& log) {
+                return validateGuards(
+                    wasm,
+                    log,
+                    "",
+                    hook_api::getImportWhitelist(env.current()->rules()),
+                    hook_api::getGuardRulesVersion(env.current()->rules()));
+            };
+
+            // control: nop, nop, i64.const 0, end. Declared size is correct.
+            {
+                // clang-format off
+                auto const wasm = build({
+                    0x01,                          // one function
+                    0x06, 0x00,                    // size 6, no locals
+                    0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                });
+                // clang-format on
+                std::stringstream log;
+                BEAST_EXPECT(validate(wasm, log));
+                BEAST_EXPECT(validateCodeStructure(wasm));
+            }
+
+            // control: 4096 locals is the most a function may declare
+            {
+                // clang-format off
+                auto const wasm = build({
+                    0x01,                          // one function
+                    0x09, 0x01, 0x80, 0x20, 0x7F,  // size 9, 4096 x i32
+                    0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                });
+                // clang-format on
+                std::stringstream log;
+                BEAST_EXPECT(validate(wasm, log));
+                BEAST_EXPECT(validateCodeStructure(wasm));
+            }
+
+            // An unguarded loop with a correct size is refused for its
+            // missing guard. Its layout is fine, which is all
+            // validateCodeStructure looks at.
+            {
+                // clang-format off
+                auto const wasm = build({
+                    0x01,                          // one function
+                    0x09, 0x00,                    // size 9, no locals
+                    0x03, 0x40, 0x0C, 0x00, 0x0B,  // loop, br 0, end
+                    0x42, 0x00, 0x0B,              // i64.const 0, end
+                });
+                // clang-format on
+                std::stringstream log;
+                BEAST_EXPECT(!validate(wasm, log));
+                BEAST_EXPECT(
+                    log.str().find("after loop instruction") !=
+                    std::string::npos);
+                BEAST_EXPECT(validateCodeStructure(wasm));
+            }
+
+            struct Case
+            {
+                char const* name;
+                std::vector<uint8_t> code;
+                char const* expectLog;
+            };
+
+            // clang-format off
+            Case const cases[] = {
+                {"the same loop hidden behind a declared size of 3",
+                 {
+                     0x01,                          // one function
+                     0x03, 0x00, 0x01, 0x01,        // size 3: two nops
+                     0x03, 0x40, 0x0C, 0x00, 0x0B,  // not checked: loop
+                     0x42, 0x00, 0x0B,              // not checked
+                 },
+                 "does not end where its declared size says"},
+                {"a declared size of 1, which leaves no instructions",
+                 {
+                     0x01,                          // one function
+                     0x01, 0x00,                    // size 1: locals only
+                     0x03, 0x40, 0x0C, 0x00, 0x0B,  // not checked: loop
+                     0x42, 0x00, 0x0B,              // not checked
+                 },
+                 "Function body has no instructions"},
+                {"a declared size that ends inside an instruction",
+                 {
+                     0x01,                    // one function
+                     0x03, 0x00,              // size 3
+                     0x42, 0x80, 0x80, 0x00,  // i64.const 0, 4 bytes long
+                     0x0B,                    // end
+                 },
+                 "does not end where its declared size says"},
+                {"a declared size that runs past the code section",
+                 {
+                     0x01,                          // one function
+                     0x07, 0x00,                    // size 7, body is 6
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                 },
+                 "runs past the end of the code section"},
+                {"a declared size that runs past the end of the body",
+                 {
+                     0x01,                          // one function
+                     0x07, 0x00,                    // size 7, body is 6
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                     0x01,                          // nop after the end
+                 },
+                 "Illegal block end"},
+                {"a function count higher than the bodies present",
+                 {
+                     0x02,                          // two functions
+                     0x06, 0x00,                    // size 6, no locals
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // the only body
+                 },
+                 "ends before the last of its functions"},
+                {"bytes in the code section after its last function",
+                 {
+                     0x01,                          // one function
+                     0x06, 0x00,                    // size 6, no locals
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                     0x01, 0x0B,                    // belongs to no function
+                 },
+                 "continues after the last of its functions"},
+                {"4097 locals in one group",
+                 {
+                     0x01,                          // one function
+                     0x09, 0x01, 0x81, 0x20, 0x7F,  // size 9, 4097 x i32
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                 },
+                 "more than 4096 locals"},
+                {"4097 locals over two groups",
+                 {
+                     0x01,                    // one function
+                     0x0B, 0x02,              // size 11, two groups
+                     0x80, 0x20, 0x7F,        // 4096 x i32
+                     0x01, 0x7E,              // 1 x i64
+                     0x01, 0x01, 0x42, 0x00,  // nop, nop, i64.const 0
+                     0x0B,                    // end
+                 },
+                 "more than 4096 locals"},
+                {"a vector opcode that wraps to a call in 16 bits",
+                 {
+                     0x01,              // one function
+                     0x08, 0x00,        // size 8, no locals
+                     0x20, 0x00,        // local.get 0
+                     0xFD, 0x90, 0x06,  // vector opcode 0x310
+                     0x01,              // nop, or the function to call
+                     0x0B,              // end
+                 },
+                 "Illegal 0xFD instruction"},
+                {"a br_table label count that is negative as an int",
+                 {
+                     0x01,                                // one function
+                     0x0B, 0x00,                          // size 11
+                     0x41, 0x00,                          // i32.const 0
+                     0x0E, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,  // 2^32 - 1 labels
+                     0x00,                                // default label
+                     0x0B,                                // end
+                 },
+                 "Hook truncated or otherwise invalid"},
+            };
+            // clang-format on
+
+            for (auto const& c : cases)
+            {
+                auto const wasm = build(c.code);
+                std::stringstream log;
+                BEAST_EXPECTS(!validate(wasm, log), c.name);
+                BEAST_EXPECTS(
+                    log.str().find(c.expectLog) != std::string::npos, c.name);
+                BEAST_EXPECTS(!validateCodeStructure(wasm), c.name);
+
+                env(sethook(alice, {{hso(wasm)}}),
+                    M(c.name),
+                    HSFEE,
+                    ter(temMALFORMED));
+            }
+        }
     }
 
     void
