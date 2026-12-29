@@ -1,0 +1,33 @@
+name: 'Install clang-format'
+description: 'Installs a pinned clang-format with mise and puts it first on PATH'
+
+inputs:
+  version:
+    description: 'clang-format version; keep in sync with .pre-commit-config.yaml'
+    required: false
+    default: '18.1.8'
+
+runs:
+  using: 'composite'
+  steps:
+    # Same PyPI wheel that pre-commit uses
+    - name: Install clang-format with mise
+      uses: jdx/mise-action@v5
+      with:
+        cache: false
+        install_args: pipx:clang-format@${{ inputs.version }}
+
+    - name: Add clang-format to PATH
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: mise bin-paths "pipx:clang-format@${VERSION}" >> "$GITHUB_PATH"
+
+    # Fails if another clang-format (the runner image ships one) still wins
+    - name: Check clang-format version
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        command -v clang-format
+        clang-format --version | grep -F "version ${VERSION}"
