@@ -2252,7 +2252,8 @@ public:
         // Call named hook with the wrong hook name (size == 0)
         for (auto const fix : {true, false})
         {
-            auto f = features - fix20260929;
+            // fixNamedHooksValidation also rejects an empty name
+            auto f = features - fix20260929 - fixNamedHooksValidation;
             if (fix)
                 f = f | fix20260929;
             Env env{*this, f};
@@ -2266,6 +2267,19 @@ public:
                 M("Call named hook with the wrong hook name (size == 0)"),
                 HSFEE,
                 ter(expected));
+            env.close();
+        }
+
+        // fixNamedHooksValidation rejects an empty name without fix20260929
+        {
+            Env env{*this, (features - fix20260929) | fixNamedHooksValidation};
+            env.fund(XRP(10000), alice);
+
+            env(invoke::invoke(alice),
+                hookname(""),
+                M("Call named hook with an empty hook name"),
+                HSFEE,
+                ter(temMALFORMED));
             env.close();
         }
 

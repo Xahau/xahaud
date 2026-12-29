@@ -208,6 +208,23 @@ Transactor::preflight1(PreflightContext const& ctx, std::uint32_t flagMask)
             return temMALFORMED;
     }
 
+    // This must come before the early return for emitted transactions below,
+    // which would otherwise skip it.
+    if (ctx.tx.isFieldPresent(sfHookName) &&
+        ctx.rules.enabled(fixNamedHooksValidation))
+    {
+        if (!ctx.rules.enabled(featureHooks) ||
+            !ctx.rules.enabled(featureNamedHooks))
+            return temMALFORMED;
+
+        auto const& name = ctx.tx.getFieldVL(sfHookName);
+
+        if (name.size() == 0)
+            return temMALFORMED;
+        if (!SetHook::validateHookName(name, ctx.j))
+            return temMALFORMED;
+    }
+
     if (auto const ret = preflight0(ctx, flagMask))
         return ret;
 
@@ -254,7 +271,8 @@ Transactor::preflight1(PreflightContext const& ctx, std::uint32_t flagMask)
         }
     }
 
-    if (ctx.tx.isFieldPresent(sfHookName))
+    if (ctx.tx.isFieldPresent(sfHookName) &&
+        !ctx.rules.enabled(fixNamedHooksValidation))
     {
         if (!ctx.rules.enabled(featureHooks) ||
             !ctx.rules.enabled(featureNamedHooks))

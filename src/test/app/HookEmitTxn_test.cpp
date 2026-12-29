@@ -890,6 +890,60 @@ private:
         BEAST_EXPECT(env.closed()->txs.begin() == env.closed()->txs.end());
     }
 
+    // Emits an Invoke carrying `name` as its HookName
+    void
+    emitHookName(
+        FeatureBitset const& features,
+        std::string const& name,
+        bool accepted)
+    {
+        using namespace jtx;
+        Env env{*this, features};
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+        installEmitHook(env, alice);
+
+        auto jv = invoke::invoke(alice);
+        jv[jss::HookName] = name;
+        if (accepted)
+        {
+            BEAST_EXPECT(emitTxn(env, alice, jv));
+            return;
+        }
+        // emit() fails and the hook rolls back
+        env(invoke::invoke(alice),
+            invoke::blob(emitBlob(jv)),
+            fee(XRP(1)),
+            ter(tecHOOK_REJECTED));
+        env.close();
+    }
+
+    // preflight1 returns early for emitted txns. Without
+    // fixNamedHooksValidation that skips the HookName checks, so a hook can
+    // emit a txn whose HookName is malformed or not enabled yet.
+    void
+    testEmittedHookName(FeatureBitset const& features)
+    {
+        testcase("emitted txn with HookName");
+
+        for (bool const withFix : {false, true})
+        {
+            auto const f =
+                withFix ? features : features - fixNamedHooksValidation;
+
+            emitHookName(f, "41424344", true);
+            emitHookName(f, "", !withFix);
+            // too short (3 bytes) and too long (17 bytes)
+            emitHookName(f, "414243", !withFix);
+            emitHookName(f, "4142434445464748494A4B4C4D4E4F5051", !withFix);
+            // not utf-8
+            emitHookName(f, "DEADBEEF", !withFix);
+            // valid name, but NamedHooks is not enabled
+            emitHookName(f - featureNamedHooks, "41424344", !withFix);
+        }
+    }
+
 private:
     // This hook is used in HookEmitTxn_test.cpp
     TestHook emit_tx_wasm = wasm[
@@ -1017,6 +1071,7 @@ public:
         using namespace test::jtx;
         testCreateLedgerEntry(supported_amendments());
         testEmittedOversize();
+        testEmittedHookName(supported_amendments());
     }
 };
 
