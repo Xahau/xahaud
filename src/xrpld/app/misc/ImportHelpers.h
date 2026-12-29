@@ -490,6 +490,20 @@ getVLInfo(Json::Value const& xpop, beast::Journal const& j)
     return {{sequence, m->masterKey}};
 }
 
+// sequence of the manifest that names the unl blob's signing key
+inline std::optional<std::uint32_t>
+getVLManifestSequence(Json::Value const& xpop, beast::Journal const& j)
+{
+    auto const m = deserializeManifest(base64_decode(
+        xpop[jss::validation][jss::unl][jss::manifest].asString()));
+    if (!m)
+    {
+        JLOG(j.warn()) << "Import: failed to deserialize manifest";
+        return {};
+    }
+    return m->sequence;
+}
+
 // <effective, expiration> of the unl blob, effective defaulting to the epoch
 inline std::optional<std::pair<NetClock::time_point, NetClock::time_point>>
 getVLWindow(Json::Value const& xpop, beast::Journal const& j)

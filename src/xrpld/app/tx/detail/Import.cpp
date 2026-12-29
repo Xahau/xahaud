@@ -39,6 +39,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace ripple {
@@ -1081,6 +1082,37 @@ Import::preclaim(PreclaimContext const& ctx)
         return tefPAST_IMPORT_VL_SEQ;
     }
 
+    if (ctx.view.rules().enabled(fixImportManifestSequence))
+    {
+        // The manifest must be at least as new as the newest one the ledger
+        // has for this master key: from an earlier Import, or published on
+        // ledger, where a revocation has the largest possible sequence.
+        auto const manifestSeq = getVLManifestSequence(*xpop, ctx.j);
+        if (!manifestSeq)
+            return tefINTERNAL;
+
+        std::uint32_t newestSeq = 0;
+        if (sleVL && sleVL->isFieldPresent(sfSequence))
+            newestSeq = sleVL->getFieldU32(sfSequence);
+
+        // The keylet can also hold another master key's manifest, if that one
+        // names this key as its signing key.
+        auto const sleManifest =
+            ctx.view.read(keylet::manifest(vlInfo->second));
+        if (sleManifest &&
+            PublicKey(makeSlice(sleManifest->getFieldVL(sfPublicKey))) ==
+                vlInfo->second)
+            newestSeq =
+                std::max(newestSeq, sleManifest->getFieldU32(sfSequence));
+
+        if (*manifestSeq < newestSeq)
+        {
+            JLOG(ctx.j.warn())
+                << "Import: unl manifest is older than the current, bailing.";
+            return tefPAST_MANIFEST_SEQ;
+        }
+    }
+
     // check master VL key
     std::string strPk =
         (*xpop)[jss::validation][jss::unl][jss::public_key].asString();
@@ -1318,6 +1350,14 @@ Import::doApply()
     if (!infoVL)
         return tefINTERNAL;
 
+    std::optional<std::uint32_t> manifestSeq;
+    if (view().rules().enabled(fixImportManifestSequence))
+    {
+        manifestSeq = getVLManifestSequence(*xpop, ctx_.journal);
+        if (!manifestSeq)
+            return tefINTERNAL;
+    }
+
     auto const keyletVL = keylet::import_vlseq(infoVL->second);
     auto sleVL = view().peek(keyletVL);
 
@@ -1329,6 +1369,8 @@ Import::doApply()
         sleVL = std::make_shared<SLE>(keyletVL);
         sleVL->setFieldU32(sfImportSequence, infoVL->first);
         sleVL->setFieldVL(sfPublicKey, infoVL->second.slice());
+        if (manifestSeq)
+            sleVL->setFieldU32(sfSequence, *manifestSeq);
         view().insert(sleVL);
     }
     else
@@ -1349,6 +1391,16 @@ Import::doApply()
         else
         {
             // it's the same sequence number so leave it be
+        }
+
+        // The field is absent if the entry was last written before
+        // fixImportManifestSequence.
+        if (manifestSeq &&
+            (!sleVL->isFieldPresent(sfSequence) ||
+             *manifestSeq > sleVL->getFieldU32(sfSequence)))
+        {
+            sleVL->setFieldU32(sfSequence, *manifestSeq);
+            view().update(sleVL);
         }
     }
 

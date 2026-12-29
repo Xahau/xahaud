@@ -32,8 +32,12 @@
 #include <xrpl/json/json_writer.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/Sign.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
+
+#include <limits>
+#include <optional>
 
 #define BEAST_REQUIRE(x)     \
     {                        \
@@ -1834,6 +1838,7 @@ class Import_test : public beast::unit_test::suite
             Blob raw(strJson.begin(), strJson.end());
             auto const xpop = syntaxCheckXPOP(raw, env.journal);
             BEAST_EXPECT(getVLInfo(*xpop, env.journal).has_value() == false);
+            BEAST_EXPECT(!getVLManifestSequence(*xpop, env.journal));
         }
 
         // Import: valid unl blob
@@ -1848,6 +1853,7 @@ class Import_test : public beast::unit_test::suite
                 strHex(masterKey) ==
                 "ED74D4036C6591A4BDF9C54CEFA39B996A5DCE5F86D11FDA1874481CE9D5A1"
                 "CDC1");
+            BEAST_EXPECT(getVLManifestSequence(*xpop, env.journal) == 1u);
         }
     }
 
@@ -6891,6 +6897,245 @@ class Import_test : public beast::unit_test::suite
         }
     }
 
+    /** Builds a manifest signed by `master` naming `signing`.
+
+        The largest possible sequence makes it a revocation, which names no
+        signing key.
+    */
+    static std::string
+    makeManifest(
+        jtx::Account const& master,
+        jtx::Account const& signing,
+        std::uint32_t seq)
+    {
+        STObject st(sfGeneric);
+        st[sfSequence] = seq;
+        st[sfPublicKey] = master.pk();
+
+        if (seq != std::numeric_limits<std::uint32_t>::max())
+        {
+            st[sfSigningPubKey] = signing.pk();
+            ripple::sign(
+                st,
+                HashPrefix::manifest,
+                *publicKeyType(signing.pk()),
+                signing.sk());
+        }
+
+        ripple::sign(
+            st,
+            HashPrefix::manifest,
+            *publicKeyType(master.pk()),
+            master.sk(),
+            sfMasterSignature);
+
+        Serializer s;
+        st.add(s);
+        return std::string(static_cast<char const*>(s.data()), s.size());
+    }
+
+    void
+    testManifestSequence(FeatureBitset features)
+    {
+        testcase("import vl manifest sequence");
+
+        using namespace test::jtx;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const publisher = Account("publisher", KeyType::ed25519);
+        auto const signing1 = Account("signing1", KeyType::ed25519);
+        auto const signing2 = Account("signing2", KeyType::ed25519);
+        auto const signing3 = Account("signing3", KeyType::ed25519);
+
+        // validator list sequence 1 for both of alice's, 2 for bob's
+        auto const& alice1 = ImportTCAccountSet::unl_seq_1_1;
+        auto const& alice2 = ImportTCAccountSet::unl_seq_1_2;
+        auto const& bob1 = ImportTCAccountSet::unl_seq_2_1;
+
+        // an Import of the fixture, its validator list published by `publisher`
+        auto const importTx = [&](Account const& account,
+                                  std::string const& fixture,
+                                  Account const& signing,
+                                  std::uint32_t manifestSeq) {
+            Json::Value xpop = import::loadXpop(fixture);
+            Json::Value& unl = xpop[jss::validation][jss::unl];
+            std::string const list = base64_decode(unl[jss::blob].asString());
+            unl[jss::public_key] = strHex(publisher.pk());
+            unl[jss::manifest] =
+                base64_encode(makeManifest(publisher, signing, manifestSeq));
+            unl[jss::signature] = strHex(
+                ripple::sign(signing.pk(), signing.sk(), makeSlice(list)));
+            return import::import(account, xpop);
+        };
+
+        auto const makeConfig = [&]() {
+            std::vector<std::string> const vlKeys{strHex(publisher.pk())};
+            return network::makeNetworkVLConfig(21337, vlKeys);
+        };
+
+        auto const setup = [&](Env& env) {
+            env.fund(XRP(1000), alice, bob, publisher);
+            env.close();
+
+            // burn 10'000 xrp
+            auto const master = Account("masterpassphrase");
+            env(noop(master), fee(10'000'000'000), ter(tesSUCCESS));
+            env.close();
+        };
+
+        auto const manifestSequence =
+            [&](Env const& env) -> std::optional<std::uint32_t> {
+            auto const sle = env.le(keylet::import_vlseq(publisher.pk()));
+            if (!sle || !sle->isFieldPresent(sfSequence))
+                return std::nullopt;
+            return sle->getFieldU32(sfSequence);
+        };
+
+        // without the amendment the manifest's sequence is not considered
+        {
+            Env env{*this, makeConfig(), features - fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            env(importTx(alice, alice1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+
+            env(importTx(bob, bob1, signing1, 1),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(importVLSequence(env, publisher.pk()) == 2);
+            BEAST_EXPECT(!manifestSequence(env));
+        }
+
+        // with it, the manifest cannot be older than the last one used
+        {
+            Env env{*this, makeConfig(), features | fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            env(importTx(alice, alice1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(manifestSequence(env) == 2u);
+
+            // even if the validator list has a larger sequence
+            env(importTx(bob, bob1, signing1, 1),
+                fee(feeDrops * 10),
+                ter(tefPAST_MANIFEST_SEQ));
+            env.close();
+            BEAST_EXPECT(importVLSequence(env, publisher.pk()) == 1);
+            BEAST_EXPECT(manifestSequence(env) == 2u);
+
+            // the current manifest stays usable
+            env(importTx(alice, alice2, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(manifestSequence(env) == 2u);
+
+            // and a newer one replaces it
+            env(importTx(bob, bob1, signing3, 3),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(importVLSequence(env, publisher.pk()) == 2);
+            BEAST_EXPECT(manifestSequence(env) == 3u);
+        }
+
+        // an entry from before the amendment gains the manifest's sequence at
+        // the next Import, also when the validator list's is unchanged
+        {
+            Env env{*this, makeConfig(), features - fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            env(importTx(alice, alice1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(!manifestSequence(env));
+
+            env.enableFeature(fixImportManifestSequence);
+            env.close();
+
+            env(importTx(alice, alice2, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(importVLSequence(env, publisher.pk()) == 1);
+            BEAST_EXPECT(manifestSequence(env) == 2u);
+        }
+
+        // a manifest or revocation published on ledger is considered as well
+        {
+            Env env{
+                *this,
+                makeConfig(),
+                features | featureOnChainManifests | fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            auto const setManifest = [&](std::uint32_t seq) {
+                Json::Value params;
+                params[jss::manifest] =
+                    strHex(makeManifest(publisher, signing2, seq));
+                auto const jrr = env.rpc("json", "submit", to_string(params));
+                BEAST_EXPECT(
+                    jrr[jss::result][jss::engine_result] == "tesSUCCESS");
+                env.close();
+            };
+
+            setManifest(2);
+            env(importTx(alice, alice1, signing1, 1),
+                fee(feeDrops * 10),
+                ter(tefPAST_MANIFEST_SEQ));
+            env(importTx(alice, alice1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+
+            setManifest(std::numeric_limits<std::uint32_t>::max());
+            env(importTx(bob, bob1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tefPAST_MANIFEST_SEQ));
+        }
+
+        // but not another master key's manifest that names this key as its
+        // signing key, although it is found at the same keylet
+        {
+            Env env{
+                *this,
+                makeConfig(),
+                features | featureOnChainManifests | fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            auto const other = Account("other", KeyType::ed25519);
+            env.fund(XRP(1000), other);
+            env.close();
+
+            Json::Value params;
+            params[jss::manifest] = strHex(makeManifest(other, publisher, 5));
+            auto const jrr = env.rpc("json", "submit", to_string(params));
+            BEAST_EXPECT(jrr[jss::result][jss::engine_result] == "tesSUCCESS");
+            env.close();
+
+            auto const sle = env.le(keylet::manifest(publisher.pk()));
+            BEAST_EXPECT(sle && sle->getAccountID(sfAccount) == other.id());
+
+            env(importTx(alice, alice1, signing1, 1),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(manifestSequence(env) == 1u);
+        }
+    }
+
 public:
     void
     run() override
@@ -6939,6 +7184,7 @@ public:
         testKeyRemoval(features - fixImportKeying);
         testGetVLWindow(features);
         testVLWindowClock(features);
+        testManifestSequence(features);
     }
 };
 
