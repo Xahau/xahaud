@@ -12,11 +12,15 @@
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/digest.h>
 #include <any>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <wasmedge/wasmedge.h>
@@ -301,7 +305,7 @@ gatherHookParameters(
             WasmEdge_FunctionInstanceCreate(               \
                 hook_api::WasmFunctionType##F,             \
                 hook_api::WasmFunction##F,                 \
-                (void*)(&ctx),                             \
+                (void*)(&hook::hookHostBinding()),         \
                 0);                                        \
         WasmEdge_ModuleInstanceAddFunction(                \
             importObj, hook_api::WasmFunctionName##F, hf); \
@@ -335,10 +339,109 @@ static WasmEdge_String hookFunctionName =
  * this is done during execteWasm function.
  * The instance is single use.
  */
+
+// Per-thread WasmEdge reuse. Nothing in this pool is shared across threads,
+// so Block-STM workers cannot observe each other's VM state.
+inline HookHostBinding&
+hookHostBinding()
+{
+    thread_local HookHostBinding binding;
+    return binding;
+}
+
+inline bool
+wasmReuseEnabled()
+{
+    static int on = []() {
+        char const* p = std::getenv("XAHAUD_WASM_REUSE");
+        if (p && p[0] == '0' && p[1] == '\0')
+            return 0;
+        return 1;
+    }();
+    return on == 1;
+}
+
+inline bool
+wasmVerifyEnabled()
+{
+    static int on = []() {
+        char const* p = std::getenv("XAHAUD_WASM_VERIFY");
+        return (p && p[0] == '1') ? 1 : 0;
+    }();
+    return on == 1;
+}
+
+struct WasmThreadPool
+{
+    WasmEdge_ConfigureContext* conf = nullptr;
+    WasmEdge_VMContext* vm = nullptr;
+    WasmEdge_LoaderContext* loader = nullptr;
+    WasmEdge_ValidatorContext* validator = nullptr;
+    WasmEdge_ModuleInstanceContext* importObj = nullptr;
+    bool importRegistered = false;
+    std::unordered_map<ripple::uint256, WasmEdge_ASTModuleContext*> modules;
+
+    bool
+    ensure()
+    {
+        if (vm && importObj && loader && validator)
+            return true;
+        if (!conf)
+        {
+            conf = WasmEdge_ConfigureCreate();
+            if (!conf)
+                return false;
+            WasmEdge_ConfigureStatisticsSetInstructionCounting(conf, true);
+        }
+        if (!vm)
+            vm = WasmEdge_VMCreate(conf, nullptr);
+        if (!loader)
+            loader = WasmEdge_LoaderCreate(conf);
+        if (!validator)
+            validator = WasmEdge_ValidatorCreate(conf);
+        return vm && loader && validator;
+    }
+
+    ~WasmThreadPool()
+    {
+        for (auto& [hash, ast] : modules)
+        {
+            if (ast)
+                WasmEdge_ASTModuleDelete(ast);
+        }
+        if (importObj)
+            WasmEdge_ModuleInstanceDelete(importObj);
+        if (vm)
+            WasmEdge_VMDelete(vm);
+        if (loader)
+            WasmEdge_LoaderDelete(loader);
+        if (validator)
+            WasmEdge_ValidatorDelete(validator);
+        if (conf)
+            WasmEdge_ConfigureDelete(conf);
+    }
+};
+
+inline WasmThreadPool&
+wasmThreadPool()
+{
+    thread_local WasmThreadPool pool;
+    return pool;
+}
+
+/**
+ * HookExecutor is effectively a two-part function:
+ * The first part sets up the Hook Api inside the wasm import, ready for use
+ * (this is done during object construction.)
+ * The second part is actually executing webassembly instructions
+ * this is done during execteWasm function.
+ * The instance is single use.
+ */
 class HookExecutor
 {
 private:
     bool spent = false;  // a HookExecutor can only be used once
+    bool ownsImport = true;
 
 public:
     HookContext& hookCtx;
@@ -374,9 +477,6 @@ public:
         }
     };
 
-    // Turn WasmEdge logging off exactly once per process, shared by
-    // validateWasm() and executeWasm() so the global logger state is
-    // initialized consistently whichever runs first.
     static void
     disableWasmLoggingOnce()
     {
@@ -384,8 +484,6 @@ public:
         std::call_once(wasmLogOnce, []() { WasmEdge_LogOff(); });
     }
 
-    // if an error occured return a string prefixed with `prefix` followed by
-    // the error description
     static std::optional<std::string>
     getWasmError(std::string prefix, WasmEdge_Result& res)
     {
@@ -396,9 +494,6 @@ public:
         return prefix + ": " + (msg ? msg : "unknown error");
     }
 
-    /**
-     * Validate that a web assembly blob can be loaded by wasmedge
-     */
     static std::optional<std::string>
     validateWasm(const void* wasm, size_t len)
     {
@@ -423,33 +518,39 @@ public:
         return {};
     }
 
-    /**
-     * Execute web assembly byte code against the constructed Hook Context
-     * Once execution has occured the exector is spent and cannot be used again
-     * and should be destructed Information about the execution is populated
-     * into hookCtx
-     */
+    // The pooled import module keeps its env memory and table across hooks.
+    // Hooks cannot import them (the SetHook guard rejects non-function
+    // imports), but clear them anyway so a future rule change cannot leak.
+    static void
+    resetHostImports(WasmEdge_ModuleInstanceContext* obj)
+    {
+        if (!obj)
+            return;
+        if (auto* mem = WasmEdge_ModuleInstanceFindMemory(obj, memName))
+        {
+            uint32_t const pages = WasmEdge_MemoryInstanceGetPageSize(mem);
+            uint32_t const bytes = pages * 65536u;
+            if (auto* ptr = WasmEdge_MemoryInstanceGetPointer(mem, 0, bytes))
+                std::memset(ptr, 0, bytes);
+        }
+        if (auto* tab = WasmEdge_ModuleInstanceFindTable(obj, tableName))
+        {
+            uint32_t const n = WasmEdge_TableInstanceGetSize(tab);
+            WasmEdge_Value const nullRef =
+                WasmEdge_ValueGenNullRef(WasmEdge_RefType_FuncRef);
+            for (uint32_t i = 0; i < n; ++i)
+                WasmEdge_TableInstanceSetData(tab, nullRef, i);
+        }
+    }
+
     void
-    executeWasm(
+    executeFresh(
         const void* wasm,
         size_t len,
         bool callback,
         uint32_t wasmParam,
         beast::Journal const& j)
     {
-        // HookExecutor can only execute once
-        XRPL_ASSERT(
-            !spent,
-            "HookExecutor::executeWasm : HookExecutor can only execute once");
-
-        spent = true;
-
-        JLOG(j.trace()) << "HookInfo[" << HC_ACC()
-                        << "]: creating wasm instance";
-
-        // Guard WasmEdge global logger state for concurrent Hook execution.
-        disableWasmLoggingOnce();
-
         WasmEdgeVM vm;
 
         if (!vm.sane())
@@ -460,6 +561,9 @@ public:
             hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
             return;
         }
+
+        if (!ownsImport)
+            resetHostImports(this->importObj);
 
         WasmEdge_Result res =
             WasmEdge_VMRegisterModuleFromImport(vm.ctx, this->importObj);
@@ -494,23 +598,349 @@ public:
         auto* statsCtx = WasmEdge_VMGetStatisticsContext(vm.ctx);
         hookCtx.result.instructionCount =
             WasmEdge_StatisticsGetInstrCount(statsCtx);
-
-        // RH NOTE: stack unwind will clean up WasmEdgeVM
     }
 
-    HookExecutor(HookContext& ctx)
-        : hookCtx(ctx), importObj(WasmEdge_ModuleInstanceCreate(exportName))
+    WasmEdge_ASTModuleContext*
+    cachedModule(
+        WasmThreadPool& pool,
+        const void* wasm,
+        size_t len,
+        beast::Journal const& j)
     {
-        ctx.module = this;
+        auto const& hash = hookCtx.result.hookHash;
+        auto it = pool.modules.find(hash);
+        if (it != pool.modules.end())
+            return it->second;
 
-        // WasmEdge logging is turned off once via disableWasmLoggingOnce().
+        WasmEdge_ASTModuleContext* ast = nullptr;
+        WasmEdge_Result res = WasmEdge_LoaderParseFromBuffer(
+            pool.loader,
+            &ast,
+            reinterpret_cast<const uint8_t*>(wasm),
+            static_cast<uint32_t>(len));
+        if (!WasmEdge_ResultOK(res) || !ast)
+        {
+            if (auto err = getWasmError("LoaderParseFromBuffer failed", res);
+                err)
+                JLOG(j.trace()) << "HookError[" << HC_ACC() << "]: " << *err;
+            if (ast)
+                WasmEdge_ASTModuleDelete(ast);
+            return nullptr;
+        }
+        res = WasmEdge_ValidatorValidate(pool.validator, ast);
+        if (!WasmEdge_ResultOK(res))
+        {
+            if (auto err = getWasmError("ValidatorValidate failed", res); err)
+                JLOG(j.trace()) << "HookError[" << HC_ACC() << "]: " << *err;
+            WasmEdge_ASTModuleDelete(ast);
+            return nullptr;
+        }
+        pool.modules.emplace(hash, ast);
+        return ast;
+    }
 
+    void
+    executeReused(
+        const void* wasm,
+        size_t len,
+        bool callback,
+        uint32_t wasmParam,
+        beast::Journal const& j)
+    {
+        auto& pool = wasmThreadPool();
+        if (!pool.ensure() || !pool.importObj)
+        {
+            JLOG(j.warn()) << "HookError[" << HC_ACC()
+                           << "]: Could not create WASMEDGE instance.";
+            hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
+            return;
+        }
+
+        if (!pool.importRegistered)
+        {
+            WasmEdge_Result reg =
+                WasmEdge_VMRegisterModuleFromImport(pool.vm, pool.importObj);
+            if (auto err = getWasmError("Import phase failed", reg); err)
+            {
+                hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
+                JLOG(j.trace()) << "HookError[" << HC_ACC() << "]: " << *err;
+                return;
+            }
+            pool.importRegistered = true;
+        }
+
+        WasmEdge_ASTModuleContext* ast = cachedModule(pool, wasm, len, j);
+        if (!ast)
+        {
+            hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
+            return;
+        }
+
+        // Drop the previous anonymous instance and statistics, but keep the
+        // registered import module.
+        resetHostImports(pool.importObj);
+        WasmEdge_VMCleanup(pool.vm);
+        if (auto* stats = WasmEdge_VMGetStatisticsContext(pool.vm))
+            WasmEdge_StatisticsClear(stats);
+
+        WasmEdge_Result res = WasmEdge_VMLoadWasmFromASTModule(pool.vm, ast);
+        if (WasmEdge_ResultOK(res))
+        {
+            res = WasmEdge_VMValidate(pool.vm);
+        }
+        if (WasmEdge_ResultOK(res))
+        {
+            res = WasmEdge_VMInstantiate(pool.vm);
+        }
+
+        WasmEdge_Value params[1] = {WasmEdge_ValueGenI32((int64_t)wasmParam)};
+        WasmEdge_Value returns[1];
+        if (WasmEdge_ResultOK(res))
+        {
+            res = WasmEdge_VMExecute(
+                pool.vm,
+                callback ? cbakFunctionName : hookFunctionName,
+                params,
+                1,
+                returns,
+                1);
+        }
+
+        if (auto err = getWasmError("WASM VM error", res); err)
+        {
+            JLOG(j.warn()) << "HookError[" << HC_ACC() << "]: " << *err;
+            hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
+            WasmEdge_VMCleanup(pool.vm);
+            return;
+        }
+
+        auto* statsCtx = WasmEdge_VMGetStatisticsContext(pool.vm);
+        hookCtx.result.instructionCount =
+            WasmEdge_StatisticsGetInstrCount(statsCtx);
+        WasmEdge_VMCleanup(pool.vm);
+    }
+
+    struct HookRunSnapshot
+    {
+        HookStateMap state;
+        std::map<uint32_t, SlotEntry> slot;
+        std::queue<uint32_t> slot_free;
+        uint32_t slot_counter = 0;
+        uint16_t emit_nonce_counter = 0;
+        uint16_t ledger_nonce_counter = 0;
+        uint16_t rng_draws = 0;
+        int64_t expected_etxn_count = -1;
+        std::map<ripple::uint256, bool> nonce_used;
+        uint32_t generation = 0;
+        uint64_t burden = 0;
+        std::map<uint32_t, uint32_t> guard_map;
+        uint32_t guard_calls = 0;
+        std::queue<std::shared_ptr<ripple::Transaction>> emittedTxn;
+        uint16_t changedStateCount = 0;
+        std::set<ripple::uint256> hookSkips;
+        hook_api::ExitType exitType = hook_api::ExitType::ROLLBACK;
+        std::string exitReason;
+        int64_t exitCode = -1;
+        uint64_t instructionCount = 0;
+        uint32_t overrideCount = 0;
+        bool foreignStateSetDisabled = false;
+        bool executeAgainAsWeak = false;
+        std::set<std::pair<AccountID, uint256>> foreignStateGrantCache;
+    };
+
+    static HookRunSnapshot
+    captureRun(HookContext const& ctx)
+    {
+        HookRunSnapshot snap;
+        snap.state = ctx.result.stateMap;
+        snap.slot = ctx.slot;
+        snap.slot_free = ctx.slot_free;
+        snap.slot_counter = ctx.slot_counter;
+        snap.emit_nonce_counter = ctx.emit_nonce_counter;
+        snap.ledger_nonce_counter = ctx.ledger_nonce_counter;
+        snap.rng_draws = ctx.rng_draws;
+        snap.expected_etxn_count = ctx.expected_etxn_count;
+        snap.nonce_used = ctx.nonce_used;
+        snap.generation = ctx.generation;
+        snap.burden = ctx.burden;
+        snap.guard_map = ctx.guard_map;
+        snap.guard_calls = ctx.guard_calls;
+        snap.emittedTxn = ctx.result.emittedTxn;
+        snap.changedStateCount = ctx.result.changedStateCount;
+        snap.hookSkips = ctx.result.hookSkips;
+        snap.exitType = ctx.result.exitType;
+        snap.exitReason = ctx.result.exitReason;
+        snap.exitCode = ctx.result.exitCode;
+        snap.instructionCount = ctx.result.instructionCount;
+        snap.overrideCount = ctx.result.overrideCount;
+        snap.foreignStateSetDisabled = ctx.result.foreignStateSetDisabled;
+        snap.executeAgainAsWeak = ctx.result.executeAgainAsWeak;
+        snap.foreignStateGrantCache = ctx.result.foreignStateGrantCache;
+        return snap;
+    }
+
+    static void
+    restoreRun(HookContext& ctx, HookRunSnapshot const& snap)
+    {
+        ctx.result.stateMap = snap.state;
+        ctx.slot = snap.slot;
+        ctx.slot_free = snap.slot_free;
+        ctx.slot_counter = snap.slot_counter;
+        ctx.emit_nonce_counter = snap.emit_nonce_counter;
+        ctx.ledger_nonce_counter = snap.ledger_nonce_counter;
+        ctx.rng_draws = snap.rng_draws;
+        ctx.expected_etxn_count = snap.expected_etxn_count;
+        ctx.nonce_used = snap.nonce_used;
+        ctx.generation = snap.generation;
+        ctx.burden = snap.burden;
+        ctx.guard_map = snap.guard_map;
+        ctx.guard_calls = snap.guard_calls;
+        ctx.result.emittedTxn = snap.emittedTxn;
+        ctx.result.changedStateCount = snap.changedStateCount;
+        ctx.result.hookSkips = snap.hookSkips;
+        ctx.result.exitType = snap.exitType;
+        ctx.result.exitReason = snap.exitReason;
+        ctx.result.exitCode = snap.exitCode;
+        ctx.result.instructionCount = snap.instructionCount;
+        ctx.result.overrideCount = snap.overrideCount;
+        ctx.result.foreignStateSetDisabled = snap.foreignStateSetDisabled;
+        ctx.result.executeAgainAsWeak = snap.executeAgainAsWeak;
+        ctx.result.foreignStateGrantCache = snap.foreignStateGrantCache;
+    }
+
+    static std::vector<ripple::Blob>
+    emittedBlobs(std::queue<std::shared_ptr<ripple::Transaction>> q)
+    {
+        std::vector<ripple::Blob> out;
+        while (!q.empty())
+        {
+            auto const& tx = q.front();
+            if (tx && tx->getSTransaction())
+                out.push_back(
+                    tx->getSTransaction()->getSerializer().peekData());
+            q.pop();
+        }
+        return out;
+    }
+
+    static bool
+    sameRun(HookRunSnapshot const& a, HookRunSnapshot const& b)
+    {
+        if (a.state != b.state ||
+            a.state.modified_entry_count != b.state.modified_entry_count)
+            return false;
+        if (a.slot.size() != b.slot.size())
+            return false;
+        for (auto const& [k, v] : a.slot)
+        {
+            auto it = b.slot.find(k);
+            if (it == b.slot.end())
+                return false;
+            auto const& o = it->second;
+            if (bool(v.storage) != bool(o.storage))
+                return false;
+            if (v.storage &&
+                v.storage->getSerializer().peekData() !=
+                    o.storage->getSerializer().peekData())
+                return false;
+            if (bool(v.entry) != bool(o.entry))
+                return false;
+            if (v.entry)
+            {
+                Serializer sa, sb;
+                v.entry->add(sa);
+                o.entry->add(sb);
+                if (sa.peekData() != sb.peekData())
+                    return false;
+            }
+        }
+        return a.slot_counter == b.slot_counter &&
+            a.emit_nonce_counter == b.emit_nonce_counter &&
+            a.ledger_nonce_counter == b.ledger_nonce_counter &&
+            a.rng_draws == b.rng_draws &&
+            a.expected_etxn_count == b.expected_etxn_count &&
+            a.nonce_used == b.nonce_used && a.generation == b.generation &&
+            a.burden == b.burden && a.guard_map == b.guard_map &&
+            a.guard_calls == b.guard_calls &&
+            emittedBlobs(a.emittedTxn) == emittedBlobs(b.emittedTxn) &&
+            a.changedStateCount == b.changedStateCount &&
+            a.hookSkips == b.hookSkips && a.exitType == b.exitType &&
+            a.exitReason == b.exitReason && a.exitCode == b.exitCode &&
+            a.instructionCount == b.instructionCount &&
+            a.overrideCount == b.overrideCount &&
+            a.foreignStateSetDisabled == b.foreignStateSetDisabled &&
+            a.executeAgainAsWeak == b.executeAgainAsWeak &&
+            a.foreignStateGrantCache == b.foreignStateGrantCache;
+    }
+
+    void
+    executeWasm(
+        const void* wasm,
+        size_t len,
+        bool callback,
+        uint32_t wasmParam,
+        beast::Journal const& j)
+    {
+        XRPL_ASSERT(
+            !spent,
+            "HookExecutor::executeWasm : HookExecutor can only execute once");
+
+        spent = true;
+
+        JLOG(j.trace()) << "HookInfo[" << HC_ACC()
+                        << "]: creating wasm instance";
+
+        disableWasmLoggingOnce();
+
+        auto& binding = hookHostBinding();
+        HookContext* previous = binding.ctx;
+        binding.ctx = &hookCtx;
+        struct Unbind
+        {
+            HookHostBinding& binding;
+            HookContext* previous;
+            ~Unbind()
+            {
+                binding.ctx = previous;
+            }
+        } unbind{binding, previous};
+
+        if (wasmVerifyEnabled() && !ownsImport)
+        {
+            HookRunSnapshot const before = captureRun(hookCtx);
+            executeReused(wasm, len, callback, wasmParam, j);
+            HookRunSnapshot const reused = captureRun(hookCtx);
+            restoreRun(hookCtx, before);
+            executeFresh(wasm, len, callback, wasmParam, j);
+            HookRunSnapshot const fresh = captureRun(hookCtx);
+            if (!sameRun(reused, fresh))
+            {
+                JLOG(j.fatal())
+                    << "HookError[" << HC_ACC()
+                    << "]: reused WASM execution differed from fresh execution";
+                std::fprintf(stderr, "wasm reuse verify mismatch\n");
+                hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
+            }
+            else if (wasmReuseEnabled())
+            {
+                restoreRun(hookCtx, reused);
+            }
+        }
+        else if (wasmReuseEnabled() && !ownsImport)
+            executeReused(wasm, len, callback, wasmParam, j);
+        else
+            executeFresh(wasm, len, callback, wasmParam, j);
+    }
+
+    void
+    buildImport(WasmEdge_ModuleInstanceContext* obj, HookHostBinding& binding)
+    {
 #pragma push_macro("HOOK_API_DEFINITION")
 #undef HOOK_API_DEFINITION
 
 #define HOOK_WRAP_PARAMS(...) __VA_ARGS__
 #define HOOK_API_DEFINITION(RETURN_TYPE, FUNCTION_NAME, PARAMS_TUPLE, ...) \
-    ADD_HOOK_FUNCTION(FUNCTION_NAME, ctx);
+    ADD_HOOK_FUNCTION(FUNCTION_NAME, binding);
 
 #include <xrpl/hook/hook_api.macro>
 
@@ -520,15 +950,41 @@ public:
 
         WasmEdge_TableInstanceContext* hostTable =
             WasmEdge_TableInstanceCreate(tableType);
-        WasmEdge_ModuleInstanceAddTable(importObj, tableName, hostTable);
+        WasmEdge_ModuleInstanceAddTable(obj, tableName, hostTable);
         WasmEdge_MemoryInstanceContext* hostMem =
             WasmEdge_MemoryInstanceCreate(memType);
-        WasmEdge_ModuleInstanceAddMemory(importObj, memName, hostMem);
+        WasmEdge_ModuleInstanceAddMemory(obj, memName, hostMem);
+    }
+
+    HookExecutor(HookContext& ctx) : hookCtx(ctx), importObj(nullptr)
+    {
+        ctx.module = this;
+        auto& binding = hookHostBinding();
+        if (wasmReuseEnabled())
+        {
+            auto& pool = wasmThreadPool();
+            if (!pool.importObj)
+            {
+                pool.importObj = WasmEdge_ModuleInstanceCreate(exportName);
+                importObj = pool.importObj;
+                if (pool.importObj)
+                    buildImport(pool.importObj, binding);
+            }
+            importObj = pool.importObj;
+            ownsImport = false;
+        }
+        else
+        {
+            importObj = WasmEdge_ModuleInstanceCreate(exportName);
+            ownsImport = true;
+            buildImport(importObj, binding);
+        }
     }
 
     ~HookExecutor()
     {
-        WasmEdge_ModuleInstanceDelete(importObj);
+        if (ownsImport && importObj)
+            WasmEdge_ModuleInstanceDelete(importObj);
     };
 };
 
