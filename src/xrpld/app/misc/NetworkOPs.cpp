@@ -760,8 +760,11 @@ private:
     std::array<SubMapType, SubTypes::sLastEntry> mStreamMaps;
 
     ServerFeeSummary mLastFeeSummary;  ///< Guarded by mFeeSummaryMutex_.
-    std::mutex mFeeSummaryMutex_;      ///< Guards mLastFeeSummary only. Kept
-                                       ///< separate from mSubLock to avoid
+    std::atomic<bool> hasServerSubs_{false};
+    std::atomic<bool> hasConsensusSubs_{false};
+    std::atomic<bool> feeChangePending_{false};
+    std::mutex mFeeSummaryMutex_;  ///< Guards mLastFeeSummary only. Kept
+                                   ///< separate from mSubLock to avoid
     ///< lock-ordering hazards with masterMutex.
 
     JobQueue& m_job_queue;
@@ -2582,6 +2585,10 @@ trunc32(std::uint64_t v)
 void
 NetworkOPsImp::pubServer()
 {
+    // Clear coalescing flag before taking mSubLock so any fee change arriving
+    // during fan-out can schedule one follow-up job.
+    feeChangePending_.store(false, std::memory_order_release);
+
     // VFALCO TODO Don't hold the lock across calls to send...make a copy of the
     //             list into a local array while holding the lock then release
     //             the lock and call send on everyone.
@@ -2647,6 +2654,8 @@ NetworkOPsImp::pubServer()
                 i = mStreamMaps[sServer].erase(i);
             }
         }
+        hasServerSubs_.store(
+            !mStreamMaps[sServer].empty(), std::memory_order_relaxed);
     }
 }
 
@@ -2674,6 +2683,7 @@ NetworkOPsImp::pubConsensus(ConsensusPhase phase)
                 i = streamMap.erase(i);
             }
         }
+        hasConsensusSubs_.store(!streamMap.empty(), std::memory_order_relaxed);
     }
 }
 
@@ -3584,16 +3594,16 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
 void
 NetworkOPsImp::reportFeeChange()
 {
+    if (!hasServerSubs_.load(std::memory_order_relaxed))
+        return;
+
+    auto const cur = app_.openLedger().current();
     ServerFeeSummary f{
-        app_.openLedger().current()->fees().base,
-        app_.getTxQ().getMetrics(*app_.openLedger().current()),
-        app_.getFeeTrack()};
+        cur->fees().base, app_.getTxQ().getMetrics(*cur), app_.getFeeTrack()};
 
     // Guard mLastFeeSummary under mFeeSummaryMutex_ to prevent concurrent
     // threads from simultaneously passing the check and queuing duplicate
     // jtCLIENT_FEE_CHANGE jobs (data race fix).
-    // Also fixes the no-subscriber case where mLastFeeSummary was
-    // never updated by pubServer(), causing endless job queuing.
     // mFeeSummaryMutex_ is used instead of mSubLock to avoid a
     // lock-ordering hazard: reportFeeChange() is called with masterMutex
     // held, and pubServer() holds mSubLock across the subscriber fan-out.
@@ -3602,15 +3612,25 @@ NetworkOPsImp::reportFeeChange()
     else
         return;
 
-    m_job_queue.addJob(
-        jtCLIENT_FEE_CHANGE, "reportFeeChange->pubServer", [this]() {
-            pubServer();
-        });
+    // Coalesce bursts so at most one jtCLIENT_FEE_CHANGE job is queued.
+    if (feeChangePending_.exchange(true, std::memory_order_acq_rel))
+        return;
+
+    if (!m_job_queue.addJob(
+            jtCLIENT_FEE_CHANGE, "reportFeeChange->pubServer", [this]() {
+                pubServer();
+            }))
+    {
+        feeChangePending_.store(false, std::memory_order_release);
+    }
 }
 
 void
 NetworkOPsImp::reportConsensusStateChange(ConsensusPhase phase)
 {
+    if (!hasConsensusSubs_.load(std::memory_order_relaxed))
+        return;
+
     m_job_queue.addJob(
         jtCLIENT_CONSENSUS,
         "reportConsensusStateChange->pubConsensus",
@@ -4663,6 +4683,8 @@ NetworkOPsImp::subServer(
                     .emplace(isrListener->getSeq(), isrListener)
                     .second;
         isFirstSubscriber = added && mStreamMaps[sServer].size() == 1;
+        hasServerSubs_.store(
+            !mStreamMaps[sServer].empty(), std::memory_order_relaxed);
     }
     if (isFirstSubscriber)
     {
@@ -4682,7 +4704,10 @@ bool
 NetworkOPsImp::unsubServer(std::uint64_t uSeq)
 {
     std::lock_guard sl(mSubLock);
-    return mStreamMaps[sServer].erase(uSeq);
+    bool const erased = mStreamMaps[sServer].erase(uSeq);
+    hasServerSubs_.store(
+        !mStreamMaps[sServer].empty(), std::memory_order_relaxed);
+    return erased;
 }
 
 // <-- bool: true=added, false=already there
@@ -4774,9 +4799,12 @@ bool
 NetworkOPsImp::subConsensus(InfoSub::ref isrListener)
 {
     std::lock_guard sl(mSubLock);
-    return mStreamMaps[sConsensusPhase]
-        .emplace(isrListener->getSeq(), isrListener)
-        .second;
+    bool const added = mStreamMaps[sConsensusPhase]
+                           .emplace(isrListener->getSeq(), isrListener)
+                           .second;
+    hasConsensusSubs_.store(
+        !mStreamMaps[sConsensusPhase].empty(), std::memory_order_relaxed);
+    return added;
 }
 
 // <-- bool: true=erased, false=was not there
@@ -4784,7 +4812,10 @@ bool
 NetworkOPsImp::unsubConsensus(std::uint64_t uSeq)
 {
     std::lock_guard sl(mSubLock);
-    return mStreamMaps[sConsensusPhase].erase(uSeq);
+    bool const erased = mStreamMaps[sConsensusPhase].erase(uSeq);
+    hasConsensusSubs_.store(
+        !mStreamMaps[sConsensusPhase].empty(), std::memory_order_relaxed);
+    return erased;
 }
 
 InfoSub::pointer

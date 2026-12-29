@@ -25,6 +25,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <chrono>
 #include <memory>
+#include <vector>
 
 namespace ripple {
 
@@ -33,6 +34,7 @@ class CanonicalTXSet;
 class Ledger;
 class LedgerReplay;
 class SHAMap;
+class STTx;
 
 /** Build a new ledger by applying consensus transactions
 
@@ -59,7 +61,8 @@ buildLedger(
     Application& app,
     CanonicalTXSet& txns,
     std::set<TxID>& failedTxs,
-    beast::Journal j);
+    beast::Journal j,
+    std::vector<std::shared_ptr<STTx const>>* appliedTxs = nullptr);
 
 /** Build a new ledger by replaying transactions
 

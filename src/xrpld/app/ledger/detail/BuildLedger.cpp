@@ -255,7 +255,8 @@ applyTransactions(
     CanonicalTXSet& txns,
     std::set<TxID>& failed,
     OpenView& view,
-    beast::Journal j)
+    beast::Journal j,
+    std::vector<std::shared_ptr<STTx const>>* appliedTxs = nullptr)
 {
     bool certainRetry = true;
     std::size_t count = 0;
@@ -320,6 +321,8 @@ applyTransactions(
                     app, view, *it->second, certainRetry, tapNONE, j))
                 {
                     case ApplyTransactionResult::Success:
+                        if (appliedTxs && it->second->getTxnType() != ttENTROPY)
+                            appliedTxs->push_back(it->second);
                         it = txns.erase(it);
                         ++changes;
                         break;
@@ -375,7 +378,8 @@ buildLedger(
     Application& app,
     CanonicalTXSet& txns,
     std::set<TxID>& failedTxns,
-    beast::Journal j)
+    beast::Journal j,
+    std::vector<std::shared_ptr<STTx const>>* appliedTxs)
 {
     JLOG(j.debug()) << "Report: Transaction Set = " << txns.key() << ", close "
                     << closeTime.time_since_epoch().count()
@@ -392,8 +396,10 @@ buildLedger(
             JLOG(j.debug())
                 << "Attempting to apply " << txns.size() << " transactions";
 
-            auto const applied =
-                applyTransactions(app, built, txns, failedTxns, accum, j);
+            if (appliedTxs)
+                appliedTxs->reserve(txns.size());
+            auto const applied = applyTransactions(
+                app, built, txns, failedTxns, accum, j, appliedTxs);
 
             if (!txns.empty() || !failedTxns.empty())
                 JLOG(j.debug()) << "Applied " << applied << " transactions; "

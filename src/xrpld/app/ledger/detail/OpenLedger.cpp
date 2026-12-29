@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <xrpld/app/ledger/OpenLedger.h>
+#include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/TxQ.h>
@@ -123,11 +124,20 @@ OpenLedger::accept(
     if (current_->txCount() > 0)
     {
         std::vector<std::shared_ptr<STTx const>> carryOver;
+        auto& txMaster = app.getMasterTransaction();
         current_->forEachRawTx(
             [&](uint256 const& txID,
                 std::shared_ptr<Serializer const> const& txn) {
                 if (!txn || ledger->txExists(txID))
                     return;
+                if (auto cached = txMaster.fetch_from_cache(txID))
+                {
+                    if (auto const& stx = cached->getSTransaction())
+                    {
+                        carryOver.push_back(stx);
+                        return;
+                    }
+                }
                 try
                 {
                     SerialIter sit(txn->slice());

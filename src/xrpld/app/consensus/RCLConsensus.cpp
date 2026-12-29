@@ -26,6 +26,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/LocalTxs.h>
 #include <xrpld/app/ledger/OpenLedger.h>
+#include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/misc/AmendmentTable.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/LoadFeeTrack.h>
@@ -682,12 +683,17 @@ RCLConsensus::Adaptor::doAccept(
 
     JLOG(j_.debug()) << "Building canonical tx set: " << retriableTxs.key();
 
+    auto& txMaster = app_.getMasterTransaction();
     for (auto const& item : *result.txns.map_)
     {
         try
         {
-            retriableTxs.insert(
-                std::make_shared<STTx const>(SerialIter{item.slice()}));
+            std::shared_ptr<STTx const> stx;
+            if (auto cached = txMaster.fetch_from_cache(item.key()))
+                stx = cached->getSTransaction();
+            if (!stx)
+                stx = std::make_shared<STTx const>(SerialIter{item.slice()});
+            retriableTxs.insert(stx);
             JLOG(j_.debug()) << "    Tx: " << item.key();
         }
         catch (std::exception const& ex)
@@ -949,12 +955,15 @@ RCLConsensus::Adaptor::buildLCL(
     std::chrono::milliseconds roundTime,
     std::set<TxID>& failedTxs)
 {
+    std::vector<std::shared_ptr<STTx const>> appliedTxs;
+    bool usedReplay = false;
     std::shared_ptr<Ledger> built = [&]() {
         if (auto const replayData = ledgerMaster_.releaseReplay())
         {
             XRPL_ASSERT(
                 replayData->parent()->info().hash == previousLedger.id(),
                 "ripple::RCLConsensus::Adaptor::buildLCL : parent hash match");
+            usedReplay = true;
             return buildLedger(*replayData, tapNONE, app_, j_);
         }
         return buildLedger(
@@ -965,12 +974,14 @@ RCLConsensus::Adaptor::buildLCL(
             app_,
             retriableTxs,
             failedTxs,
-            j_);
+            j_,
+            &appliedTxs);
     }();
 
     // Update fee computations based on accepted txs
     using namespace std::chrono_literals;
-    app_.getTxQ().processClosedLedger(app_, *built, roundTime > 5s);
+    app_.getTxQ().processClosedLedger(
+        app_, *built, roundTime > 5s, usedReplay ? nullptr : &appliedTxs);
 
     // And stash the ledger in the ledger master
     if (ledgerMaster_.storeLedger(built))

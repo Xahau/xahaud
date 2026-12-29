@@ -1148,9 +1148,42 @@ Transactor::checkSingleSign(PreclaimContext const& ctx)
     XRPL_ASSERT(
         (ctx.flags & tapDRY_RUN) || !pkSigner.empty(),
         "ripple::Transactor::checkSingleSign : non-empty signer or simulation");
-    auto const idSigner = pkSigner.empty()
-        ? idAccount
-        : calcAccountID(PublicKey(makeSlice(pkSigner)));
+    AccountID idSigner;
+    if (pkSigner.empty())
+    {
+        idSigner = idAccount;
+    }
+    else if (pkSigner.size() == 33)
+    {
+        struct PkCacheEntry
+        {
+            bool valid = false;
+            std::array<unsigned char, 33> key{};
+            AccountID id{};
+        };
+        static thread_local std::array<PkCacheEntry, 4096> pkCache{};
+        std::size_t const slot = ((static_cast<std::size_t>(pkSigner[1]) << 4) ^
+                                  (static_cast<std::size_t>(pkSigner[2]) << 8) ^
+                                  static_cast<std::size_t>(pkSigner[32])) &
+            4095u;
+        auto& entry = pkCache[slot];
+        if (entry.valid &&
+            std::memcmp(entry.key.data(), pkSigner.data(), 33) == 0)
+        {
+            idSigner = entry.id;
+        }
+        else
+        {
+            idSigner = calcAccountID(PublicKey(makeSlice(pkSigner)));
+            std::memcpy(entry.key.data(), pkSigner.data(), 33);
+            entry.id = idSigner;
+            entry.valid = true;
+        }
+    }
+    else
+    {
+        idSigner = calcAccountID(PublicKey(makeSlice(pkSigner)));
+    }
     bool const isMasterDisabled = sleAccount->isFlag(lsfDisableMaster);
 
     if (ctx.view.rules().enabled(fixMasterKeyAsRegularKey))

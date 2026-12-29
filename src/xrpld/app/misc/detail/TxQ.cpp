@@ -103,18 +103,32 @@ TxQ::FeeMetrics::update(
     Application& app,
     ReadView const& view,
     bool timeLeap,
-    TxQ::Setup const& setup)
+    TxQ::Setup const& setup,
+    std::vector<std::shared_ptr<STTx const>> const* appliedTxs)
 {
     std::vector<FeeLevel64> feeLevels;
-    for (auto const& tx : view.txs)
+    if (appliedTxs)
     {
-        // featureRNG: every proposing validator puts a zero-fee ttENTROPY
-        // into every ledger. These are consensus plumbing, not demand for
-        // ledger space, so they must not raise the expected transaction count
-        // or drag down the median fee level used for escalation.
-        if (tx.first->getTxnType() == ttENTROPY)
-            continue;
-        feeLevels.push_back(getFeeLevelPaid(view, *tx.first));
+        feeLevels.reserve(appliedTxs->size());
+        for (auto const& tx : *appliedTxs)
+        {
+            if (tx->getTxnType() == ttENTROPY)
+                continue;
+            feeLevels.push_back(getFeeLevelPaid(view, *tx));
+        }
+    }
+    else
+    {
+        for (auto const& tx : view.txs)
+        {
+            // featureRNG: every proposing validator puts a zero-fee ttENTROPY
+            // into every ledger. These are consensus plumbing, not demand for
+            // ledger space, so they must not raise the expected transaction
+            // count or drag down the median fee level used for escalation.
+            if (tx.first->getTxnType() == ttENTROPY)
+                continue;
+            feeLevels.push_back(getFeeLevelPaid(view, *tx.first));
+        }
     }
     std::sort(feeLevels.begin(), feeLevels.end());
     std::size_t const size = feeLevels.size();
@@ -1441,11 +1455,15 @@ TxQ::apply(
 
 */
 void
-TxQ::processClosedLedger(Application& app, ReadView const& view, bool timeLeap)
+TxQ::processClosedLedger(
+    Application& app,
+    ReadView const& view,
+    bool timeLeap,
+    std::vector<std::shared_ptr<STTx const>> const* appliedTxs)
 {
     std::lock_guard lock(mutex_);
 
-    feeMetrics_.update(app, view, timeLeap, setup_);
+    feeMetrics_.update(app, view, timeLeap, setup_, appliedTxs);
     auto const& snapshot = feeMetrics_.getSnapshot();
 
     auto ledgerSeq = view.info().seq;

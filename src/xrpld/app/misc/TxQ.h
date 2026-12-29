@@ -347,7 +347,11 @@ public:
         that have no candidates under them are removed.
     */
     void
-    processClosedLedger(Application& app, ReadView const& view, bool timeLeap);
+    processClosedLedger(
+        Application& app,
+        ReadView const& view,
+        bool timeLeap,
+        std::vector<std::shared_ptr<STTx const>> const* appliedTxs = nullptr);
 
     /** Return the next sequence that would go in the TxQ for an account. */
     SeqProxy
@@ -479,7 +483,9 @@ private:
             Application& app,
             ReadView const& view,
             bool timeLeap,
-            TxQ::Setup const& setup);
+            TxQ::Setup const& setup,
+            std::vector<std::shared_ptr<STTx const>> const* appliedTxs =
+                nullptr);
 
         /// Snapshot of the externally relevant FeeMetrics
         /// fields at any given time.
