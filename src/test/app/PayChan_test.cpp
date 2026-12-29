@@ -5686,6 +5686,71 @@ struct PayChan_test : public beast::unit_test::suite
                 bob, chan, reqBal, authAmt, Slice(sig), alice.pk()));
             env.close();
         }
+
+        // test Deep Freeze set by the holders on their own side of the line
+        for (bool const withFix : {false, true})
+        {
+            // Env Setup
+            Env env{
+                *this,
+                withFix ? features | fixLockedTransferFreeze
+                        : features - fixLockedTransferFreeze};
+            env.fund(XRP(10000), alice, bob, gw);
+            env.close();
+            env(trust(alice, USD(100000)));
+            env(trust(bob, USD(100000)));
+            env.close();
+            env(pay(gw, alice, USD(10000)));
+            env(pay(gw, bob, USD(10000)));
+            env.close();
+
+            // create paychan success
+            auto const pk = alice.pk();
+            auto const settleDelay = 100s;
+            auto const chan = channel(alice, bob, env.seq(alice));
+            env(paychan::create(alice, bob, USD(1000), settleDelay, pk));
+            env.close();
+
+            // set deep freeze on alice's own side of the trustline
+            env(trust(alice, USD(100000), tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+
+            // paychan fields
+            auto const delta = USD(10);
+            auto const reqBal = channelBalance(*env.current(), chan) + delta;
+            auto const authAmt = reqBal + USD(100);
+            auto const sig =
+                signClaimIOUAuth(alice.pk(), alice.sk(), chan, authAmt);
+
+            auto const claimChannel = [&](TER const& expected) {
+                env(paychan::claim(
+                        bob, chan, reqBal, authAmt, Slice(sig), alice.pk()),
+                    ter(expected));
+                env.close();
+            };
+
+            // the issuer's deep freeze on alice always applies
+            env(trust(gw, USD(0), alice, tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+            claimChannel(tecFROZEN);
+            env(trust(gw, USD(0), alice, tfClearFreeze | tfClearDeepFreeze));
+            env.close();
+
+            // the destination's own deep freeze always applies
+            env(trust(bob, USD(100000), tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+            claimChannel(tecFROZEN);
+            env(trust(bob, USD(100000), tfClearFreeze | tfClearDeepFreeze));
+            env.close();
+
+            // with the fix alice's own deep freeze is not a bar to the claim
+            auto const preAlice = env.balance(alice, USD.issue());
+            auto const preBob = env.balance(bob, USD.issue());
+            claimChannel(withFix ? TER(tesSUCCESS) : TER(tecFROZEN));
+            auto const moved = withFix ? delta : USD(0);
+            BEAST_EXPECT(env.balance(alice, USD.issue()) == preAlice - moved);
+            BEAST_EXPECT(env.balance(bob, USD.issue()) == preBob + moved);
+        }
     }
 
     void

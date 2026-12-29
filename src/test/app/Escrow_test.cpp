@@ -4172,6 +4172,77 @@ struct Escrow_test : public beast::unit_test::suite
             env(cancel(bob, alice, seq1), fee(baseFee), ter(tesSUCCESS));
             env.close();
         }
+
+        // test Deep Freeze set by the holders on their own side of the line
+        for (bool const withFix : {false, true})
+        {
+            // Env Setup
+            Env env{
+                *this,
+                withFix ? features | fixLockedTransferFreeze
+                        : features - fixLockedTransferFreeze};
+            auto const baseFee = env.current()->fees().base;
+            env.fund(XRP(10'000), alice, bob, gw);
+            env.close();
+            env(trust(alice, USD(100'000)));
+            env(trust(bob, USD(100'000)));
+            env.close();
+            env(pay(gw, alice, USD(10'000)));
+            env(pay(gw, bob, USD(10'000)));
+            env.close();
+
+            // create escrow success
+            auto const delta = USD(125);
+            auto const seq1 = env.seq(alice);
+            env(escrow(alice, bob, delta),
+                condition(cb1),
+                finish_time(env.now() + 1s),
+                fee(baseFee * 150));
+            env.close();
+
+            auto const finishEscrow = [&](TER const& expected) {
+                env(finish(bob, alice, seq1),
+                    condition(cb1),
+                    fulfillment(fb1),
+                    fee(baseFee * 150),
+                    ter(expected));
+                env.close();
+            };
+
+            // set deep freeze on alice's own side of the trustline
+            env(trust(alice, USD(100'000), tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+
+            // create escrow fails - deep frozen trustline
+            env(escrow(alice, bob, delta),
+                condition(cb1),
+                finish_time(env.now() + 1s),
+                fee(baseFee * 150),
+                ter(tecFROZEN));
+            env.close();
+
+            // the issuer's deep freeze on alice always applies
+            env(trust(gw, USD(0), alice, tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+            finishEscrow(tecFROZEN);
+            env(trust(gw, USD(0), alice, tfClearFreeze | tfClearDeepFreeze));
+            env.close();
+
+            // the destination's own deep freeze always applies
+            env(trust(bob, USD(100'000), tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+            finishEscrow(tecFROZEN);
+            env(trust(bob, USD(100'000), tfClearFreeze | tfClearDeepFreeze));
+            env.close();
+
+            // with the fix alice's own deep freeze is not a bar to delivery
+            auto const preAlice = env.balance(alice, USD.issue());
+            auto const preBob = env.balance(bob, USD.issue());
+            finishEscrow(withFix ? TER(tesSUCCESS) : TER(tecFROZEN));
+            auto const moved = withFix ? delta : USD(0);
+            BEAST_EXPECT(env.balance(alice, USD.issue()) == preAlice - moved);
+            BEAST_EXPECT(env.balance(bob, USD.issue()) == preBob + moved);
+        }
     }
 
     void

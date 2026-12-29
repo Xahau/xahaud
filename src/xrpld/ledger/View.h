@@ -40,6 +40,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -802,6 +803,9 @@ trustAdjustLockedBalance(
     If parties contains 1 entry then noRipple is not a bar to xfer.
     If parties contains more than 1 entry then any party with noRipple
     on issuer side is a bar to xfer.
+    If lockedSource is set, it is the party whose already locked balance is
+    being delivered. With fixLockedTransferFreeze only the issuer's freeze
+    flags are a bar for that party, not the flags set on its own side.
 */
 template <class V>
 [[nodiscard]] TER
@@ -810,7 +814,8 @@ trustTransferAllowed(
     std::vector<AccountID> const& parties,
     Issue const& issue,
     beast::Journal const& j,
-    LockHandling lockHandling = lhUNLOCKING_FORWARD)
+    LockHandling lockHandling = lhUNLOCKING_FORWARD,
+    std::optional<AccountID> const& lockedSource = std::nullopt)
 {
     static_assert(
         std::is_same<V, ReadView const>::value ||
@@ -857,7 +862,14 @@ trustTransferAllowed(
         if (p == issue.account)
             continue;
 
-        if (lockHandling != lhUNLOCKING_RETURN &&
+        // isDeepFrozen considers the flags on both sides of the line. A deep
+        // freeze by the issuer always comes with a regular freeze, so for the
+        // locked source it is still caught by the issuer freeze check below.
+        bool const skipDeepFreeze = lockHandling == lhUNLOCKING_RETURN ||
+            (lockedSource == p &&
+             view.rules().enabled(fixLockedTransferFreeze));
+
+        if (!skipDeepFreeze &&
             isDeepFrozen(view, p, issue.currency, issue.account))
         {
             JLOG(j.trace()) << "trustTransferAllowed: "
@@ -1037,7 +1049,12 @@ trustTransferLockedBalance(
     // check for freezing, auth, no ripple and TL sanity
     {
         TER const result = trustTransferAllowed(
-            view, {srcAccID, dstAccID}, {currency, issuerAccID}, j);
+            view,
+            {srcAccID, dstAccID},
+            {currency, issuerAccID},
+            j,
+            lhUNLOCKING_FORWARD,
+            srcAccID);
 
         JLOG(j.trace())
             << "trustTransferLockedBalance: trustTransferAlowed result="
