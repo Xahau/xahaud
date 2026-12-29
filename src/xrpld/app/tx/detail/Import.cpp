@@ -284,6 +284,17 @@ Import::preflight(PreflightContext const& ctx)
             // pass
         }
         else if (
+            innerResult == tecINSUFF_FEE &&
+            ctx.rules.enabled(fixImportInsufficientFee))
+        {
+            // The account could not cover the fee the inner txn declares, so
+            // less than that was destroyed. Import credits the declared fee,
+            // so this result does not prove the amount.
+            JLOG(ctx.j.warn()) << "Import: inner txn result was tecINSUFF_FEE "
+                               << tx.getTransactionID();
+            return temMALFORMED;
+        }
+        else if (
             innerResult >= tecCLAIM && innerResult <= tecLAST_POSSIBLE_ENTRY)
         {
             // pass : proof of burn on account set can be done with a tec code

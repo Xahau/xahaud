@@ -892,15 +892,18 @@ private:
 
     // A txn that emits and then only claims a fee, because the destination's
     // strong hook makes its metadata oversize. The emitted txn is dropped with
-    // the rest of its effects, and with fixOversizeFeeClaim the metadata does
-    // not list it either.
+    // the rest of its effects, and with fixOversizeFeeClaim or
+    // fixResetHookEmissions the metadata does not list it either. The latter
+    // also resets the emit count of the execution.
     void
     testOversizeEmission(FeatureBitset const& features)
     {
         bool const fixed = features[fixOversizeFeeClaim];
+        bool const countReset = features[fixResetHookEmissions];
         testcase(
             std::string("emission of an oversize txn, ") +
-            (fixed ? "with" : "without") + " fixOversizeFeeClaim");
+            (fixed ? "with" : "without") + " fixOversizeFeeClaim, " +
+            (countReset ? "with" : "without") + " fixResetHookEmissions");
         using namespace jtx;
         Env env{*this, features};
         Account const alice{"alice"}, bob{"bob"};
@@ -923,8 +926,16 @@ private:
             meta->getFieldU8(sfTransactionResult) == TERtoInt(tecOVERSIZE));
         // both hooks ran
         if (BEAST_EXPECT(meta->isFieldPresent(sfHookExecutions)))
-            BEAST_EXPECT(meta->getFieldArray(sfHookExecutions).size() == 2);
-        BEAST_EXPECT(meta->isFieldPresent(sfHookEmissions) == !fixed);
+        {
+            auto const executions = meta->getFieldArray(sfHookExecutions);
+            // alice's hook, the one that emitted, ran first
+            if (BEAST_EXPECT(executions.size() == 2))
+                BEAST_EXPECT(
+                    executions[0].getFieldU16(sfHookEmitCount) ==
+                    (countReset ? 0 : 1));
+        }
+        BEAST_EXPECT(
+            meta->isFieldPresent(sfHookEmissions) == !(fixed || countReset));
         BEAST_EXPECT(dirIsEmpty(*env.closed(), keylet::emittedDir()));
     }
 
@@ -1110,7 +1121,10 @@ public:
         testCreateLedgerEntry(supported_amendments());
         testEmittedOversize();
         auto const sa = supported_amendments();
+        // either amendment drops the discarded emissions
+        testOversizeEmission(sa - fixOversizeFeeClaim - fixResetHookEmissions);
         testOversizeEmission(sa - fixOversizeFeeClaim);
+        testOversizeEmission(sa - fixResetHookEmissions);
         testOversizeEmission(sa);
         testEmittedHookName(sa);
     }

@@ -386,8 +386,9 @@ private:
     resetOversize(XRPAmount fee);
 
     // Discard every change made to the view, but keep the record of the Hook
-    // executions for the metadata. Before fixOversizeFeeClaim the record of
-    // the (discarded) emissions is kept as well.
+    // executions for the metadata. The record of the (discarded) emissions is
+    // kept as well unless fixOversizeFeeClaim or fixResetHookEmissions is
+    // enabled; the latter also sets each execution's sfHookEmitCount to 0.
     void
     discardViewKeepHookMetaData();
 

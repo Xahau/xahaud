@@ -1554,6 +1554,17 @@ Transactor::discardViewKeepHookMetaData()
     std::vector<STObject> executions;
     std::vector<STObject> emissions;
     avi.copyHookMetaData(executions, emissions);
+
+    // The emitted directory entries are discarded along with the view, so the
+    // transactions emitted so far will never be applied. Keep the record of
+    // the hook executions, but do not report those emissions.
+    if (view().rules().enabled(fixResetHookEmissions))
+    {
+        emissions.clear();
+        for (auto& execution : executions)
+            execution.setFieldU16(sfHookEmitCount, 0);
+    }
+
     discardView();
 
     // fixOversizeFeeClaim: the emitted transactions were discarded with the

@@ -5353,6 +5353,70 @@ public:
     }
 
     void
+    test_emit_reset(FeatureBitset features)
+    {
+        bool const withFix = features[fixResetHookEmissions];
+        testcase(
+            std::string("Test emit metadata after a fee claim ") +
+            (withFix ? "with" : "without") + " fixResetHookEmissions");
+        using namespace jtx;
+
+        Env env{*this, features};
+        auto const alice = Account{"alice"};
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+        env.fund(XRP(10000), alice, gw);
+        env.close();
+
+        env(sethook(alice, {{hso(emit_invoke_wasm, hookflags(hsfOVERRIDE))}}),
+            M("set emit"),
+            HSFEE);
+        env.close();
+
+        // The hook accepts and emits, then the offer is killed. That discards
+        // the emitted directory entry along with everything else.
+        env(offer(alice, USD(100), XRP(100), tfFillOrKill),
+            M("emit, then only claim the fee"),
+            HSFEE,
+            ter(tecKILLED));
+        env.close();
+        {
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta);
+            BEAST_EXPECT(!env.closed()->exists(keylet::emittedDir()));
+
+            // the execution itself is still reported
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+            auto const executions = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(executions.size() == 1);
+            BEAST_EXPECT(
+                executions[0].getFieldH256(sfHookHash) == emit_invoke_hash);
+            BEAST_EXPECT(executions[0].getFieldU8(sfHookResult) == 3);
+
+            BEAST_EXPECT(
+                executions[0].getFieldU16(sfHookEmitCount) ==
+                (withFix ? 0 : 1));
+            BEAST_EXPECT(meta->isFieldPresent(sfHookEmissions) == !withFix);
+        }
+
+        // An emission that is kept is reported either way.
+        env(invoke::invoke(alice), M("emit"), HSFEE, ter(tesSUCCESS));
+        env.close();
+        {
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta);
+            BEAST_EXPECT(env.closed()->exists(keylet::emittedDir()));
+
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+            auto const executions = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(executions.size() == 1);
+            BEAST_EXPECT(executions[0].getFieldU16(sfHookEmitCount) == 1);
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookEmissions));
+            BEAST_EXPECT(meta->getFieldArray(sfHookEmissions).size() == 1);
+        }
+    }
+
+    void
     test_prepare_write_len(FeatureBitset features)
     {
         testcase("Test prepare write_len");
@@ -17739,6 +17803,11 @@ public:
         testGuards(features);
 
         test_emit(features);  //
+        test_emit_reset(features);
+        // fixOversizeFeeClaim also drops the discarded emissions, so test the
+        // amendment on its own as well
+        test_emit_reset(features - fixOversizeFeeClaim);
+        test_emit_reset(features - fixResetHookEmissions - fixOversizeFeeClaim);
         test_emit_failure_callback(features);
         test_prepare(features);
         test_prepare_write_len(features);

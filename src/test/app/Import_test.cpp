@@ -32,6 +32,7 @@
 #include <xrpl/json/json_writer.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/STValidation.h>
 #include <xrpl/protocol/Sign.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
@@ -6791,6 +6792,160 @@ class Import_test : public beast::unit_test::suite
             BEAST_EXPECT(!getVLWindow(withBlob(bad), j));
     }
 
+    // The w_seed XPOP with the inner transaction's result replaced by
+    // `result`, proven by a ledger that holds only that transaction and that
+    // was validated by the one validator on a list published by `publisher`.
+    static Json::Value
+    xpopWithResult(jtx::Account const& publisher, std::uint8_t result)
+    {
+        using namespace test::jtx;
+
+        auto const publisherSigning =
+            Account("publisherSigning", KeyType::ed25519);
+        auto const validator = Account("validator", KeyType::ed25519);
+        auto const validatorSigning = Account("validatorSigning");
+
+        Json::Value xpop = import::loadXpop(ImportTCAccountSet::w_seed);
+
+        // metadata
+        auto& txn = xpop[jss::transaction];
+        auto const rawTx = *strUnHex(txn[jss::blob].asString());
+        auto const oldMeta = *strUnHex(txn[jss::meta].asString());
+        STObject meta(SerialIter(oldMeta.data(), oldMeta.size()), sfMetadata);
+        meta.setFieldU8(sfTransactionResult, result);
+        Serializer ms;
+        meta.add(ms);
+        txn[jss::meta] = strHex(ms.peekData());
+
+        // proof: the transaction is the only leaf, on the root's branch 0
+        STTx const stx(SerialIter(rawTx.data(), rawTx.size()));
+        Serializer leaf;
+        leaf.addVL(rawTx);
+        leaf.addVL(ms.peekData());
+        leaf.addBitString(stx.getTransactionID());
+        uint256 const leafHash = sha512Half(HashPrefix::txNode, leaf.slice());
+
+        sha512_half_hasher h;
+        using beast::hash_append;
+        hash_append(h, HashPrefix::innerNode);
+        hash_append(h, leafHash);
+        for (int i = 1; i < 16; ++i)
+            hash_append(h, uint256{});
+        uint256 const txRoot = static_cast<uint256>(h);
+
+        Json::Value node(Json::objectValue);
+        node[jss::children] = Json::objectValue;
+        node[jss::hash] = to_string(leafHash);
+        node[jss::key] = to_string(stx.getTransactionID());
+        Json::Value root(Json::objectValue);
+        root[jss::children] = Json::objectValue;
+        root[jss::children]["0"] = node;
+        root[jss::hash] = to_string(txRoot);
+        root[jss::key] = to_string(uint256{});
+        txn[jss::proof] = root;
+
+        // ledger
+        auto& lgr = xpop[jss::ledger];
+        lgr[jss::txroot] = to_string(txRoot);
+        uint256 parentHash, accountHash;
+        (void)parentHash.parseHex(lgr[jss::phash].asString());
+        (void)accountHash.parseHex(lgr[jss::acroot].asString());
+        uint256 const ledgerHash = sha512Half(
+            HashPrefix::ledgerMaster,
+            std::uint32_t(lgr[jss::index].asUInt()),
+            *parse_uint64(lgr[jss::coins].asString()),
+            parentHash,
+            txRoot,
+            accountHash,
+            std::uint32_t(lgr[jss::pclose].asUInt()),
+            std::uint32_t(lgr[jss::close].asUInt()),
+            std::uint8_t(lgr[jss::cres].asUInt()),
+            std::uint8_t(lgr[jss::flags].asUInt()));
+
+        // validation
+        STValidation const validation(
+            NetClock::time_point{NetClock::duration{lgr[jss::close].asUInt()}},
+            validatorSigning.pk(),
+            validatorSigning.sk(),
+            calcNodeID(validator.pk()),
+            [&](STValidation& v) {
+                v.setFieldH256(sfLedgerHash, ledgerHash);
+                v.setFieldU32(sfLedgerSequence, lgr[jss::index].asUInt());
+                v.setFlag(vfFullValidation);
+            });
+        Json::Value data(Json::objectValue);
+        data[toBase58(TokenType::NodePublic, validatorSigning.pk())] =
+            strHex(validation.getSerialized());
+        xpop[jss::validation][jss::data] = data;
+
+        // validator list
+        Json::Value entry(Json::objectValue);
+        entry[jss::validation_public_key] = strHex(validator.pk());
+        entry[jss::manifest] =
+            base64_encode(makeManifest(validator, validatorSigning, 1));
+        Json::Value list(Json::objectValue);
+        list[jss::sequence] = 1;
+        list[jss::expiration] = 757349624;
+        list[jss::validators] = Json::arrayValue;
+        list[jss::validators].append(entry);
+        std::string const listJson = Json::FastWriter().write(list);
+
+        auto& unl = xpop[jss::validation][jss::unl];
+        unl[jss::public_key] = strHex(publisher.pk());
+        unl[jss::manifest] =
+            base64_encode(makeManifest(publisher, publisherSigning, 1));
+        unl[jss::blob] = base64_encode(listJson);
+        unl[jss::signature] = strHex(ripple::sign(
+            publisherSigning.pk(), publisherSigning.sk(), makeSlice(listJson)));
+
+        return xpop;
+    }
+
+    void
+    testInnerResult(FeatureBitset features)
+    {
+        bool const withFix = features[fixImportInsufficientFee];
+        testcase(
+            std::string("import inner transaction result ") +
+            (withFix ? "with" : "without") + " fixImportInsufficientFee");
+
+        using namespace test::jtx;
+
+        auto const alice = Account("alice");
+        auto const publisher = Account("publisher", KeyType::ed25519);
+        std::vector<std::string> const vlKeys{strHex(publisher.pk())};
+
+        auto const runImport = [&](std::uint8_t result, TER expected) {
+            Env env{
+                *this, network::makeNetworkVLConfig(21337, vlKeys), features};
+
+            // burn 10'000 xrp
+            env(noop(Account("masterpassphrase")),
+                fee(10'000'000'000),
+                ter(tesSUCCESS));
+            env.close();
+
+            env.memoize(alice);
+            Json::Value tx =
+                import::import(alice, xpopWithResult(publisher, result));
+            tx[jss::Sequence] = 0;
+            tx[jss::Fee] = 0;
+            env(tx, alice, ter(expected));
+            env.close();
+            BEAST_EXPECT((env.le(alice) != nullptr) == isTesSuccess(expected));
+        };
+
+        // these results come with the whole declared fee having been destroyed
+        runImport(TERtoInt(tesSUCCESS), tesSUCCESS);
+        runImport(TERtoInt(tecCLAIM), tesSUCCESS);
+        runImport(TERtoInt(tecPATH_DRY), tesSUCCESS);
+
+        // this one means the account held less than the declared fee
+        runImport(
+            TERtoInt(tecINSUFF_FEE),
+            withFix ? TER{temMALFORMED} : TER{tesSUCCESS});
+    }
+
     void
     testVLWindowClock(FeatureBitset features)
     {
@@ -7184,6 +7339,8 @@ public:
         testKeyRemoval(features - fixImportKeying);
         testGetVLWindow(features);
         testVLWindowClock(features);
+        testInnerResult(features);
+        testInnerResult(features - fixImportInsufficientFee);
         testManifestSequence(features);
     }
 };
