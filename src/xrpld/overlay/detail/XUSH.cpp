@@ -223,9 +223,52 @@ decodeTxnFragment(Slice datagram)
 Reassembler::Reassembler(
     std::size_t maxPending,
     std::size_t maxBytes,
-    std::chrono::seconds timeout)
-    : maxPending_(maxPending), maxBytes_(maxBytes), timeout_(timeout)
+    std::chrono::seconds timeout,
+    std::size_t maxPerSubnet)
+    : maxPending_(maxPending)
+    , maxBytes_(maxBytes)
+    , timeout_(timeout)
+    , maxPerSubnet_(maxPerSubnet)
 {
+}
+
+beast::IP::Address
+Reassembler::subnet(beast::IP::Address const& address)
+{
+    if (address.is_v6())
+    {
+        auto const v6 = address.to_v6();
+        if (!v6.is_v4_mapped())
+        {
+            auto bytes = v6.to_bytes();
+            std::fill(bytes.begin() + 6, bytes.end(), 0);
+            return boost::asio::ip::address_v6(bytes);
+        }
+        return subnet(
+            boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, v6));
+    }
+
+    auto bytes = address.to_v4().to_bytes();
+    bytes[3] = 0;
+    return boost::asio::ip::address_v4(bytes);
+}
+
+template <class Predicate>
+bool
+Reassembler::evictOldest(Predicate&& pred)
+{
+    auto oldest = partials_.end();
+    for (auto it = partials_.begin(); it != partials_.end(); ++it)
+    {
+        if (pred(*it) &&
+            (oldest == partials_.end() ||
+             it->second.started < oldest->second.started))
+            oldest = it;
+    }
+    if (oldest == partials_.end())
+        return false;
+    erase(oldest);
+    return true;
 }
 
 Reassembler::Result
@@ -250,7 +293,25 @@ Reassembler::add(
 
     if (it == partials_.end())
     {
+        auto const net = subnet(source.address());
+
+        // A subnet holds at most maxPerSubnet_ partial transactions: past
+        // that its own oldest gives way.
+        if (auto const n = perSubnet_.find(net);
+            n != perSubnet_.end() && n->second >= maxPerSubnet_)
+            evictOldest([&](Map::value_type const& p) {
+                return subnet(p.first.second.address()) == net;
+            });
+
+        // When the table is full the oldest partial transaction gives way, so
+        // first fragments from forged senders can't hold it: to keep a new
+        // transaction out they would have to start maxPending_ others, start
+        // maxPerSubnet_ others from its sender's own subnet, or fill the byte
+        // limit, before its last fragment arrives.
         if (partials_.size() >= maxPending_)
+            evictOldest([](Map::value_type const&) { return true; });
+
+        if (partials_.size() >= maxPending_ || maxPerSubnet_ == 0)
             return {Status::overloaded, {}};
 
         Partial partial;
@@ -258,6 +319,7 @@ Reassembler::add(
         partial.totalSize = fragment.totalSize;
         partial.count = fragment.count;
         it = partials_.emplace(key, std::move(partial)).first;
+        ++perSubnet_[net];
     }
     else if (
         it->second.totalSize != fragment.totalSize ||
@@ -279,12 +341,22 @@ Reassembler::add(
         return {Status::invalid, {}};
     }
 
+    // A transaction that would pass the byte limit on its own is refused
+    // without discarding any others for it.
     auto const cost = fragment.payload.size() + fragmentOverhead;
-    if (bytes_ + cost > maxBytes_)
+    if (partial.cost + cost > maxBytes_)
     {
         if (partial.fragments.empty())
             erase(it);
         return {Status::overloaded, {}};
+    }
+
+    // The oldest other partial transactions give way to a fragment that would
+    // pass the byte limit.
+    while (
+        bytes_ + cost > maxBytes_ &&
+        evictOldest([&](Map::value_type const& p) { return p.first != key; }))
+    {
     }
 
     partial.fragments.emplace(fragment.index, Buffer(fragment.payload));
@@ -330,6 +402,9 @@ void
 Reassembler::erase(Map::iterator it)
 {
     bytes_ -= it->second.cost;
+    auto const n = perSubnet_.find(subnet(it->first.second.address()));
+    if (n != perSubnet_.end() && --n->second == 0)
+        perSubnet_.erase(n);
     partials_.erase(it);
 }
 

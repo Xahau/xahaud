@@ -169,6 +169,12 @@ decodeTxnFragment(Slice datagram);
     fragments. Memory use is bounded by the number of partial transactions,
     the number of bytes buffered and a timeout.
 
+    Senders are not authenticated, so a flood of first fragments from forged
+    sources must not be able to hold the table: a subnet (IPv4 /24, IPv6 /48)
+    holds at most maxPerSubnet partial transactions, past which its oldest
+    gives way, and when the table is full, or a fragment would pass the byte
+    limit, the oldest other partial transactions give way to it.
+
     This class is not thread-safe.
 */
 class Reassembler
@@ -187,7 +193,8 @@ public:
             discarded. */
         invalid,
 
-        /** The fragment was dropped because a limit was reached. */
+        /** The fragment was dropped because it could not fit even with every
+            other partial transaction discarded. */
         overloaded
     };
 
@@ -202,6 +209,7 @@ public:
     static std::size_t constexpr defaultMaxPending = 256;
     static std::size_t constexpr defaultMaxBytes = 32 * 1024 * 1024;
     static constexpr std::chrono::seconds defaultTimeout{30};
+    static std::size_t constexpr defaultMaxPerSubnet = 32;
 
     /** Bookkeeping cost charged against the byte limit for each buffered
         fragment, so that many tiny fragments can't exhaust memory. */
@@ -210,7 +218,8 @@ public:
     explicit Reassembler(
         std::size_t maxPending = defaultMaxPending,
         std::size_t maxBytes = defaultMaxBytes,
-        std::chrono::seconds timeout = defaultTimeout);
+        std::chrono::seconds timeout = defaultTimeout,
+        std::size_t maxPerSubnet = defaultMaxPerSubnet);
 
     Result
     add(beast::IP::Endpoint const& source,
@@ -251,10 +260,24 @@ private:
     void
     erase(Map::iterator it);
 
+    /** The subnet a sender is counted in: an IPv4 /24 or an IPv6 /48. */
+    static beast::IP::Address
+    subnet(beast::IP::Address const& address);
+
+    /** Discard the oldest partial transaction that satisfies `pred`.
+
+        @return Whether one was discarded.
+    */
+    template <class Predicate>
+    bool
+    evictOldest(Predicate&& pred);
+
     std::size_t const maxPending_;
     std::size_t const maxBytes_;
     std::chrono::seconds const timeout_;
+    std::size_t const maxPerSubnet_;
     Map partials_;
+    std::map<beast::IP::Address, std::size_t> perSubnet_;
     std::size_t bytes_ = 0;
 };
 
