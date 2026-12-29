@@ -312,6 +312,18 @@ NFTokenAcceptOffer::pay(
     if (amount < beast::zero)
         return tecINTERNAL;
 
+    // If the IOU issuer requires authorization, every recipient (the seller,
+    // the NFToken issuer and the broker) needs an authorized trust line. In
+    // brokered mode the NFToken issuer's cut can round down to zero, in which
+    // case nothing is paid and no authorization is needed.
+    if (view().rules().enabled(fixNFTokenAcceptAuth) && !amount.native() &&
+        amount != beast::zero)
+    {
+        if (auto const ter = requireAuth(view(), amount.issue(), to);
+            !isTesSuccess(ter))
+            return ter;
+    }
+
     auto const result = accountSend(view(), from, to, amount, j_);
 
     // After this amendment, if any payment would cause a non-IOU-issuer to

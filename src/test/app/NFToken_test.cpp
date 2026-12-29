@@ -7743,6 +7743,152 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
     }
 
     void
+    testAcceptOfferRequireAuth(FeatureBitset features)
+    {
+        testcase("Accept offer for an IOU that requires authorization");
+
+        using namespace test::jtx;
+
+        enum class Mode { buyOffer, sellOffer, brokered };
+
+        Account const gw{"gw"};
+        Account const minter{"minter"};
+        Account const seller{"seller"};
+        Account const buyer{"buyer"};
+        Account const broker{"broker"};
+        IOU const gwUSD(gw["USD"]);
+
+        // seller sells an NFToken with a 5% transfer fee to buyer for USD(100).
+        // Every account has an authorized trust line, except for the
+        // unauthorized account, if there is one.
+        auto const testAccept = [&](FeatureBitset const& feats,
+                                    Mode mode,
+                                    std::optional<Account> const& unauthorized,
+                                    bool hasLine) {
+            Env env{*this, feats};
+            env.fund(XRP(10000), gw, minter, seller, buyer, broker);
+            env.close();
+            env(fset(gw, asfRequireAuth));
+            env.close();
+
+            auto const authorize = [&](Account const& account) {
+                env(trust(account, gwUSD(1000)));
+                env.close();
+                env(trust(gw, gwUSD(0), account, tfSetfAuth));
+                env.close();
+            };
+
+            for (auto const& account : {minter, seller, buyer, broker})
+            {
+                if (!unauthorized || account.id() != unauthorized->id())
+                    authorize(account);
+                else if (hasLine)
+                    env(trust(account, gwUSD(1000)));
+            }
+            env(pay(gw, buyer, gwUSD(1000)));
+            env.close();
+
+            // minter mints the NFToken and gives it to seller.
+            // If minter has no trust line then offers for an IOU can only be
+            // created if the NFToken has the tfTrustLine flag set.
+            std::uint16_t const xferFee = 5000;  // 5%
+            std::uint32_t mintFlags = tfTransferable;
+            if (unauthorized && unauthorized->id() == minter.id() && !hasLine)
+                mintFlags |= tfTrustLine;
+            uint256 const nftID =
+                token::getNextID(env, minter, 0u, mintFlags, xferFee);
+            env(token::mint(minter, 0u),
+                token::xferFee(xferFee),
+                txflags(mintFlags));
+            env.close();
+            uint256 const giftOffer =
+                keylet::nftoffer(minter, env.seq(minter)).key;
+            env(token::createOffer(minter, nftID, XRP(0)),
+                token::destination(seller),
+                txflags(tfSellNFToken));
+            env.close();
+            env(token::acceptSellOffer(seller, giftOffer));
+            env.close();
+
+            bool const brokered = mode == Mode::brokered;
+            uint256 const buyOffer =
+                keylet::nftoffer(buyer, env.seq(buyer)).key;
+            if (mode != Mode::sellOffer)
+                env(token::createOffer(buyer, nftID, gwUSD(100)),
+                    token::owner(seller));
+            uint256 const sellOffer =
+                keylet::nftoffer(seller, env.seq(seller)).key;
+            if (mode != Mode::buyOffer)
+                env(token::createOffer(
+                        seller, nftID, gwUSD(brokered ? 80 : 100)),
+                    txflags(tfSellNFToken));
+            env.close();
+
+            auto const accept = [&](TER const& expected) {
+                if (mode == Mode::buyOffer)
+                    env(token::acceptBuyOffer(seller, buyOffer), ter(expected));
+                else if (mode == Mode::sellOffer)
+                    env(token::acceptSellOffer(buyer, sellOffer),
+                        ter(expected));
+                else
+                    env(token::brokerOffers(broker, buyOffer, sellOffer),
+                        token::brokerFee(gwUSD(20)),
+                        ter(expected));
+                env.close();
+            };
+
+            if (unauthorized && feats[fixNFTokenAcceptAuth])
+            {
+                // Nobody is paid if any of the recipients is unauthorized.
+                accept(hasLine ? TER{tecNO_AUTH} : TER{tecNO_LINE});
+                BEAST_EXPECT(nftCount(env, seller) == 1);
+                BEAST_EXPECT(nftCount(env, buyer) == 0);
+                BEAST_EXPECT(env.balance(buyer, gwUSD) == gwUSD(1000));
+                BEAST_EXPECT(env.balance(seller, gwUSD) == gwUSD(0));
+                BEAST_EXPECT(env.balance(minter, gwUSD) == gwUSD(0));
+                BEAST_EXPECT(env.balance(broker, gwUSD) == gwUSD(0));
+
+                // The same offers can be accepted after authorization.
+                authorize(*unauthorized);
+            }
+            accept(tesSUCCESS);
+
+            BEAST_EXPECT(nftCount(env, seller) == 0);
+            BEAST_EXPECT(nftCount(env, buyer) == 1);
+            BEAST_EXPECT(env.balance(buyer, gwUSD) == gwUSD(900));
+            BEAST_EXPECT(
+                env.balance(seller, gwUSD) == gwUSD(brokered ? 76 : 95));
+            BEAST_EXPECT(env.balance(minter, gwUSD) == gwUSD(brokered ? 4 : 5));
+            BEAST_EXPECT(
+                env.balance(broker, gwUSD) == gwUSD(brokered ? 20 : 0));
+        };
+
+        // Without fixNonFungibleTokensV1_2 the broker needs funds as well.
+        //
+        // We remove the fixRemoveNFTokenAutoTrustLine amendment.  Otherwise
+        // we can't create NFTokens with tfTrustLine enabled.
+        FeatureBitset const localFeatures =
+            (features | fixNonFungibleTokensV1_2) -
+            fixRemoveNFTokenAutoTrustLine;
+        for (FeatureBitset const& feats :
+             {localFeatures - fixNFTokenAcceptAuth,
+              localFeatures | fixNFTokenAcceptAuth})
+        {
+            for (auto const mode :
+                 {Mode::buyOffer, Mode::sellOffer, Mode::brokered})
+            {
+                testAccept(feats, mode, std::nullopt, true);
+                testAccept(feats, mode, seller, true);
+                testAccept(feats, mode, seller, false);
+                testAccept(feats, mode, minter, true);
+                testAccept(feats, mode, minter, false);
+            }
+            testAccept(feats, Mode::brokered, broker, true);
+            testAccept(feats, Mode::brokered, broker, false);
+        }
+    }
+
+    void
     testNFTokenModify(FeatureBitset features)
     {
         testcase("Test NFTokenModify");
@@ -8064,6 +8210,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
         testFixNFTokenBuyerReserve(features);
         testUnaskedForAutoTrustline(features);
         testNFTIssuerIsIOUIssuer(features);
+        testAcceptOfferRequireAuth(features);
         testNFTokenModify(features);
     }
 
