@@ -974,6 +974,11 @@ trustTransferLockedBalance(
     bool const srcIssuer = issuerAccID == srcAccID;
     bool const dstIssuer = issuerAccID == dstAccID;
 
+    // releasing a locked balance back to its owner is not a transfer: no fee
+    // is due and the line balance does not change
+    bool const selfRelease =
+        srcAccID == dstAccID && view.rules().enabled(fixIOUSelfEscrow);
+
     // check for freezing, auth, no ripple and TL sanity
     {
         TER const result = trustTransferAllowed(
@@ -990,8 +995,8 @@ trustTransferLockedBalance(
     auto dstAmt = amount;
 
     // if tx acct not source issuer or dest issuer
-    // and xfer rate is not parity
-    if ((!srcIssuer && !dstIssuer) && lXferRate != parityRate)
+    // and not a self release and xfer rate is not parity
+    if ((!srcIssuer && !dstIssuer) && !selfRelease && lXferRate != parityRate)
     {
         // compute transfer fee, if any
         auto const xferFee = amount.value() -
@@ -1160,8 +1165,10 @@ trustTransferLockedBalance(
             }
 
             // if final is more than dest limit and tx acct is not dest acct -
-            // fail
-            if (finalBalance > dstLimit && actingAccID != dstAccID)
+            // fail, except on a self release: there a dry run has not debited
+            // the line, so final overstates the balance by dstAmt
+            if (finalBalance > dstLimit && actingAccID != dstAccID &&
+                !selfRelease)
             {
                 JLOG(j.trace())
                     << "trustTransferLockedBalance would increase dest "

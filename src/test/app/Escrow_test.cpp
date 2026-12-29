@@ -3778,6 +3778,76 @@ struct Escrow_test : public beast::unit_test::suite
     }
 
     void
+    testIOUSelfEscrow(FeatureBitset features)
+    {
+        testcase("IOU Self Escrow");
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+        bool const withFix = features[fixIOUSelfEscrow];
+
+        // alice holds 10000 USD and is both owner and destination of an escrow
+        // of delta, which finisher then finishes
+        auto const check = [&](STAmount const& delta,
+                               double xferRate,
+                               STAmount const& limit,
+                               Account const& finisher,
+                               TER const& result,
+                               STAmount const& expected) {
+            Env env{*this, features};
+            env.fund(XRP(10000), alice, bob, gw);
+            env(rate(gw, xferRate));
+            env.close();
+            env.trust(limit, alice);
+            env.close();
+            env(pay(gw, alice, USD(10000)));
+            env.close();
+
+            auto const seq1 = env.seq(alice);
+            env(escrow(alice, alice, delta), finish_time(env.now() + 1s));
+            env.close();
+            BEAST_EXPECT(env.balance(alice, USD.issue()) == USD(10000));
+
+            env(finish(finisher, alice, seq1), ter(result));
+            env.close();
+
+            bool const finished = isTesSuccess(result);
+            BEAST_EXPECT(finished == !env.le(keylet::escrow(alice.id(), seq1)));
+            BEAST_EXPECT(
+                finished == (lockedAmount(env, alice, gw, USD) == USD(0)));
+            BEAST_EXPECT(env.balance(alice, USD.issue()) == expected);
+        };
+
+        STAmount const part = USD(125);
+        STAmount const highLimit = USD(100000);
+        STAmount const atLimit = USD(10000);
+        STAmount const full = USD(10000);
+        STAmount const partResult = withFix ? USD(10000) : USD(9975);
+        STAmount const fullResult = withFix ? USD(10000) : USD(8000);
+
+        // no transfer fee is charged, whoever finishes the escrow
+        check(part, 1.25, highLimit, alice, tesSUCCESS, partResult);
+        check(part, 1.25, highLimit, bob, tesSUCCESS, partResult);
+
+        // the whole balance is locked, so the line passes through zero
+        check(full, 1.25, highLimit, alice, tesSUCCESS, fullResult);
+        check(full, 1.25, highLimit, bob, tesSUCCESS, fullResult);
+
+        // parity rate
+        check(part, 1.00, highLimit, alice, tesSUCCESS, full);
+        check(part, 1.00, highLimit, bob, tesSUCCESS, full);
+
+        // the balance does not increase, so the line limit does not apply
+        TER const limitResult = withFix ? TER{tesSUCCESS} : TER{tecPATH_DRY};
+        check(part, 1.25, atLimit, bob, limitResult, full);
+        check(part, 1.00, atLimit, bob, limitResult, full);
+    }
+
+    void
     testIOUTLLimitAmount(FeatureBitset features)
     {
         testcase("IOU Trustline Require Auth");
@@ -5096,6 +5166,8 @@ struct Escrow_test : public beast::unit_test::suite
         testIOURippleState(features);
         testIOUGateway(features);
         testIOULockedRate(features);
+        testIOUSelfEscrow(features);
+        testIOUSelfEscrow(features - fixIOUSelfEscrow);
         testIOUTLLimitAmount(features);
         testIOUTLRequireAuth(features);
         testIOUTLFreeze(features);
