@@ -973,7 +973,9 @@ Import::checkFee(PreclaimContext const& ctx, XRPAmount baseFee)
     //
     // The limit is the fee before load scaling: load is local to a server, and
     // this must have the same result on all of them.
-    if (auto const fee = ctx.tx[sfFee]; fee.native() && fee.xrp() > baseFee &&
+    if (auto const fee = ctx.tx[sfFee];
+        ctx.view.rules().enabled(fixImportSigner) && fee.native() &&
+        fee.xrp() > baseFee &&
         ctx.view.exists(keylet::account(ctx.tx[sfAccount])))
     {
         if (auto const result = checkCurrentSigner(ctx); !isTesSuccess(result))
@@ -1107,7 +1109,8 @@ Import::preclaim(PreclaimContext const& ctx)
     // key that was replaced here, but is still accepted on the source network,
     // could take the account back. An account that has neither has no such key,
     // so there is nothing to check against.
-    if ((tt == ttSIGNER_LIST_SET || tt == ttREGULAR_KEY_SET) && sle &&
+    if (ctx.view.rules().enabled(fixImportSigner) &&
+        (tt == ttSIGNER_LIST_SET || tt == ttREGULAR_KEY_SET) && sle &&
         sle->isFlag(lsfDisableMaster) &&
         (sle->isFieldPresent(sfRegularKey) ||
          ctx.view.exists(keylet::signers(ctx.tx[sfAccount]))))

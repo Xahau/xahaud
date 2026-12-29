@@ -6759,7 +6759,10 @@ class Import_test : public beast::unit_test::suite
     void
     testImportSigner(FeatureBitset features)
     {
-        testcase("import signer");
+        bool const withFix = features[fixImportSigner];
+        testcase(
+            std::string("import signer ") + (withFix ? "with" : "without") +
+            " fixImportSigner");
 
         using namespace test::jtx;
 
@@ -6825,7 +6828,7 @@ class Import_test : public beast::unit_test::suite
 
         // While the master key is enabled, any key of the source network can
         // claim the account. Once it is disabled, only a key alice has here
-        // can.
+        // can. Without fixImportSigner every one of these imports succeeds.
         struct Case
         {
             Signer signer;
@@ -6898,13 +6901,14 @@ class Import_test : public beast::unit_test::suite
                 auto const listBefore = env.le(keylet::signers(alice));
                 auto const coinsBefore = env.current()->info().drops;
 
-                submit(env, fixture.xpop, c.signer, c.expected);
+                TER const expected = withFix ? c.expected : TER{tesSUCCESS};
+                submit(env, fixture.xpop, c.signer, expected);
 
                 std::string const what = c.keys.name +
                     (c.disableMaster ? ", master disabled" : "") +
                     (fixture.regular ? ", SetRegularKey" : ", SignerListSet");
 
-                if (isTesSuccess(c.expected))
+                if (isTesSuccess(expected))
                 {
                     if (fixture.regular)
                         expect(regularKey(env) == fixture.regular, what);
@@ -6925,8 +6929,8 @@ class Import_test : public beast::unit_test::suite
         }
 
         // An account created by an import: the first import is not checked, the
-        // following ones are, so the order of a migration matters. bob is the
-        // regular key on the source network.
+        // following ones are (with fixImportSigner), so the order of a
+        // migration matters. bob is the regular key on the source network.
         auto const createAccount =
             [&](Env& env, std::string const& xpop, Account const& signer) {
                 burnHeader(env);
@@ -6953,8 +6957,11 @@ class Import_test : public beast::unit_test::suite
                 env,
                 ImportTCSetRegularKey::w_regular_key,
                 Signer::regular,
-                tefBAD_AUTH);
-            BEAST_EXPECT(!regularKey(env));
+                withFix ? TER{tefBAD_AUTH} : TER{tesSUCCESS});
+            if (withFix)
+                BEAST_EXPECT(!regularKey(env));
+            else
+                BEAST_EXPECT(regularKey(env) == carol.id());
         }
 
         // regular key first: bob is a key here and can import the signer list
@@ -6980,7 +6987,10 @@ class Import_test : public beast::unit_test::suite
     void
     testImportFee(FeatureBitset features)
     {
-        testcase("import fee");
+        bool const withFix = features[fixImportSigner];
+        testcase(
+            std::string("import fee ") + (withFix ? "with" : "without") +
+            " fixImportSigner");
 
         using namespace test::jtx;
 
@@ -7031,7 +7041,7 @@ class Import_test : public beast::unit_test::suite
                         auto const tx = import::import(alice, xpop);
                         auto const refused = multi ? TER{tefNOT_MULTI_SIGNING}
                                                    : TER{tefBAD_AUTH};
-                        bool const refuse = !current && amount > 0;
+                        bool const refuse = withFix && !current && amount > 0;
 
                         auto const before = env.le(alice);
 
@@ -7093,8 +7103,13 @@ class Import_test : public beast::unit_test::suite
             XRPAmount const required = env.current()->fees().base * 10;
             auto const tx = import::import(
                 alice, import::loadXpop(ImportTCSetRegularKey::w_regular_key));
-            env(tx, sig(bob), fee(XRP(900)), ter(tefBAD_AUTH));
-            env(tx, sig(bob), fee(required), ter(tesSUCCESS));
+            if (withFix)
+            {
+                env(tx, sig(bob), fee(XRP(900)), ter(tefBAD_AUTH));
+                env(tx, sig(bob), fee(required), ter(tesSUCCESS));
+            }
+            else
+                env(tx, sig(bob), fee(XRP(900)), ter(tesSUCCESS));
             env.close();
             BEAST_EXPECT(
                 env.le(alice)->getAccountID(sfRegularKey) == carol.id());
@@ -7697,7 +7712,9 @@ public:
         testKeyRemoval(features);
         testKeyRemoval(features - fixImportKeying);
         testImportSigner(features);
+        testImportSigner(features - fixImportSigner);
         testImportFee(features);
+        testImportFee(features - fixImportSigner);
         testGetVLWindow(features);
         testVLWindowClock(features);
         testInnerResult(features);
