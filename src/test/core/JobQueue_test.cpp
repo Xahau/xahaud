@@ -21,6 +21,7 @@
 #include <xrpld/core/JobQueue.h>
 #include <xrpl/beast/unit_test.h>
 
+#include <chrono>
 #include <future>
 #include <mutex>
 #include <string>
@@ -196,11 +197,81 @@ class JobQueue_test : public beast::unit_test::suite
         BEAST_EXPECT(order == expected);
     }
 
+    void
+    testOverloadedWithBacklog()
+    {
+        testcase("overloaded with backlog");
+
+        using namespace std::chrono_literals;
+
+        jtx::Env env{*this};
+        JobQueue& jQueue = env.app().getJobQueue();
+
+        // The checks below rely on a single worker to control what is running.
+        if (!BEAST_EXPECT(jQueue.thread_count() == 1))
+            return;
+
+        // Runs `check` while a job of the given type occupies the only worker.
+        auto whileRunning = [&](JobType type, auto const& check) {
+            std::promise<void> started;
+            std::promise<void> release;
+            auto releaseFuture = release.get_future();
+
+            bool const added = jQueue.addJob(type, "blocker", [&]() {
+                started.set_value();
+                releaseFuture.wait();
+            });
+            if (!BEAST_EXPECT(added))
+                return;
+            started.get_future().wait();
+
+            check();
+
+            release.set_value();
+            jQueue.rendezvous();
+        };
+
+        jQueue.rendezvous();
+
+        // Push the average latency far over target. The elapsed time is the
+        // total for all samples; using many samples keeps the average from
+        // decaying to zero during the test.
+        jQueue.addLoadEvents(jtCLIENT, 100, 10'000s);
+
+        // High latency, but nothing outstanding.
+        BEAST_EXPECT(jQueue.isOverloaded());
+        BEAST_EXPECT(!jQueue.isOverloadedWithBacklog());
+
+        // Work of a type that is not itself overloaded doesn't count, but a
+        // waiting job of the overloaded type does.
+        whileRunning(jtADMIN, [&]() {
+            BEAST_EXPECT(!jQueue.isOverloadedWithBacklog());
+            BEAST_EXPECT(jQueue.addJob(jtCLIENT, "waiting", []() {}));
+            BEAST_EXPECT(jQueue.getJobCount(jtCLIENT) == 1);
+            BEAST_EXPECT(jQueue.isOverloadedWithBacklog());
+        });
+
+        // So does a running job, with none waiting.
+        whileRunning(jtCLIENT, [&]() {
+            BEAST_EXPECT(jQueue.getJobCount(jtCLIENT) == 0);
+            BEAST_EXPECT(jQueue.isOverloadedWithBacklog());
+        });
+
+        // Once the work drains, only the decaying latency remains.
+        BEAST_EXPECT(jQueue.isOverloaded());
+        BEAST_EXPECT(!jQueue.isOverloadedWithBacklog());
+
+        // jtPEER is never queued, so high latency alone is enough.
+        jQueue.addLoadEvents(jtPEER, 100, 10'000s);
+        BEAST_EXPECT(jQueue.isOverloadedWithBacklog());
+    }
+
 public:
     void
     run() override
     {
         testPriority();
+        testOverloadedWithBacklog();
         testAddJob();
         testPostCoro();
     }
