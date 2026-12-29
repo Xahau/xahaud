@@ -147,6 +147,10 @@ closeChannel(
         amount = addRounded(
             (*slep)[sfAmount], -(*slep)[sfBalance], Number::downward);
 
+    // an issuer locked nothing, so there is nothing to unlock
+    bool const skipUnlock = !isXRP(amount) && amount.getIssuer() == src &&
+        view.rules().enabled(fixPayChanIssuerClose);
+
     std::shared_ptr<SLE> sleLine;
 
     if (!isXRP(amount))
@@ -154,18 +158,22 @@ closeChannel(
         if (!view.rules().enabled(featurePaychanAndEscrowForTokens))
             return temDISABLED;
 
-        sleLine = view.peek(
-            keylet::line(src, amount.getIssuer(), amount.getCurrency()));
+        if (!skipUnlock)
+        {
+            sleLine = view.peek(
+                keylet::line(src, amount.getIssuer(), amount.getCurrency()));
 
-        // dry run
-        TER const result =
-            trustAdjustLockedBalance(view, sleLine, -amount, -1, j, DryRun);
+            // dry run
+            TER const result =
+                trustAdjustLockedBalance(view, sleLine, -amount, -1, j, DryRun);
 
-        JLOG(j.trace()) << "closeChannel: trustAdjustLockedBalance(dry) result="
-                        << result;
+            JLOG(j.trace())
+                << "closeChannel: trustAdjustLockedBalance(dry) result="
+                << result;
 
-        if (!isTesSuccess(result))
-            return result;
+            if (!isTesSuccess(result))
+                return result;
+        }
     }
 
     // Remove PayChan from owner directory
@@ -203,7 +211,7 @@ closeChannel(
 
     if (isXRP(amount))
         (*sle)[sfBalance] = (*sle)[sfBalance] + amount;
-    else
+    else if (!skipUnlock)
     {
         TER const result =
             trustAdjustLockedBalance(view, sleLine, -amount, -1, j, WetRun);
