@@ -28,6 +28,7 @@
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/jss.h>
 #include <chrono>
+#include <limits>
 
 namespace ripple {
 namespace test {
@@ -603,6 +604,70 @@ struct PayChan_test : public beast::unit_test::suite
             auto const feeDrops = env.current()->fees().base;
             BEAST_EXPECT(env.balance(alice) == preAlice + chanAmt - chanBal);
             BEAST_EXPECT(env.balance(bob) == preBob - feeDrops);
+        }
+    }
+
+    void
+    testMaxSettleDelay(FeatureBitset features)
+    {
+        testcase("max settle delay");
+        using namespace jtx;
+        using namespace std::literals::chrono_literals;
+
+        for (bool const withFix : {false, true})
+        {
+            FeatureBitset const amendments = withFix
+                ? features | fixPayChanSettleDelay
+                : features - fixPayChanSettleDelay;
+            Env env{*this, amendments};
+            auto const alice = Account("alice");
+            auto const bob = Account("bob");
+            env.fund(XRP(10000), alice, bob);
+            env.close();
+
+            std::uint32_t const maxTime =
+                std::numeric_limits<std::uint32_t>::max();
+            auto const pk = alice.pk();
+            auto const chan = channel(alice, bob, env.seq(alice));
+            env(paychan::create(
+                alice, bob, XRP(1000), NetClock::duration{maxTime}, pk));
+            env.close();
+            BEAST_EXPECT(channelExists(*env.current(), chan));
+
+            auto const parentCloseTime = env.current()->info().parentCloseTime;
+            std::uint32_t const closeTime =
+                parentCloseTime.time_since_epoch().count();
+
+            // With the fix, the expiration cannot be earlier than the settle
+            // delay allows. Without it, the minimum wraps into the past.
+            TER const expected =
+                withFix ? TER{temBAD_EXPIRATION} : TER{tesSUCCESS};
+            env(paychan::fund(
+                    alice,
+                    chan,
+                    XRP(1),
+                    NetClock::time_point{parentCloseTime + 100s}),
+                ter(expected));
+
+            // When the owner closes, the expiration is capped at the largest
+            // representable time. Without the fix, it wraps into the past.
+            env(paychan::claim(alice, chan), txflags(tfClose));
+            std::int64_t const expiration = withFix ? maxTime : closeTime - 1;
+            BEAST_EXPECT(channelExpiration(*env.current(), chan) == expiration);
+            env.close();
+
+            // The owner can only close the channel now if the time wrapped
+            env(paychan::claim(alice, chan), txflags(tfClose));
+            BEAST_EXPECT(channelExists(*env.current(), chan) == withFix);
+
+            if (withFix)
+            {
+                // receiver can still claim
+                STAmount const amt = XRP(500);
+                auto const sig = signClaimAuth(pk, alice.sk(), chan, amt);
+                env(paychan::claim(bob, chan, amt, amt, Slice(sig), pk));
+                BEAST_EXPECT(channelBalance(*env.current(), chan) == amt);
+            }
         }
     }
 
@@ -5890,6 +5955,7 @@ struct PayChan_test : public beast::unit_test::suite
         testSimple(features);
         testCancelAfter(features);
         testSettleDelay(features);
+        testMaxSettleDelay(features);
         testExpiration(features);
         testCloseDry(features);
         testDefaultAmount(features);

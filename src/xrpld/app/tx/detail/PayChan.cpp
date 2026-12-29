@@ -32,6 +32,8 @@
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/st.h>
 
+#include <limits>
+
 namespace ripple {
 
 /*
@@ -112,6 +114,25 @@ namespace ripple {
 */
 
 //------------------------------------------------------------------------------
+
+/** The earliest time a channel may expire if its owner asks to close it now.
+
+    With fixPayChanSettleDelay a sum that does not fit in 32 bits is capped at
+    the largest representable time.
+*/
+static std::uint32_t
+settleTime(ReadView const& view, std::uint32_t settleDelay)
+{
+    std::uint32_t const closeTime =
+        view.info().parentCloseTime.time_since_epoch().count();
+    constexpr auto maxTime = std::numeric_limits<std::uint32_t>::max();
+
+    if (view.rules().enabled(fixPayChanSettleDelay) &&
+        settleDelay > maxTime - closeTime)
+        return maxTime;
+
+    return closeTime + settleDelay;
+}
 
 static TER
 closeChannel(
@@ -551,9 +572,7 @@ PayChanFund::doApply()
 
     if (auto extend = ctx_.tx[~sfExpiration])
     {
-        auto minExpiration =
-            ctx_.view().info().parentCloseTime.time_since_epoch().count() +
-            (*slep)[sfSettleDelay];
+        auto minExpiration = settleTime(ctx_.view(), (*slep)[sfSettleDelay]);
         if (expiration && *expiration < minExpiration)
             minExpiration = *expiration;
 
@@ -872,8 +891,7 @@ PayChanClaim::doApply()
                 slep, ctx_.view(), k.key, ctx_.app.journal("View"));
 
         auto const settleExpiration =
-            ctx_.view().info().parentCloseTime.time_since_epoch().count() +
-            (*slep)[sfSettleDelay];
+            settleTime(ctx_.view(), (*slep)[sfSettleDelay]);
 
         if (!curExpiration || *curExpiration > settleExpiration)
         {
