@@ -404,8 +404,10 @@ multi_runner_parent::multi_runner_parent() : os_(std::cout)
                 // If a child does not see the keep alive count incremented,
                 // it will assume the parent has died. This sleep time needs
                 // to be small enough so the child will see increments from
-                // a live parent.
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                // a live parent. It is also kept short because the queue
+                // holds only a few messages: a child blocks in send once it
+                // is full, so a long sleep here stalls the children.
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
             try
