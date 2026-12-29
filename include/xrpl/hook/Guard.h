@@ -520,8 +520,11 @@ check_guard(
             }
 
             // enforce the nesting limit while parsing, so that the depth of
-            // the block tree is always bounded
-            if (block_depth >= max_level)
+            // the block tree is always bounded. This is a guard rule: with
+            // structureOnly set the rules version is not known, and applying
+            // the lower limit would refuse installed hooks that are valid
+            // under fixGuardDepth32.
+            if (!structureOnly && block_depth >= max_level)
             {
                 GUARDLOG(hook::log::NESTING_LIMIT)
                     << "GuardCheck "

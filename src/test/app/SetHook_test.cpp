@@ -4106,10 +4106,36 @@ public:
                         hook_api::getGuardRulesVersion(env.current()->rules()));
                 };
 
-                // control: nesting up to the limit is accepted
+                // control: nesting up to the limit is accepted, and the
+                // installed hook is run
                 {
+                    auto const wasm = build(limit, {});
                     std::stringstream log;
-                    BEAST_EXPECT(validate(build(limit, {}), log));
+                    BEAST_EXPECT(validate(wasm, log));
+                    BEAST_EXPECT(validateCodeStructure(wasm));
+
+                    env(sethook(alice, {{hso(wasm)}}),
+                        M("Nesting up to the limit is accepted"),
+                        HSFEE);
+                    env.close();
+
+                    env(invoke::invoke(alice),
+                        M("A hook nested up to the limit is run"),
+                        fee(XRP(1)),
+                        ter(std::ignore));
+                    auto const meta = env.meta();
+                    if (BEAST_EXPECT(
+                            meta && meta->isFieldPresent(sfHookExecutions)))
+                    {
+                        auto const& execs =
+                            meta->getFieldArray(sfHookExecutions);
+                        if (BEAST_EXPECT(execs.size() == 1))
+                            BEAST_EXPECT(
+                                execs[0].getFieldU8(sfHookResult) !=
+                                static_cast<uint8_t>(
+                                    hook_api::ExitType::WASM_ERROR));
+                    }
+                    env.close();
                 }
 
                 // one level more is rejected
