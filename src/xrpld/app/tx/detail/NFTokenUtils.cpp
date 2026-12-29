@@ -1003,6 +1003,12 @@ tokenOfferCreatePreclaim(
         }
     }
 
+    // If the IOU issuer requires authorization, the account creating the offer
+    // needs an authorized trust line.  This applies to buy offers as well,
+    // since an unauthorized trust line may already have a balance.
+    if (view.rules().enabled(fixNFTokenAcceptAuth) && !amount.native())
+        return requireAuth(view, amount.issue(), acctID);
+
     return tesSUCCESS;
 }
 
