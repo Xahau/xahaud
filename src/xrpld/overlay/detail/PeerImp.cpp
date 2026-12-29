@@ -2904,8 +2904,8 @@ PeerImp::processGetObjectByHash(
     // A hash listed more than once is served once, and the reply stops growing
     // once it holds softMaxReplyBytes. Hashes left out for either reason are
     // billed as misses below. Legacy mode has neither limit.
-    auto repeats = RepeatFilter<uint256>{
-        legacy ? 0 : static_cast<std::size_t>(iterLimit)};
+    auto repeats =
+        RepeatFilter<uint256>{legacy ? 0 : static_cast<std::size_t>(iterLimit)};
     auto budget = Budget{Tuning::softMaxReplyBytes};
 
     for (int i = 0; i < iterLimit; ++i)

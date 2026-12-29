@@ -782,8 +782,8 @@ class RNG_test : public beast::unit_test::suite
             auto const shared = commitment(features, pks[0], secret(1));
             auto const parent = committed(
                 {shared, shared, commitment(features, pks[2], secret(3))});
-            auto const sle = revealed(
-                parent, {secret(1), secret(1), secret(3)}, {0, 1, 2});
+            auto const sle =
+                revealed(parent, {secret(1), secret(1), secret(3)}, {0, 1, 2});
             if (!BEAST_EXPECT(sle))
                 return;
             BEAST_EXPECT(sle->getFieldU16(sfEntropyCount) == (fixed ? 2 : 3));
@@ -826,8 +826,7 @@ class RNG_test : public beast::unit_test::suite
             BEAST_EXPECT(sle->getFieldU16(sfEntropyCount) == 0);
             BEAST_EXPECT(
                 sle->getFieldH256(sfRandomData) ==
-                sha512Half(
-                    rngSeedTag, parent->seq() + 1, parent->info().hash));
+                sha512Half(rngSeedTag, parent->seq() + 1, parent->info().hash));
             for (std::size_t i = 0; i < pks.size(); ++i)
             {
                 auto const c = commitmentOf(sle, pks[i]);

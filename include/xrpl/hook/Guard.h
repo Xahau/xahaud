@@ -1146,11 +1146,10 @@ check_code_section(
                 : (wasm[i] >= 0x7CU && wasm[i] <= 0x7FU);
             if (!validLocal)
             {
-                GUARDLOG(hook::log::TYPE_INVALID)
-                    << "Invalid local type. "
-                    << "Codesec: " << j << " "
-                    << "Local: " << k << " "
-                    << "Offset: " << i << "\n";
+                GUARDLOG(hook::log::TYPE_INVALID) << "Invalid local type. "
+                                                  << "Codesec: " << j << " "
+                                                  << "Local: " << k << " "
+                                                  << "Offset: " << i << "\n";
                 return {};
             }
             i++;

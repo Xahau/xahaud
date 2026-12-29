@@ -145,28 +145,28 @@ private:
     void
     accept()
     {
-        acceptor_.async_accept([this](
-                                   boost::system::error_code ec,
-                                   boost::asio::ip::tcp::socket s) {
-            if (ec)
-                return;
-            // One query, each message preceded by its length.
-            std::array<std::uint8_t, 2> len{};
-            boost::asio::read(s, boost::asio::buffer(len), ec);
-            std::vector<std::uint8_t> q(ec ? 0 : len[0] * 256 + len[1]);
-            if (!ec)
-                boost::asio::read(s, boost::asio::buffer(q), ec);
-            auto r = ec ? std::vector<std::uint8_t>{}
-                        : answer(q.data(), q.size(), true);
-            if (!r.empty())
-            {
-                len[0] = static_cast<std::uint8_t>(r.size() >> 8);
-                len[1] = static_cast<std::uint8_t>(r.size() & 0xff);
-                r.insert(r.begin(), len.begin(), len.end());
-                boost::asio::write(s, boost::asio::buffer(r), ec);
-            }
-            accept();
-        });
+        acceptor_.async_accept(
+            [this](
+                boost::system::error_code ec, boost::asio::ip::tcp::socket s) {
+                if (ec)
+                    return;
+                // One query, each message preceded by its length.
+                std::array<std::uint8_t, 2> len{};
+                boost::asio::read(s, boost::asio::buffer(len), ec);
+                std::vector<std::uint8_t> q(ec ? 0 : len[0] * 256 + len[1]);
+                if (!ec)
+                    boost::asio::read(s, boost::asio::buffer(q), ec);
+                auto r = ec ? std::vector<std::uint8_t>{}
+                            : answer(q.data(), q.size(), true);
+                if (!r.empty())
+                {
+                    len[0] = static_cast<std::uint8_t>(r.size() >> 8);
+                    len[1] = static_cast<std::uint8_t>(r.size() & 0xff);
+                    r.insert(r.begin(), len.begin(), len.end());
+                    boost::asio::write(s, boost::asio::buffer(r), ec);
+                }
+                accept();
+            });
     }
 
     // The response to a query, empty if there is none.
