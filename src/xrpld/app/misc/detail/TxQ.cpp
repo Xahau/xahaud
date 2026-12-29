@@ -1982,7 +1982,9 @@ TxQ::tryDirectApply(
     // it can never match the account sequence. Direct-apply it like a first
     // Import: letting it fall through to the queue would reject it outright on
     // sequence rather than hold it. Manifests are therefore exempt from fee
-    // escalation, since requiredFeeLevel is not consulted for them.
+    // escalation, since requiredFeeLevel is not consulted for them. With
+    // fixManifestOnePerLedger, SetManifest::preclaim limits them to one per
+    // master key per ledger instead, plus a revocation.
     const bool isManifest = view.rules().enabled(featureOnChainManifests) &&
         tx->getTxnType() == ttMANIFEST_SET;
 

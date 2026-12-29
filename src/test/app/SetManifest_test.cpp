@@ -19,12 +19,15 @@
 
 #include <test/jtx.h>
 #include <test/jtx/network.h>
+#include <xrpld/app/ledger/Ledger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/Manifest.h>
 #include <xrpld/app/misc/ManifestLedger.h>
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/app/tx/apply.h>
+#include <xrpld/app/tx/applySteps.h>
 #include <xrpld/app/tx/detail/SetManifest.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/ledger/OpenView.h>
@@ -1323,6 +1326,87 @@ struct SetManifest_test : public beast::unit_test::suite
         env(noop(master), fee(XRP(1)), ter(tecHOOK_REJECTED));
     }
 
+    /** With fixManifestOnePerLedger a master key gets one manifest per ledger,
+        open or closed, plus a revocation. */
+    void
+    testOnePerLedger(FeatureBitset features)
+    {
+        bool const fixed = features[fixManifestOnePerLedger];
+        testcase(
+            std::string("one per ledger, fixManifestOnePerLedger ") +
+            (fixed ? "on" : "off"));
+        using namespace jtx;
+
+        Env env{*this, makeConfig(), features};
+        auto const revoke = std::numeric_limits<std::uint32_t>::max();
+        TER const second =
+            fixed ? TER{telMANIFEST_ONE_PER_LEDGER} : TER{tesSUCCESS};
+
+        auto const master = Account("master", KeyType::ed25519);
+        auto const other = Account("other", KeyType::ed25519);
+        auto const otherEph = Account("otherEph", KeyType::ed25519);
+        auto const otherEph2 = Account("otherEph2", KeyType::ed25519);
+        std::vector<Account> ephs;
+        for (int i = 0; i < 4; ++i)
+            ephs.emplace_back("oe" + std::to_string(i), KeyType::ed25519);
+        env.fund(XRP(1000), master, other);
+        env.close();
+
+        auto const tx = [&](std::uint32_t seq) {
+            return envelope(
+                env, makeManifest(master, ephs[seq % 4], seq), master.id());
+        };
+
+        // Open ledger. A refusal leaves the other master keys alone.
+        BEAST_EXPECT(
+            engineResult(submit(env, makeManifest(master, ephs[1], 1))) ==
+            "tesSUCCESS");
+        BEAST_EXPECT(applyDirect(env, tx(2)) == second);
+        BEAST_EXPECT(
+            applyDirect(
+                env,
+                envelope(env, makeManifest(master, ephs[0], 1), master.id())) ==
+            tefPAST_MANIFEST_SEQ);
+        BEAST_EXPECT(applyDirect(env, tx(revoke)) == tesSUCCESS);
+        BEAST_EXPECT(
+            engineResult(submit(env, makeManifest(other, otherEph, 1))) ==
+            "tesSUCCESS");
+
+        // The same limit through submission, where TxQ exempts a manifest from
+        // fee escalation.
+        BEAST_EXPECT(
+            engineResult(submit(env, makeManifest(other, otherEph2, 2))) ==
+            transToken(second));
+        env.close();
+
+        // Good in the next ledger.
+        BEAST_EXPECT(applyDirect(env, tx(2)) == tesSUCCESS);
+
+        // Closed ledger, where a manifest is already stored from an earlier
+        // one.
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        auto const next = std::make_shared<Ledger>(
+            *parent, env.app().timeKeeper().closeTime());
+        OpenView accum(&*next);
+        BEAST_EXPECT(!accum.open());
+
+        auto const applyClosed = [&](std::uint32_t seq) {
+            return ripple::apply(
+                       env.app(), accum, *tx(seq), tapNONE, env.journal)
+                .ter;
+        };
+        auto const storedSeq = [&] {
+            auto const sle = accum.read(keylet::manifest(master.pk()));
+            return sle ? sle->getFieldU32(sfSequence) : 0;
+        };
+
+        BEAST_EXPECT(applyClosed(2) == tesSUCCESS);
+        BEAST_EXPECT(applyClosed(3) == second);
+        BEAST_EXPECT(storedSeq() == (fixed ? 2u : 3u));
+        BEAST_EXPECT(applyClosed(revoke) == tesSUCCESS);
+        BEAST_EXPECT(storedSeq() == revoke);
+    }
+
     void
     testDisabled(FeatureBitset features)
     {
@@ -1369,6 +1453,8 @@ public:
         testDirectory(sa);
         testAccountHooks(sa - fixManifestHooks);
         testAccountHooks(sa);
+        testOnePerLedger(sa - fixManifestOnePerLedger);
+        testOnePerLedger(sa);
         testDisabled(sa);
     }
 };

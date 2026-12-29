@@ -271,6 +271,24 @@ SetManifest::preclaim(PreclaimContext const& ctx)
                     << "SetManifest: Manifest sequence already passed. " << id;
                 return tefPAST_MANIFEST_SEQ;
             }
+
+            // A manifest is exempt from fee escalation and cannot be queued
+            // (TxQ::tryDirectApply), so a master key gets one per ledger. The
+            // master copy records the ledger it was written in, in open views
+            // too (writeManifestObjects). The result is tel because the
+            // manifest is good in a later ledger: here it is not relayed,
+            // charged or included. A revocation is exempt. It is final, so
+            // there can only be one, and it must not have to wait.
+            if (ctx.view.rules().enabled(fixManifestOnePerLedger) &&
+                !newManifest->revoked() &&
+                sleOld->getFieldU32(sfPreviousTxnLgrSeq) == ctx.view.seq())
+            {
+                JLOG(ctx.j.debug())
+                    << "SetManifest: Manifest already applied for this master "
+                       "key in this ledger. "
+                    << id;
+                return telMANIFEST_ONE_PER_LEDGER;
+            }
         }
     }
 

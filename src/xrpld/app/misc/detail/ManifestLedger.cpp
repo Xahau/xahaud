@@ -22,6 +22,7 @@
 #include <xrpld/ledger/ApplyView.h>
 #include <xrpld/ledger/ReadView.h>
 #include <xrpl/basics/Log.h>
+#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STObject.h>
@@ -137,6 +138,11 @@ writeManifestObjects(
             sleMan->setFieldH256(sfManifestID, *other);
         if (dirPage)
             sleMan->setFieldU64(sfOwnerNode, *dirPage);
+        // Threading sets the same value when a closed ledger is built, but
+        // nothing is threaded in an open view, and SetManifest::preclaim
+        // reads it in both.
+        if (view.rules().enabled(fixManifestOnePerLedger))
+            sleMan->setFieldU32(sfPreviousTxnLgrSeq, view.seq());
         view.insert(sleMan);
     };
 
