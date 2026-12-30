@@ -487,8 +487,14 @@ Import::preflight(PreflightContext const& ctx)
     }
 
     // ensure inner txn is for networkid = 0 (network id must therefore be
-    // missing)
-    if (stpTrans->isFieldPresent(sfNetworkID))
+    // missing). featureExport: or for a network above 1024, where every
+    // transaction carries its NetworkID (an export there does, and so does
+    // the SignerListSet export_setup builds for it): never this network's
+    // own, and preclaim holds it to the network the proving list is for.
+    if (stpTrans->isFieldPresent(sfNetworkID) &&
+        (!ctx.rules.enabled(featureExport) ||
+         stpTrans->getFieldU32(sfNetworkID) <= 1024 ||
+         stpTrans->getFieldU32(sfNetworkID) == ctx.app.config().NETWORK_ID))
     {
         JLOG(ctx.j.warn()) << "Import: attempted to import xpop containing a "
                               "txn with a sfNetworkID field. "
@@ -1213,6 +1219,12 @@ Import::preclaim(PreclaimContext const& ctx)
             ctx.view,
             (*xpop)[jss::validation][jss::unl][jss::public_key].asString())
             .value_or(0);
+    // The transaction names its network exactly as that network has it:
+    // its id above 1024, nothing at or below (preflight0 there). So a proof
+    // under one network's list is never of a transaction built for another.
+    if ((*stpTrans)[~sfNetworkID] !=
+        (net > 1024 ? std::optional<std::uint32_t>{net} : std::nullopt))
+        return telWRONG_NETWORK;
     auto const tt = stpTrans->getTxnType();
     auto const kind =
         kindOf(ctx.view.rules(), ctx.tx, *stpTrans, sle != nullptr, net);

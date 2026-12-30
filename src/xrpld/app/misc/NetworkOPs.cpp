@@ -1180,8 +1180,11 @@ NetworkOPsImp::submitTransaction(std::shared_ptr<STTx const> const& iTrans)
     }
 
     // Export signatures come this way from acquired proposed sets. They can
-    // only be checked against the ledger, so they are left to consensus.
-    if (txType == ttEXPORT_SIGN)
+    // only be checked against the ledger, so they are left to consensus. So
+    // are the pseudo-txns every node injects itself (Export::accept): checked
+    // below they would each be logged, and remembered, as badly signed.
+    if (txType == ttEXPORT_SIGN || txType == ttEXPORT_FINAL ||
+        txType == ttEXPORT_AUTO)
         return;
 
     // this is an asynchronous interface. iTrans can come from tx-set node

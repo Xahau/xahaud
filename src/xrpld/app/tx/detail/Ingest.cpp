@@ -118,6 +118,123 @@ Ingest::sampleLeaves(
     return out;
 }
 
+// What a sampled transaction paid per signature: its Fee over one more than
+// the Signers it carries, never less than the reference fee. Nullopt if the
+// Fee is not in drops or the bytes run out.
+//
+// Read from the serialized form by type code alone, never through this
+// build's field table (STObject): a sample is whatever transaction the other
+// network's ledger hash picks, of any type and with any field that network
+// has, and a proof must verify the same on every build. Parsed as an
+// STObject, one with a field this build lacks could not be proven at all,
+// and would start to verify on the first release that defined the field, on
+// the nodes that had upgraded and no others.
+//
+// THIS IS CONSENSUS, like ExportSchema's table: the sizes below are the
+// other network's serialization as of featureExport, and a type added or
+// changed here changes which proofs verify, so it goes behind an amendment.
+// Fields are serialized in order of type code, then field code: Fee (6, 8)
+// is preceded only by fixed-width types and amounts, so it is always
+// reached. Signers (15, 3) lies past blobs and objects; should one of those
+// nest a type not sized here, the Signers are not looked for and count as
+// none, the same on every node.
+static std::optional<std::uint64_t>
+sampleUnit(Slice tx)
+{
+    constexpr std::uint64_t notNative = 0xA000'0000'0000'0000ull;  // IOU, MPT
+    constexpr std::uint64_t positive = 0x4000'0000'0000'0000ull;
+    try
+    {
+        SerialIter sit(tx);
+        // pass over one value of type `type`; false if its size is not known
+        auto const skip = [&](int type, int depth, auto const& self) -> bool {
+            switch (type)
+            {
+                    // clang-format off
+                case 16: sit.skip(1); return true;   // UINT8
+                case 1:  sit.skip(2); return true;   // UINT16
+                case 2:  case 10: sit.skip(4); return true;   // UINT32, INT32
+                case 3:  case 11: sit.skip(8); return true;   // UINT64, INT64
+                case 9:  case 20: sit.skip(12); return true;  // NUMBER, UINT96
+                case 4:  sit.skip(16); return true;  // UINT128
+                case 17: case 26: sit.skip(20); return true;  // UINT160, CURRENCY
+                case 21: sit.skip(24); return true;  // UINT192
+                case 5:  sit.skip(32); return true;  // UINT256
+                case 22: sit.skip(48); return true;  // UINT384
+                case 23: sit.skip(64); return true;  // UINT512
+                // clang-format on
+                case 6: {  // AMOUNT: 8 bytes of drops, 48 of an IOU, 33 of MPT
+                    auto const v = sit.get64();
+                    if (v & 0x8000'0000'0000'0000ull)
+                        sit.skip(40);
+                    else if (v & 0x2000'0000'0000'0000ull)
+                        sit.skip(25);
+                    return true;
+                }
+                case 7:   // VL
+                case 8:   // ACCOUNT
+                case 19:  // VECTOR256
+                    sit.skip(sit.getVLDataLength());
+                    return true;
+                case 14:  // OBJECT, to its end marker (14, 1)
+                case 15:  // ARRAY, to its end marker (15, 1)
+                    if (depth >= 10)
+                        return false;
+                    for (;;)
+                    {
+                        int t, f;
+                        sit.getFieldID(t, f);
+                        if (t == type && f == 1)
+                            return true;
+                        if (!self(t, depth + 1, self))
+                            return false;
+                    }
+                default:  // PATHSET, ISSUE, XCHAIN_BRIDGE, or one not known
+                    return false;
+            }
+        };
+
+        std::uint64_t fee = 0, signers = 0;
+        while (!sit.empty())
+        {
+            int type, field;
+            sit.getFieldID(type, field);
+            if (type == 6 && field == 8)  // Fee
+            {
+                auto const v = sit.get64();
+                if (v & notNative)
+                    return std::nullopt;
+                fee = (v & positive) ? (v & ~positive) : 0;
+            }
+            else if (type == 15 && field == 3)  // Signers
+            {
+                for (std::uint64_t n = 0;; ++n)
+                {
+                    int t, f;
+                    sit.getFieldID(t, f);
+                    if (t == 15 && f == 1)
+                    {
+                        signers = n;
+                        break;
+                    }
+                    if (t != 14 || !skip(14, 1, skip))
+                        break;
+                }
+                break;
+            }
+            else if (
+                type > 15 || (type == 15 && field > 3) || !skip(type, 0, skip))
+                break;
+        }
+        return std::max<std::uint64_t>(
+            Export::xrplBaseFee.drops(), fee / (1 + signers));
+    }
+    catch (std::exception const&)
+    {
+        return std::nullopt;
+    }
+}
+
 std::uint32_t
 Ingest::fold(std::uint32_t unit, std::uint32_t sample)
 {
@@ -299,15 +416,12 @@ Ingest::parse(Slice blob, beast::Journal j)
                 sha512Half(HashPrefix::transactionID, makeSlice(*tx)));
             if (sha512Half(HashPrefix::txNode, s.slice()) != want[i])
                 return fail("sample is not the leaf");
-            // generic, not STTx: a type this network lacks is still a fee
-            SerialIter sit(makeSlice(*tx));
-            STObject const t(sit, sfGeneric);
-            std::int64_t const signers = t.isFieldPresent(sfSigners)
-                ? t.getFieldArray(sfSigners).size()
-                : 0;
-            units.push_back(std::max<std::int64_t>(
-                Export::xrplBaseFee.drops(),
-                t.getFieldAmount(sfFee).xrp().drops() / (1 + signers)));
+            // by its bytes, not this build's fields: a type or field this
+            // network lacks is still a fee (sampleUnit)
+            auto const unit = sampleUnit(makeSlice(*tx));
+            if (!unit)
+                return fail("bad sample");
+            units.push_back(*unit);
         }
         std::sort(units.begin(), units.end());
 

@@ -249,7 +249,13 @@ class Peer
     std::set<PublicKey> keys_;  // its validators' signing keys
     std::size_t quorum_ = 0;
     std::map<uint256, Ledger> ledgers_;
-    LedgerIndex highest_ = 0;         // the highest ledger seq validated so far
+    // The other network's tip: the highest ledger seq that more of the
+    // UNL's validators than may be faulty have validated (tips_ is each
+    // one's own highest). Never what one validation says: a single key
+    // signing an absurd sequence would otherwise have every later
+    // validation dropped as stale, for good, and every resend stopped.
+    LedgerIndex highest_ = 0;
+    std::map<PublicKey, LedgerIndex> tips_;
     std::set<LedgerIndex> handled_;   // ledgers gone through, lately
     std::optional<PublicKey> vlKey_;  // the UNL's publisher (master key)
     LedgerIndex xahau_ = 0;  // the last validated ledger whose exports went
@@ -632,12 +638,32 @@ private:
         // Ledgers are kept relative to the highest seq validated, so a
         // replay of old validations (in any order) opens nothing new, and
         // never more than maxLedgers at once: the oldest goes first.
-        auto const seq = (*v)[~sfLedgerSequence].value_or(0);
-        if (seq + 32 < highest_)
+        std::uint32_t const seq = (*v)[~sfLedgerSequence].value_or(0);
+        {
+            auto& tip = tips_[v->getSignerPublic()];
+            tip = std::max(tip, seq);
+            std::vector<LedgerIndex> tips;
+            for (auto const& [key, s] : tips_)
+                if (keys_.count(key))
+                    tips.push_back(s);
+            std::ranges::sort(tips, std::greater{});
+            // as many as a quorum can do without may be wrong
+            if (auto const faulty =
+                    keys_.size() - std::min(quorum_, keys_.size());
+                tips.size() > faulty)
+                highest_ = std::max(highest_, tips[faulty]);
+        }
+        // within 32 of the tip either way, once there is one (until then
+        // everything is taken, and what proves to be far off is dropped)
+        auto const far = [this](std::uint32_t s) {
+            return highest_ != 0 &&
+                (std::uint64_t{s} + 32 < highest_ ||
+                 s > std::uint64_t{highest_} + 32);
+        };
+        if (far(seq))
             return;
-        highest_ = std::max(highest_, seq);
-        std::erase_if(ledgers_, [this](auto const& e) {
-            return e.second.seq + 32 < highest_ && !backfilling(e.second);
+        std::erase_if(ledgers_, [&](auto const& e) {
+            return far(e.second.seq) && !backfilling(e.second);
         });
 
         auto const h = v->getLedgerHash();
