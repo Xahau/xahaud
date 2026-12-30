@@ -6,12 +6,12 @@ on:
 
 jobs:
   check-genesis-hooks:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     name: Verify xahau.h is in sync with genesis hooks
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Install binaryen from GitHub Releases (pinned to version 100)
       - name: Install binaryen (version 100)

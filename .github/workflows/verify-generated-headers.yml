@@ -23,11 +23,11 @@ jobs:
             generator: ./hook/generate_lsflags.sh
           - target: hook/tx_flags.h
             generator: ./hook/generate_txflags.sh
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     name: ${{ matrix.target }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install clang-format
         if: ${{ matrix.clang-format }}
