@@ -1,6 +1,7 @@
 #ifndef HOOK_API_INCLUDED
 #define HOOK_API_INCLUDED 1
 
+#include <xrpld/app/hook/XFL.h>
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpl/hook/Enum.h>
 #include <xrpl/protocol/IOUAmount.h>
@@ -175,6 +176,17 @@ make_float(uint64_t mantissa, int32_t exponent, bool neg)
     return out;
 }
 
+// fixHookXFL: the XFL arithmetic of float_set, float_sto_set, slot_float,
+// float_multiply, float_sum, float_divide/float_invert, float_mulratio,
+// float_negate, float_compare, float_int, float_sto (XRP), float_log and
+// float_root is done by XFL. Off when no transaction is being applied.
+inline bool
+useXFL()
+{
+    auto const& rules = ripple::getCurrentTransactionRules();
+    return rules && rules->enabled(ripple::fixHookXFL);
+}
+
 /**
  * This function normalizes the mantissa and exponent passed, if it can.
  * It returns the XFL and mutates the supplied manitssa and exponent.
@@ -201,6 +213,28 @@ normalize_xfl(T& man, int32_t& exp, bool neg = false)
         {
             man *= -1LL;
             neg = true;
+        }
+    }
+
+    if (useXFL())
+    {
+        try
+        {
+            XFL const x{neg, static_cast<uint64_t>(man), exp};
+            // report the normalized mantissa and exponent
+            man = x.mantissa() < 0 ? -x.mantissa() : x.mantissa();
+            exp = x.exponent();
+            auto const ret = x.toXFL();
+            if constexpr (sman)
+            {
+                if (neg)
+                    man *= -1LL;
+            }
+            return ret;
+        }
+        catch (std::overflow_error const&)
+        {
+            return Unexpected(XFL_OVERFLOW);
         }
     }
 
