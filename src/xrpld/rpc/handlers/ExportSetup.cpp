@@ -170,6 +170,16 @@ doExportSetup(RPC::JsonContext& context)
         "network " +
         std::to_string(nid) + ".");
     steps.append(
+        "Then wait until export_info shows tickets for the account here "
+        "before relying on it. The ledger makes the first ones with the "
+        "Sequence this transaction leaves the account at on network " +
+        std::to_string(nid) +
+        ". Anything else sent from the account there in between, such as "
+        "disabling its master key, uses that Sequence up; the ledger "
+        "catches up once that transaction is imported here as well (a "
+        "relay does so if it is recent, and anyone can with its XPOP: an "
+        "Import with Flags 1, Sequence 0 and Fee 0 naming the account).");
+    steps.append(
         "Repeat when export_keys_seq changes; while the account is an "
         "exporter the ledger does this refresh itself.");
     steps.append(

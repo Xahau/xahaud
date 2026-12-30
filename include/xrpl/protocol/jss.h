@@ -281,6 +281,7 @@ JSS(deletion_blockers_only);  // in: AccountObjects
 JSS(delivered_amount);        // out: insertDeliveredAmount
 JSS(deposit_authorized);      // out: deposit_authorized
 JSS(deprecated);              // out
+JSS(descendants);             // in: Import (XPOP.ledger)
 JSS(descending);              // in: AccountTx*
 JSS(description);             // in/out: Reservations
 JSS(destination);             // in: nft_buy_offers, nft_sell_offers

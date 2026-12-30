@@ -1225,9 +1225,11 @@ Export::doApply()
     if (tx.getTxnType() == ttEXPORT_FINAL && tx.isFieldPresent(sfLedgerIndex))
     {
         // An expiry (see preclaim): signed and sent, no longer includable
-        // there, and not back. The shadow goes and the hook is told it
-        // failed. The ticket stays out of the pool. A missing Import is
-        // not proof the other network still holds it.
+        // there, and not back. The shadow goes and the hook is told so:
+        // what == 3, not the 1 of a failure, since nothing was proven
+        // either way. It may have applied there with no proof of it
+        // brought here in time. The ticket stays out of the pool: a
+        // missing Import is not proof the other network still holds it.
         auto const st = view.peek(Keylet{ltSHADOW_TICKET, tx[sfLedgerIndex]});
         if (!st)
             return tefINTERNAL;
@@ -1248,7 +1250,7 @@ Export::doApply()
         if (ex)
             view.update(ex);
         if (hook)
-            callback_ = HookCallback{owner, *hook, 1, exportID};
+            callback_ = HookCallback{owner, *hook, 3, exportID};
         return tesSUCCESS;
     }
 

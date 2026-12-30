@@ -601,7 +601,7 @@ class ExportKeys_test : public beast::unit_test::suite
             BEAST_EXPECT(r[jss::network_id] == 0);
             BEAST_EXPECT(!r[jss::tx_json].isMember(sfNetworkID.jsonName));
             BEAST_EXPECT(
-                r["instructions"].isArray() && r["instructions"].size() == 5);
+                r["instructions"].isArray() && r["instructions"].size() == 6);
         }
 
         {

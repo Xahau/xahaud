@@ -217,7 +217,8 @@ class Export_test : public beast::unit_test::suite
         AccountID const& from,
         STObject const& inner,
         std::uint32_t flags = 0,
-        bool emitted = true)
+        bool emitted = true,
+        uint256 const& hook = uint256{3})
     {
         auto const nid = env.app().config().NETWORK_ID;
         auto const seq = env.current()->seq();
@@ -240,7 +241,7 @@ class Export_test : public beast::unit_test::suite
                 d->setFieldU64(sfEmitBurden, 1);
                 d->setFieldH256(sfEmitParentTxnID, uint256{1});
                 d->setFieldH256(sfEmitNonce, uint256{2});
-                d->setFieldH256(sfEmitHookHash, uint256{3});
+                d->setFieldH256(sfEmitHookHash, hook);
                 d->setAccountID(sfEmitCallback, from);
                 o.set(std::move(d));
             }
@@ -991,7 +992,8 @@ class Export_test : public beast::unit_test::suite
             std::uint32_t seq,
             std::uint32_t closeTime,
             TER result = tesSUCCESS,
-            std::function<void(TxMeta&)> const& affect = {}) const
+            std::function<void(TxMeta&)> const& affect = {},
+            std::uint32_t descendants = 0) const
         {
             Serializer txs;
             tx.add(txs);
@@ -1054,14 +1056,33 @@ class Export_test : public beast::unit_test::suite
             xt[jss::meta] = strHex(ms.slice());
             xt[jss::proof] = proof;
 
+            // `descendants` ledgers follow, and only the last is validated
+            // (ledger.descendants: each header as it is hashed)
+            uint256 validated = ledgerHash;
+            for (std::uint32_t i = 1; i <= descendants; ++i)
+            {
+                Serializer hs;
+                hs.add32(seq + i);
+                hs.add64(coins);
+                hs.addBitString(validated);
+                hs.addBitString(uint256{3});
+                hs.addBitString(uint256{4});
+                hs.add32(closeTime + 10 * (i - 1));
+                hs.add32(closeTime + 10 * i);
+                hs.add8(10);
+                hs.add8(0);
+                lg[jss::descendants].append(strHex(hs.slice()));
+                validated = sha512Half(HashPrefix::ledgerMaster, hs.slice());
+            }
+
             STValidation const val(
                 NetClock::time_point{NetClock::duration{closeTime + 1}},
                 valSigning.first,
                 valSigning.second,
                 calcNodeID(valMaster.first),
                 [&](STValidation& v) {
-                    v.setFieldH256(sfLedgerHash, ledgerHash);
-                    v.setFieldU32(sfLedgerSequence, seq);
+                    v.setFieldH256(sfLedgerHash, validated);
+                    v.setFieldU32(sfLedgerSequence, seq + descendants);
                 });
             Serializer vs;
             val.add(vs);
@@ -1879,6 +1900,105 @@ class Export_test : public beast::unit_test::suite
             fee(drops(0)),
             ter(tefNO_TICKET));
 
+        // A backstop out with a Sequence the account has since moved past
+        // there can never apply, so nothing brings it back: whatever shows
+        // the Sequence moving on ends it. (Left standing, it would hold
+        // back every ticketed refill until the pool had run dry again.) A
+        // ticketed refill that is out is another matter: only its own
+        // ticket ends that.
+        for (std::uint32_t const out : {10u, 7u})
+        {
+            env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+                auto s = std::make_shared<SLE>(
+                    *view.read(keylet::exporter(alice.id(), 0)));
+                s->setFieldU32(sfExportTicketPending, out);
+                view.rawReplace(s);
+                return true;
+            });
+            auto const seqThere = (*ex())[sfExportSequence];
+            BEAST_EXPECT(seqThere == (out == 10u ? 10u : 13u));
+            // whoever holds the keys there made tickets of their own, with
+            // a later Sequence than the one the backstop is out with
+            env(sync(
+                    ticketCreate(seqThere + 1, 1),
+                    out == 10u ? 110 : 111,
+                    tesSUCCESS,
+                    made(seqThere + 3, {seqThere + 2})),
+                update,
+                seq(0u),
+                fee(drops(0)),
+                ter(tesSUCCESS));
+            BEAST_EXPECT((*ex())[~sfExportSequence] == seqThere + 3);
+            BEAST_EXPECT(
+                ex()->isFieldPresent(sfExportTicketPending) == (out == 7u));
+        }
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            auto s = std::make_shared<SLE>(
+                *view.read(keylet::exporter(alice.id(), 0)));
+            s->makeFieldAbsent(sfExportTicketPending);
+            view.rawReplace(s);
+            return true;
+        });
+
+        // Anything else of hers there that used her Sequence is taken too,
+        // for the Sequence alone: the backstop is sent with it, and were
+        // it left behind (the key holder disabling the master key right
+        // after setting the list, say) nothing could sign for the account
+        // again. Failed or not, once, and only while it moves the record.
+        {
+            auto const there = (*ex())[sfExportSequence];
+            env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+                auto s = std::make_shared<SLE>(
+                    *view.read(keylet::exporter(alice.id(), 0)));
+                s->setFieldU32(sfExportTicketPending, there);
+                view.rawReplace(s);
+                return true;
+            });
+            auto const count = pool().count();
+            auto const set =
+                landed(ttACCOUNT_SET, std::nullopt, signer, [&](STObject& o) {
+                    o[sfSequence] = there;
+                });
+            // (its metadata must show the Sequence it left)
+            env(sync(set, 120, tesSUCCESS, std::function<void(TxMeta&)>{}),
+                update,
+                seq(0u),
+                fee(drops(0)),
+                ter(tefPAST_SEQ));
+            env(sync(set, 120, tesSUCCESS, made(there + 1, {})),
+                update,
+                seq(0u),
+                fee(drops(0)),
+                ter(tesSUCCESS));
+            BEAST_EXPECT((*ex())[~sfExportSequence] == there + 1);
+            // the backstop that was out with that Sequence is dead
+            BEAST_EXPECT(!ex()->isFieldPresent(sfExportTicketPending));
+            BEAST_EXPECT(pool().count() == count);
+            BEAST_EXPECT(!sle()->isFieldPresent(sfImportSequence));
+            BEAST_EXPECT((*sle())[sfSequence] == seqNow);
+            env(sync(set, 121, tesSUCCESS, made(there + 1, {})),
+                update,
+                seq(0u),
+                fee(drops(0)),
+                ter(tefPAST_SEQ));
+            auto const failed =
+                landed(ttPAYMENT, std::nullopt, signer, [&](STObject& o) {
+                    pay(o);
+                    o[sfSequence] = there + 1;
+                });
+            env(sync(failed, 122, tecUNFUNDED_PAYMENT, made(there + 2, {})),
+                update,
+                seq(0u),
+                fee(drops(0)),
+                ter(tesSUCCESS));
+            BEAST_EXPECT((*ex())[~sfExportSequence] == there + 2);
+            // and it pays nothing here, like any exporter update
+            env(sync(failed, 123, tecUNFUNDED_PAYMENT, made(there + 3, {})),
+                update,
+                seq(0u),
+                ter(temBAD_FEE));
+        }
+
         // A SignerListSet an account signs and imports itself makes it an
         // exporter only if the list names the UNL's export keys: bob's own
         // keys are installed here, as Import always did, and nothing more
@@ -1912,6 +2032,137 @@ class Export_test : public beast::unit_test::suite
         }
         BEAST_EXPECT(env.le(keylet::signers(bob.id())));
         BEAST_EXPECT(env.seq(bob) == bobSeq + 1);
+    }
+
+    void
+    testChainedProof()
+    {
+        testcase("proof through later ledgers");
+        using namespace jtx;
+
+        // An export landed in a ledger of the other network that no quorum
+        // validated directly (the network was short of one as it closed),
+        // or that nobody kept the validations of. Its proof runs through
+        // the ledgers that followed, to one that a quorum did validate.
+        OtherNetwork other;
+        auto const run = [&](FeatureBitset features) {
+            Env env{
+                *this,
+                network::makeNetworkVLConfig(21337, {other.vlKeyHex()}),
+                features};
+            Account const alice{"alice"};
+            env.fund(XRP(10000), alice);
+            env.close();
+            bool const enabled = features[featureExport];
+            auto const nid = env.app().config().NETWORK_ID;
+            auto const a = calcAccountID(randomKeyPair(KeyType::ed25519).first);
+            if (enabled)
+                env.app().openLedger().modify(
+                    [&](OpenView& view, beast::Journal) {
+                        setSignerList(view, alice.id(), signerEntries({a}));
+                        for (std::uint32_t t : {7u, 8u})
+                            applyExport(
+                                env,
+                                view,
+                                exportTx(
+                                    env,
+                                    alice.id(),
+                                    payment(alice.id(), t, t, nid)));
+                        return true;
+                    });
+            auto const signer = randomKeyPair(KeyType::secp256k1);
+            auto const landed = [&](std::uint32_t ticket) {
+                STTx tx(ttPAYMENT, [&](STObject& o) {
+                    o[sfAccount] = alice.id();
+                    o.setFieldAmount(sfFee, XRPAmount{1000});
+                    o[sfSequence] = 0u;
+                    o[sfTicketSequence] = ticket;
+                    o[sfOperationLimit] = nid;
+                    o[sfSigningPubKey] = signer.first.slice();
+                    o[sfDestination] = noAccount();
+                    o.setFieldAmount(sfAmount, XRPAmount{1});
+                });
+                tx.sign(signer.first, signer.second);
+                return tx;
+            };
+            auto const closeTime = static_cast<std::uint32_t>(
+                env.closed()->info().closeTime.time_since_epoch().count());
+            auto const proof = [&](std::uint32_t ticket, std::uint32_t n) {
+                return other.xpop(
+                    landed(ticket), 100, closeTime, tesSUCCESS, {}, n);
+            };
+            auto const import = [&](Json::Value const& xpop, TER expect) {
+                env(import::import(alice, xpop),
+                    txflags(tfExporterUpdate),
+                    seq(0u),
+                    fee(drops(0)),
+                    ter(expect));
+            };
+            auto const header = [](Json::Value& x, unsigned i) -> Json::Value& {
+                return x[jss::ledger][jss::descendants][i];
+            };
+
+            if (!enabled)
+            {
+                // without the amendment the headers mean nothing: the
+                // validations are not of the transaction's ledger
+                env(import::import(alice, proof(7, 3)), ter(temMALFORMED));
+                return;
+            }
+
+            // the validations are of the last header, and of none before
+            {
+                auto x = proof(7, 3);
+                Json::Value two{Json::arrayValue};
+                two.append(header(x, 0u));
+                two.append(header(x, 1u));
+                x[jss::ledger][jss::descendants] = two;
+                import(x, temMALFORMED);
+                x = proof(7, 3);
+                x[jss::ledger].removeMember(jss::descendants);
+                import(x, temMALFORMED);
+            }
+            // each header is the next ledger, and names the one before
+            {
+                auto x = proof(7, 3);
+                auto const first = header(x, 0u).asString();
+                auto const second = header(x, 1u).asString();
+                // not the next ledger (its seq is 102, after 100)
+                header(x, 0u) = second;
+                import(x, temMALFORMED);
+                // the right seq, the wrong parent
+                header(x, 0u) = first.substr(0, 24) + std::string(64, '0') +
+                    first.substr(88);
+                import(x, temMALFORMED);
+                // anything else of it altered: the next does not follow
+                header(x, 0u) = first.substr(0, 234) + "01";
+                import(x, temMALFORMED);
+                // not a header
+                header(x, 0u) = first.substr(0, 234);
+                import(x, temMALFORMED);
+                header(x, 0u) = 5;
+                import(x, temMALFORMED);
+                x[jss::ledger][jss::descendants] = Json::arrayValue;
+                import(x, temMALFORMED);
+                x[jss::ledger][jss::descendants] = first;
+                import(x, temMALFORMED);
+            }
+            // no more of them than maxDescendants
+            import(proof(7, Import::maxDescendants + 1), temMALFORMED);
+
+            // the export came back, proven through three later ledgers, and
+            // through as many as may be
+            BEAST_EXPECT(env.le(keylet::shadowTicket(alice.id(), 0, 7)));
+            import(proof(7, 3), tesSUCCESS);
+            BEAST_EXPECT(!env.le(keylet::shadowTicket(alice.id(), 0, 7)));
+            import(proof(8, Import::maxDescendants), tesSUCCESS);
+            BEAST_EXPECT(!env.le(keylet::shadowTicket(alice.id(), 0, 8)));
+            // and only once, however it is proven
+            import(proof(7, 0), tefNO_TICKET);
+            import(proof(7, 5), tefNO_TICKET);
+        };
+        run(supported_amendments() | featureExport);
+        run(supported_amendments() - featureExport);
     }
 
     void
@@ -2248,14 +2499,9 @@ class Export_test : public beast::unit_test::suite
                 return accept(0,0,2);
             }
         )[test.hook]"];
-        env(hook(
+        env(sethook(
                 issuer,
-                {{hso(
-                    issuerHook,
-                    [](Json::Value& jv) {
-                        jv[jss::Flags] = hsfOVERRIDE | hsfCOLLECT;
-                    })}},
-                0),
+                {{hso(issuerHook, hookflags(hsfOVERRIDE | hsfCOLLECT))}}),
             fee(100'000'000),
             ter(tesSUCCESS));
         env.close();
@@ -2660,6 +2906,317 @@ class Export_test : public beast::unit_test::suite
         BEAST_EXPECT(expire(11) == tefFAILURE);
     }
 
+    // A Hook that only reports: hook() accepts with 0, cbak(what) accepts
+    // with 100 + what, so a callback shows in the metadata of the
+    // transaction that made it as a hook execution returning 100 + what.
+    // Built from this WAT with wat2wasm and passed through the guard
+    // checker (include/xrpl/hook/guard_checker).
+    //
+    // (module
+    //   (import "env" "_g" (func $_g (param i32 i32) (result i32)))
+    //   (import "env" "accept" (func $accept (param i32 i32 i64) (result i64)))
+    //   (memory 1)
+    //   (func $hook (param i32) (result i64)
+    //     (drop (call $_g (i32.const 1) (i32.const 1)))
+    //     (call $accept (i32.const 0) (i32.const 0) (i64.const 0)))
+    //   (func $cbak (param i32) (result i64)
+    //     (drop (call $_g (i32.const 2) (i32.const 1)))
+    //     (call $accept (i32.const 0) (i32.const 0)
+    //       (i64.add (i64.const 100) (i64.extend_i32_u (local.get 0)))))
+    //   (export "memory" (memory 0))
+    //   (export "hook" (func $hook))
+    //   (export "cbak" (func $cbak)))
+    static std::vector<std::uint8_t> const&
+    cbakWasm()
+    {
+        static std::vector<std::uint8_t> const wasm = {
+            0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U,
+            0x13U, 0x03U, 0x60U, 0x02U, 0x7FU, 0x7FU, 0x01U, 0x7FU, 0x60U,
+            0x03U, 0x7FU, 0x7FU, 0x7EU, 0x01U, 0x7EU, 0x60U, 0x01U, 0x7FU,
+            0x01U, 0x7EU, 0x02U, 0x17U, 0x02U, 0x03U, 0x65U, 0x6EU, 0x76U,
+            0x02U, 0x5FU, 0x67U, 0x00U, 0x00U, 0x03U, 0x65U, 0x6EU, 0x76U,
+            0x06U, 0x61U, 0x63U, 0x63U, 0x65U, 0x70U, 0x74U, 0x00U, 0x01U,
+            0x03U, 0x03U, 0x02U, 0x02U, 0x02U, 0x05U, 0x03U, 0x01U, 0x00U,
+            0x01U, 0x07U, 0x18U, 0x03U, 0x06U, 0x6DU, 0x65U, 0x6DU, 0x6FU,
+            0x72U, 0x79U, 0x02U, 0x00U, 0x04U, 0x68U, 0x6FU, 0x6FU, 0x6BU,
+            0x00U, 0x02U, 0x04U, 0x63U, 0x62U, 0x61U, 0x6BU, 0x00U, 0x03U,
+            0x0AU, 0x2AU, 0x02U, 0x11U, 0x00U, 0x41U, 0x01U, 0x41U, 0x01U,
+            0x10U, 0x00U, 0x1AU, 0x41U, 0x00U, 0x41U, 0x00U, 0x42U, 0x00U,
+            0x10U, 0x01U, 0x0BU, 0x16U, 0x00U, 0x41U, 0x02U, 0x41U, 0x01U,
+            0x10U, 0x00U, 0x1AU, 0x41U, 0x00U, 0x41U, 0x00U, 0x42U, 0xE4U,
+            0x00U, 0x20U, 0x00U, 0xADU, 0x7CU, 0x10U, 0x01U, 0x0BU,
+        };
+        return wasm;
+    }
+
+    void
+    testCallbackOnce()
+    {
+        testcase("export callback, once");
+        using namespace jtx;
+
+        Env env{*this, xahau(), supported_amendments() | featureExport};
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+        env(sethook(alice, {{hso(cbakWasm())}}), fee(XRP(100)));
+        // far enough along that an export's own window can be behind it
+        for (int i = 0; i < 12; ++i)
+            env.close();
+        auto const installed = env.le(keylet::hook(alice.id()));
+        if (!BEAST_EXPECT(
+                installed && installed->getFieldArray(sfHooks).size() == 1))
+            return;
+        auto const hook =
+            installed->getFieldArray(sfHooks)[0].getFieldH256(sfHookHash);
+
+        auto const nid = env.app().config().NETWORK_ID;
+        // a closed-ledger view, so each transaction leaves its metadata,
+        // which is where a callback's execution shows
+        OpenView view(env.closed().get(), env.closed());
+        auto const a = calcAccountID(randomKeyPair(KeyType::ed25519).first);
+        setSignerList(view, alice.id(), signerEntries({a}));
+
+        auto const shadow = [&](std::uint32_t ticket) {
+            return view.read(keylet::shadowTicket(alice.id(), 0, ticket));
+        };
+        // alice's hook exports `inner`, pending from this ledger
+        auto const xport = [&](STObject const& inner) {
+            BEAST_EXPECT(
+                applyExport(
+                    env,
+                    view,
+                    exportTx(env, alice.id(), inner, 0, true, hook)) ==
+                tesSUCCESS);
+            auto const k = keylet::exportedTxn(view.seq(), txid(inner));
+            BEAST_EXPECT(view.exists(k));
+            return k;
+        };
+        // How often applying `tx` called the hook back with `what`, or
+        // nothing if it did not apply.
+        auto const told = [&](STTx const& tx,
+                              int what = 1) -> std::optional<int> {
+            auto const res =
+                ripple::apply(env.app(), view, tx, tapNONE, env.journal);
+            if (!res.applied || res.ter != tesSUCCESS || !res.metadata)
+                return std::nullopt;
+            auto const meta = res.metadata->getAsObject();
+            int n = 0;
+            if (meta.isFieldPresent(sfHookExecutions))
+                for (auto const& e : meta.getFieldArray(sfHookExecutions))
+                {
+                    BEAST_EXPECT(e.getFieldH256(sfHookHash) == hook);
+                    if (e.getFieldU64(sfHookReturnCode) ==
+                        static_cast<std::uint64_t>(100 + what))
+                        ++n;
+                }
+            return n;
+        };
+        // the close of `inner`'s signing window
+        auto const close = [&](STObject const& inner) {
+            return STTx(ttEXPORT_FINAL, [&](STObject& o) {
+                o[sfAccount] = AccountID();
+                o[sfOwner] = alice.id();
+                o[sfLedgerSequence] = view.seq();
+                o[sfTransactionHash] = txid(inner);
+            });
+        };
+        // the expiry of the export on `ticket`
+        auto const expire = [&](std::uint32_t ticket) {
+            auto const st = shadow(ticket);
+            return STTx(ttEXPORT_FINAL, [&](STObject& o) {
+                o[sfAccount] = AccountID();
+                o[sfOwner] = alice.id();
+                o[sfLedgerSequence] =
+                    st ? (*st)[~sfLastLedgerSequence].value_or(0u) : 0u;
+                o[sfTransactionHash] =
+                    st ? (*st)[sfTransactionHash] : uint256{};
+                o[sfLedgerIndex] =
+                    keylet::shadowTicket(alice.id(), 0, ticket).key;
+            });
+        };
+        auto const pooled = [&](std::uint32_t ticket) {
+            return ExportTickets::load(
+                       *view.read(keylet::exporter(alice.id(), 0)))
+                .contains(ticket);
+        };
+
+        // Nobody signs here, so every export closes below quorum. One that
+        // does so with its shadow ticket standing tells its hook, once.
+        {
+            auto const inner = payment(alice.id(), 30, 9, nid);
+            auto const k = xport(inner);
+            if (auto const st = shadow(9); BEAST_EXPECT(st))
+                BEAST_EXPECT((*st)[~sfEmitHookHash] == hook);
+            BEAST_EXPECT(told(close(inner)) == 1);
+            BEAST_EXPECT(!view.exists(k));
+            BEAST_EXPECT(!shadow(9));
+            BEAST_EXPECT(pooled(9));
+            BEAST_EXPECT(!told(close(inner)));
+        }
+
+        // One that expired before its window's close was applied has told
+        // its hook already: the close still removes it, and says nothing.
+        // Nor does it put the ticket back, which an expiry keeps out.
+        {
+            auto inner = payment(alice.id(), 31, 8, nid);
+            inner.setFieldU32(sfLastLedgerSequence, 5000);
+            auto const k = xport(inner);
+            // (this view never advances: say it was exported long ago, and
+            // that the other network is proven past its expiry)
+            if (auto const st = shadow(8); BEAST_EXPECT(st))
+            {
+                auto old = std::make_shared<SLE>(*st);
+                old->setFieldU32(sfPreviousTxnLgrSeq, 0);
+                view.rawReplace(old);
+            }
+            {
+                auto const fee = std::make_shared<SLE>(keylet::exportFee(0));
+                fee->setFieldU32(sfRemoteNetworkID, 0);
+                fee->setFieldU32(sfExportFeeUnit, 10);
+                fee->setFieldU32(sfLedgerSequence, 5000 + Export::expiryGrace);
+                fee->setFieldU32(sfTransactionCount, 1);
+                fee->setFieldU64(sfBurnedDrops, 10);
+                fee->setFieldU32(sfSampleFee, 10);
+                fee->setFieldU32(sfParentCloseTime, 0);
+                view.rawInsert(fee);
+            }
+            // (told so, what == 3: an expiry proves nothing either way,
+            // where the 1 of a close below quorum is a failure)
+            BEAST_EXPECT(told(expire(8), 3) == 1);
+            BEAST_EXPECT(!shadow(8));
+            BEAST_EXPECT(view.exists(k));
+            BEAST_EXPECT(told(close(inner)) == 0);
+            BEAST_EXPECT(!view.exists(k));
+            BEAST_EXPECT(!pooled(8));
+        }
+
+        // Two exports on one ticket: the shadow ticket is the later one's.
+        // The earlier still closes for its hook, the ticket staying with
+        // the later, which then closes for its hook in turn.
+        {
+            auto const first = payment(alice.id(), 32, 7, nid);
+            auto const second = payment(alice.id(), 33, 7, nid);
+            auto const k1 = xport(first);
+            auto const k2 = xport(second);
+            if (auto const st = shadow(7); BEAST_EXPECT(st))
+                BEAST_EXPECT((*st)[sfTransactionHash] == txid(second));
+            BEAST_EXPECT(told(close(first)) == 1);
+            BEAST_EXPECT(!view.exists(k1));
+            if (auto const st = shadow(7); BEAST_EXPECT(st))
+                BEAST_EXPECT((*st)[sfTransactionHash] == txid(second));
+            BEAST_EXPECT(!pooled(7));
+            BEAST_EXPECT(told(close(second)) == 1);
+            BEAST_EXPECT(!view.exists(k2));
+            BEAST_EXPECT(!shadow(7));
+            BEAST_EXPECT(pooled(7));
+        }
+    }
+
+    void
+    testCallbackResult()
+    {
+        testcase("export callback, by result");
+        using namespace jtx;
+
+        // What an export's hook is told when what used its ticket there is
+        // imported: 2 only for the export itself, applied. Included there
+        // but ended in a tec, it did nothing but burn its fee, and whoever
+        // holds the account's keys there, or its destination, can bring
+        // that about: 1, as for anything else that used the ticket.
+        OtherNetwork other;
+        Env env{
+            *this,
+            network::makeNetworkVLConfig(21337, {other.vlKeyHex()}),
+            supported_amendments() | featureExport};
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+        env(sethook(alice, {{hso(cbakWasm())}}), fee(XRP(100)));
+        env.close();
+        auto const installed = env.le(keylet::hook(alice.id()));
+        if (!BEAST_EXPECT(
+                installed && installed->getFieldArray(sfHooks).size() == 1))
+            return;
+        auto const hook =
+            installed->getFieldArray(sfHooks)[0].getFieldH256(sfHookHash);
+
+        auto const nid = env.app().config().NETWORK_ID;
+        OpenView view(env.closed().get(), env.closed());
+        auto const a = calcAccountID(randomKeyPair(KeyType::ed25519).first);
+        setSignerList(view, alice.id(), signerEntries({a}));
+        auto const exported = [&](std::uint32_t ticket) {
+            auto const inner = payment(alice.id(), ticket, ticket, nid);
+            BEAST_EXPECT(
+                applyExport(
+                    env,
+                    view,
+                    exportTx(env, alice.id(), inner, 0, true, hook)) ==
+                tesSUCCESS);
+            BEAST_EXPECT(
+                view.exists(keylet::shadowTicket(alice.id(), 0, ticket)));
+            return inner;
+        };
+        auto const closeTime = static_cast<std::uint32_t>(
+            env.closed()->info().closeTime.time_since_epoch().count());
+        // what the hook was told when `there`, ending in `result` there,
+        // is imported: 100 + what, or nothing if it was not called back
+        auto const told = [&](STObject const& there,
+                              TER result) -> std::optional<std::uint64_t> {
+            // as it lands there: multi-signed (Import checks that the
+            // signature is one, not whose it is)
+            STObject multi{there};
+            auto const kp = randomKeyPair(KeyType::ed25519);
+            auto const signer = calcAccountID(kp.first);
+            auto const sig = sign(
+                kp.first,
+                kp.second,
+                buildMultiSigningData(multi, signer).slice());
+            STArray signers(sfSigners);
+            STObject entry(sfSigner);
+            entry.setAccountID(sfAccount, signer);
+            entry.setFieldVL(sfSigningPubKey, kp.first.slice());
+            entry.setFieldVL(sfTxnSignature, sig);
+            signers.push_back(std::move(entry));
+            multi.setFieldArray(sfSigners, signers);
+            Serializer s;
+            multi.add(s);
+            STTx const landed{SerialIter{s.slice()}};
+            auto const jt = env.jt(
+                import::import(
+                    alice, other.xpop(landed, 100, closeTime, result)),
+                txflags(tfExporterUpdate),
+                seq(0u),
+                fee(drops(0)));
+            auto const res =
+                ripple::apply(env.app(), view, *jt.stx, tapNONE, env.journal);
+            BEAST_EXPECT(res.applied && res.ter == tesSUCCESS);
+            if (res.ter != tesSUCCESS)
+                log << "Import: " << transToken(res.ter) << std::endl;
+            std::optional<std::uint64_t> code;
+            if (res.metadata)
+                if (auto const meta = res.metadata->getAsObject();
+                    meta.isFieldPresent(sfHookExecutions))
+                    for (auto const& e : meta.getFieldArray(sfHookExecutions))
+                        if (e.getFieldU64(sfHookReturnCode) > 100)
+                        {
+                            BEAST_EXPECT(!code);
+                            code = e.getFieldU64(sfHookReturnCode);
+                        }
+            return code;
+        };
+
+        // the export came back applied
+        BEAST_EXPECT(told(exported(7), tesSUCCESS) == 102u);
+        // the export came back, having failed there
+        BEAST_EXPECT(told(exported(8), tecUNFUNDED_PAYMENT) == 101u);
+        // something else used the ticket
+        exported(9);
+        BEAST_EXPECT(told(payment(alice.id(), 1, 9, nid), tesSUCCESS) == 101u);
+        for (auto t : {7u, 8u, 9u})
+            BEAST_EXPECT(!view.exists(keylet::shadowTicket(alice.id(), 0, t)));
+    }
+
     void
     testPrepare()
     {
@@ -2867,11 +3424,14 @@ public:
         testAutomatic();
         testBackstop();
         testExporterUpdateImport();
+        testChainedProof();
         testNetworks();
         testSetupOtherNetwork();
         testProofOtherNetwork();
         testVLNetworkFromLedger();
         testExpiry();
+        testCallbackOnce();
+        testCallbackResult();
         testPrepare();
     }
 };

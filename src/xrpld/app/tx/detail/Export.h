@@ -135,9 +135,16 @@ class ValidatorKeys;
 
     Callbacks: cbak, once per export, with otxn_id() the id of the ttEXPORT
     (sfExportTxnID; otxn_id(1) is the transaction that brought the news).
-    what == 2: the export itself came back (xpop_slot() has it and its
-    meta). what == 1: it failed to apply, closed below quorum, expired, or
-    something else used its ticket. What came back is told from anything
+    what == 2: the export itself came back, applied (xpop_slot() has it and
+    its meta). what == 1: it failed. It did not apply here, or closed below
+    quorum, or something else used its ticket there, or it was included
+    there itself but ended in a tec (xpop_slot() has whichever used the
+    ticket): a tec did nothing but burn its fee, and whoever can bring one
+    about there (drain the account, close the destination to it) must not
+    get the hook a success. what == 3: it expired. It was signed and sent,
+    can no longer be included there, and nothing was proven here in time:
+    not a failure but an unknown, since it may have applied there with no
+    proof of it brought back (see below). What came back is told from anything
     else by its id without signatures (sfTransactionHash), since every
     quorum of signatures gives a different signed id. After a close below
     quorum the signatures are still public, so until the LastLedgerSequence
@@ -149,9 +156,29 @@ class ValidatorKeys;
     replaces it. A proof that arrives after the shadow is gone finds the
     ticket neither shadowed nor pooled, so it is refused.
 
+    Once per export, but for one that is taken over possibly never. A hook
+    that names the ticket of an export of its own still in flight
+    (ticketUsable) repoints the shadow ticket to the new export, and it is
+    the shadow ticket that says whom to call back. The export taken over
+    hears nothing more if it had already reached quorum (its ltEXPORTED_TXN
+    is gone and the shadow ticket no longer names it), or if what uses the
+    ticket there is imported before its window closes (the callback is the
+    new export's, and the close finds no shadow ticket). It may still apply
+    there: it was signed. So a hook that replaces an export must treat the
+    old one as undecided and not wait for its callback: a what == 1 for
+    the new one may mean that the old one is what used the ticket.
+
     The account there is not only the ledger's: its master and regular keys
     are untouched, and whoever holds them can transact for it, spend its
     tickets or replace the list. The ledger learns of that only by Import.
+    Until the first tickets are here that matters most: the backstop is
+    sent with the Sequence the Import of the list showed, so any other
+    transaction of the account there in between (disabling its master key,
+    say) leaves the backstop a Sequence behind. Any transaction of an
+    exporter there that used its Sequence may therefore be imported as an
+    exporter update, by anyone, for the Sequence it shows; a relay goes
+    back over the other network's recent ledgers for one when a backstop
+    goes out.
 */
 class Export : public Transactor
 {

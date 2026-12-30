@@ -38,6 +38,7 @@
 #include <array>
 #include <charconv>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -112,8 +113,9 @@ enum class ImportKind {
     // transaction was ticketed there: an export coming back, or a pooled
     // ticket spent by something else.
     RelayedTicket,
-    // An exporter update that was not ticketed: a sync import of an
-    // exporter's TicketCreate or SignerListSet there.
+    // An exporter update that was not ticketed: a sync import of a
+    // transaction of an exporter there that used its Sequence (its
+    // TicketCreate or SignerListSet, or anything else that moved it on).
     RelayedSync,
 };
 
@@ -848,6 +850,64 @@ Import::preflight(PreflightContext const& ctx)
         std::uint8_t(lgr[jss::cres].asUInt()),
         std::uint8_t(lgr[jss::flags].asUInt()));
 
+    // featureExport: the proof may end in a later ledger than the
+    // transaction's. Validators validate a ledger once, as it closes, and
+    // those validations are kept nowhere: a ledger that closed while its
+    // network was short of a quorum is only ever validated through its
+    // descendants, and whoever was not listening when a ledger closed has no
+    // validations of it at all. Either way no proof of its transactions
+    // could be built again, and an export that did land there would expire
+    // here as if it had not. So the XPOP may carry the headers that follow
+    // the transaction's ledger (ledger.descendants: each as it is
+    // serialized to be hashed, in order). Each must be the next ledger and
+    // name the one before as its parent; the validations are then of the
+    // last, which commits to all before it.
+    if (ctx.rules.enabled(featureExport) && lgr.isMember(jss::descendants))
+    {
+        auto const& chain = lgr[jss::descendants];
+        if (!chain.isArray() || chain.size() == 0 ||
+            chain.size() > maxDescendants)
+        {
+            JLOG(ctx.j.warn())
+                << "Import: XPOP.ledger.descendants is not an array of 1 to "
+                << maxDescendants << " headers. " << tx.getTransactionID();
+            return temMALFORMED;
+        }
+        std::uint32_t seq = lgr[jss::index].asUInt();
+        for (auto const& entry : chain)
+        {
+            // seq, drops, parent hash, tx root, state root, parent close
+            // time, close time, close time resolution, close flags
+            static constexpr std::size_t headerSize =
+                4 + 8 + 32 + 32 + 32 + 4 + 4 + 1 + 1;
+            auto const raw = entry.isString() ? strUnHex(entry.asString())
+                                              : std::optional<Blob>{};
+            if (!raw || raw->size() != headerSize)
+            {
+                JLOG(ctx.j.warn())
+                    << "Import: XPOP.ledger.descendants holds something "
+                       "that is not a ledger header. "
+                    << tx.getTransactionID();
+                return temMALFORMED;
+            }
+            SerialIter sit(makeSlice(*raw));
+            auto const next = sit.get32();
+            sit.skip(8);
+            if (seq == std::numeric_limits<std::uint32_t>::max() ||
+                next != seq + 1 || sit.get256() != computedLedgerHash)
+            {
+                JLOG(ctx.j.warn())
+                    << "Import: XPOP.ledger.descendants does not follow "
+                       "from the transaction's ledger at "
+                    << next << ". " << tx.getTransactionID();
+                return temMALFORMED;
+            }
+            seq = next;
+            computedLedgerHash =
+                sha512Half(HashPrefix::ledgerMaster, makeSlice(*raw));
+        }
+    }
+
     //
     // validation section
     //
@@ -1231,21 +1291,26 @@ Import::preclaim(PreclaimContext const& ctx)
     }
     else if (*kind == ImportKind::RelayedSync)
     {
-        // A sync import: an exporter's TicketCreate or SignerListSet, and only
-        // one that records something new: the tickets it made, the list it set,
-        // or (failed or not) the Sequence it consumed, which the backstop
-        // needs. It is free and uses no sequence, so one recording nothing
-        // could be re-imported without end; each of the three records only
-        // moves forward, so none is imported twice.
+        // A sync import: a transaction of an exporter there that used its
+        // Sequence, and only one that records something new: the tickets a
+        // TicketCreate made, the list a SignerListSet set, or (whatever the
+        // transaction, failed or not) the Sequence it left the account at.
+        // The backstop is sent with that Sequence: were only the two kinds
+        // taken, anything else the key holder sent there with an empty pool
+        // here (disabling the master key right after the list, say) would
+        // leave the ledger a Sequence behind for good, and with the keys
+        // disabled nobody could ever sign for the account again. It is
+        // free and uses no sequence, so one recording nothing could be
+        // re-imported without end; each of the three records only moves
+        // forward, so none is imported twice.
         if (!exporter)
             return tefPAST_SEQ;
         if (ctx.tx.getFieldAmount(sfFee) != beast::zero)
             return temBAD_FEE;
-        if (tt != ttTICKET_CREATE && tt != ttSIGNER_LIST_SET)
-            return tefPAST_SEQ;
+        bool const makes = tt == ttTICKET_CREATE || tt == ttSIGNER_LIST_SET;
         bool records = sequenceThere(*meta, ctx.tx[sfAccount]) >
             (*ex)[~sfExportSequence].value_or(0);
-        if (isTesSuccess(meta->getFieldU8(sfTransactionResult)))
+        if (makes && isTesSuccess(meta->getFieldU8(sfTransactionResult)))
         {
             if (tt == ttTICKET_CREATE)
                 records |= stpTrans->getFieldU32(sfSequence) + 1 >=
@@ -1266,7 +1331,7 @@ Import::preclaim(PreclaimContext const& ctx)
             }
         }
         if (!records)
-            return tefALREADY;
+            return makes ? tefALREADY : tefPAST_SEQ;
     }
     else if (*kind == ImportKind::SignedTxProof)
     {
@@ -1856,8 +1921,8 @@ Import::doApply()
     if (ex && isExporter(*ex))
     {
         auto tickets = ExportTickets::load(*ex);
-        std::uint32_t sequence = std::max(
-            (*ex)[~sfExportSequence].value_or(0), sequenceThere(*meta, id));
+        std::uint32_t const before = (*ex)[~sfExportSequence].value_or(0);
+        std::uint32_t sequence = std::max(before, sequenceThere(*meta, id));
         if (ticket)
             tickets.remove(*ticket);
         // the automatic TicketCreate that was out came back, whether it
@@ -1865,6 +1930,16 @@ Import::doApply()
         // empty pool) by the Sequence it was sent with
         if ((*ex)[~sfExportTicketPending] ==
             ticket.value_or(stpTrans->getFieldU32(sfSequence)))
+            ex->makeFieldAbsent(sfExportTicketPending);
+        // A backstop that is out with a Sequence the account has since
+        // moved past there (whoever holds its keys transacted for it) can
+        // never apply, so it never comes back: it is not out any more
+        // either. Left standing it would hold every ticketed refill back
+        // until the pool had run dry again. (Only the backstop is out by
+        // the Sequence last recorded: every ticket is below it.)
+        else if (
+            before != 0 && sequence > before &&
+            (*ex)[~sfExportTicketPending] == before)
             ex->makeFieldAbsent(sfExportTicketPending);
         if (stpTrans->getTxnType() == ttTICKET_CREATE &&
             isTesSuccess(meta->getFieldU8(sfTransactionResult)))
@@ -1969,17 +2044,22 @@ Import::doApply()
                     keylet::ownerDir(id), (*st)[sfOwnerNode], k, false))
                 return tefBAD_LEDGER;
             // The exporting hook's callback, deferred until now. Only the
-            // export itself coming back is the export having run; it is told
-            // from anything else that used the ticket by its id without
-            // signatures (every quorum of signatures has a different signed
-            // id). Anything else means it never will run: what == 1. otxn_id is
-            // the ttEXPORT; xpop_slot() what used the ticket.
+            // export itself coming back applied is the export having run;
+            // it is told from anything else that used the ticket by its id
+            // without signatures (every quorum of signatures has a
+            // different signed id). Included there but ended in a tec, it
+            // did nothing but burn its fee, and whoever can bring that
+            // about there (drain the account, close the destination to it)
+            // must not get the hook a success. Anything else means it
+            // never will run: what == 1. otxn_id is the ttEXPORT;
+            // xpop_slot() what used the ticket.
             if (st->isFieldPresent(sfEmitHookHash))
                 callback_ = HookCallback{
                     id,
                     (*st)[sfEmitHookHash],
                     exportUnsignedID(*stpTrans) ==
-                            st->getFieldH256(sfTransactionHash)
+                                st->getFieldH256(sfTransactionHash) &&
+                            isTesSuccess(meta->getFieldU8(sfTransactionResult))
                         ? 2u
                         : 1u,
                     (*st)[~sfExportTxnID].value_or(uint256{})};

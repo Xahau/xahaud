@@ -31,6 +31,12 @@ namespace ripple {
 class Import : public Transactor
 {
 public:
+    // featureExport: the most ledger headers an XPOP may carry after the
+    // transaction's own (ledger.descendants), to end in one a quorum of its
+    // network validated directly. Past twice what an export may wait
+    // (Export::expiry and its grace), so anything still worth proving fits.
+    static constexpr std::uint32_t maxDescendants = 1024;
+
     // newly imported accounts get 2 XRP
     template <typename V>
     static XRPAmount
