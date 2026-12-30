@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <map>
 
 namespace hook {
 
@@ -441,7 +442,7 @@ HookAPI::sto_emplace(
 
 /// etxn APIs
 Expected<Bytes, HookReturnCode>
-HookAPI::prepare(Slice const& txBlob) const
+HookAPI::prepare(Slice const& txBlob, uint32_t write_len) const
 {
     auto const& applyCtx = hookCtx.applyCtx;
     auto const& j = hookCtx.j;
@@ -532,6 +533,14 @@ HookAPI::prepare(Slice const& txBlob) const
         obj.add(s);
         tx_blob = s.getData();
     }
+
+    // fixHookPrepareWriteLen: don't write past the end of the caller's
+    // buffer. Without the fix, write_len is ignored. Fee is a native XRP
+    // amount and always serializes to 8 bytes, so the size here is the
+    // same as after etxn_fee_base fills in the real fee.
+    if (applyCtx.view().rules().enabled(fixHookPrepareWriteLen) &&
+        tx_blob.size() > write_len)
+        return Unexpected(TOO_SMALL);
 
     // run it through the fee estimate, this doubles as a txn sanity check
     auto const fee = etxn_fee_base(Slice(tx_blob.data(), tx_blob.size()));
