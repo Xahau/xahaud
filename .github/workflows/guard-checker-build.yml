@@ -10,13 +10,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - run-on: ubuntu-latest
+          - run-on: ubuntu-slim
           - run-on: macos-latest
     runs-on: ${{ matrix.run-on }}
     name: Guard Checker Build - ${{ matrix.run-on }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Build Guard Checker
         run: |
