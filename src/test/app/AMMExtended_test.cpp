@@ -3281,7 +3281,10 @@ private:
         testcase("RippleState Freeze");
 
         using namespace test::jtx;
-        Env env(*this, features - featureXahauGenesis - featureTouch);
+        Env env(
+            *this,
+            (features | featureDeletableAccounts) - featureXahauGenesis -
+                featureTouch);
 
         Account const G1{"G1"};
         Account const alice{"alice"};
@@ -3580,7 +3583,10 @@ private:
         testcase("Offers for Frozen Trust Lines");
 
         using namespace test::jtx;
-        Env env(*this, features - featureXahauGenesis - featureTouch);
+        Env env(
+            *this,
+            (features | featureDeletableAccounts) - featureXahauGenesis -
+                featureTouch);
 
         Account G1{"G1"};
         Account A2{"A2"};
