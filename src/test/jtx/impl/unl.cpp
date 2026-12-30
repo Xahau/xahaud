@@ -18,7 +18,9 @@
 //==============================================================================
 
 #include <test/jtx/unl.h>
+#include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/tx/apply.h>
+#include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/jss.h>
 
 namespace ripple {
@@ -110,6 +112,47 @@ createUNLReportTx(
         })());
     };
     return STTx(ttUNL_REPORT, fill);
+}
+
+void
+seedImportVLKeys(jtx::Env& env, std::map<PublicKey, std::uint32_t> const& keys)
+{
+    env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+        auto const k = keylet::UNLReport();
+        bool const had = view.exists(k);
+        auto unl = had ? std::make_shared<SLE>(*view.read(k))
+                       : std::make_shared<SLE>(k);
+        STArray vl = unl->isFieldPresent(sfImportVLKeys)
+            ? unl->getFieldArray(sfImportVLKeys)
+            : STArray(sfImportVLKeys);
+        for (auto const& [pk, nid] : keys)
+        {
+            STObject e(sfImportVLKey);
+            e.setFieldVL(sfPublicKey, pk.slice());
+            e.setAccountID(sfAccount, calcAccountID(pk));
+            if (nid != 0)
+                e.setFieldU32(sfRemoteNetworkID, nid);
+            vl.push_back(std::move(e));
+
+            STTx const tx(ttUNL_REPORT, [&](STObject& o) {
+                o.setFieldU32(sfLedgerSequence, view.seq());
+                auto inner = std::make_unique<STObject>(sfImportVLKey);
+                inner->setFieldVL(sfPublicKey, pk.slice());
+                if (nid != 0)
+                    inner->setFieldU32(sfRemoteNetworkID, nid);
+                o.set(std::move(inner));
+            });
+            auto txn = std::make_shared<Serializer>();
+            tx.add(*txn);
+            view.rawTxInsert(tx.getTransactionID(), txn, nullptr);
+        }
+        unl->setFieldArray(sfImportVLKeys, vl);
+        if (had)
+            view.rawReplace(unl);
+        else
+            view.rawInsert(unl);
+        return true;
+    });
 }
 
 }  // namespace unl

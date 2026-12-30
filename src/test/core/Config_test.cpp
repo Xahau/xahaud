@@ -28,6 +28,7 @@
 #include <boost/filesystem.hpp>
 #include <boost/format.hpp>
 
+#include <cctype>
 #include <fstream>
 #include <iostream>
 #include <regex>
@@ -564,6 +565,81 @@ main
 
         BEAST_EXPECT(error == "");
         BEAST_EXPECT(c.NETWORK_ID == 10000);
+    }
+
+    void
+    testImportVLKeys()
+    {
+        testcase("import_vl_keys");
+
+        // "<hex key> [network id]" on each line of the validators file: the
+        // network whose lists the key signs, the XRPL (0) if none is given.
+        // An id that does not parse is refused, never read as the XRPL.
+        std::string const key =
+            "ED74D4036C6591A4BDF9C54CEFA39B996A"
+            "5DCE5F86D11FDA1874481CE9D5A1CDC1";
+        auto const load = [&](Config& c, std::string const& line) {
+            std::string contents =
+                "[validators]\n"
+                "n949f75evCHwgyP4fPVgaHqNHxUVN15PsJEZ3B3HnXPcPjcZAoy7\n"
+                "\n"
+                "[import_vl_keys]\n";
+            contents += line + "\n";
+            test::detail::FileDirGuard const file(
+                *this, "test_cfg", "validators.cfg", contents);
+            std::string error;
+            try
+            {
+                c.loadFromString(
+                    "[validators_file]\n" +
+                    boost::filesystem::absolute(file.file()).string() + "\n");
+            }
+            catch (std::runtime_error& e)
+            {
+                error = e.what();
+            }
+            return error;
+        };
+
+        {
+            Config c;
+            BEAST_EXPECT(load(c, key) == "");
+            BEAST_EXPECT(c.IMPORT_VL_KEYS.count(key) == 1);
+            BEAST_EXPECT(c.importVLNetwork(key) == 0);
+        }
+        {
+            Config c;
+            BEAST_EXPECT(load(c, key + " 21338") == "");
+            BEAST_EXPECT(c.IMPORT_VL_KEYS.count(key) == 1);
+            BEAST_EXPECT(c.importVLNetwork(key) == 21338);
+        }
+        // one key, one network, whatever its spelling
+        {
+            std::string lower = key;
+            for (auto& ch : lower)
+                ch = std::tolower(static_cast<unsigned char>(ch));
+            // a line without an id names the XRPL (0), so it conflicts too
+            for (auto const& lines :
+                 {key + " 1\n" + lower + " 2",
+                  key + " 1\n" + key + " 2",
+                  key + "\n" + key + " 1",
+                  key + " 1\n" + lower})
+            {
+                Config c;
+                BEAST_EXPECT(
+                    load(c, lines).find("listed for two different networks") !=
+                    std::string::npos);
+            }
+            Config d;
+            BEAST_EXPECT(load(d, key + " 1\n" + lower + " 1") == "");
+            BEAST_EXPECT(d.IMPORT_VL_KEYS.size() == 2);
+        }
+        for (std::string const bad : {" testnet", " -1", " 1x", " 1 2"})
+        {
+            Config c;
+            BEAST_EXPECT(load(c, key + bad) != "");
+            BEAST_EXPECT(c.IMPORT_VL_KEYS.empty());
+        }
     }
 
     void
@@ -1869,6 +1945,7 @@ r.ripple.com:51235
         testDatabasePinnedValidation();
         testOverlay();
         testNetworkID();
+        testImportVLKeys();
         testEarlyManifestSync();
         testUdpHighway();
         testLegacyGetObjectByHash();

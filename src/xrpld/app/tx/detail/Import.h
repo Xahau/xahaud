@@ -31,6 +31,12 @@ namespace ripple {
 class Import : public Transactor
 {
 public:
+    // featureExport: the most ledger headers an XPOP may carry after the
+    // transaction's own (ledger.descendants), to end in one a quorum of its
+    // network validated directly. Past twice what an export may wait
+    // (Export::expiry and its grace), so anything still worth proving fits.
+    static constexpr std::uint32_t maxDescendants = 1024;
+
     // newly imported accounts get 2 XRP
     template <typename V>
     static XRPAmount
@@ -91,6 +97,43 @@ public:
 
     static XRPAmount
     calculateBaseFee(ReadView const& view, STTx const& tx);
+
+    /** The network whose validator lists the publisher key `pkHex` (as an
+        XPOP's unl.public_key gives it) is trusted for, or nullopt if it is
+        not trusted at all. (featureExport: an account's standing on each
+        network it exports to is kept apart, so what comes back must name
+        its network, and the list that proves it is what names it.)
+
+        With featureExport the ledger decides: UNLReport.ImportVLKeys names
+        the network (absent: the XRPL, 0). A key only [import_vl_keys] lists
+        is trusted for the XRPL if the config gives it network 0 (matched by
+        key, not spelling); for another network it is not trusted until
+        validators have voted it into the ledger. So nodes that accept an
+        Import agree on its network, but whether one under a config-only
+        XRPL key is accepted at all still depends on each node's config.
+        Before the amendment: a config key (exact string) is the XRPL, and a
+        key the config gives another network is not vouched for by it. */
+    static std::optional<std::uint32_t>
+    vlNetwork(
+        Config const& config,
+        ReadView const& view,
+        std::string const& pkHex);
+
+    /** The network `pk` is recorded for in UNLReport.ImportVLKeys (absent:
+        the XRPL, 0); nullopt if the ledger does not list it. The config is
+        not consulted. */
+    static std::optional<std::uint32_t>
+    vlNetwork(ReadView const& view, PublicKey const& pk);
+
+    /** The network an export goes to when its hook names none (and
+        export_setup when asked for none): the one network the import VL
+        keys in UNLReport.ImportVLKeys name, if they name exactly one (two
+        keys for one network count once); otherwise 0, the XRPL. So where
+        only one other network is known at all, a testnet (1) say, nothing
+        has to name it. The ledger only: the value reaches Hook-visible
+        bytes, so the node-local config must not enter. */
+    static std::uint32_t
+    soleNetwork(ReadView const& view);
 
     static TxConsequences
     makeTxConsequences(PreflightContext const& ctx);

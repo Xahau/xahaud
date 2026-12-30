@@ -5116,7 +5116,12 @@ public:
         testScaling(all);
         testInLedgerSeq(all);
         testInLedgerTicket(all);
-        testReexecutePreflight(all);
+        // featureExport is excluded: this test turns the voted amendments on
+        // in the ledger, featureXahauGenesis among them, and with both a
+        // standalone validator reports itself to the UNLReport at once
+        // (RCLConsensus::onClose). That is one transaction more in a ledger
+        // than the metrics checked here allow for.
+        testReexecutePreflight(all - featureExport);
         testQueueFullDropPenalty(all);
         testCancelQueuedOffers(all);
         testZeroReferenceFee(all);

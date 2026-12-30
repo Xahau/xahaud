@@ -23,6 +23,7 @@
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
 #include <xrpl/protocol/STAmount.h>
+#include <map>
 
 namespace ripple {
 namespace test {
@@ -91,6 +92,18 @@ createUNLReportTx(
     LedgerIndex seq,
     PublicKey const& importKey,
     PublicKey const& valKey);
+
+/**
+ * Record import VL keys (with their network, absent for the XRPL) in the
+ * open ledger's UNLReport, as the flag ledger's votes leave them. The state
+ * is raw, so a ttUNL_REPORT per key is put in the open ledger's transaction
+ * set too (a pseudo-transaction cannot be applied to an open ledger):
+ * close() replays it and the closed ledger keeps the keys. To survive a
+ * close, each key must be in the config, for the same network, unless the
+ * config has no import VL keys at all (see Change::preclaim).
+ */
+void
+seedImportVLKeys(jtx::Env& env, std::map<PublicKey, std::uint32_t> const& keys);
 
 }  // namespace unl
 

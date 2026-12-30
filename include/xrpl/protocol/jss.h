@@ -281,6 +281,7 @@ JSS(deletion_blockers_only);  // in: AccountObjects
 JSS(delivered_amount);        // out: insertDeliveredAmount
 JSS(deposit_authorized);      // out: deposit_authorized
 JSS(deprecated);              // out
+JSS(descendants);             // in: Import (XPOP.ledger)
 JSS(descending);              // in: AccountTx*
 JSS(description);             // in/out: Reservations
 JSS(destination);             // in: nft_buy_offers, nft_sell_offers
@@ -508,7 +509,7 @@ JSS(namespace_id);               // in/out: AccountNamespace
 JSS(native_currency_code);       // out: RPC
 JSS(needed_state_hashes);        // out: InboundLedger
 JSS(needed_transaction_hashes);  // out: InboundLedger
-JSS(network_id);              // out: NetworkOPs
+JSS(network_id);              // in: LedgerEntry; out: NetworkOPs
 JSS(network_ledger);          // out: NetworkOPs
 JSS(next_refresh_time);       // out: ValidatorSite
 JSS(nft_id);                  // in: nft_sell_offers, nft_buy_offers
@@ -702,7 +703,8 @@ JSS(trading_fee);             // out: amm_info
 JSS(transTreeHash);           // out: ledger/Ledger.cpp
 JSS(transaction);             // in: Tx
                               // out: NetworkOPs, AcceptedLedgerTx,
-JSS(transaction_hash);        // out: RCLCxPeerPos, LedgerToJson
+JSS(transaction_hash);        // in: LedgerEntry;
+                              // out: RCLCxPeerPos, LedgerToJson
 JSS(transactions);            // out: LedgerToJson,
                               // in: AccountTx*, Unsubscribe
 JSS(transfer_rate);           // out: nft_info (clio)
