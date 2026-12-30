@@ -129,10 +129,29 @@ class Import_test : public beast::unit_test::suite
         // todo: new fee
     }
 
+    // The empty string is accepted, and every byte value, alone or after
+    // valid characters, is accepted exactly when it is in the alphabet.
+    void
+    expectCharClass(
+        bool (*check)(std::string const&),
+        std::string const& alphabet)
+    {
+        BEAST_EXPECT(check(""));
+        BEAST_EXPECT(check(alphabet));
+        for (int i = 0; i < 256; ++i)
+        {
+            auto const c = static_cast<char>(i);
+            bool const valid = alphabet.find(c) != std::string::npos;
+            BEAST_EXPECT(check(std::string(1, c)) == valid);
+            BEAST_EXPECT(check(alphabet + c) == valid);
+        }
+    }
+
     void
     testIsHex(FeatureBitset features)
     {
         testcase("import utils - isHex");
+        expectCharClass(isHex, "0123456789abcdefABCDEF");
         bool const result = isHex("DEADBEEF");
         BEAST_EXPECT(result == true);
         bool const result1 = isHex("Hello world");
@@ -143,6 +162,9 @@ class Import_test : public beast::unit_test::suite
     testIsBase58(FeatureBitset features)
     {
         testcase("import utils - isBase58");
+        expectCharClass(
+            isBase58,
+            "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz");
         bool const result = isBase58("hE45rTtDcGvFz");
         BEAST_EXPECT(result == true);
         bool const result1 = isBase58("Hello world");
@@ -153,6 +175,10 @@ class Import_test : public beast::unit_test::suite
     testIsBase64(FeatureBitset features)
     {
         testcase("import utils - isBase64");
+        expectCharClass(
+            isBase64,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
+            "/=");
         bool const result = isBase64("SGVsbG8gV29ybGQh");
         BEAST_EXPECT(result == true);
         bool const result1 = isBase64("Hello world");
