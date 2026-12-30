@@ -577,9 +577,6 @@ private:
     inline int32_t
     no_free_slots() const;
 
-    inline std::optional<int32_t>
-    get_free_slot() const;
-
     inline Expected<uint64_t, HookReturnCode>
     float_multiply_internal_parts(
         uint64_t man1,

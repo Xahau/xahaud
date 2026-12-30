@@ -26,6 +26,7 @@
 #include <xrpl/basics/strHex.h>
 #include <xrpl/json/json_value.h>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <string>
@@ -279,7 +280,7 @@ struct StubHookResult
 struct StubHookContext
 {
     std::map<uint32_t, hook::SlotEntry> slot{};
-    std::queue<uint32_t> slot_free{};
+    std::deque<uint32_t> slot_free{};
     uint32_t slot_counter{0};
     uint16_t emit_nonce_counter{0};
     uint16_t ledger_nonce_counter{0};
