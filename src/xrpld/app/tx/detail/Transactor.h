@@ -215,8 +215,7 @@ public:
         ReadView const& view,
         STTx const& tx,
         Keylet const& hookKeylet,
-        bool isOutgoing,
-        bool collectCallsOnly = false);
+        hook::ChainRole role);
 
 protected:
     void
@@ -224,7 +223,7 @@ protected:
 
     TER
     doTSH(
-        bool strong,  // only do strong TSH iff true, otheriwse only weak
+        hook::ChainRole role,  // StrongTSH or WeakTSH: which ones to run
         std::vector<std::pair<AccountID, bool>> tsh,
         hook::HookStateMap& stateMap,
         std::vector<hook::HookResult>& result,
@@ -247,8 +246,7 @@ protected:
         hook::HookStateMap& stateMap,
         std::vector<hook::HookResult>& results,
         ripple::AccountID const& account,
-        bool strong,
-        bool isOutgoing,
+        hook::ChainRole role,
         std::shared_ptr<STObject const> const& provisionalMeta);
 
     void
@@ -259,10 +257,11 @@ protected:
     void
     touchOnce(AccountID const& id);
 
-    // fix20261005: touch every account whose hook state finalizeHookState
-    // wrote, so the transaction threads to the AccountRoot of each
-    void
-    touchHookStateOwners(std::set<AccountID> const& written);
+    // Write the hook state that a pass of hook executions left in stateMap
+    // to the ledger. fix20261005: every account whose hook state was written
+    // is touched, so the transaction threads to the AccountRoot of each.
+    TER
+    writeHookState(hook::HookStateMap const& stateMap);
 
     // Discard every change made to the view, together with the record of
     // which accounts were touched in it.
