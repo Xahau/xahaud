@@ -492,9 +492,16 @@ STTx::checkPQSign(Rules const& rules, PQKeySource const* source, PQCheck mode)
                         return source->load(id, *bound);
                     return nullptr;
                 };
+            // Asked about the key that was used, wherever it came from. A
+            // slot that carries its key is checked against the copy in
+            // memory all the same, when there is one, and that copy may be
+            // the source's (a page of its file): the carried key is only
+            // what a retry is loaded from.
             pq::KeyRecheck intact;
-            if (!cheap && !hasKey && source->intact)
-                intact = [&] { return source->intact(id, *bound); };
+            if (!cheap && source->intact)
+                intact = [&](pq::ExpandedKey const& used) {
+                    return source->intact(id, *bound, used);
+                };
 
             auto const verdict = pq::verifyByHash(
                 *bound, makeSlice(message), parts->pqSig, load, intact);

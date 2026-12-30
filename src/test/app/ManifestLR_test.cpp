@@ -357,6 +357,46 @@ class ManifestLR_test : public beast::unit_test::suite
                 eph2.pk,
                 digest,
                 makeSlice(cosignDigest(eph2, otherRight_, digest))));
+
+            // Why a signature was refused is reported apart from whether
+            // it was. A good classical part refused for its form or its
+            // second part is this cache's verdict: a cache that holds no
+            // manifest for the key accepts the same bytes (below), so the
+            // peer that relays them is not the source of a bad signature.
+            bool classicalGood = false;
+            BEAST_EXPECT(!cache.verifyDigest(
+                eph2.pk,
+                digest,
+                Slice{l.data(), l.size()},
+                true,
+                &classicalGood));
+            BEAST_EXPECT(classicalGood);
+
+            classicalGood = false;
+            BEAST_EXPECT(!cache.verifyDigest(
+                eph2.pk, digest, makeSlice(bad), true, &classicalGood));
+            BEAST_EXPECT(classicalGood);
+            {
+                ManifestCache empty;
+                BEAST_EXPECT(
+                    empty.verifyDigest(eph2.pk, digest, makeSlice(bad)));
+                BEAST_EXPECT(empty.verifyDigest(
+                    eph2.pk, digest, Slice{l.data(), l.size()}));
+            }
+
+            classicalGood = false;
+            BEAST_EXPECT(cache.verifyDigest(
+                eph2.pk, digest, makeSlice(good), true, &classicalGood));
+            BEAST_EXPECT(classicalGood);
+
+            // A classical part that does not verify is a bad signature
+            // for everyone.
+            auto badLeft = good;
+            badLeft[10] ^= 1;
+            classicalGood = true;
+            BEAST_EXPECT(!cache.verifyDigest(
+                eph2.pk, digest, makeSlice(badLeft), true, &classicalGood));
+            BEAST_EXPECT(!classicalGood);
         }
 
         // A key no manifest names: the classical part decides.
@@ -372,8 +412,53 @@ class ManifestLR_test : public beast::unit_test::suite
 
             Blob bad(l.data(), l.data() + l.size());
             bad[10] ^= 1;
+            bool classicalGood = true;
+            BEAST_EXPECT(!cache.verifyDigest(
+                stranger.pk, digest, makeSlice(bad), true, &classicalGood));
+            BEAST_EXPECT(!classicalGood);
+        }
+
+        // The master key is no manifest's signing key either, but it is not
+        // a stranger: a validator is trusted by its master key, so what
+        // that key signs directly counts as the validator's. Held LR, it
+        // has handed signing to the pair its manifest names, and the
+        // classical master key is not enough to sign in its place, with or
+        // without a second part.
+        {
+            std::string const data = "signed by the master key";
+            auto const l = ripple::sign(master.pk, master.sk, makeSlice(data));
+            Slice const ls{l.data(), l.size()};
+            BEAST_EXPECT(!cache.verify(master.pk, makeSlice(data), ls));
+            BEAST_EXPECT(!cache.verify(
+                master.pk,
+                makeSlice(data),
+                makeSlice(*pq::cosign(
+                    pq::KeyType::uovIp,
+                    masterRight_.secret,
+                    makeSlice(data),
+                    ls))));
+
+            if (masterType == KeyType::secp256k1)
+            {
+                auto const d = signDigest(master.pk, master.sk, digest);
+                BEAST_EXPECT(!cache.verifyDigest(
+                    master.pk, digest, Slice{d.data(), d.size()}));
+                BEAST_EXPECT(!cache.verifyDigest(
+                    master.pk,
+                    digest,
+                    makeSlice(cosignDigest(master, masterRight_, digest))));
+            }
+
+            // A master key held with a classical manifest signs for itself
+            // as it always could.
+            Left const plain(masterType);
+            Left const plainEph(KeyType::secp256k1);
             BEAST_EXPECT(
-                !cache.verifyDigest(stranger.pk, digest, makeSlice(bad)));
+                apply(makeManifest(plain, nullptr, &plainEph, nullptr, 1)) ==
+                D::accepted);
+            auto const p = ripple::sign(plain.pk, plain.sk, makeSlice(data));
+            BEAST_EXPECT(cache.verify(
+                plain.pk, makeSlice(data), Slice{p.data(), p.size()}));
         }
 
         // The same for data that is signed whole: a validator list.
@@ -659,6 +744,24 @@ class ManifestLR_test : public beast::unit_test::suite
             BEAST_EXPECT(!list.load({}, {}, {keyL + std::string(62, 'A')}));
             BEAST_EXPECT(!list.load({}, {}, {std::string(66, '0')}));
             BEAST_EXPECT(!list.load({}, {}, {keyL + strHex(masterRight_.key)}));
+        }
+
+        // The same publisher twice is tolerated, as it always was, but not
+        // with two answers about its post-quantum key: the second line is
+        // skipped, and the publisher would be left without the fingerprint
+        // that line configures, or with one of two.
+        {
+            std::string const keyOther = keyL + to_string(otherRight_.hash());
+            auto const loads = [&](std::vector<std::string> const& keys) {
+                ManifestCache validators, publishers;
+                ValidatorList list(validators, publishers, timeKeeper, "", j);
+                return list.load({}, {}, keys);
+            };
+            BEAST_EXPECT(loads({keyL, keyL}));
+            BEAST_EXPECT(loads({keyPinned, keyPinned}));
+            BEAST_EXPECT(!loads({keyL, keyPinned}));
+            BEAST_EXPECT(!loads({keyPinned, keyL}));
+            BEAST_EXPECT(!loads({keyPinned, keyOther}));
         }
 
         auto const apply = [&](std::string const& configKey,

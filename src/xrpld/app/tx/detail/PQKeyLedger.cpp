@@ -175,13 +175,21 @@ loadKey(ReadView const& view, AccountID const& id, uint256 const& hash)
     return expanded;
 }
 
-// A verification against the key with this fingerprint has failed. If the
-// file holds a copy, is that copy what was stored?
+// A verification against the key with this fingerprint has failed, having
+// used `key`. If those bytes are the file's, are they what was stored?
+//
+// It is the bytes that were used that are asked about, not the entry the
+// file has under the fingerprint now. Keys are shared between threads (the
+// one that builds a ledger and the ones that check transactions as they
+// arrive): when one of them finds a damaged entry it discards it and files
+// a sound copy, and another that was verifying with the damaged bytes at
+// that moment would be told all is well, and take its failure as final. In
+// preclaim that is a tef on this node alone.
 static bool
-keyIntact(uint256 const& hash)
+keyIntact(uint256 const& hash, pq::ExpandedKey const& key)
 {
     auto const file = usableFile();
-    return !file || file->intact(hash);
+    return !file || file->intact(hash, key.get());
 }
 
 STTx::PQKeySource
@@ -192,8 +200,10 @@ makeSource(ReadView const& view)
     source.load = [&view](AccountID const& id, uint256 const& hash) {
         return loadKey(view, id, hash);
     };
-    source.intact = [](AccountID const&, uint256 const& hash) {
-        return keyIntact(hash);
+    source.intact = [](AccountID const&,
+                       uint256 const& hash,
+                       pq::ExpandedKey const& key) {
+        return keyIntact(hash, key);
     };
     return source;
 }
@@ -213,7 +223,9 @@ verifyBound(
                msg,
                sig,
                [&] { return loadKey(view, id, *hash); },
-               [&] { return keyIntact(*hash); }) == pq::Verdict::good;
+               [&](pq::ExpandedKey const& key) {
+                   return keyIntact(*hash, key);
+               }) == pq::Verdict::good;
 }
 
 std::uint64_t

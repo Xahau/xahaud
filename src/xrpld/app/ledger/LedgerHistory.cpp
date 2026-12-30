@@ -325,14 +325,22 @@ log_metadata_difference(
 //------------------------------------------------------------------------------
 
 // Return list of leaves sorted by key
-static std::vector<SHAMapItem const*>
+//
+// The items are held, not pointed at. A leaf over SHAMap::residentLeafBytes
+// is not kept attached to the tree (a transaction that carries a
+// post-quantum key is one), so once the iterator has moved on nothing but a
+// cache need be holding its item.
+static std::vector<boost::intrusive_ptr<SHAMapItem const>>
 leaves(SHAMap const& sm)
 {
-    std::vector<SHAMapItem const*> v;
+    std::vector<boost::intrusive_ptr<SHAMapItem const>> v;
     for (auto const& item : sm)
-        v.push_back(&item);
+        v.emplace_back(&item);
     std::sort(
-        v.begin(), v.end(), [](SHAMapItem const* lhs, SHAMapItem const* rhs) {
+        v.begin(),
+        v.end(),
+        [](boost::intrusive_ptr<SHAMapItem const> const& lhs,
+           boost::intrusive_ptr<SHAMapItem const> const& rhs) {
             return lhs->key() < rhs->key();
         });
     return v;

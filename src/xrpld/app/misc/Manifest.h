@@ -808,7 +808,12 @@ public:
           such a key is trusted only if it is configured directly as a
           validator, which says nothing of a post-quantum key. This is also
           what lets the first validation of an LR validator this node has
-          not met release its manifest (noteValidation()).
+          not met release its manifest (noteValidation());
+        - a master key held with an LR manifest (a revocation included),
+          signing for itself: refused, in either form. A validator is
+          trusted by its master key, so a signature by that key counts as
+          the validator's, and the classical master key alone must not be
+          enough for one whose manifest binds a post-quantum key.
 
         @param signingKey Ephemeral public key, of either classical type
         @param data What the classical key signed
@@ -829,6 +834,15 @@ public:
 
         @param mustBeFullyCanonical As for ripple::verifyDigest
 
+        @param classicalGood If not null, set to whether the classical part
+            verified. When it did and the answer is still `false`, the
+            signature was refused for its form or its second part alone,
+            and that verdict belongs to this cache: it depends on which
+            manifest is held for the key, and a server that holds another,
+            or none, rightly accepts the same bytes and relays them. Whoever
+            passed them on is not to be treated as the source of a bad
+            signature.
+
         @par Thread Safety
 
         May be called concurrently
@@ -838,7 +852,8 @@ public:
         PublicKey const& signingKey,
         uint256 const& digest,
         Slice const& signature,
-        bool mustBeFullyCanonical = true) const;
+        bool mustBeFullyCanonical = true,
+        bool* classicalGood = nullptr) const;
 
     /** Add manifest to cache.
 

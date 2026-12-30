@@ -59,11 +59,15 @@ namespace ripple {
 
     It is a cache and nothing else, and it is not trusted blindly:
 
-      - Each entry has a checksum. It is checked the first time the entry is
+      - Each entry has a checksum, of its bytes under its fingerprint (an
+        expanded key cannot itself be checked against the fingerprint it is
+        filed under). It is checked the first time the entry is
         used in the life of the process, so whatever a crash left behind is
         found before it is used, and again by intact() whenever a
         verification against the entry fails, so damage can never turn a
-        good signature into a bad one.
+        good signature into a bad one. That second check is of the bytes
+        the verification read, through the pointer it still holds, not of
+        whatever is filed under the fingerprint by then.
       - Writes go through pwrite(), not through the mapping, so a full disk
         is an error this class handles (it turns itself off) and not a
         fault. The mapping is read-only.
@@ -139,9 +143,32 @@ public:
 
     /** Is the entry filed under this fingerprint what was stored? True if
         it is, and also if there is no such entry. A damaged entry is
-        discarded and the answer is false. */
+        discarded and the answer is false.
+
+        This is about the entry the file holds now. It is not what to ask
+        after a verification has failed: by then the entry that was used
+        may have been discarded, or replaced by a sound copy in another
+        slot, and the answer would be "nothing is wrong". Ask about the
+        bytes that were used, below. */
     bool
     intact(uint256 const& hash);
+
+    /** Are the bytes at `data`, which the caller got from get() or put()
+        under this fingerprint and still holds, what was stored?
+
+        True if they are, and also if `data` does not point into this file
+        (a key expanded on the heap is not this file's to vouch for, and
+        nothing here can have damaged it). False if the bytes no longer
+        match the checksum they were filed with; the entry is then
+        discarded if the file still has it in that slot.
+
+        Unlike intact(hash) the answer does not depend on what has happened
+        to the index since: a held slot is never given to another key, and
+        keeps the fingerprint and checksum it was filed with, whether or
+        not the entry has been discarded or the file turned off. This is
+        what a failed verification must ask (pq::KeyRecheck). */
+    bool
+    intact(uint256 const& hash, std::uint8_t const* data);
 
     std::uint32_t
     slots() const

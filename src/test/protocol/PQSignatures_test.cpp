@@ -1023,7 +1023,9 @@ public:
                 return pq::expand(
                     makeSlice(++loads == 1 ? ivan.pqKey : hank.pqKey));
             };
-            source.intact = [&](AccountID const&, uint256 const&) {
+            source.intact = [&](AccountID const&,
+                                uint256 const&,
+                                pq::ExpandedKey const&) {
                 ++asked;
                 return false;
             };
@@ -1037,7 +1039,9 @@ public:
             Blob sig = bad2.getFieldVL(sfTxnSignature);
             sig.back() ^= 0x01;
             bad2.setFieldVL(sfTxnSignature, sig);
-            source.intact = [&](AccountID const&, uint256 const&) {
+            source.intact = [&](AccountID const&,
+                                uint256 const&,
+                                pq::ExpandedKey const&) {
                 ++asked;
                 return true;
             };

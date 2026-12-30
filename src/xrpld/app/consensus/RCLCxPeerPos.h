@@ -76,9 +76,14 @@ public:
         A signing key that a manifest in `manifests` binds to a post-quantum
         key must have signed classical then post-quantum, and both are
         checked; see ManifestCache::verifyDigest.
+
+        @param classicalGood If not null, set to whether the classical part
+            verified; see ManifestCache::verifyDigest for what it means
+            when the answer is nevertheless `false`.
     */
     bool
-    checkSign(ManifestCache const& manifests) const;
+    checkSign(ManifestCache const& manifests, bool* classicalGood = nullptr)
+        const;
 
     //! Signature of the proposal (not necessarily verified)
     Slice

@@ -179,8 +179,12 @@ public:
             memory; see pq::KeyLoader for what the answer must guarantee. */
         std::function<pq::ExpandedKey(AccountID const&, uint256 const&)> load;
 
-        /** See pq::KeyRecheck. Optional. */
-        std::function<bool(AccountID const&, uint256 const&)> intact;
+        /** See pq::KeyRecheck: whether the expanded key a failed
+            verification used (the third argument) is still what was stored
+            under that fingerprint. Optional. */
+        std::function<
+            bool(AccountID const&, uint256 const&, pq::ExpandedKey const&)>
+            intact;
     };
 
     /** How far checkPQSign goes.

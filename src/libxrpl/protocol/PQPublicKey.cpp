@@ -598,7 +598,7 @@ verifyByHash(
             // It failed. That is the answer unless the key was damaged
             // where it is kept, in which case forget it and try once more
             // with a key loaded afresh.
-            if (attempt == 0 && intact && !intact())
+            if (attempt == 0 && intact && !intact(pk))
             {
                 pk.reset();
                 cache().erase(hash);

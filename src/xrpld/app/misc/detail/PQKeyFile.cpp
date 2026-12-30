@@ -37,8 +37,9 @@ namespace ripple {
 
 namespace {
 
-constexpr char fileMagic[8] = {'X', 'P', 'Q', 'K', 'E', 'Y', 'S', '2'};
-constexpr std::uint32_t fileVersion = 2;
+// Version 3: an entry's checksum covers its fingerprint (checksumOf).
+constexpr char fileMagic[8] = {'X', 'P', 'Q', 'K', 'E', 'Y', 'S', '3'};
+constexpr std::uint32_t fileVersion = 3;
 constexpr std::size_t headerBytes = 64;
 // fingerprint (32), used (4), reserved (4), checksum (8)
 constexpr std::size_t indexEntryBytes = 48;
@@ -118,10 +119,23 @@ roundUp(std::uint64_t n, std::uint64_t to)
     return (n + to - 1) / to * to;
 }
 
+// The checksum of an entry: of its bytes, under its fingerprint.
+//
+// An expanded key cannot be checked against the fingerprint it is filed
+// under (the fingerprint is of the compressed key), so the index entry is
+// all that ties the two together, and nothing here is synced. A checksum of
+// the bytes alone would leave that tie unchecked: an index entry that lies
+// across two pages can come back from a crash with the fingerprint of the
+// slot's previous key and the checksum of its new one, and the new key's
+// bytes would then pass as the old key. Every signature of the old key
+// would fail on this node alone, and intact() would confirm the bytes.
+// With the fingerprint in the checksum such an entry does not pass, and is
+// discarded like any other damage.
 std::uint64_t
-checksumOf(std::uint8_t const* data, std::size_t n)
+checksumOf(uint256 const& hash, std::uint8_t const* data, std::size_t n)
 {
-    return XXH3_64bits(data, n);
+    return XXH3_64bits_withSeed(
+        data, n, XXH3_64bits(hash.data(), hash.size()));
 }
 
 }  // namespace
@@ -482,7 +496,8 @@ PQKeyFile::get(uint256 const& hash)
     // First use since the file was opened: check that what is in the slot
     // is what was stored. The slot is pinned, so it cannot change, and the
     // lock is not held while its pages are read in.
-    bool const good = checksumOf(slotData(slot), entryBytes_) == checksum;
+    bool const good =
+        checksumOf(hash, slotData(slot), entryBytes_) == checksum;
 
     std::lock_guard lock(mutex_);
     if (!good)
@@ -514,12 +529,53 @@ PQKeyFile::intact(uint256 const& hash)
         checksum = slots_[slot].checksum;
     }
 
-    bool const good = checksumOf(slotData(slot), entryBytes_) == checksum;
+    bool const good =
+        checksumOf(hash, slotData(slot), entryBytes_) == checksum;
 
     std::lock_guard lock(mutex_);
     --slots_[slot].pins;
     if (!good)
         discard(slot, hash);
+    return good;
+}
+
+bool
+PQKeyFile::intact(uint256 const& hash, std::uint8_t const* data)
+{
+    // map_, mapBytes_ and the geometry are fixed once init() has run.
+    if (!map_ || !data)
+        return true;
+
+    auto const at = reinterpret_cast<std::uintptr_t>(data);
+    auto const base = reinterpret_cast<std::uintptr_t>(map_);
+    std::uint64_t const stride = slotStride(entryBytes_);
+    if (at < base || at - base >= mapBytes_ || (at - base) % stride != 0)
+        // Not one of this file's entries.
+        return true;
+
+    auto const slot = static_cast<std::uint32_t>((at - base) / stride);
+
+    std::uint64_t checksum;
+    {
+        std::lock_guard lock(mutex_);
+        // The caller holds the slot, so it has not been given to another
+        // key since, and still says what it was filed as: discard() and
+        // fail() take an entry out of use without clearing that. A slot
+        // that says anything else was not leased under this fingerprint,
+        // and there is nothing to vouch for the bytes with.
+        if (slots_[slot].pins == 0 || slots_[slot].hash != hash)
+            return false;
+        checksum = slots_[slot].checksum;
+    }
+
+    // Without the lock: it is 321 KB, and the caller's hold keeps the slot
+    // as it is.
+    bool const good = checksumOf(hash, data, entryBytes_) == checksum;
+    if (!good)
+    {
+        std::lock_guard lock(mutex_);
+        discard(slot, hash);
+    }
     return good;
 }
 
@@ -585,7 +641,7 @@ PQKeyFile::put(uint256 const& hash, std::uint8_t const* data)
     }
 
     // Write without the lock: it is 321 KB.
-    std::uint64_t const checksum = checksumOf(data, entryBytes_);
+    std::uint64_t const checksum = checksumOf(hash, data, entryBytes_);
     bool const written = writeAll(
         fd_,
         data,

@@ -62,9 +62,25 @@ checkValidity(
     // boundary would be bad on the nodes that saw it early and good on the
     // rest. Such a transaction can never be valid without the amendment, so
     // refusing it here changes nothing else.
+    //
+    // One exception, so that nothing changes without the amendment. On the
+    // wildcard network no signature is verified (STTx::checkSingleSign,
+    // STTx::checkMultiSign), so there a signature field of any length was
+    // acceptable before this amendment existed, the length of a classical
+    // signature followed by a post-quantum one included, and still is.
+    // Refusing it here would have this build refuse what a build without
+    // this code applies. Its verdict does not change at activation either
+    // (the free pass covers both halves), so it may be cached as before. A
+    // key field of the two-part form is different: it is not a public key
+    // until the amendment says so, wildcard or not, and stays refused.
     bool const usesPQ = tx.usesPQSignatures();
     if (usesPQ && !rules.enabled(featurePQSignatures))
-        return {Validity::Refused, "PQSignatures is not enabled."};
+    {
+        bool const wildcardNetwork = tx.isFieldPresent(sfNetworkID) &&
+            tx.getFieldU32(sfNetworkID) == 65535;
+        if (!wildcardNetwork || !tx.inlinePQKeys().empty())
+            return {Validity::Refused, "PQSignatures is not enabled."};
+    }
 
     // A delta decides which signature check applies, so it is examined before
     // anything else - including the emitted and manifest branches below, which

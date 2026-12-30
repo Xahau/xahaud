@@ -445,11 +445,18 @@ makeSetManifestTx(
     try
     {
         auto const man = deserializeManifest(manifest, j);
-        if (!man || !man->verify())
+        if (!man)
             return std::nullopt;
 
-        // Not before the ledger would take it.
+        // Not before the ledger would take it. Asked first: it costs
+        // nothing, and the caller asks again every round for as long as it
+        // holds an LR manifest the ledger does not (publishNewerManifests),
+        // which without the amendment is every round. Verifying an LR
+        // manifest means expanding its master's post-quantum key.
         if (man->isLR() && !openView.rules().enabled(featurePQSignatures))
+            return std::nullopt;
+
+        if (!man->verify())
             return std::nullopt;
 
         SerialIter manifestIter{manifest};

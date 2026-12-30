@@ -248,12 +248,20 @@ enum class Verdict {
     an expansion somewhere it trusts. nullptr if it has no such key. */
 using KeyLoader = std::function<ExpandedKey()>;
 
-/** Asked when a verification fails: is the key the loader supplied still
-    what it stored? A loader that keeps expanded keys in a file answers by
-    checking the copy, discards a damaged one, and says false; the
-    verification is then repeated once with a key loaded afresh. This is
-    what makes a failure final: no cache can turn a good signature bad. */
-using KeyRecheck = std::function<bool()>;
+/** Asked when a verification fails: is the key that was used, and is passed
+    here, still what the loader stored? A loader that keeps expanded keys in
+    a file answers by checking those bytes, discards a damaged copy, and
+    says false; the verification is then repeated once with a key loaded
+    afresh. This is what makes a failure final: no cache can turn a good
+    signature bad.
+
+    The question is about the bytes the verification read, not about
+    whatever the loader holds under that fingerprint by now. Keys are shared
+    between threads: by the time one of them asks, another may already have
+    found the same damage, discarded the copy and filed a sound one, and
+    "the copy I hold now is fine" would then make the failure final for a
+    signature that is good. */
+using KeyRecheck = std::function<bool(ExpandedKey const&)>;
 
 /** Verify `sig` over `msg` with the key whose fingerprint is `hash`.
     `load` is called only if the expanded key is not in memory; without one

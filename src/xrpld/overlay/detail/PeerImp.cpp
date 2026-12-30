@@ -3413,8 +3413,21 @@ PeerImp::checkPropose(
 
     // In the form the signing key has to sign in: classical alone, or with
     // a post-quantum signature after it if its manifest binds such a key.
-    if (!cluster() && !peerPos.checkSign(app_.validatorManifests()))
+    bool classicalGood = false;
+    if (!cluster() &&
+        !peerPos.checkSign(app_.validatorManifests(), &classicalGood))
     {
+        // A good classical signature refused for its form, or for its
+        // post-quantum part: see checkValidation.
+        if (classicalGood)
+        {
+            std::string desc{
+                "Proposal signature refused by the signing key's manifest"};
+            JLOG(p_journal_.debug()) << desc;
+            charge(Resource::feeUselessData, desc);
+            return;
+        }
+
         std::string desc{"Proposal fails sig check"};
         JLOG(p_journal_.warn()) << desc;
         charge(Resource::feeInvalidSignature, desc);
@@ -3453,15 +3466,42 @@ PeerImp::checkValidation(
 {
     // In the form the signing key has to sign in: classical alone, or with
     // a post-quantum signature after it if its manifest binds such a key.
-    if (!val->isValid([this](
+    bool classicalGood = false;
+    if (!val->isValid([this, &classicalGood](
                           PublicKey const& signingKey,
                           uint256 const& digest,
                           Slice const& signature,
                           bool mustBeFullyCanonical) {
             return app_.validatorManifests().verifyDigest(
-                signingKey, digest, signature, mustBeFullyCanonical);
+                signingKey,
+                digest,
+                signature,
+                mustBeFullyCanonical,
+                &classicalGood);
         }))
     {
+        // A good classical signature that this server refuses for its form
+        // (alone where the key's manifest binds a post-quantum key, or the
+        // reverse) or for its post-quantum part. That verdict depends on
+        // the manifest this server holds for the signing key. A server
+        // that holds none takes the classical part alone and relays the
+        // message, as it should (ManifestCache::verifyDigest), so the peer
+        // that sent this need not have done anything wrong, and anyone can
+        // make such a message from a genuine one by changing the bytes
+        // after its classical signature. Charging the peer for a bad
+        // signature would let a third party have honest servers drop each
+        // other. It is dropped here and charged as what it is to this
+        // server: of no use. The same holds for a transaction the open
+        // ledger refuses (Validity::PQRefused).
+        if (classicalGood)
+        {
+            std::string desc{
+                "Validation signature refused by the signing key's manifest"};
+            JLOG(p_journal_.debug()) << desc;
+            charge(Resource::feeUselessData, desc);
+            return;
+        }
+
         std::string desc{"Validation forwarded by peer is invalid"};
         JLOG(p_journal_.debug()) << desc;
         charge(Resource::feeInvalidSignature, desc);

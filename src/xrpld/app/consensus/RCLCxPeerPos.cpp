@@ -56,10 +56,15 @@ RCLCxPeerPos::checkSign() const
 }
 
 bool
-RCLCxPeerPos::checkSign(ManifestCache const& manifests) const
+RCLCxPeerPos::checkSign(ManifestCache const& manifests, bool* classicalGood)
+    const
 {
     return manifests.verifyDigest(
-        publicKey(), proposal_.signingHash(), signature(), false);
+        publicKey(),
+        proposal_.signingHash(),
+        signature(),
+        false,
+        classicalGood);
 }
 
 Json::Value

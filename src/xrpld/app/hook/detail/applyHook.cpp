@@ -11,6 +11,7 @@
 #include <xrpl/basics/Slice.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/ErrorCodes.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -488,9 +489,16 @@ getTransactionalStakeHolders(STTx const& tx, ReadView const& rv)
             if (!man.isFieldPresent(sfSigningPubKey))
                 break;
 
-            auto const spk = man.getFieldVL(sfSigningPubKey);
-            if (publicKeyType(makeSlice(spk)))
-                ADD_TSH(calcAccountID(PublicKey(makeSlice(spk))), tshWEAK);
+            // featurePQSignatures: in an LR manifest the field is the
+            // ephemeral key followed by its post-quantum key. The account
+            // is the classical key's either way. Without the amendment the
+            // field is taken whole, as before, and such a manifest is not
+            // one in any case (SetManifest::preflight).
+            auto const field = man.getFieldVL(sfSigningPubKey);
+            Slice const spk = pq::classicalSigningKey(
+                rv.rules().enabled(featurePQSignatures), makeSlice(field));
+            if (publicKeyType(spk))
+                ADD_TSH(calcAccountID(PublicKey(spk)), tshWEAK);
             break;
         }
         case ttAMM_CREATE:

@@ -196,6 +196,24 @@ ValidatorList::load(
 
         if (publisherLists_.count(id))
         {
+            // The same key twice is tolerated, as it always was, but not
+            // with two answers about its post-quantum key: skipping the
+            // second line would leave the publisher without the fingerprint
+            // that line configures (or with one of two), and nothing but a
+            // warning to say so.
+            auto const pin = publisherPQKeyHashes_.find(id);
+            bool const samePin = pin == publisherPQKeyHashes_.end()
+                ? !pqKeyHash
+                : (pqKeyHash && *pqKeyHash == pin->second);
+            if (!samePin)
+            {
+                JLOG(j_.error())
+                    << "Validator list publisher key is configured twice, "
+                       "with different post-quantum key fingerprints: "
+                    << key;
+                return false;
+            }
+
             JLOG(j_.warn())
                 << "Duplicate validator list publisher key: " << key;
             continue;

@@ -225,7 +225,14 @@ isLargeLeaf(SHAMapTreeNode const& node)
 bool
 SHAMap::keepAttached(SHAMapTreeNode const& node) const
 {
-    if (!backed_ || !isLargeLeaf(node))
+    // The state map only. That is the tree a node keeps whole for as long
+    // as it runs, and so the one a large leaf costs memory in for good. A
+    // transaction map lives as long as its ledger is held and no longer;
+    // its leaves stay where they always were. Otherwise every transaction
+    // whose metadata passes 4 KB would go through the hot-key cache, pushing
+    // out the keys it is there for, and, with rwdb, into the spill file,
+    // which never gives anything back.
+    if (!backed_ || type_ != SHAMapType::STATE || !isLargeLeaf(node))
         return true;
     if (!f_.isNullBackend())
         return false;
@@ -258,7 +265,8 @@ SHAMap::detachable(SHAMapTreeNode const& node, bool inNodeStore) const
 void
 SHAMap::rememberLarge(std::shared_ptr<SHAMapTreeNode> const& node) const
 {
-    if (!backed_ || !node || !isLargeLeaf(*node))
+    // As keepAttached(): the state map only.
+    if (!backed_ || type_ != SHAMapType::STATE || !node || !isLargeLeaf(*node))
         return;
     if (auto* const store = f_.largeLeaves())
         store->remember(node->getHash().as_uint256(), node);
@@ -755,6 +763,10 @@ SHAMap::peekNextItem(uint256 const& id, SharedPtrNodeStack& stack) const
     XRPL_ASSERT(
         stack.top().first->isLeaf(),
         "ripple::SHAMap::peekNextItem : stack starts with leaf");
+    // Held until this returns. A large leaf is not attached to its parent
+    // (keepAttached), so the stack may be all that keeps this one, and `id`
+    // is, for an iterator, the key inside its item.
+    auto const current = stack.top().first;
     stack.pop();
     while (!stack.empty())
     {

@@ -239,16 +239,20 @@ public:
     peekItem(uint256 const& id, SHAMapHash& hash) const;
 
     /** Leaves whose item is larger than this many bytes are not kept
-        attached to their parent inner node in a backed map once they are in
-        the node store. Every node keeps the state of the ledgers it holds in
+        attached to their parent inner node in a backed state map
+        (SHAMapType::STATE) once they are in the node store. Transaction
+        maps keep their leaves, as before: they are held only as long as
+        their ledger. Every node keeps the state of the ledgers it holds in
         memory, node for node, for as long as it runs: without this a 46 KB
         post-quantum key record (ltPUBLIC_KEY, sfPQPublicKey) would cost its
         full size in memory on every node from the moment it is written or
         read. Detached leaves are read back from the node store (or the
         TreeNodeCache, while they are in it) when needed. Node-local: the
-        ledger, its hashes and what is sent to peers are unchanged. Not with
+        ledger, its hashes and what is sent to peers are unchanged. With
         [node_db] type=rwdb (Family::isNullBackend()), whose node store
-        does not keep nodes: there every leaf stays attached.
+        does not keep nodes, a leaf is let go only once it is in the spill
+        file (LargeLeafStore), and is read back from there; without a spill
+        file every leaf stays attached.
     */
     static constexpr std::size_t residentLeafBytes = 4096;
 

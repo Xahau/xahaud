@@ -19,6 +19,7 @@
 
 #include <test/jtx.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/PQPublicKey.h>
 #include <xrpl/protocol/jss.h>
 
 namespace ripple {
@@ -101,9 +102,58 @@ class Wildcard_test : public beast::unit_test::suite
     }
 
     void
+    testWildcardTwoPartSignature(FeatureBitset features)
+    {
+        using namespace test::jtx;
+
+        testcase("wildcard sign, signature of the two-part length");
+
+        // On the wildcard network no signature is verified, so a signature
+        // field of any length is acceptable. That includes the length of a
+        // classical signature followed by a post-quantum one, which is
+        // refused everywhere else until featurePQSignatures is enabled. The
+        // amendment must not change what the wildcard network applies,
+        // before it is enabled or after.
+        for (bool const pqEnabled : {false, true})
+        {
+            Env env{
+                *this,
+                makeNetworkConfig(65535),
+                pqEnabled ? features : features - featurePQSignatures};
+            Account const alice{"alice"};
+            Account const bob{"bob"};
+            env.fund(XRP(1000), alice, bob);
+            env.close();
+
+            Json::Value jv;
+            jv[jss::Account] = alice.human();
+            jv[jss::Destination] = bob.human();
+            jv[jss::TransactionType] = "Payment";
+            jv[jss::Amount] = "1000000";
+
+            // Signed by a key that is not alice's, with bytes after the
+            // signature that are not a signature of anything.
+            JTx tx = env.jt(jv, sig(bob));
+            STTx local = *(tx.stx);
+            Blob signature = local.getFieldVL(sfTxnSignature);
+            signature.resize(
+                signature.size() + pq::signatureBytes(pq::KeyType::uovIp));
+            local.setFieldVL(sfTxnSignature, signature);
+            BEAST_EXPECT(local.usesPQSignatures());
+
+            Json::Value params;
+            params[jss::tx_blob] = strHex(local.getSerializer().slice());
+            auto const info = env.rpc("json", "submit", to_string(params));
+            BEAST_EXPECT(
+                info[jss::result][jss::engine_result] == "tesSUCCESS");
+        }
+    }
+
+    void
     testWithFeats(FeatureBitset features)
     {
         testWildcardSign(features);
+        testWildcardTwoPartSignature(features);
     }
 
 public:

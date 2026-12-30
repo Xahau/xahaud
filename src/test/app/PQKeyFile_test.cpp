@@ -336,6 +336,110 @@ public:
             BEAST_EXPECT(same(f->put(fp(b), b.data()), b));
             BEAST_EXPECT(f->intact(fp(b)));
         }
+
+        // An index entry that names another slot's key. Nothing is synced,
+        // so an entry that lies across two pages can come back from a crash
+        // with the fingerprint of the slot's previous key and the checksum
+        // of its new one. An expanded key cannot be checked against a
+        // fingerprint, so the checksum covers the fingerprint too: one
+        // key's bytes are never handed out under another's.
+        std::string const path2 = dir.file("keys2");
+        {
+            auto const f = PQKeyFile::open(path2, 4, small, j_);
+            BEAST_EXPECT(same(f->put(fp(a), a.data()), a));  // slot 0
+            BEAST_EXPECT(same(f->put(fp(b), b.data()), b));  // slot 1
+        }
+        {
+            // A 64-byte header, then one entry per slot: fingerprint (32),
+            // used (4), reserved (4), checksum (8). Swap the fingerprints
+            // of slots 0 and 1.
+            std::fstream io(
+                path2, std::ios::binary | std::ios::in | std::ios::out);
+            char first[32] = {};
+            char second[32] = {};
+            io.seekg(64);
+            io.read(first, sizeof(first));
+            io.seekg(64 + 48);
+            io.read(second, sizeof(second));
+            BEAST_EXPECT(
+                io.good() && std::memcmp(first, fp(a).data(), 32) == 0 &&
+                std::memcmp(second, fp(b).data(), 32) == 0);
+            io.seekp(64);
+            io.write(second, sizeof(second));
+            io.seekp(64 + 48);
+            io.write(first, sizeof(first));
+        }
+        {
+            auto const f = PQKeyFile::open(path2, 4, small, j_);
+            BEAST_EXPECT(f->size() == 2);
+            BEAST_EXPECT(!f->get(fp(a)));
+            BEAST_EXPECT(!f->get(fp(b)));
+            BEAST_EXPECT(f->stats().rejected == 2);
+            BEAST_EXPECT(f->size() == 0);
+
+            // and both can be filed again
+            BEAST_EXPECT(same(f->put(fp(a), a.data()), a));
+            BEAST_EXPECT(same(f->put(fp(b), b.data()), b));
+            BEAST_EXPECT(same(f->get(fp(a)), a));
+            BEAST_EXPECT(same(f->get(fp(b)), b));
+        }
+
+        // What a failed verification asks is about the bytes it used, which
+        // it still holds, and not about whatever is filed under the
+        // fingerprint by then. Two users of one damaged entry: the first to
+        // notice discards it and files the key again, and the second must
+        // still be told that what it verified with was damaged.
+        {
+            auto const x = makeEntry(302);
+            auto const f = PQKeyFile::open(dir.file("keys3"), 4, small, j_);
+            auto const held = f->put(fp(x), x.data());  // slot 0
+            BEAST_EXPECT(same(held, x));
+            BEAST_EXPECT(f->intact(fp(x), held.get()));
+
+            // Bytes that are not in the file are not the file's to judge.
+            BEAST_EXPECT(f->intact(fp(x), x.data()));
+            BEAST_EXPECT(f->intact(fp(x), nullptr));
+
+            flip(dir.file("keys3"), f->dataStart() + 99);
+            BEAST_EXPECT(!same(held, x));
+
+            // The first user: found, discarded, filed again. The slot that
+            // is still held is not the one the new copy goes to.
+            BEAST_EXPECT(!f->intact(fp(x)));
+            auto const again = f->put(fp(x), x.data());
+            BEAST_EXPECT(same(again, x));
+            BEAST_EXPECT(again && again.get() != held.get());
+
+            // By fingerprint all is well again...
+            BEAST_EXPECT(f->intact(fp(x)));
+            auto const rejected = f->stats().rejected;
+
+            // ...and the second user's bytes are still not what was stored.
+            BEAST_EXPECT(!f->intact(fp(x), held.get()));
+
+            // The sound copy is left alone by that.
+            BEAST_EXPECT(f->stats().rejected == rejected);
+            BEAST_EXPECT(f->intact(fp(x), again.get()));
+            BEAST_EXPECT(same(f->get(fp(x)), x));
+
+            // A pointer leased under one fingerprint is not vouched for
+            // under another.
+            BEAST_EXPECT(!f->intact(fp(makeEntry(303)), again.get()));
+        }
+
+        // The same when the first user's discovery left the key out of the
+        // file altogether: no entry under the fingerprint, and the held
+        // bytes are damaged all the same.
+        {
+            auto const x = makeEntry(304);
+            auto const f = PQKeyFile::open(dir.file("keys4"), 4, small, j_);
+            auto const held = f->put(fp(x), x.data());  // slot 0
+            BEAST_EXPECT(same(held, x));
+            flip(dir.file("keys4"), f->dataStart() + 2000);
+            BEAST_EXPECT(!f->intact(fp(x)));
+            BEAST_EXPECT(f->intact(fp(x)));  // gone: nothing filed is wrong
+            BEAST_EXPECT(!f->intact(fp(x), held.get()));
+        }
     }
 
     void
@@ -461,7 +565,10 @@ public:
                 return filed;
             return expanded;
         };
-        auto intact = [&] { return file->intact(alice.hash); };
+        // About the bytes that were used, as the node's loader asks.
+        auto intact = [&](ExpandedKey const& used) {
+            return file->intact(alice.hash, used.get());
+        };
         auto check = [&](Blob const& msg, Blob const& sig) {
             return verifyByHash(
                 alice.hash, makeSlice(msg), makeSlice(sig), load, intact);

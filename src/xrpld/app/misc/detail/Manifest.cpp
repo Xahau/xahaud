@@ -684,7 +684,21 @@ ManifestCache::checkRight(
 
             auto const master = signingToMasterKeys_.find(signingKey);
             if (master == signingToMasterKeys_.end())
-                return true;
+            {
+                // No manifest names this key as its signing key. That
+                // leaves one key that is not a stranger: a master key
+                // itself. A validator is trusted by its master key
+                // (ValidatorList::trusted, getTrustedKey), so what the
+                // master key signs directly counts as that validator's.
+                // Once it is held with a post-quantum key it has handed
+                // the right to sign to the pair its manifest names, and
+                // cannot sign alone: otherwise the classical master key
+                // would be all it takes to validate in its name, binding
+                // or no binding. A master key held classically, or not
+                // held at all, signs as it always could.
+                auto const own = map_.find(signingKey);
+                return own == map_.end() || !own->second.isLR();
+            }
 
             auto const& held = map_.find(master->second)->second;
             if (!held.signingPQKeyHash)
@@ -733,15 +747,24 @@ ManifestCache::verifyDigest(
     PublicKey const& signingKey,
     uint256 const& digest,
     Slice const& signature,
-    bool mustBeFullyCanonical) const
+    bool mustBeFullyCanonical,
+    bool* classicalGood) const
 {
+    if (classicalGood)
+        *classicalGood = false;
+
     if (publicKeyType(signingKey) != KeyType::secp256k1)
         return false;
 
     auto const parts = pq::splitSignature(KeyType::secp256k1, signature);
-    return ripple::verifyDigest(
-               signingKey, digest, parts.classical, mustBeFullyCanonical) &&
-        checkRight(signingKey, Slice{digest.data(), digest.size()}, parts);
+    if (!ripple::verifyDigest(
+            signingKey, digest, parts.classical, mustBeFullyCanonical))
+        return false;
+
+    if (classicalGood)
+        *classicalGood = true;
+
+    return checkRight(signingKey, Slice{digest.data(), digest.size()}, parts);
 }
 
 std::optional<std::pair<std::uint32_t, std::string>>
