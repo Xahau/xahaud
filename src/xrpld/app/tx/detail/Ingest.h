@@ -83,10 +83,15 @@ namespace ripple {
       - a transaction set applies its ttINGESTs fullest first
         (CanonicalTXSet), so in a closed ledger the fullest valid proof is
         the one that lands and every other is refused for counting no more;
-      - until that ledger closes, a proof that counts strictly more leaves
-        than the one recorded in it, of that ledger or a newer one, takes
-        its place (tefALREADY otherwise), so an open ledger passes a
-        fuller proof on rather than stopping at the first to arrive.
+      - until that ledger closes, a proof that counts at least twice the
+        leaves of the one recorded in it, of that ledger or a newer one,
+        takes its place (tefALREADY otherwise), so an open ledger passes a
+        much fuller proof on rather than stopping at the first to arrive.
+        Twice, because every proof taken is free, stays in the open ledger
+        and is relayed: were one leaf more enough, a chain of them could be
+        as long as the ledger there is large, and doubling bounds it by the
+        logarithm of that. A proof that is fuller by less waits for the
+        next minute, as one that is no fuller always did.
 
     That second comparison is why the record keeps the count at all (an
     open ledger does not thread an entry to the transaction that changed

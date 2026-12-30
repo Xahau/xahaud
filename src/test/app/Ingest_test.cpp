@@ -26,6 +26,7 @@
 #include <xrpld/app/tx/detail/Export.h>
 #include <xrpld/app/tx/detail/Ingest.h>
 #include <xrpld/shamap/SHAMap.h>
+#include <xrpld/shamap/SHAMapInnerNode.h>
 #include <xrpld/shamap/SHAMapLeafNode.h>
 #include <xrpl/basics/base64.h>
 #include <xrpl/json/json_reader.h>
@@ -393,6 +394,47 @@ class Ingest_test : public beast::unit_test::suite
             BEAST_EXPECT(fewer.size() == l.inner.size() - 1);
             return OtherNetwork::proof(l, fewer);
         };
+        // the least a proof can give: every subtree left out that no sample
+        // path crosses, each counting as the one leaf it stands for
+        auto const thinnest = [&](OtherNetwork::Ledger const& l) {
+            Ingest::Nodes fewer = l.inner;
+            auto const want =
+                Ingest::sampleLeaves(l.inner, l.info.txHash, l.info.hash);
+            auto const inners = [&](uint256 const& h) {
+                std::vector<uint256> out;
+                auto const& in =
+                    static_cast<SHAMapInnerNode const&>(*l.inner.at(h));
+                for (int b = 0; b < 16; ++b)
+                    if (!in.isEmptyBranch(b) &&
+                        l.inner.count(in.getChildHash(b).as_uint256()))
+                        out.push_back(in.getChildHash(b).as_uint256());
+                return out;
+            };
+            auto const subtree = [&](uint256 const& h,
+                                     std::vector<uint256>& out,
+                                     auto const& self) -> void {
+                out.push_back(h);
+                for (auto const& c : inners(h))
+                    self(c, out, self);
+            };
+            auto const prune = [&](uint256 const& h, auto const& self) -> void {
+                for (auto const& c : inners(h))
+                {
+                    std::vector<uint256> sub;
+                    subtree(c, sub, subtree);
+                    for (auto const& x : sub)
+                        fewer.erase(x);
+                    if (Ingest::sampleLeaves(
+                            fewer, l.info.txHash, l.info.hash) == want)
+                        continue;
+                    for (auto const& x : sub)
+                        fewer.emplace(x, l.inner.at(x));
+                    self(c, self);
+                }
+            };
+            prune(l.info.txHash, prune);
+            return OtherNetwork::proof(l, fewer);
+        };
         auto const inLedger = [&](std::shared_ptr<STTx const> const& tx) {
             return env.closed()->txRead(tx->getTransactionID()).first !=
                 nullptr;
@@ -602,29 +644,45 @@ class Ingest_test : public beast::unit_test::suite
         env.close(minute);
         BEAST_EXPECT(submit(env, *ingest(env, 100, full)) == "tefPAST_SEQ");
 
-        // The fullest proof is the sample. While the ledger a proof was
-        // recorded in is open, one that counts more leaves takes its place
-        // (and folds nothing more into the unit); one that counts fewer or
-        // as many does not, whichever ledger it proves.
-        auto const thin2 = ingest(env, 101, thin(l2));
-        auto const full2 = ingest(env, 101, p2);
-        BEAST_EXPECT((*full2)[sfTransactionCount] == 40);
+        // The fullest proof is the sample, within a bound. While the
+        // ledger a proof was recorded in is open, one that counts at least
+        // twice the leaves takes its place (and folds nothing more into
+        // the unit); one that counts fewer, as many, or more but not twice
+        // as many does not, whichever ledger it proves. So a chain of free
+        // proofs, each a little fuller than the last, cannot be built.
+        // (Told on a ledger wide enough for a proof to leave most of it
+        // out: its tree is three levels deep, and eight sample paths cross
+        // little of that.)
+        auto const wide = other.ledger(
+            l1.info,
+            closeTime + 4,
+            std::vector<std::pair<std::int64_t, int>>(600, {12, 0}));
+        auto const least2 = ingest(env, 101, thinnest(wide));
+        auto const thin2 = ingest(env, 101, thin(wide));
+        auto const full2 =
+            ingest(env, 101, OtherNetwork::proof(wide, wide.inner));
+        std::uint32_t const least = (*least2)[sfTransactionCount];
+        std::uint32_t const fuller = (*thin2)[sfTransactionCount];
+        BEAST_EXPECT((*full2)[sfTransactionCount] == 600);
+        BEAST_EXPECT(least > 0 && 2 * least <= fuller && fuller < 600);
+        BEAST_EXPECT(submit(env, *least2) == "tesSUCCESS");
         BEAST_EXPECT(submit(env, *thin2) == "tesSUCCESS");
-        BEAST_EXPECT(submit(env, *full2) == "tesSUCCESS");
-        BEAST_EXPECT(applyDirect(env, *thin2) == tefALREADY);
+        BEAST_EXPECT(submit(env, *full2) == "tefALREADY");
+        BEAST_EXPECT(applyDirect(env, *least2) == tefALREADY);
         BEAST_EXPECT(submit(env, *ingest(env, 102, p3)) == "tefALREADY");
-        // Both went into the set, and the set applies the fullest first:
-        // that one lands and the other is refused for counting no more, so
-        // a closed ledger holds one proof a minute and no more.
+        // Both that were taken went into the set, and the set applies the
+        // fullest first: that one lands and the other is refused for
+        // counting no more, so a closed ledger holds one proof a minute
+        // and no more.
         env.close();
-        BEAST_EXPECT(inLedger(full2) && !inLedger(thin2));
+        BEAST_EXPECT(inLedger(thin2) && !inLedger(least2) && !inLedger(full2));
         sle = feeObj();
         if (BEAST_EXPECT(sle))
         {
             BEAST_EXPECT((*sle)[sfLedgerSequence] == 101);
-            BEAST_EXPECT((*sle)[sfTransactionCount] == 40);
+            BEAST_EXPECT((*sle)[sfTransactionCount] == fuller);
             BEAST_EXPECT((*sle)[sfExportFeeUnit] == l1.median);
-            BEAST_EXPECT((*sle)[sfSampleFee] == l2.median);
+            BEAST_EXPECT((*sle)[sfSampleFee] == wide.median);
         }
 
         // newer ledgers fold the recorded median into the unit, one behind

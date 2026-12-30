@@ -496,11 +496,18 @@ Ingest::preclaim(PreclaimContext const& ctx)
         }
         else
         {
-            // Recorded in this very ledger: only a proof that counts
-            // strictly more leaves takes its place, and never to move the
-            // record back. (A closed ledger applies the fullest first, so
-            // there this only ever refuses.)
-            if (ctx.tx[sfTransactionCount] <= (*sle)[sfTransactionCount] ||
+            // Recorded in this very ledger: only a proof that counts at
+            // least twice the leaves takes its place, and never to move the
+            // record back. Twice, not merely more: a proof is free and up
+            // to maxBlob long, and each that is taken stays in the open
+            // ledger and is relayed, so a chain of proofs each one leaf
+            // fuller than the last would be as long as the ledger there is
+            // large. Doubling bounds it by the logarithm of that. (A closed
+            // ledger applies the fullest first, so there this only ever
+            // refuses.)
+            std::uint64_t const have = (*sle)[sfTransactionCount];
+            std::uint64_t const count = ctx.tx[sfTransactionCount];
+            if (count <= have || count < 2 * have ||
                 seq < (*sle)[sfLedgerSequence])
                 return tefALREADY;
         }
