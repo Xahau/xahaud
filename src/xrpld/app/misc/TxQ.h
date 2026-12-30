@@ -31,7 +31,9 @@
 #include <boost/circular_buffer.hpp>
 #include <boost/intrusive/set.hpp>
 #include <boost/unordered/unordered_node_map.hpp>
+#include <map>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 namespace ripple {
@@ -722,6 +724,35 @@ private:
         }
     };
 
+    /// Used for sorting @ref MaybeTx in byFee_
+    class OrderByFeeStatic
+    {
+    public:
+        /// Default constructor
+        explicit OrderByFeeStatic() = default;
+
+        /** Sort @ref MaybeTx by fee level descending, then by transaction
+         * ID ascending.
+         *
+         * Unlike @ref OrderCandidates, this order does not depend on the
+         * parent ledger hash, so byFee_ never has to be rebuilt when the
+         * parent ledger changes. byFee_ is only used to find the cheapest
+         * queued transactions (eviction when the queue is full), to drop
+         * expired transactions, and to list the queue; the order in which
+         * queued transactions are tried is decided by byReady_, which keeps
+         * the per-ledger pseudo-random tie-break. Eviction tie-breaks among
+         * equal fees are resolved explicitly with the parent-hash order
+         * (see TxQ::apply), so eviction behaves exactly as before.
+         */
+        bool
+        operator()(const MaybeTx& lhs, const MaybeTx& rhs) const
+        {
+            if (lhs.feeLevel == rhs.feeLevel)
+                return lhs.txID < rhs.txID;
+            return lhs.feeLevel > rhs.feeLevel;
+        }
+    };
+
     /** Used to represent an account to the queue, and stores the
         transactions queued for that account by SeqProxy.
     */
@@ -809,7 +840,7 @@ private:
         &MaybeTx::byFeeListHook>;
 
     using FeeMultiSet = boost::intrusive::
-        multiset<MaybeTx, FeeHook, boost::intrusive::compare<OrderCandidates>>;
+        multiset<MaybeTx, FeeHook, boost::intrusive::compare<OrderByFeeStatic>>;
 
     using ReadyHook = boost::intrusive::member_hook<
         MaybeTx,
@@ -835,7 +866,8 @@ private:
     */
     FeeMetrics feeMetrics_;
     /** The queue itself: the collection of transactions ordered
-        by fee level.
+        by fee level (then transaction ID; independent of the parent
+        ledger hash, so it is never rebuilt on ledger close).
         @note This member must always and only be accessed under
         locked mutex_
     */
@@ -861,6 +893,22 @@ private:
         locked mutex_
     */
     std::optional<size_t> maxSize_;
+
+    /** Expiration index: queued transactions that carry a
+        LastLedgerSequence, grouped by that ledger. On ledger close only
+        the buckets up to the closed ledger are visited, instead of
+        scanning the whole queue.
+        @note This member must always and only be accessed under
+        locked mutex_
+    */
+    std::map<LedgerIndex, std::unordered_set<MaybeTx*>> byExpiry_;
+    /** Accounts whose queued-transaction map became empty and that are
+        removed from byAccount_ on the next ledger close (kept until then
+        so their penalty flags survive until the close, as before).
+        @note This member must always and only be accessed under
+        locked mutex_
+    */
+    std::unordered_set<AccountID, hardened_hash<>> emptyAccounts_;
 
     /**
         parentHash_ used for logging only
@@ -894,6 +942,18 @@ private:
     /// Insert candidate into byReady_ if not already linked.
     void
     insertIntoReady(MaybeTx& candidate);
+
+    /// Add candidate to the expiration index if it has a LastLedgerSequence.
+    void
+    indexExpiry(MaybeTx& candidate);
+
+    /// Remove candidate from the expiration index if present.
+    void
+    unindexExpiry(MaybeTx const& candidate);
+
+    /// Record that an account has no queued transactions left.
+    void
+    noteAccountEmptied(TxQAccount const& txQAccount);
 
     /// Remove candidate from byReady_ if linked.
     void
