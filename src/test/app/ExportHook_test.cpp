@@ -541,7 +541,7 @@ class ExportHook_test : public beast::unit_test::suite
         Account const account{"hook" + std::to_string(++hookAccounts_)};
         env.fund(XRP(10000), account);
         env.close();
-        env(hook(account, {{hso(wasm)}}, 0), fee(XRP(100)));
+        env(sethook(account, {{hso(wasm)}}), fee(XRP(100)));
         env.close();
         return account;
     }
@@ -884,7 +884,7 @@ class ExportHook_test : public beast::unit_test::suite
 
         // the APIs are not available to SetHook
         for (auto const* wasm : {&xportWasm, &xportPrepareWasm, &xportFeeWasm})
-            env(hook(alice, {{hso(*wasm)}}, 0),
+            env(sethook(alice, {{hso(*wasm)}}),
                 fee(XRP(100)),
                 ter(temMALFORMED));
     }

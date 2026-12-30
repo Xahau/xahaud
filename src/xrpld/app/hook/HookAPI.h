@@ -349,7 +349,7 @@ public:
 
     /// etxn APIs
     Expected<Bytes, HookReturnCode>
-    prepare(Slice const& txBlob) const;
+    prepare(Slice const& txBlob, uint32_t write_len) const;
 
     Expected<std::shared_ptr<Transaction>, HookReturnCode>
     emit(Slice const& txBlob) const;

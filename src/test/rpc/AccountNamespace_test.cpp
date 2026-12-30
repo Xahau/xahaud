@@ -138,14 +138,11 @@ public:
                     "004100200020014106200141086A4104100110022102200141106A2400"
                     "2002"
                     "0B0B1001004180080B096B65790076616C7565";
-                std::string ns_str =
+                uint256 const hook_ns{
                     "CAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECAFECA"
-                    "FECA"
-                    "FE";
-                Json::Value jv =
-                    ripple::test::jtx::hook(account, {{hso(createCodeHex)}}, 0);
-                jv[jss::Hooks][0U][jss::Hook][jss::HookNamespace] = ns_str;
-                return jv;
+                    "FECAFE"};
+                return sethook(
+                    account, {{hso(createCodeHex, hookns(hook_ns))}});
             };
 
             env(setHook(bob), fee(XRP(1)), ter(tesSUCCESS));
