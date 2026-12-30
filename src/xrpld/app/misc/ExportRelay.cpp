@@ -74,10 +74,26 @@
     what each last sent, any number of relays add one entry per
     ingest_every seconds between them.
 
+    A ledger no quorum of validations was seen for is not passed over.
+    Validators validate a ledger once, as it closes: one that closed while
+    its network was short of a quorum, or while this relay was down, cut off
+    or not yet started, never has them. A peer asked for a ledger it does
+    not hold yet answers nothing, so what goes unanswered is asked again
+    (retry()); and a complete ledger whose parent was never gone through
+    has that fetched too, and so on back (backfill(), at most Export::expiry
+    and its grace: an export has expired by then). Such a ledger's
+    transactions are proven through the headers that follow it, to one a
+    quorum did validate (XPOP.ledger.descendants, Import.cpp).
+
     Outbound. On each validated ledger, exports at quorum are sent to the
     peer, and resent while the ledger still waits for them (the shadow
     ticket stands; or, for the sequenced backstop TicketCreate, which has
-    none, sfExportTicketPending still holds its Sequence).
+    none, sfExportTicketPending still holds its Sequence). Every peer line
+    sends, and each peer is asked for nothing in return: a transaction a
+    peer queues behind its own open ledger, or drops, or cannot pass on
+    because it is cut off, is lost on that line without a word. So name
+    more than one peer (one line alone is warned about), and an export
+    still not back after warnAfter sends is logged as a warning.
 
     Trust and bounds. The peer is trusted for nothing: validations are
     checked against the UNL, headers against their hash, the tree against
@@ -193,12 +209,29 @@ struct Conn
 
 class Peer
 {
+    // What proves a ledger no quorum of validations is held for: the header
+    // of the ledger after it (as Import hashes it, XPOP.ledger.descendants),
+    // and so on to one a quorum validated, whose validations end the chain.
+    struct Link
+    {
+        std::string header;
+        std::shared_ptr<Link const> next;
+        Json::Value vals;         // of the last ledger of the chain, there
+        std::uint32_t depth = 1;  // headers from here to the last
+    };
+
     struct Ledger
     {
         LedgerIndex seq = 0;
+        // set on a ledger fetched as an ancestor of a validated one
+        // (backfill()): what follows it
+        std::shared_ptr<Link const> via;
         Json::Value vals{Json::objectValue};  // nodepub -> validation hex
         int state = 0;  // 0 validating, 1 fetching, 2 done
         int pending = 0, rounds = 0;
+        // when it was last asked for: a peer that does not hold a ledger
+        // (yet) answers nothing at all, so what is unanswered is asked again
+        std::chrono::steady_clock::time_point asked{};
         std::optional<LedgerInfo> info;
         std::map<uint256, std::shared_ptr<SHAMapTreeNode>> nodes;
         std::uint64_t bytes = 0;  // of nodes, as received
@@ -217,6 +250,7 @@ class Peer
     std::size_t quorum_ = 0;
     std::map<uint256, Ledger> ledgers_;
     LedgerIndex highest_ = 0;         // the highest ledger seq validated so far
+    std::set<LedgerIndex> handled_;   // ledgers gone through, lately
     std::optional<PublicKey> vlKey_;  // the UNL's publisher (master key)
     LedgerIndex xahau_ = 0;  // the last validated ledger whose exports went
     std::uint64_t ingested_ = 0;  // parent close time at the last ttINGEST
@@ -304,6 +338,7 @@ private:
                 std::chrono::steady_clock::now() >= nextVL_)
                 fetchVL();
             exports();
+            retry();
 
             // frames: 4 byte size (uncompressed: top 6 bits clear), 2 byte type
             for (std::uint8_t const* p; buf.size() >= 6; buf.consume(6 + n_))
@@ -470,6 +505,15 @@ private:
         // a list taken on the config's word whose key the ledger has since
         // recorded for another network must not hold back one it trusts
         auto const held = vlKey_ && !trusted(*vlKey_) ? 0 : vlSeq_;
+        // Without a list nothing can be proven and nothing comes back, so
+        // say why this one is not taken. ([import_vl_keys] is read from
+        // the validators file, not from the main config.)
+        if (m && !pk)
+            JLOG(j_.warn())
+                << "ignoring the validator list of " << strHex(m->masterKey)
+                << ": its key is neither an [import_vl_keys] entry of the "
+                   "validators file nor on the ledger for network "
+                << cfg_.network() << "; no XPOP can be built without one";
         Json::Value list;
         if (!pk || !m->signingKey || !m->verify() || !s ||
             !verify(*m->signingKey, makeSlice(data), makeSlice(*s)) ||
@@ -517,12 +561,60 @@ private:
             m.add_nodeids(id.getRawString());
         if (type == protocol::liTX_NODE)
             m.set_querydepth(3), ++ledgers_[h].pending;
+        ledgers_[h].asked = std::chrono::steady_clock::now();
         send_(m, protocol::mtGET_LEDGER);
+    }
+
+    // Ask again for every ledger a request has gone unanswered on for
+    // retryAfter. Validations are relayed the moment they arrive, so a
+    // ledger reaches quorum here before many a peer has stored it, and a
+    // peer asked for a ledger it does not hold says nothing: without this
+    // the ledger, and whatever returned an export in it, would be passed
+    // over for good. Bounded by the ledgers kept (onValidation) and by the
+    // rounds a ledger is given.
+    static constexpr std::chrono::seconds retryAfter{2};
+    static constexpr int maxRounds = 64;
+
+    void
+    retry()
+    {
+        auto const now = std::chrono::steady_clock::now();
+        for (auto& [h, l] : ledgers_)
+        {
+            if (l.state != 1 || now < l.asked + retryAfter)
+                continue;
+            if (++l.rounds >= maxRounds)
+            {
+                JLOG(j_.warn()) << host_ << ": giving up on ledger " << l.seq
+                                << " (" << h << "): the peer does not serve it";
+                l.state = 2;
+                l.nodes.clear();
+                continue;
+            }
+            JLOG(j_.trace()) << "asking again for ledger " << l.seq;
+            l.pending = 0;
+            if (!l.info)
+                request(h, protocol::liBASE);
+            std::vector<SHAMapNodeID> missing;
+            std::vector<SHAMapLeafNode const*> leaves;
+            if (l.info)
+                walk(l, l.info->txHash, {}, missing, leaves);
+            if (missing.empty())
+                missing.push_back(SHAMapNodeID{});
+            request(h, protocol::liTX_NODE, missing);
+        }
     }
 
     void
     onValidation(std::string const& blob)
     {
+        // Not before this node has the ledger: what a transaction there is
+        // to an account here (relay()) is read from the open ledger, and
+        // one judged by a ledger from before the account became an
+        // exporter is dropped for good. Ledgers passed over meanwhile are
+        // gone back for (backfill()).
+        if (!app_.getOPs().isFull())
+            return;
         std::optional<STValidation> v;
         try
         {
@@ -545,16 +637,22 @@ private:
             return;
         highest_ = std::max(highest_, seq);
         std::erase_if(ledgers_, [this](auto const& e) {
-            return e.second.seq + 32 < highest_;
+            return e.second.seq + 32 < highest_ && !backfilling(e.second);
         });
 
         auto const h = v->getLedgerHash();
         if (cfg_.maxLedgers && !ledgers_.count(h) &&
             ledgers_.size() >= cfg_.maxLedgers)
         {
-            auto const oldest = std::ranges::min_element(
-                ledgers_, {}, [](auto const& e) { return e.second.seq; });
-            if (oldest->second.seq >= seq)
+            // (an ancestor being fetched is older than all, and is not
+            // what the cap is for: there is one per gap, briefly)
+            auto const oldest =
+                std::ranges::min_element(ledgers_, {}, [](auto const& e) {
+                    return backfilling(e.second)
+                        ? std::numeric_limits<LedgerIndex>::max()
+                        : e.second.seq;
+                });
+            if (oldest->second.seq >= seq || backfilling(oldest->second))
                 return;
             ledgers_.erase(oldest);
         }
@@ -619,7 +717,9 @@ private:
         catch (std::exception const&)
         {
         }
-        if (!l.info || l.pending > 0)
+        // (a ledger without transactions has no tree to wait for, and a
+        // peer asked for one answers nothing)
+        if (!l.info || (l.pending > 0 && l.info->txHash != beast::zero))
             return;
 
         std::vector<SHAMapNodeID> missing;
@@ -628,17 +728,96 @@ private:
         if (missing.empty())
         {
             l.state = 2;
+            l.seq = l.info->seq;
+            JLOG(j_.trace()) << "ledger " << l.seq << " complete, "
+                             << leaves.size() << " transactions"
+                             << (l.via ? ", proven through " +
+                                         std::to_string(l.seq + l.via->depth)
+                                       : std::string{});
             for (auto const* leaf : leaves)
                 relay(l, *leaf);
-            ingest(h, l);
+            // (an XPOF is of a ledger with transactions that a quorum
+            // validated itself: Ingest.h)
+            if (!l.via && !leaves.empty())
+                ingest(h, l);
+            backfill(l);
         }
-        else if (++l.rounds < 16)
+        else if (++l.rounds < maxRounds)
             request(h, protocol::liTX_NODE, missing);
         else
             l.state = 2;
         // the tree is only needed to be walked once
         if (l.state == 2)
             l.nodes.clear();
+    }
+
+    // An ancestor being fetched: kept whatever its age, until it is done.
+    static bool
+    backfilling(Ledger const& l)
+    {
+        return l.via && l.state == 1;
+    }
+
+    // A complete ledger whose parent was never gone through: fetch that
+    // too, to be proven through this one. Validators validate a ledger
+    // once, as it closes. One that closed while its network was short of a
+    // quorum (it is validated all the same, by the ledgers after it), or
+    // while this relay was down, cut off or not yet started, never reaches
+    // a quorum of validations here: whatever returned an export in it
+    // would stay unproven, and the export expire as if it had failed. One
+    // ledger at a time, each when the one after it is complete, back to a
+    // ledger already gone through or backfillDepth ledgers: past that an
+    // export has expired anyway (Export::expiry and its grace).
+    static constexpr std::uint32_t backfillDepth =
+        Export::expiry + Export::expiryGrace;
+
+    void
+    backfill(Ledger const& l)
+    {
+        handled_.insert(l.seq);
+        while (!handled_.empty() &&
+               *handled_.begin() + 4 * backfillDepth < highest_)
+            handled_.erase(handled_.begin());
+
+        auto const depth = l.via ? l.via->depth + 1 : 1;
+        if (l.seq <= 1 || handled_.count(l.seq - 1) || depth > backfillDepth)
+            return;
+        auto& parent = ledgers_[l.info->parentHash];
+        if (parent.state != 0)
+            return;
+
+        auto link = std::make_shared<Link>();
+        Serializer header;
+        addRaw(*l.info, header);
+        link->header = strHex(header.slice());
+        link->next = l.via;
+        link->depth = depth;
+        if (!l.via)
+            link->vals = l.vals;
+        parent.seq = l.seq - 1;
+        parent.via = std::move(link);
+        parent.state = 1;
+        JLOG(j_.debug()) << "ledger " << parent.seq
+                         << " was not seen validated: fetching it, to be "
+                            "proven through "
+                         << parent.seq + depth;
+        request(l.info->parentHash, protocol::liBASE);
+        request(l.info->parentHash, protocol::liTX_NODE, {SHAMapNodeID{}});
+    }
+
+    // Go over the last backfillDepth ledgers again, when the next one is
+    // complete: everything gone through is forgotten, so backfill() walks
+    // back through it. For an account that has just become an exporter
+    // here. What it sent there before the ledger knew it as one was no
+    // exporter's when it was seen, and if any of it used its Sequence
+    // after the list was set, the backstop that is now out can never
+    // apply: the ledger has to be shown that transaction.
+    void
+    rescan()
+    {
+        handled_.clear();
+        std::erase_if(
+            ledgers_, [](auto const& e) { return e.second.state == 2; });
     }
 
     static void
@@ -702,7 +881,16 @@ private:
         lg[jss::close] = i.closeTime.time_since_epoch().count();
         lg[jss::cres] = i.closeTimeResolution.count();
         lg[jss::flags] = i.closeFlags;
-        x[jss::validation][jss::data] = l.vals;
+        // one fetched as an ancestor (backfill()) is proven by the headers
+        // that follow it and the validations of the last
+        Json::Value const* vals = &l.vals;
+        for (auto v = l.via; v; v = v->next)
+        {
+            lg[jss::descendants].append(v->header);
+            if (!v->next)
+                vals = &v->vals;
+        }
+        x[jss::validation][jss::data] = *vals;
         x[jss::validation][jss::unl] = unl_;
         return x;
     }
@@ -830,6 +1018,7 @@ private:
         std::optional<std::uint32_t> ticket;
         TxType type;
         uint256 txid;
+        std::uint32_t sequence;  // its Sequence there (0 if ticketed)
         std::string xpop;
         std::string vlKey;  // the publisher key of the list in xpop
         LedgerIndex since;  // the validated Xahau ledger when first seen
@@ -849,8 +1038,17 @@ private:
             return view.exists(
                        keylet::shadowTicket(c.account, nid, *c.ticket)) ||
                 (exporter && ExportTickets::load(*ex).contains(*c.ticket));
-        return exporter &&
-            (c.type == ttTICKET_CREATE || c.type == ttSIGNER_LIST_SET);
+        if (!exporter)
+            return false;
+        if (c.type == ttTICKET_CREATE || c.type == ttSIGNER_LIST_SET)
+            return true;
+        // Anything else of its own there is worth an Import only for the
+        // Sequence it left the account at, and that only matters to the
+        // backstop: while the pool is empty, and if the ledger is behind.
+        // (Import would take it at any time; with tickets in the pool
+        // every export that comes back brings the Sequence anyway.)
+        return ExportTickets::load(*ex).empty() &&
+            c.sequence >= (*ex)[~sfExportSequence].value_or(0);
     }
 
     // false (nothing sent) if the ledger would not take a proof under its
@@ -909,19 +1107,24 @@ private:
             auto const ex =
                 view->read(keylet::exporter(t[sfAccount], cfg_.network()));
             if (!ex || !ex->isFieldPresent(sfExportSignerList))
+            {
+                JLOG(j_.trace())
+                    << "ledger " << l.seq << ": " << t.getTransactionID()
+                    << " of " << toBase58(t[sfAccount])
+                    << " is not an exporter's (open ledger " << view->info().seq
+                    << ")";
                 return;
+            }
 
             Candidate c{
                 t[sfAccount],
                 t[~sfTicketSequence],
                 t.getTxnType(),
                 t.getTransactionID(),
+                t[~sfSequence].value_or(0),
                 {},
                 unl_[jss::public_key].asString(),
                 app_.getLedgerMaster().getValidLedgerIndex()};
-            if (!c.ticket && c.type != ttTICKET_CREATE &&
-                c.type != ttSIGNER_LIST_SET)
-                return;
 
             Json::Value x = proven(l);
             auto& xt = x[jss::transaction];
@@ -932,6 +1135,8 @@ private:
 
             if (wanted(*view, c) && submitImport(c))
                 return;
+            JLOG(j_.debug()) << "ledger " << l.seq << ": deferring " << c.txid
+                             << " of " << toBase58(c.account);
             // held back by submitImport(), or its ticket is not registered
             // here yet: the Import of the TicketCreate that made it may still
             // be in flight, or sit in an earlier XRPL ledger whose data
@@ -964,10 +1169,21 @@ private:
         uint256 id;     // without signatures, as its shadow ticket names it
         XRPAmount fee;  // what it pays there
         Blob blob;
+        std::uint32_t sends = 0;  // times it went to the peer
+        LedgerIndex since = 0;    // the validated ledger it was first held at
     };
     std::map<uint256, Held> held_;  // by shadow ticket, or account root key
     static constexpr std::uint32_t resendEvery = 8;
     static constexpr std::uint32_t recoverDepth = 256;
+    // A transaction sent to a peer is answered by nothing: one the peer
+    // queues, holds back or drops looks the same from here as one on its
+    // way. So an export that is still not back after this many sends is
+    // said so, and again every warnEvery sends.
+    static constexpr std::uint32_t warnAfter = 4;
+    static constexpr std::uint32_t warnEvery = 16;
+    // (no more than one rescan() per this many ledgers here)
+    static constexpr std::uint32_t rescanEvery = 64;
+    LedgerIndex rescanned_ = 0;
 
     bool
     waitedFor(ReadView const& view, Held const& h) const
@@ -1051,13 +1267,34 @@ private:
         if (auto const it = held_.find(key); it != held_.end() &&
             it->second.id == id && it->second.blob == h.blob)
             return;
+        h.since = now.info().seq;
         if (funded(now, h))
+        {
+            JLOG(j_.info())
+                << "sending export " << id << " of " << toBase58(owner)
+                << " to network " << cfg_.network();
             submit(h.blob);
+            ++h.sends;
+        }
         else
             JLOG(j_.info())
                 << "holding back export " << id << " of " << toBase58(owner)
                 << ": its balance on network " << cfg_.network()
                 << " does not cover its fee of " << h.fee;
+        // A backstop newly out: its Sequence is the one the ledger last
+        // saw proven. If the account has used it since (before it was an
+        // exporter here, so nothing of it was imported), only the proof of
+        // that moves the ledger on: look for it.
+        if (!h.ticket && !held_.count(key) &&
+            (rescanned_ == 0 || rescanned_ + rescanEvery <= now.info().seq))
+        {
+            rescanned_ = now.info().seq;
+            JLOG(j_.info())
+                << "backstop of " << toBase58(owner)
+                << " is out: going over the last " << backfillDepth
+                << " ledgers of network " << cfg_.network() << " again";
+            rescan();
+        }
         held_.insert_or_assign(key, std::move(h));
     }
 
@@ -1139,9 +1376,23 @@ private:
         xahau_ = seq;
         if (resync)
             recover(*l);
+        // A ledger this server does not hold (yet: one that fell behind
+        // fills the gap after it has caught up with the tip) cannot be read
+        // for its finals, and is not come back to. What they closed is in
+        // the ledger itself if it still waits: take it from there.
+        bool gap = false;
         for (auto s = from; s < seq; ++s)
             if (auto const past = app_.getLedgerMaster().getLedgerBySeq(s))
                 finals(*past, *l);
+            else
+                gap = true;
+        if (gap && !resync)
+        {
+            JLOG(j_.debug()) << "ledgers before " << seq
+                             << " are not held here: reading what is in "
+                                "flight from the ledger";
+            recover(*l);
+        }
         finals(*l, *l);
 
         // still pending but already at quorum: no need to wait for the window
@@ -1175,7 +1426,24 @@ private:
                         0 &&
                     !(it->second.lastLedger &&
                       highest_ > *it->second.lastLedger))
-                    submit(it->second.blob);
+                {
+                    auto& h = it->second;
+                    submit(h.blob);
+                    if (++h.sends == warnAfter ||
+                        (h.sends > warnAfter && h.sends % warnEvery == 0))
+                        JLOG(j_.warn())
+                            << host_ << ": export " << h.id << " of "
+                            << toBase58(h.owner) << " is not back from network "
+                            << cfg_.network() << " after " << h.sends
+                            << " sends over " << seq - h.since
+                            << " ledgers (fee " << h.fee << ", its last ledger "
+                            << (h.lastLedger ? std::to_string(*h.lastLedger)
+                                             : std::string{"none"})
+                            << ", theirs " << highest_
+                            << "). A peer says nothing of what it queues, "
+                               "holds back or drops: give this relay more "
+                               "than one peer.";
+                }
                 ++it;
             }
         }
@@ -1239,6 +1507,15 @@ public:
             }
             peers.push_back({host, port, pin});
         }
+        // A peer says nothing of what it does with an export: one whose own
+        // queue holds it back, or that is cut off from its network, is the
+        // end of the road if it is the only one.
+        if (peers.size() == 1)
+            JLOG(app.journal("ExportRelay").warn())
+                << "[" << sec.name() << "] names one peer ("
+                << peers.front().host
+                << "): an export that peer holds back or drops reaches "
+                   "nobody else. Name two or more.";
         for (auto const& p : peers)
             threads_.emplace_back(
                 [this, p] { Peer(cfg_, p.host, p.port, p.pin).run(); });
