@@ -170,6 +170,9 @@ extern int64_t
 float_root(int64_t float1, uint32_t n);
 
 extern int64_t
+float_mode(uint32_t mode);
+
+extern int64_t
 fee_base();
 
 extern int64_t

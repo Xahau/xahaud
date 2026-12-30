@@ -144,6 +144,10 @@ HOOK_API_DEFINITION(
   uint256{})
 
 HOOK_API_DEFINITION(
+  int64_t, float_mode, (uint32_t mode),
+  featureHookFloatMode)
+
+HOOK_API_DEFINITION(
   int64_t, fee_base, (),
   uint256{})
 

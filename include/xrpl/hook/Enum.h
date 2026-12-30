@@ -15,9 +15,11 @@
 #define uint256 std::string
 #define featureHooksUpdate1 "1"
 #define featureHooksUpdate2 "1"
+#define featureHookFloatMode "1"
 #define featureRNG "1"
 #define fix20250131 "1"
 #define fixGuardDepth32 "1"
+#define fixHookXFL "1"
 namespace hook_api {
 struct Rules
 {
@@ -447,6 +449,11 @@ getImportWhitelist(Rules const& rules)
 
 #undef HOOK_API_DEFINITION
 #pragma pop_macro("HOOK_API_DEFINITION")
+
+    // float_mode picks the rounding of the XFL paths, which only exist with
+    // fixHookXFL
+    if (!rules.enabled(fixHookXFL))
+        whitelist.erase("float_mode");
 
     return whitelist;
 }

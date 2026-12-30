@@ -469,6 +469,11 @@ public:
     Expected<uint64_t, HookReturnCode>
     float_root(uint64_t float1, uint32_t n) const;
 
+    // featureHookFloatMode: sets the rounding mode of the XFL arithmetic and
+    // returns the previous one
+    Expected<uint64_t, HookReturnCode>
+    float_mode(uint32_t mode) const;
+
     /// otxn APIs
     uint64_t
     otxn_burden() const;
