@@ -42,10 +42,9 @@ public:
     // It is unclear how the size initially chosen in qalloc.
     static constexpr size_t initialBufferSize = kilobytes(256);
 
-    RawStateTable()
+    explicit RawStateTable(std::size_t bufferSize = initialBufferSize)
         : monotonic_resource_{std::make_unique<
-              boost::container::pmr::monotonic_buffer_resource>(
-              initialBufferSize)}
+              boost::container::pmr::monotonic_buffer_resource>(bufferSize)}
         , items_{monotonic_resource_.get()} {};
 
     RawStateTable(RawStateTable const& rhs)

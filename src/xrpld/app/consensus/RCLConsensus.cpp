@@ -26,6 +26,7 @@
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/LocalTxs.h>
 #include <xrpld/app/ledger/OpenLedger.h>
+#include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/misc/AmendmentTable.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/LoadFeeTrack.h>
@@ -37,6 +38,7 @@
 #include <xrpld/app/misc/ValidatorList.h>
 #include <xrpld/app/tx/detail/Change.h>
 #include <xrpld/consensus/LedgerTiming.h>
+#include <xrpld/ledger/OpenView.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/predicates.h>
 #include <xrpl/basics/random.h>
@@ -341,29 +343,50 @@ RCLConsensus::Adaptor::onClose(
     initialSet->setUnbacked();
 
     // Build SHAMap containing all transactions in our open ledger.
-    // Each transaction is parsed from its serialization when the
-    // iterator is dereferenced -- the dereference happens before the
-    // loop body, so the try must surround `auto const tx = *it;` --
-    // and a transaction that cannot be read back would otherwise
-    // throw here and stop us syncing.
-    for (auto it = initialLedger->txs.begin(), end = initialLedger->txs.end();
-         it != end;
-         ++it)
+    // When backed by an OpenView (the normal case), copy the already
+    // serialized transaction bytes directly instead of deserializing every
+    // STTx and immediately re-serializing it under consensus lock.
+    if (auto const openView =
+            std::dynamic_pointer_cast<OpenView const>(initialLedger))
     {
-        try
+        openView->forEachRawTx(
+            [&](uint256 const& txID,
+                std::shared_ptr<Serializer const> const& txn) {
+                if (!txn)
+                    return;
+                JLOG(j_.trace()) << "Adding open ledger TX " << txID;
+                initialSet->addItem(
+                    SHAMapNodeType::tnTRANSACTION_NM,
+                    make_shamapitem(txID, txn->slice()));
+            });
+    }
+    else
+    {
+        // Each transaction is parsed from its serialization when the
+        // iterator is dereferenced -- the dereference happens before the
+        // loop body, so the try must surround `auto const tx = *it;` --
+        // and a transaction that cannot be read back would otherwise
+        // throw here and stop us syncing.
+        for (auto it = initialLedger->txs.begin(),
+                  end = initialLedger->txs.end();
+             it != end;
+             ++it)
         {
-            auto const tx = *it;
-            JLOG(j_.trace())
-                << "Adding open ledger TX " << tx.first->getTransactionID();
-            Serializer s(2048);
-            tx.first->add(s);
-            initialSet->addItem(
-                SHAMapNodeType::tnTRANSACTION_NM,
-                make_shamapitem(tx.first->getTransactionID(), s.slice()));
-        }
-        catch (std::exception const& ex)
-        {
-            JLOG(j_.warn()) << "Unreadable open ledger tx: " << ex.what();
+            try
+            {
+                auto const tx = *it;
+                JLOG(j_.trace())
+                    << "Adding open ledger TX " << tx.first->getTransactionID();
+                Serializer s(2048);
+                tx.first->add(s);
+                initialSet->addItem(
+                    SHAMapNodeType::tnTRANSACTION_NM,
+                    make_shamapitem(tx.first->getTransactionID(), s.slice()));
+            }
+            catch (std::exception const& ex)
+            {
+                JLOG(j_.warn()) << "Unreadable open ledger tx: " << ex.what();
+            }
         }
     }
 
@@ -662,12 +685,17 @@ RCLConsensus::Adaptor::doAccept(
 
     JLOG(j_.debug()) << "Building canonical tx set: " << retriableTxs.key();
 
+    auto& txMaster = app_.getMasterTransaction();
     for (auto const& item : *result.txns.map_)
     {
         try
         {
-            retriableTxs.insert(
-                std::make_shared<STTx const>(SerialIter{item.slice()}));
+            std::shared_ptr<STTx const> stx;
+            if (auto cached = txMaster.fetch_from_cache(item.key()))
+                stx = cached->getSTransaction();
+            if (!stx)
+                stx = std::make_shared<STTx const>(SerialIter{item.slice()});
+            retriableTxs.insert(stx);
             JLOG(j_.debug()) << "    Tx: " << item.key();
         }
         catch (std::exception const& ex)
@@ -929,12 +957,15 @@ RCLConsensus::Adaptor::buildLCL(
     std::chrono::milliseconds roundTime,
     std::set<TxID>& failedTxs)
 {
+    std::vector<std::shared_ptr<STTx const>> appliedTxs;
+    bool usedReplay = false;
     std::shared_ptr<Ledger> built = [&]() {
         if (auto const replayData = ledgerMaster_.releaseReplay())
         {
             XRPL_ASSERT(
                 replayData->parent()->info().hash == previousLedger.id(),
                 "ripple::RCLConsensus::Adaptor::buildLCL : parent hash match");
+            usedReplay = true;
             return buildLedger(*replayData, tapNONE, app_, j_);
         }
         return buildLedger(
@@ -945,12 +976,14 @@ RCLConsensus::Adaptor::buildLCL(
             app_,
             retriableTxs,
             failedTxs,
-            j_);
+            j_,
+            &appliedTxs);
     }();
 
     // Update fee computations based on accepted txs
     using namespace std::chrono_literals;
-    app_.getTxQ().processClosedLedger(app_, *built, roundTime > 5s);
+    app_.getTxQ().processClosedLedger(
+        app_, *built, roundTime > 5s, usedReplay ? nullptr : &appliedTxs);
 
     // And stash the ledger in the ledger master
     if (ledgerMaster_.storeLedger(built))
@@ -1114,6 +1147,7 @@ RCLConsensus::gotTxSet(NetClock::time_point const& now, RCLTxSet const& txSet)
     {
         std::lock_guard _{mutex_};
         consensus_.gotTxSet(now, txSet);
+        consensus_.checkEstablishOnEvent();
     }
     catch (SHAMapMissingNode const& mn)
     {

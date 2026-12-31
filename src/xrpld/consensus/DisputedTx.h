@@ -141,6 +141,12 @@ public:
     bool
     updateVote(int percentTime, bool proposing, ConsensusParms const& p);
 
+    /** Whether updateVote would change our vote, without changing it.
+     */
+    bool
+    wouldChangeVote(int percentTime, bool proposing, ConsensusParms const& p)
+        const;
+
     //! JSON representation of dispute, used for debugging
     Json::Value
     getJson() const;
@@ -252,9 +258,9 @@ DisputedTx<Tx_t, NodeID_t>::updateVote(
 
     if (newPosition == ourVote_)
     {
-        JLOG(j_.info()) << "No change (" << (ourVote_ ? "YES" : "NO")
-                        << ") : weight " << weight << ", percent "
-                        << percentTime;
+        JLOG(j_.debug()) << "No change (" << (ourVote_ ? "YES" : "NO")
+                         << ") : weight " << weight << ", percent "
+                         << percentTime;
         JLOG(j_.debug()) << Json::Compact{getJson()};
         return false;
     }
@@ -264,6 +270,43 @@ DisputedTx<Tx_t, NodeID_t>::updateVote(
                      << tx_.id();
     JLOG(j_.debug()) << Json::Compact{getJson()};
     return true;
+}
+
+template <class Tx_t, class NodeID_t>
+bool
+DisputedTx<Tx_t, NodeID_t>::wouldChangeVote(
+    int percentTime,
+    bool proposing,
+    ConsensusParms const& p) const
+{
+    if (ourVote_ && (nays_ == 0))
+        return false;
+
+    if (!ourVote_ && (yays_ == 0))
+        return false;
+
+    bool newPosition;
+
+    if (proposing)
+    {
+        int const weight =
+            (yays_ * 100 + (ourVote_ ? 100 : 0)) / (nays_ + yays_ + 1);
+
+        if (percentTime < p.avMID_CONSENSUS_TIME)
+            newPosition = weight > p.avINIT_CONSENSUS_PCT;
+        else if (percentTime < p.avLATE_CONSENSUS_TIME)
+            newPosition = weight > p.avMID_CONSENSUS_PCT;
+        else if (percentTime < p.avSTUCK_CONSENSUS_TIME)
+            newPosition = weight > p.avLATE_CONSENSUS_PCT;
+        else
+            newPosition = weight > p.avSTUCK_CONSENSUS_PCT;
+    }
+    else
+    {
+        newPosition = yays_ > nays_;
+    }
+
+    return newPosition != ourVote_;
 }
 
 template <class Tx_t, class NodeID_t>

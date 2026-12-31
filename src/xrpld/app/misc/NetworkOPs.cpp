@@ -45,6 +45,7 @@
 #include <xrpld/app/misc/detail/AccountTxPaging.h>
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
 #include <xrpld/app/tx/apply.h>
+#include <xrpld/app/tx/applySteps.h>
 #include <xrpld/app/tx/detail/SetManifest.h>  // makeSetManifestTx
 #include <xrpld/consensus/Consensus.h>
 #include <xrpld/consensus/ConsensusParms.h>
@@ -58,6 +59,7 @@
 #include <xrpld/rpc/MPTokenIssuanceID.h>
 #include <xrpld/rpc/ServerHandler.h>
 #include <xrpld/rpc/detail/UDPInfoSub.h>
+#include <xrpl/basics/Number.h>
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/basics/UptimeClock.h>
 #include <xrpl/basics/mulDiv.h>
@@ -82,6 +84,7 @@
 #include <exception>
 
 #include <algorithm>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -757,8 +760,11 @@ private:
     std::array<SubMapType, SubTypes::sLastEntry> mStreamMaps;
 
     ServerFeeSummary mLastFeeSummary;  ///< Guarded by mFeeSummaryMutex_.
-    std::mutex mFeeSummaryMutex_;      ///< Guards mLastFeeSummary only. Kept
-                                       ///< separate from mSubLock to avoid
+    std::atomic<bool> hasServerSubs_{false};
+    std::atomic<bool> hasConsensusSubs_{false};
+    std::atomic<bool> feeChangePending_{false};
+    std::mutex mFeeSummaryMutex_;  ///< Guards mLastFeeSummary only. Kept
+                                   ///< separate from mSubLock to avoid
     ///< lock-ordering hazards with masterMutex.
 
     JobQueue& m_job_queue;
@@ -773,7 +779,7 @@ private:
     std::condition_variable mCond;
     std::mutex mMutex;
     DispatchState mDispatchState = DispatchState::none;
-    std::vector<TransactionStatus> mTransactions;
+    std::deque<TransactionStatus> mTransactions;
 
     StateAccounting accounting_;
 
@@ -1601,18 +1607,40 @@ NetworkOPsImp::transactionBatch()
     if (mDispatchState == DispatchState::running)
         return;
 
-    while (mTransactions.size())
+    if (mTransactions.empty())
     {
-        apply(lock);
+        mDispatchState = DispatchState::none;
+        return;
+    }
+
+    apply(lock);
+
+    if (!mTransactions.empty())
+    {
+        // Yield back to the JobQueue between bounded batches so higher-priority
+        // consensus and peer-fetch jobs are not starved behind a single
+        // jtBATCH.
+        if (m_job_queue.addJob(
+                jtBATCH, "transactionBatch", [this]() { transactionBatch(); }))
+        {
+            mDispatchState = DispatchState::scheduled;
+        }
     }
 }
 
 void
 NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 {
+    constexpr std::size_t maxApplyBatch = 1024;
     std::vector<TransactionStatus> submit_held;
     std::vector<TransactionStatus> transactions;
-    mTransactions.swap(transactions);
+    auto const batchCount = std::min(mTransactions.size(), maxApplyBatch);
+    transactions.reserve(batchCount);
+    for (std::size_t i = 0; i < batchCount; ++i)
+    {
+        transactions.push_back(std::move(mTransactions.front()));
+        mTransactions.pop_front();
+    }
     XRPL_ASSERT(
         !transactions.empty(),
         "ripple::NetworkOPsImp::apply : non-empty transactions");
@@ -1625,6 +1653,34 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
     batchLock.unlock();
 
     {
+        // Pre-run stateless preflight (including signature/local validity cache
+        // warm-up) OUTSIDE masterLock, ledgerLock, and
+        // OpenLedger::modify_mutex_ so cryptographic & structural checks do not
+        // serialize RPC/P2P submit. TxQ::apply reuses these results when the
+        // rules and flags still match.
+        Rules const snapRules = app_.openLedger().currentRules();
+        bool const fixCanonicalize = snapRules.enabled(fixSTAmountCanonicalize);
+        bool const fixUnivNumber = snapRules.enabled(fixUniversalNumber);
+        std::vector<std::optional<PreflightResult>> preflights(
+            transactions.size());
+        for (std::size_t idx = 0; idx < transactions.size(); ++idx)
+        {
+            auto const& e = transactions[idx];
+            ApplyFlags flags = tapNONE;
+            if (e.admin)
+                flags |= tapUNLIMITED;
+            if (e.failType == FailHard::yes)
+                flags |= tapFAIL_HARD;
+            STAmountSO stAmountSO{fixCanonicalize};
+            NumberSO stNumberSO{fixUnivNumber};
+            preflights[idx].emplace(preflight(
+                app_,
+                snapRules,
+                *e.transaction->getSTransaction(),
+                flags,
+                m_journal));
+        }
+
         std::unique_lock masterLock{app_.getMasterMutex(), std::defer_lock};
         bool changed = false;
         {
@@ -1633,8 +1689,9 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
             std::lock(masterLock, ledgerLock);
 
             app_.openLedger().modify([&](OpenView& view, beast::Journal j) {
-                for (TransactionStatus& e : transactions)
+                for (std::size_t idx = 0; idx < transactions.size(); ++idx)
                 {
+                    TransactionStatus& e = transactions[idx];
                     // we check before adding to the batch
                     ApplyFlags flags = tapNONE;
                     if (e.admin)
@@ -1643,8 +1700,15 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                     if (e.failType == FailHard::yes)
                         flags |= tapFAIL_HARD;
 
+                    PreflightResult const* pfPtr =
+                        preflights[idx] ? &(*preflights[idx]) : nullptr;
                     auto const result = app_.getTxQ().apply(
-                        app_, view, e.transaction->getSTransaction(), flags, j);
+                        app_,
+                        view,
+                        e.transaction->getSTransaction(),
+                        flags,
+                        j,
+                        pfPtr);
                     e.result = result.ter;
                     e.applied = result.applied;
                     changed = changed || result.applied;
@@ -1658,6 +1722,16 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
         std::optional<LedgerIndex> validatedLedgerIndex;
         if (auto const l = m_ledgerMaster.getValidatedLedger())
             validatedLedgerIndex = l->info().seq;
+
+        struct PendingRelay
+        {
+            uint256 id;
+            std::shared_ptr<STTx const> stx;
+            std::set<Peer::id_t> toSkip;
+            bool deferred;
+        };
+        std::vector<PendingRelay> pendingRelays;
+        pendingRelays.reserve(transactions.size());
 
         auto newOL = app_.openLedger().current();
         for (TransactionStatus& e : transactions)
@@ -1718,7 +1792,7 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
             else if (e.result == tefPAST_SEQ)
             {
                 // duplicate or conflict
-                JLOG(m_journal.info()) << "Transaction is obsolete";
+                JLOG(m_journal.debug()) << "Transaction is obsolete";
                 e.transaction->setStatus(OBSOLETE);
             }
             else if (e.result == terQUEUED)
@@ -1779,28 +1853,16 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 
                 if (toSkip && !isEmitted)
                 {
-                    protocol::TMTransaction tx;
-                    Serializer s;
-
-                    e.transaction->getSTransaction()->add(s);
-                    tx.set_rawtransaction(s.data(), s.size());
-                    tx.set_status(protocol::tsCURRENT);
-                    tx.set_receivetimestamp(
-                        app_.timeKeeper().now().time_since_epoch().count());
-                    tx.set_deferred(e.result == terQUEUED);
-                    // FIXME: This should be when we received it
-                    app_.overlay().relay(e.transaction->getID(), tx, *toSkip);
-
-                    // Also fan it out over the UDP Superhighway, if enabled.
-                    // shouldRelay() above ensures we do this at most once.
-                    app_.overlay().publishTxXUSH(
-                        s.slice(), e.transaction->getID());
-
+                    pendingRelays.push_back(PendingRelay{
+                        e.transaction->getID(),
+                        e.transaction->getSTransaction(),
+                        std::move(*toSkip),
+                        e.result == terQUEUED});
                     e.transaction->setBroadcast();
                 }
             }
 
-            if (validatedLedgerIndex)
+            if (e.local && validatedLedgerIndex)
             {
                 auto [fee, accountSeq, availableSeq] =
                     app_.getTxQ().getTxRequiredFeeAndSeq(
@@ -1808,6 +1870,37 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                 e.transaction->setCurrentLedgerState(
                     *validatedLedgerIndex, fee, accountSeq, availableSeq);
             }
+        }
+        newOL.reset();
+        masterLock.unlock();
+
+        if (!pendingRelays.empty())
+        {
+            // Dispatch P2P relay serialization off the single-threaded apply
+            // critical section so the next batch and waiting RPC callers can
+            // proceed immediately.
+            auto relays = std::make_shared<std::vector<PendingRelay>>(
+                std::move(pendingRelays));
+            m_job_queue.addJob(
+                jtBATCH,
+                "relayTransactionBatch",
+                [this, relays = std::move(relays)]() {
+                    auto const nowTs =
+                        app_.timeKeeper().now().time_since_epoch().count();
+                    for (auto const& pr : *relays)
+                    {
+                        protocol::TMTransaction tx;
+                        Serializer s;
+
+                        pr.stx->add(s);
+                        tx.set_rawtransaction(s.data(), s.size());
+                        tx.set_status(protocol::tsCURRENT);
+                        tx.set_receivetimestamp(nowTs);
+                        tx.set_deferred(pr.deferred);
+                        app_.overlay().relay(pr.id, tx, pr.toSkip);
+                        app_.overlay().publishTxXUSH(s.slice(), pr.id);
+                    }
+                });
         }
     }
 
@@ -1818,11 +1911,8 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
 
     if (!submit_held.empty())
     {
-        if (mTransactions.empty())
-            mTransactions.swap(submit_held);
-        else
-            for (auto& e : submit_held)
-                mTransactions.push_back(std::move(e));
+        for (auto& e : submit_held)
+            mTransactions.push_back(std::move(e));
     }
 
     mCond.notify_all();
@@ -2495,6 +2585,10 @@ trunc32(std::uint64_t v)
 void
 NetworkOPsImp::pubServer()
 {
+    // Clear coalescing flag before taking mSubLock so any fee change arriving
+    // during fan-out can schedule one follow-up job.
+    feeChangePending_.store(false, std::memory_order_release);
+
     // VFALCO TODO Don't hold the lock across calls to send...make a copy of the
     //             list into a local array while holding the lock then release
     //             the lock and call send on everyone.
@@ -2560,6 +2654,8 @@ NetworkOPsImp::pubServer()
                 i = mStreamMaps[sServer].erase(i);
             }
         }
+        hasServerSubs_.store(
+            !mStreamMaps[sServer].empty(), std::memory_order_relaxed);
     }
 }
 
@@ -2587,6 +2683,7 @@ NetworkOPsImp::pubConsensus(ConsensusPhase phase)
                 i = streamMap.erase(i);
             }
         }
+        hasConsensusSubs_.store(!streamMap.empty(), std::memory_order_relaxed);
     }
 }
 
@@ -3312,10 +3409,21 @@ NetworkOPsImp::pubProposedTransaction(
     if (hook::isEmittedTxn(*transaction))
         return;
 
-    MultiApiJson jvObj =
-        transJson(transaction, result, false, ledger, std::nullopt);
-
+    bool hasRT = false;
+    bool hasRTAcct = false;
     {
+        std::lock_guard sl(mSubLock);
+        hasRT = !mStreamMaps[sRTTransactions].empty();
+        hasRTAcct = !mSubRTAccount.empty();
+    }
+    if (!hasRT && !hasRTAcct)
+        return;
+
+    if (hasRT)
+    {
+        MultiApiJson jvObj =
+            transJson(transaction, result, false, ledger, std::nullopt);
+
         std::lock_guard sl(mSubLock);
 
         auto it = mStreamMaps[sRTTransactions].begin();
@@ -3337,7 +3445,8 @@ NetworkOPsImp::pubProposedTransaction(
         }
     }
 
-    pubProposedAccountTransaction(ledger, transaction, result);
+    if (hasRTAcct)
+        pubProposedAccountTransaction(ledger, transaction, result);
 }
 
 void
@@ -3346,18 +3455,8 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
     // Ledgers are published only when they acquire sufficient validations
     // Holes are filled across connection loss or other catastrophe
 
-    std::shared_ptr<AcceptedLedger> alpAccepted =
-        app_.getAcceptedLedgerCache().fetch(lpAccepted->info().hash);
-    if (!alpAccepted)
-    {
-        alpAccepted = std::make_shared<AcceptedLedger>(lpAccepted, app_);
-        app_.getAcceptedLedgerCache().canonicalize_replace_client(
-            lpAccepted->info().hash, alpAccepted);
-    }
-
-    XRPL_ASSERT(
-        alpAccepted->getLedger().get() == lpAccepted.get(),
-        "ripple::NetworkOPsImp::pubLedger : accepted input");
+    bool const hasBookListeners = app_.getOrderBookDB().hasListeners();
+    bool needTxPublish = false;
 
     {
         JLOG(m_journal.debug())
@@ -3365,6 +3464,12 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
             << lpAccepted->info().hash;
 
         std::lock_guard sl(mSubLock);
+
+        needTxPublish = hasBookListeners ||
+            !mStreamMaps[sTransactions].empty() ||
+            !mStreamMaps[sRTTransactions].empty() || !mSubAccount.empty() ||
+            !mSubRTAccount.empty() || !mSubAccountHistory.empty() ||
+            bool(m_journal.trace());
 
         if (!mStreamMaps[sLedger].empty())
         {
@@ -3384,7 +3489,21 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
             jvObj[jss::reserve_inc] =
                 lpAccepted->fees().increment.jsonClipped();
 
-            jvObj[jss::txn_count] = Json::UInt(alpAccepted->size());
+            std::size_t txCount = 0;
+            if (auto const* ledger =
+                    dynamic_cast<Ledger const*>(lpAccepted.get()))
+            {
+                ledger->txMap().visitLeaves(
+                    [&txCount](boost::intrusive_ptr<SHAMapItem const> const&) {
+                        ++txCount;
+                    });
+            }
+            else
+            {
+                txCount = std::distance(
+                    lpAccepted->txs.begin(), lpAccepted->txs.end());
+            }
+            jvObj[jss::txn_count] = Json::UInt(txCount);
 
             if (mMode >= OperatingMode::SYNCING)
             {
@@ -3437,14 +3556,31 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
                         auto& subInfo = inner.second;
                         if (subInfo.index_->separationLedgerSeq_ == 0)
                         {
-                            subAccountHistoryStart(
-                                alpAccepted->getLedger(), subInfo);
+                            subAccountHistoryStart(lpAccepted, subInfo);
                         }
                     }
                 }
             }
         }
     }
+
+    if (!needTxPublish)
+        return;
+
+    bool const needJson = bool(m_journal.trace());
+    std::shared_ptr<AcceptedLedger> alpAccepted =
+        app_.getAcceptedLedgerCache().fetch(lpAccepted->info().hash);
+    if (!alpAccepted)
+    {
+        alpAccepted =
+            std::make_shared<AcceptedLedger>(lpAccepted, app_, needJson);
+        app_.getAcceptedLedgerCache().canonicalize_replace_client(
+            lpAccepted->info().hash, alpAccepted);
+    }
+
+    XRPL_ASSERT(
+        alpAccepted->getLedger().get() == lpAccepted.get(),
+        "ripple::NetworkOPsImp::pubLedger : accepted input");
 
     // Don't lock since pubAcceptedTransaction is locking.
     for (auto const& accTx : *alpAccepted)
@@ -3458,16 +3594,16 @@ NetworkOPsImp::pubLedger(std::shared_ptr<ReadView const> const& lpAccepted)
 void
 NetworkOPsImp::reportFeeChange()
 {
+    if (!hasServerSubs_.load(std::memory_order_relaxed))
+        return;
+
+    auto const cur = app_.openLedger().current();
     ServerFeeSummary f{
-        app_.openLedger().current()->fees().base,
-        app_.getTxQ().getMetrics(*app_.openLedger().current()),
-        app_.getFeeTrack()};
+        cur->fees().base, app_.getTxQ().getMetrics(*cur), app_.getFeeTrack()};
 
     // Guard mLastFeeSummary under mFeeSummaryMutex_ to prevent concurrent
     // threads from simultaneously passing the check and queuing duplicate
     // jtCLIENT_FEE_CHANGE jobs (data race fix).
-    // Also fixes the no-subscriber case where mLastFeeSummary was
-    // never updated by pubServer(), causing endless job queuing.
     // mFeeSummaryMutex_ is used instead of mSubLock to avoid a
     // lock-ordering hazard: reportFeeChange() is called with masterMutex
     // held, and pubServer() holds mSubLock across the subscriber fan-out.
@@ -3476,15 +3612,25 @@ NetworkOPsImp::reportFeeChange()
     else
         return;
 
-    m_job_queue.addJob(
-        jtCLIENT_FEE_CHANGE, "reportFeeChange->pubServer", [this]() {
-            pubServer();
-        });
+    // Coalesce bursts so at most one jtCLIENT_FEE_CHANGE job is queued.
+    if (feeChangePending_.exchange(true, std::memory_order_acq_rel))
+        return;
+
+    if (!m_job_queue.addJob(
+            jtCLIENT_FEE_CHANGE, "reportFeeChange->pubServer", [this]() {
+                pubServer();
+            }))
+    {
+        feeChangePending_.store(false, std::memory_order_release);
+    }
 }
 
 void
 NetworkOPsImp::reportConsensusStateChange(ConsensusPhase phase)
 {
+    if (!hasConsensusSubs_.load(std::memory_order_relaxed))
+        return;
+
     m_job_queue.addJob(
         jtCLIENT_CONSENSUS,
         "reportConsensusStateChange->pubConsensus",
@@ -4537,6 +4683,8 @@ NetworkOPsImp::subServer(
                     .emplace(isrListener->getSeq(), isrListener)
                     .second;
         isFirstSubscriber = added && mStreamMaps[sServer].size() == 1;
+        hasServerSubs_.store(
+            !mStreamMaps[sServer].empty(), std::memory_order_relaxed);
     }
     if (isFirstSubscriber)
     {
@@ -4556,7 +4704,10 @@ bool
 NetworkOPsImp::unsubServer(std::uint64_t uSeq)
 {
     std::lock_guard sl(mSubLock);
-    return mStreamMaps[sServer].erase(uSeq);
+    bool const erased = mStreamMaps[sServer].erase(uSeq);
+    hasServerSubs_.store(
+        !mStreamMaps[sServer].empty(), std::memory_order_relaxed);
+    return erased;
 }
 
 // <-- bool: true=added, false=already there
@@ -4648,9 +4799,12 @@ bool
 NetworkOPsImp::subConsensus(InfoSub::ref isrListener)
 {
     std::lock_guard sl(mSubLock);
-    return mStreamMaps[sConsensusPhase]
-        .emplace(isrListener->getSeq(), isrListener)
-        .second;
+    bool const added = mStreamMaps[sConsensusPhase]
+                           .emplace(isrListener->getSeq(), isrListener)
+                           .second;
+    hasConsensusSubs_.store(
+        !mStreamMaps[sConsensusPhase].empty(), std::memory_order_relaxed);
+    return added;
 }
 
 // <-- bool: true=erased, false=was not there
@@ -4658,7 +4812,10 @@ bool
 NetworkOPsImp::unsubConsensus(std::uint64_t uSeq)
 {
     std::lock_guard sl(mSubLock);
-    return mStreamMaps[sConsensusPhase].erase(uSeq);
+    bool const erased = mStreamMaps[sConsensusPhase].erase(uSeq);
+    hasConsensusSubs_.store(
+        !mStreamMaps[sConsensusPhase].empty(), std::memory_order_relaxed);
+    return erased;
 }
 
 InfoSub::pointer

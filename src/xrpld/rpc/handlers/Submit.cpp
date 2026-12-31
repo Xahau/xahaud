@@ -110,7 +110,7 @@ doSubmit(RPC::JsonContext& context)
 
     context.loadType = Resource::feeMediumBurdenRPC;
 
-    auto const view = context.app.openLedger().current();
+    Rules const openRules = context.app.openLedger().currentRules();
 
     bool const isJsonTx =
         context.params.isMember(jss::tx) && context.params.isMember(jss::sig);
@@ -127,14 +127,14 @@ doSubmit(RPC::JsonContext& context)
     // network to honour, so without the amendment the submitter is told their
     // transaction is unsigned, which reads as their mistake. It isn't -- the
     // feature is not live yet -- so say so before touching the payload at all.
-    if (isJsonTx && !view->rules().enabled(featureJsonTx))
+    if (isJsonTx && !openRules.enabled(featureJsonTx))
         return RPC::make_error(
             rpcNOT_ENABLED,
             "The JsonTx amendment is not enabled on this network. "
             "Plaintext-JSON submission will work once it activates; nothing "
             "is wrong with this request.");
 
-    if (hasManifest && !view->rules().enabled(featureOnChainManifests))
+    if (hasManifest && !openRules.enabled(featureOnChainManifests))
         return RPC::make_error(
             rpcNOT_ENABLED,
             "The OnChainManifests amendment is not enabled on this "
@@ -190,6 +190,7 @@ doSubmit(RPC::JsonContext& context)
         if (!raw || raw->empty())
             return rpcError(rpcINVALID_PARAMS);
 
+        auto const view = context.app.openLedger().current();
         auto const hex = makeSetManifestTx(
             makeSlice(*raw),
             context.app.config().NETWORK_ID,
@@ -332,7 +333,7 @@ doSubmit(RPC::JsonContext& context)
         auto [validity, reason] = checkValidity(
             context.app.getHashRouter(),
             *stTx,
-            context.ledgerMaster.getCurrentLedger()->rules(),
+            openRules,
             context.app.config());
         if (validity != Validity::Valid)
         {

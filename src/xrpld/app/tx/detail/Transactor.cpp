@@ -1183,9 +1183,42 @@ Transactor::checkSingleSign(PreclaimContext const& ctx)
     XRPL_ASSERT(
         (ctx.flags & tapDRY_RUN) || !pkSigner.empty(),
         "ripple::Transactor::checkSingleSign : non-empty signer or simulation");
-    auto const idSigner = pkSigner.empty()
-        ? idAccount
-        : calcAccountID(PublicKey(makeSlice(pkSigner)));
+    AccountID idSigner;
+    if (pkSigner.empty())
+    {
+        idSigner = idAccount;
+    }
+    else if (pkSigner.size() == 33)
+    {
+        struct PkCacheEntry
+        {
+            bool valid = false;
+            std::array<unsigned char, 33> key{};
+            AccountID id{};
+        };
+        static thread_local std::array<PkCacheEntry, 4096> pkCache{};
+        std::size_t const slot = ((static_cast<std::size_t>(pkSigner[1]) << 4) ^
+                                  (static_cast<std::size_t>(pkSigner[2]) << 8) ^
+                                  static_cast<std::size_t>(pkSigner[32])) &
+            4095u;
+        auto& entry = pkCache[slot];
+        if (entry.valid &&
+            std::memcmp(entry.key.data(), pkSigner.data(), 33) == 0)
+        {
+            idSigner = entry.id;
+        }
+        else
+        {
+            idSigner = calcAccountID(PublicKey(makeSlice(pkSigner)));
+            std::memcpy(entry.key.data(), pkSigner.data(), 33);
+            entry.id = idSigner;
+            entry.valid = true;
+        }
+    }
+    else
+    {
+        idSigner = calcAccountID(PublicKey(makeSlice(pkSigner)));
+    }
     bool const isMasterDisabled = sleAccount->isFlag(lsfDisableMaster);
 
     if (ctx.view.rules().enabled(fixMasterKeyAsRegularKey))
@@ -1723,22 +1756,26 @@ Transactor::executeHookChain(
             // LCOV_EXCL_STOP
         }
 
+        auto const& cachedDef = hook::hookDefCache().get(hookHash, hookDef);
+
         std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
             ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
             : std::nullopt;
 
         // check if the hook can fire
-        uint256 hookOn = hook::getHookOn(
-            hookObj, hookDef, isOutgoing ? sfHookOnOutgoing : sfHookOnIncoming);
+        uint256 hookOn =
+            hook::HookDefCache::resolveHookOn(hookObj, cachedDef, isOutgoing);
 
         if (!hook::canHook(ctx_.tx, hookOn, hookName))
             continue;  // skip if it can't
 
-        uint256 hookCanEmit = hook::getHookCanEmit(hookObj, hookDef);
+        uint256 hookCanEmit = hookObj.isFieldPresent(sfHookCanEmit)
+            ? hookObj.getFieldH256(sfHookCanEmit)
+            : cachedDef.hookCanEmit;
 
         uint32_t flags =
             (hookObj.isFieldPresent(sfFlags) ? hookObj.getFieldU32(sfFlags)
-                                             : hookDef->getFieldU32(sfFlags));
+                                             : cachedDef.flags);
 
         JLOG(j_.trace()) << "HookChainExecution: " << hookHash
                          << " strong:" << strong
@@ -1748,23 +1785,37 @@ Transactor::executeHookChain(
         if (!strong && !(flags & hsfCOLLECT))
             continue;
 
-        // fetch the namespace either from the hook object of, if absent,
-        // the hook def
+        // fetch the namespace either from the hook object or, if absent,
+        // the cached hook def
         uint256 const& ns =
             (hookObj.isFieldPresent(sfHookNamespace)
                  ? hookObj.getFieldH256(sfHookNamespace)
-                 : hookDef->getFieldH256(sfHookNamespace));
+                 : cachedDef.hookNamespace);
 
-        // gather parameters
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>> parameters;
-        if (hook::gatherHookParameters(hookDef, hookObj, parameters, j_))
+        // gather parameters (zero-copy fast path when hookObj has no overrides)
+        if (!cachedDef.hasParametersField)
         {
+            JLOG(j_.fatal())
+                << "HookError[]: Failure: hook def missing parameters (send)";
             JLOG(j_.warn())
                 << "HookError[]: Failure: gatherHookParameters failed)";
             return tecINTERNAL;
         }
+        std::map<std::vector<uint8_t>, std::vector<uint8_t>> customParameters;
+        std::map<std::vector<uint8_t>, std::vector<uint8_t>> const* paramsPtr =
+            &cachedDef.defaultParams;
+        if (hookObj.isFieldPresent(sfHookParameters))
+        {
+            customParameters = cachedDef.defaultParams;
+            for (auto const& p : hookObj.getFieldArray(sfHookParameters))
+            {
+                customParameters[p.getFieldVL(sfHookParameterName)] =
+                    p.getFieldVL(sfHookParameterValue);
+            }
+            paramsPtr = &customParameters;
+        }
 
-        bool hasCallback = hookDef->isFieldPresent(sfHookCallbackFee);
+        bool hasCallback = cachedDef.hasCallback;
 
         // A weakly executed hook cannot reject the transaction,
         // so nothing downstream looks at how it exited, and whatever it wrote
@@ -1779,12 +1830,12 @@ Transactor::executeHookChain(
         try
         {
             results.push_back(hook::apply(
-                hookDef->getFieldH256(sfHookSetTxnID),
+                cachedDef.hookSetTxnID,
                 hookHash,
                 hookCanEmit,
                 ns,
-                hookDef->getFieldVL(sfCreateCode),
-                parameters,
+                cachedDef.wasm,
+                *paramsPtr,
                 hookParamOverrides,
                 stateMap,
                 ctx_,
@@ -2471,7 +2522,7 @@ Transactor::operator()()
         }
 
         // write state if all chains executed successfully
-        if (isTesSuccess(result))
+        if (isTesSuccess(result) && !stateMap.empty())
         {
             std::set<AccountID> written;
             TER const finalizeResult = hook::finalizeHookState(
@@ -2688,63 +2739,82 @@ Transactor::finishApply(
 
     if (applied && view().rules().enabled(featureBalanceRewards))
     {
-        TxMeta metaRaw = ctx_.generateProvisionalMeta();
-        metaRaw.setResult(result, 0);
-        STObject const meta = metaRaw.getAsObject();
-
-        uint32_t lgrCur = view().seq();
-
-        bool const hasIOURewardClaim =
-            view().rules().enabled(featureIOURewardClaim);
-
-        // iterate all affected balances
-        for (auto const& node : meta.getFieldArray(sfAffectedNodes))
+        if (view().rules().enabled(fixProvisionalDoubleThreading))
         {
-            SField const& metaType = node.getFName();
-            uint16_t nodeType = node.getFieldU16(sfLedgerEntryType);
+            uint32_t const lgrCur = view().seq();
+            bool const hasIOURewardClaim =
+                view().rules().enabled(featureIOURewardClaim);
+            bool const has20261005 = view().rules().enabled(fix20261005);
 
-            // we only care about ltACCOUNT_ROOT and ltRIPPLE_STATE objects
-            // being modified or created
-            if ((nodeType != ltACCOUNT_ROOT && nodeType != ltRIPPLE_STATE) ||
-                metaType == sfDeletedNode)
-                continue;
-
-            // ltRippleState
-            if (nodeType == ltRIPPLE_STATE)
+            struct AcctBalMod
             {
-                if (!hasIOURewardClaim)
-                    continue;
+                uint256 key;
+                std::uint64_t bal;
+            };
+            struct LineBalMod
+            {
+                uint256 key;
+                STAmount bal;
+            };
+            std::vector<AcctBalMod> acctMods;
+            std::vector<LineBalMod> lineMods;
 
-                if (!node.isFieldPresent(sfPreviousFields) ||
-                    !node.isFieldPresent(sfLedgerIndex))
-                    continue;
-                auto sle = view().peek(
-                    Keylet{ltRIPPLE_STATE, node.getFieldH256(sfLedgerIndex)});
+            ctx_.visit([&](uint256 const& key,
+                           bool isDelete,
+                           std::shared_ptr<SLE const> const& before,
+                           std::shared_ptr<SLE const> const& after) {
+                if (isDelete || !before || !after)
+                    return;
+                auto const nodeType = after->getType();
+                if (nodeType == ltACCOUNT_ROOT)
+                {
+                    if (!after->isFieldPresent(sfRewardLgrFirst) ||
+                        !after->isFieldPresent(sfRewardLgrLast) ||
+                        !after->isFieldPresent(sfRewardAccumulator))
+                        return;
+                    if (!before->isFieldPresent(sfBalance))
+                        return;
+                    auto const prevBal = before->getFieldAmount(sfBalance);
+                    if (after->isFieldPresent(sfBalance) &&
+                        after->getFieldAmount(sfBalance) == prevBal)
+                        return;
+                    acctMods.push_back(
+                        {key,
+                         static_cast<std::uint64_t>(
+                             prevBal.xrp().drops() / 1'000'000)});
+                }
+                else if (nodeType == ltRIPPLE_STATE && hasIOURewardClaim)
+                {
+                    if (!after->isFieldPresent(sfLowReward) &&
+                        !after->isFieldPresent(sfHighReward))
+                        return;
+                    if (!before->isFieldPresent(sfBalance))
+                        return;
+                    auto const prevBal = before->getFieldAmount(sfBalance);
+                    if (prevBal.native())
+                        return;
+                    if (after->isFieldPresent(sfBalance) &&
+                        after->getFieldAmount(sfBalance) == prevBal)
+                        return;
+                    lineMods.push_back({key, prevBal});
+                }
+            });
+
+            for (auto const& m : lineMods)
+            {
+                auto sle = view().peek(Keylet{ltRIPPLE_STATE, m.key});
                 if (!sle)
                     continue;
-                STObject& previousFields = (const_cast<STObject&>(node))
-                                               .getField(sfPreviousFields)
-                                               .downcast<STObject>();
-                if (!previousFields.isFieldPresent(sfBalance))
-                    continue;
-
-                auto balance = previousFields.getFieldAmount(sfBalance);
-
-                if (balance.native())
-                    continue;
-
                 SField const* sfRewardFields[] = {&sfLowReward, &sfHighReward};
                 for (auto const* sfRewardFieldPtr : sfRewardFields)
                 {
                     auto const& sfRewardField = *sfRewardFieldPtr;
-
                     if (!sle->isFieldPresent(sfRewardField))
                         continue;
 
-                    auto balance_ = balance;
+                    auto balance_ = m.bal;
                     if (sfRewardField == sfHighReward)
                         balance_.negate();
-
                     if (balance_.negative())
                         balance_.clear();
 
@@ -2752,16 +2822,12 @@ Transactor::finishApply(
                     uint32_t lgrLast = reward.getFieldU32(sfRewardLgrLast);
                     uint32_t lgrElapsed = lgrCur - lgrLast;
 
-                    // update even in cases such as overflow or underflow.
                     reward.setFieldU32(sfRewardLgrLast, lgrCur);
-
-                    // overflow safety
                     if (lgrElapsed > lgrCur || lgrElapsed == 0)
                         continue;
 
                     auto accum =
                         reward.getFieldAmount(sfTrustLineRewardAccumulator);
-
                     STAmount accumNew;
                     try
                     {
@@ -2772,90 +2838,232 @@ Transactor::finishApply(
                     }
                     catch (std::exception const&)
                     {
-                        // Overflow detected, skip this reward calculation
                         continue;
                     }
-
-                    // check for overflow(<) and underflow(=)
                     if (accumNew <= accum)
                         continue;
-
                     reward.setFieldAmount(
                         sfTrustLineRewardAccumulator, accumNew);
                 }
+                view().update(sle);
+            }
+
+            for (auto const& m : acctMods)
+            {
+                if (!has20261005 && m.bal == 0)
+                    continue;
+
+                auto sle = view().peek(Keylet{ltACCOUNT_ROOT, m.key});
+                if (!sle)
+                    continue;
+                if (!sle->isFieldPresent(sfRewardLgrFirst) ||
+                    !sle->isFieldPresent(sfRewardLgrLast) ||
+                    !sle->isFieldPresent(sfRewardAccumulator))
+                    continue;
+
+                uint32_t lgrLast = sle->getFieldU32(sfRewardLgrLast);
+                uint32_t lgrElapsed = lgrCur - lgrLast;
+                if (lgrElapsed > lgrCur || lgrElapsed == 0)
+                {
+                    if (has20261005)
+                    {
+                        sle->setFieldU32(sfRewardLgrLast, lgrCur);
+                        view().update(sle);
+                    }
+                    continue;
+                }
+
+                uint64_t accum = sle->getFieldU64(sfRewardAccumulator);
+                uint64_t accumNew = accum + m.bal * ((uint64_t)lgrElapsed);
+                if (accumNew < accum)
+                {
+                    if (has20261005)
+                    {
+                        sle->setFieldU32(sfRewardLgrLast, lgrCur);
+                        view().update(sle);
+                    }
+                    continue;
+                }
+
+                sle->setFieldU64(sfRewardAccumulator, accumNew);
+                sle->setFieldU32(sfRewardLgrLast, lgrCur);
+                view().update(sle);
+            }
+        }
+        else
+        {
+            TxMeta metaRaw = ctx_.generateProvisionalMeta();
+            metaRaw.setResult(result, 0);
+            STObject const meta = metaRaw.getAsObject();
+
+            uint32_t lgrCur = view().seq();
+
+            bool const hasIOURewardClaim =
+                view().rules().enabled(featureIOURewardClaim);
+
+            // iterate all affected balances
+            for (auto const& node : meta.getFieldArray(sfAffectedNodes))
+            {
+                SField const& metaType = node.getFName();
+                uint16_t nodeType = node.getFieldU16(sfLedgerEntryType);
+
+                // we only care about ltACCOUNT_ROOT and ltRIPPLE_STATE objects
+                // being modified or created
+                if ((nodeType != ltACCOUNT_ROOT &&
+                     nodeType != ltRIPPLE_STATE) ||
+                    metaType == sfDeletedNode)
+                    continue;
+
+                // ltRippleState
+                if (nodeType == ltRIPPLE_STATE)
+                {
+                    if (!hasIOURewardClaim)
+                        continue;
+
+                    if (!node.isFieldPresent(sfPreviousFields) ||
+                        !node.isFieldPresent(sfLedgerIndex))
+                        continue;
+                    auto sle = view().peek(Keylet{
+                        ltRIPPLE_STATE, node.getFieldH256(sfLedgerIndex)});
+                    if (!sle)
+                        continue;
+                    STObject& previousFields = (const_cast<STObject&>(node))
+                                                   .getField(sfPreviousFields)
+                                                   .downcast<STObject>();
+                    if (!previousFields.isFieldPresent(sfBalance))
+                        continue;
+
+                    auto balance = previousFields.getFieldAmount(sfBalance);
+
+                    if (balance.native())
+                        continue;
+
+                    SField const* sfRewardFields[] = {
+                        &sfLowReward, &sfHighReward};
+                    for (auto const* sfRewardFieldPtr : sfRewardFields)
+                    {
+                        auto const& sfRewardField = *sfRewardFieldPtr;
+
+                        if (!sle->isFieldPresent(sfRewardField))
+                            continue;
+
+                        auto balance_ = balance;
+                        if (sfRewardField == sfHighReward)
+                            balance_.negate();
+
+                        if (balance_.negative())
+                            balance_.clear();
+
+                        auto& reward = sle->peekFieldObject(sfRewardField);
+                        uint32_t lgrLast = reward.getFieldU32(sfRewardLgrLast);
+                        uint32_t lgrElapsed = lgrCur - lgrLast;
+
+                        // update even in cases such as overflow or underflow.
+                        reward.setFieldU32(sfRewardLgrLast, lgrCur);
+
+                        // overflow safety
+                        if (lgrElapsed > lgrCur || lgrElapsed == 0)
+                            continue;
+
+                        auto accum =
+                            reward.getFieldAmount(sfTrustLineRewardAccumulator);
+
+                        STAmount accumNew;
+                        try
+                        {
+                            accumNew = accum +
+                                multiply(balance_,
+                                         STAmount(((uint64_t)lgrElapsed)),
+                                         balance_.issue());
+                        }
+                        catch (std::exception const&)
+                        {
+                            // Overflow detected, skip this reward calculation
+                            continue;
+                        }
+
+                        // check for overflow(<) and underflow(=)
+                        if (accumNew <= accum)
+                            continue;
+
+                        reward.setFieldAmount(
+                            sfTrustLineRewardAccumulator, accumNew);
+                    }
+
+                    view().update(sle);
+                    continue;
+                }
+
+                // ltAccountRoot
+                if (!node.isFieldPresent(sfPreviousFields) ||
+                    !node.isFieldPresent(sfLedgerIndex))
+                    continue;
+
+                auto sle = view().peek(
+                    Keylet{ltACCOUNT_ROOT, node.getFieldH256(sfLedgerIndex)});
+
+                if (!sle)
+                    continue;
+
+                if (!sle->isFieldPresent(sfRewardLgrFirst) ||
+                    !sle->isFieldPresent(sfRewardLgrLast) ||
+                    !sle->isFieldPresent(sfRewardAccumulator))
+                    continue;
+
+                STObject& finalFields = (const_cast<STObject&>(node))
+                                            .getField(sfPreviousFields)
+                                            .downcast<STObject>();
+
+                if (!finalFields.isFieldPresent(sfBalance))
+                    continue;
+
+                bool const has20261005 = view().rules().enabled(fix20261005);
+
+                uint64_t bal =
+                    finalFields.getFieldAmount(sfBalance).xrp().drops() /
+                    1'000'000;
+
+                if (!has20261005 && bal == 0)
+                    continue;
+
+                uint32_t lgrLast = sle->getFieldU32(sfRewardLgrLast);
+
+                uint32_t lgrElapsed = lgrCur - lgrLast;
+
+                // overflow safety
+                if (lgrElapsed > lgrCur || lgrElapsed == 0)
+                {
+                    if (has20261005)
+                    {
+                        sle->setFieldU32(sfRewardLgrLast, lgrCur);
+                        view().update(sle);
+                    }
+                    continue;
+                }
+
+                uint64_t accum = sle->getFieldU64(sfRewardAccumulator);
+
+                // When bal == 0 there is no accumulator contribution to add,
+                // but the marker must still advance (handled below) so the
+                // stale span cannot be reused. accumNew == accum in that case.
+                uint64_t accumNew = accum + bal * ((uint64_t)lgrElapsed);
+
+                // check for overflow
+                if (accumNew < accum)
+                {
+                    if (has20261005)
+                    {
+                        sle->setFieldU32(sfRewardLgrLast, lgrCur);
+                        view().update(sle);
+                    }
+                    continue;
+                }
+
+                sle->setFieldU64(sfRewardAccumulator, accumNew);
+                sle->setFieldU32(sfRewardLgrLast, lgrCur);
 
                 view().update(sle);
-                continue;
             }
-
-            // ltAccountRoot
-            if (!node.isFieldPresent(sfPreviousFields) ||
-                !node.isFieldPresent(sfLedgerIndex))
-                continue;
-
-            auto sle = view().peek(
-                Keylet{ltACCOUNT_ROOT, node.getFieldH256(sfLedgerIndex)});
-
-            if (!sle)
-                continue;
-
-            if (!sle->isFieldPresent(sfRewardLgrFirst) ||
-                !sle->isFieldPresent(sfRewardLgrLast) ||
-                !sle->isFieldPresent(sfRewardAccumulator))
-                continue;
-
-            STObject& finalFields = (const_cast<STObject&>(node))
-                                        .getField(sfPreviousFields)
-                                        .downcast<STObject>();
-
-            if (!finalFields.isFieldPresent(sfBalance))
-                continue;
-
-            bool const has20261005 = view().rules().enabled(fix20261005);
-
-            uint64_t bal =
-                finalFields.getFieldAmount(sfBalance).xrp().drops() / 1'000'000;
-
-            if (!has20261005 && bal == 0)
-                continue;
-
-            uint32_t lgrLast = sle->getFieldU32(sfRewardLgrLast);
-
-            uint32_t lgrElapsed = lgrCur - lgrLast;
-
-            // overflow safety
-            if (lgrElapsed > lgrCur || lgrElapsed == 0)
-            {
-                if (has20261005)
-                {
-                    sle->setFieldU32(sfRewardLgrLast, lgrCur);
-                    view().update(sle);
-                }
-                continue;
-            }
-
-            uint64_t accum = sle->getFieldU64(sfRewardAccumulator);
-
-            // When bal == 0 there is no accumulator contribution to add, but
-            // the marker must still advance (handled below) so the stale span
-            // cannot be reused. accumNew == accum in that case.
-            uint64_t accumNew = accum + bal * ((uint64_t)lgrElapsed);
-
-            // check for overflow
-            if (accumNew < accum)
-            {
-                if (has20261005)
-                {
-                    sle->setFieldU32(sfRewardLgrLast, lgrCur);
-                    view().update(sle);
-                }
-                continue;
-            }
-
-            sle->setFieldU64(sfRewardAccumulator, accumNew);
-            sle->setFieldU32(sfRewardLgrLast, lgrCur);
-
-            view().update(sle);
         }
     }
 
@@ -2864,66 +3072,107 @@ Transactor::finishApply(
     // The callback, if any, is also executed here.
     if (applied && hooksEnabled)
     {
-        // weakly executed hooks have access to a provisional TxMeta
-        // for this tx application.
-        TxMeta meta = ctx_.generateProvisionalMeta();
-        meta.setResult(result, 0);
+        bool const hasEmitDetails = ctx_.tx.isFieldPresent(sfEmitDetails);
+        bool const hasIOUIssuerWeakTSH =
+            view().rules().enabled(featureIOUIssuerWeakTSH);
 
-        std::shared_ptr<STObject const> proMeta =
-            std::make_shared<STObject const>(meta.getAsObject());
+        if (hasIOUIssuerWeakTSH)
+        {
+            bool anyRippleState = false;
+            bool const hasDeletedLinesFix =
+                view().rules().enabled(fixWeakTSHDeletedLines);
+            ctx_.visit([this, &anyRippleState, hasDeletedLinesFix](
+                           uint256 const&,
+                           bool isDelete,
+                           std::shared_ptr<SLE const> const& before,
+                           std::shared_ptr<SLE const> const& after) {
+                if (isDelete)
+                {
+                    if (hasDeletedLinesFix && before &&
+                        before->getType() == ltRIPPLE_STATE &&
+                        (*before)[sfBalance] != beast::zero)
+                    {
+                        additionalWeakTSH_.emplace(
+                            (*before)[sfLowLimit].getIssuer());
+                        additionalWeakTSH_.emplace(
+                            (*before)[sfHighLimit].getIssuer());
+                    }
+                    if (before && before->getType() == ltRIPPLE_STATE)
+                        anyRippleState = true;
+                }
+                else if (
+                    (before && before->getType() == ltRIPPLE_STATE) ||
+                    (after && after->getType() == ltRIPPLE_STATE))
+                {
+                    anyRippleState = true;
+                }
+            });
 
-        // perform callback logic if applicable
-        if (ctx_.tx.isFieldPresent(sfEmitDetails))
+            if (anyRippleState)
+            {
+                ApplyViewImpl& avi = dynamic_cast<ApplyViewImpl&>(ctx_.view());
+                addWeakTSHFromBalanceChanges(avi);
+            }
+        }
+        else
+        {
+            tsh = hook::getTransactionalStakeHolders(ctx_.tx, ctx_.view());
+        }
+
+        // Only build provisional TxMeta if a callback, again-as-weak hook,
+        // weak TSH account with hooks, or legacy threading behavior requires
+        // it.
+        bool needProMeta =
+            !view().rules().enabled(fixProvisionalDoubleThreading) ||
+            hasEmitDetails || !aawMap.empty();
+
+        if (!needProMeta)
+        {
+            for (auto const& [tshAcc, canRollback] : tsh)
+            {
+                if (canRollback || tshAcc == account_)
+                    continue;
+                auto const h = view().read(keylet::hook(tshAcc));
+                if (h && h->isFieldPresent(sfHooks))
+                {
+                    needProMeta = true;
+                    break;
+                }
+            }
+        }
+        if (!needProMeta)
+        {
+            for (auto const& weakTsh : additionalWeakTSH_)
+            {
+                if (weakTsh == account_)
+                    continue;
+                auto const h = view().read(keylet::hook(weakTsh));
+                if (h && h->isFieldPresent(sfHooks))
+                {
+                    needProMeta = true;
+                    break;
+                }
+            }
+        }
+
+        std::shared_ptr<STObject const> proMeta;
+        if (needProMeta)
+        {
+            TxMeta meta = ctx_.generateProvisionalMeta();
+            meta.setResult(result, 0);
+            proMeta = std::make_shared<STObject const>(meta.getAsObject());
+        }
+
+        // perform callback logic and remove emission entry if applicable
+        if (hasEmitDetails)
+        {
             doHookCallback(proMeta);
-
-        // remove emission entry if this is an emitted transaction
-        hook::removeEmissionEntry(ctx_);
+            hook::removeEmissionEntry(ctx_);
+        }
 
         // process weak TSH
         hook::HookStateMap stateMap;
         std::vector<hook::HookResult> weakResults;
-
-        if (view().rules().enabled(featureIOUIssuerWeakTSH))
-        {
-            // Regardless of the transaction type, if the result changes the
-            // trust line balance, add high and low accounts to weakTSH.
-            ApplyViewImpl& avi = dynamic_cast<ApplyViewImpl&>(ctx_.view());
-            addWeakTSHFromBalanceChanges(avi);
-
-            if (view().rules().enabled(fixWeakTSHDeletedLines))
-            {
-                // The balance changes above read each entry's "before" state
-                // from ctx_.view(), which already holds this transaction's
-                // changes, so a trust line the transaction deleted reads back
-                // as missing and neither of its ends is added. ctx_.visit()
-                // reads the "before" state from the parent view instead. Add
-                // both ends of every deleted line that held a balance before
-                // this transaction. Lines deleted while already at zero (such
-                // as AMMDelete's LP token lines) are left out, as before.
-                ctx_.visit([this](
-                               uint256 const&,
-                               bool isDelete,
-                               std::shared_ptr<SLE const> const& before,
-                               std::shared_ptr<SLE const> const&) {
-                    if (!isDelete || !before ||
-                        before->getType() != ltRIPPLE_STATE ||
-                        (*before)[sfBalance] == beast::zero)
-                        return;
-                    additionalWeakTSH_.emplace(
-                        (*before)[sfLowLimit].getIssuer());
-                    additionalWeakTSH_.emplace(
-                        (*before)[sfHighLimit].getIssuer());
-                });
-            }
-        }
-
-        if (!view().rules().enabled(featureIOUIssuerWeakTSH))
-        {
-            // before amendment enabled, we need to get TSHs after txn basic
-            // processing If the object is deleted in cancen txn, it may not
-            // be possible to obtain the appropriate TSH.
-            tsh = hook::getTransactionalStakeHolders(ctx_.tx, ctx_.view());
-        }
 
         doTSH(false, tsh, stateMap, weakResults, proMeta);
 

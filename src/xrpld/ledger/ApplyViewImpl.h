@@ -147,6 +147,14 @@ public:
         return randomData_;
     }
 
+    /** Debug verification of WASM reuse runs a hook twice and rewinds the
+        view between the runs, including the recorded first-draw RNG state. */
+    void
+    restoreRandomData(std::optional<uint256> const& randomData)
+    {
+        randomData_ = randomData;
+    }
+
     /** Get the number of modified entries
      */
     std::size_t

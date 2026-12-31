@@ -387,6 +387,27 @@ public:
         NetClock::time_point const& now,
         std::unique_ptr<std::stringstream> const& clog = {});
 
+    /** Check for consensus when a peer proposal or a transaction set
+        arrives, instead of waiting for the next heartbeat.
+
+        Check-only: unlike the heartbeat this never calls
+        updateOurPositions() or mergeForcedTxs(), so our position only ever
+        changes on the normal timer. It declares consensus only when the
+        heartbeat would leave our position unchanged at this moment and the
+        same haveConsensus()/shouldPause()/close-time checks that
+        phaseEstablish uses all pass.
+    */
+    void
+    checkEstablishOnEvent();
+
+    /** Whether running the establish-phase heartbeat right now would change
+        our position (dispute re-vote, forced inclusion, close time change or
+        stale re-proposal). Also reports whether close times agree right now,
+        computed the same way as updateOurPositions.
+    */
+    bool
+    positionWouldChangeNow(int convergePercent, bool& closeTimeConsensus);
+
     /** Process a transaction set acquired from the network
 
         @param now The network adjusted time
@@ -785,7 +806,9 @@ Consensus<Adaptor>::peerProposal(
 
         props.push_back(newPeerPos);
     }
-    return peerProposalInternal(now, newPeerPos);
+    bool const relay = peerProposalInternal(now, newPeerPos);
+    checkEstablishOnEvent();
+    return relay;
 }
 
 template <class Adaptor>
@@ -914,6 +937,194 @@ Consensus<Adaptor>::timerEntry(
     else if (phase_ == ConsensusPhase::establish)
         phaseEstablish(clog);
     CLOG(clog) << "timerEntry finishing in phase " << to_string(phase_) << ". ";
+}
+
+template <class Adaptor>
+bool
+Consensus<Adaptor>::positionWouldChangeNow(
+    int convergePercent,
+    bool& closeTimeConsensus)
+{
+    ConsensusParms const& parms = adaptor_.parms();
+    auto const peerCutoff = now_ - parms.proposeFRESHNESS;
+    auto const ourCutoff = now_ - parms.proposeINTERVAL;
+    closeTimeConsensus = false;
+
+    // Forced inclusions: mergeForcedTxs runs at the start of every heartbeat
+    // and may add a transaction to our position. Work out what it would
+    // choose without recording anything.
+    std::map<NodeID_t, typename Tx_t::ID> pendingForced;
+    NodeID_t const& self = result_->position.nodeID();
+    for (auto const& [txId, dispute] : result_->disputes)
+    {
+        std::optional<NodeID_t> const owner = forcedOwner(dispute);
+        if (!owner || *owner == self || forcedTxs_.count(*owner) != 0 ||
+            !dispute.getVote(*owner).value_or(false))
+            continue;
+
+        auto const [it, inserted] = pendingForced.emplace(*owner, txId);
+        if (!inserted && txId < it->second)
+            it->second = txId;
+    }
+    auto const forcedNow = [&](typename Result::Dispute_t const& dispute) {
+        std::optional<NodeID_t> const owner = forcedOwner(dispute);
+        if (!owner)
+            return false;
+        if (*owner == self)
+            return result_->txns.exists(dispute.tx().id());
+        auto const it = forcedTxs_.find(*owner);
+        if (it != forcedTxs_.end())
+            return it->second == dispute.tx().id() &&
+                dispute.getVote(*owner).value_or(false);
+        auto const pit = pendingForced.find(*owner);
+        if (pit == pendingForced.end() || pit->second != dispute.tx().id())
+            return false;
+        return dispute.getVote(*owner).value_or(false);
+    };
+    for (auto const& [txId, dispute] : result_->disputes)
+    {
+        if (!dispute.getOurVote() && forcedNow(dispute))
+            return true;
+    }
+
+    // Peer freshness and close-time votes, as updateOurPositions computes
+    // them. A stale peer would be dropped (and its dispute votes removed),
+    // which can change our position, so leave that to the heartbeat.
+    std::map<NetClock::time_point, int> closeTimeVotes;
+    for (auto const& [nodeId, peerPos] : currPeerPositions_)
+    {
+        Proposal_t const& peerProp = peerPos.proposal();
+        if (peerProp.isStale(peerCutoff))
+            return true;
+        ++closeTimeVotes[asCloseTime(peerProp.closeTime())];
+    }
+
+    // Dispute re-votes at the threshold that applies right now.
+    bool const proposing = mode_.get() == ConsensusMode::proposing;
+    for (auto const& [txId, dispute] : result_->disputes)
+    {
+        if (forcedNow(dispute))
+            continue;
+        if (dispute.wouldChangeVote(convergePercent, proposing, parms))
+            return true;
+    }
+
+    // Close-time agreement, as updateOurPositions computes it.
+    NetClock::time_point consensusCloseTime = {};
+    if (currPeerPositions_.empty())
+    {
+        closeTimeConsensus = true;
+        consensusCloseTime = asCloseTime(result_->position.closeTime());
+    }
+    else
+    {
+        int neededWeight;
+
+        if (convergePercent < parms.avMID_CONSENSUS_TIME)
+            neededWeight = parms.avINIT_CONSENSUS_PCT;
+        else if (convergePercent < parms.avLATE_CONSENSUS_TIME)
+            neededWeight = parms.avMID_CONSENSUS_PCT;
+        else if (convergePercent < parms.avSTUCK_CONSENSUS_TIME)
+            neededWeight = parms.avLATE_CONSENSUS_PCT;
+        else
+            neededWeight = parms.avSTUCK_CONSENSUS_PCT;
+
+        int participants = currPeerPositions_.size();
+        if (proposing)
+        {
+            ++closeTimeVotes[asCloseTime(result_->position.closeTime())];
+            ++participants;
+        }
+
+        // participantsNeeded is declared later in this file.
+        auto const needed = [](int n, int percent) {
+            int const result = ((n * percent) + (percent / 2)) / 100;
+            return (result == 0) ? 1 : result;
+        };
+        int threshVote = needed(participants, neededWeight);
+        int const threshConsensus =
+            needed(participants, parms.avCT_CONSENSUS_PCT);
+
+        for (auto const& [t, v] : closeTimeVotes)
+        {
+            if (v >= threshVote)
+            {
+                consensusCloseTime = t;
+                threshVote = v;
+
+                if (threshVote >= threshConsensus)
+                    closeTimeConsensus = true;
+            }
+        }
+    }
+
+    if (consensusCloseTime != asCloseTime(result_->position.closeTime()) ||
+        result_->position.isStale(ourCutoff))
+        return true;
+
+    return false;
+}
+
+template <class Adaptor>
+void
+Consensus<Adaptor>::checkEstablishOnEvent()
+{
+    if (phase_ != ConsensusPhase::establish || !result_)
+        return;
+
+    using namespace std::chrono;
+    ConsensusParms const& parms = adaptor_.parms();
+
+    // roundTime is only advanced by phaseEstablish, so read the current
+    // value without storing it; nothing changes unless we accept.
+    ConsensusTimer roundTime = result_->roundTime;
+    roundTime.tick(clock_.now());
+    if (roundTime.read() < parms.ledgerMIN_CONSENSUS)
+        return;
+
+    int const convergePercent = roundTime.read() * 100 /
+        std::max<milliseconds>(prevRoundTime_, parms.avMIN_CONSENSUS_TIME);
+
+    // The heartbeat owns every position change. If it would change our
+    // position right now, do not judge consensus on the old position.
+    bool closeTimeConsensus = false;
+    if (positionWouldChangeNow(convergePercent, closeTimeConsensus))
+        return;
+
+    std::unique_ptr<std::stringstream> const clog;
+    if (shouldPause(clog) || !haveConsensus(clog))
+        return;
+
+    // Same close-time check as phaseEstablish, recomputed for this moment.
+    if (!closeTimeConsensus)
+    {
+        JLOG(j_.info()) << "We have TX consensus but not CT consensus";
+        return;
+    }
+
+    // Do not accept if the network has moved on to a different ledger.
+    Result const* const before = &*result_;
+    checkLedger(clog);
+    if (phase_ != ConsensusPhase::establish || !result_ || &*result_ != before)
+        return;
+
+    JLOG(j_.info()) << "Converge cutoff (" << currPeerPositions_.size()
+                    << " participants)";
+    adaptor_.updateOperatingMode(currPeerPositions_.size());
+    prevProposers_ = currPeerPositions_.size();
+    prevRoundTime_ = roundTime.read();
+    result_->roundTime = roundTime;
+    result_->proposers = currPeerPositions_.size();
+    phase_ = ConsensusPhase::accepted;
+    JLOG(j_.debug()) << "transitioned to ConsensusPhase::accepted";
+    adaptor_.onAccept(
+        *result_,
+        previousLedger_,
+        closeResolution_,
+        rawCloseTimes_,
+        mode_.get(),
+        getJson(true),
+        adaptor_.validating());
 }
 
 template <class Adaptor>

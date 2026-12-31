@@ -246,6 +246,13 @@ OrderBookDB::getBookListeners(Book const& book)
     return ret;
 }
 
+bool
+OrderBookDB::hasListeners()
+{
+    std::lock_guard sl(mLock);
+    return !mListeners.empty();
+}
+
 // Based on the meta, send the meta to the streams that are listening.
 // We need to determine which streams a given meta effects.
 void

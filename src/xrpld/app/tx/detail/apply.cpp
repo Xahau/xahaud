@@ -306,9 +306,10 @@ applyTransaction(
 std::pair<ManifestIngressFee, std::string>
 checkManifestIngressFee(Application& app, STTx const& tx)
 {
+    if (!hasManifestAuthorityMarkers(tx))
+        return {ManifestIngressFee::NotApplicable, {}};
     auto const open = app.openLedger().current();
-    if (!open->rules().enabled(featureOnChainManifests) ||
-        !hasManifestAuthorityMarkers(tx))
+    if (!open->rules().enabled(featureOnChainManifests))
         return {ManifestIngressFee::NotApplicable, {}};
 
     // A non-canonical shape can never become valid, so it is not a fee miss:

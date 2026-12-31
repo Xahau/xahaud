@@ -252,30 +252,32 @@ public:
                 hotLEDGER, std::move(s.modData()), ledger->info().hash, seq);
         }
 
-        std::shared_ptr<AcceptedLedger> aLedger;
-        try
-        {
-            aLedger = app_.getAcceptedLedgerCache().fetch(ledger->info().hash);
-            if (!aLedger)
-            {
-                aLedger = std::make_shared<AcceptedLedger>(ledger, app_);
-                app_.getAcceptedLedgerCache().canonicalize_replace_client(
-                    ledger->info().hash, aLedger);
-            }
-        }
-        catch (std::exception const&)
-        {
-            JLOG(j.warn()) << "An accepted ledger was missing nodes";
-            app_.getLedgerMaster().failedSave(seq, ledger->info().hash);
-            // Clients can now trust the database for information about this
-            // ledger sequence.
-            app_.pendingSaves().finishWork(seq);
-            return false;
-        }
-
         // Overwrite Current Ledger Transactions
         if (useTxTables_)
         {
+            std::shared_ptr<AcceptedLedger> aLedger;
+            try
+            {
+                aLedger =
+                    app_.getAcceptedLedgerCache().fetch(ledger->info().hash);
+                if (!aLedger)
+                {
+                    aLedger = std::make_shared<AcceptedLedger>(
+                        ledger, app_, /*withJson=*/false);
+                    app_.getAcceptedLedgerCache().canonicalize_replace_client(
+                        ledger->info().hash, aLedger);
+                }
+            }
+            catch (std::exception const&)
+            {
+                JLOG(j.warn()) << "An accepted ledger was missing nodes";
+                app_.getLedgerMaster().failedSave(seq, ledger->info().hash);
+                // Clients can now trust the database for information about this
+                // ledger sequence.
+                app_.pendingSaves().finishWork(seq);
+                return false;
+            }
+
             for (auto const& acceptedLedgerTx : *aLedger)
             {
                 auto const& txn = acceptedLedgerTx->getTxn();

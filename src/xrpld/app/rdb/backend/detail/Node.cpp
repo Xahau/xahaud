@@ -275,7 +275,7 @@ saveValidatedLedger(
     // or published from here, so their AcceptedLedger skips the per-tx JSON
     // and is not built at all when there are no tx tables to fill.
     std::shared_ptr<AcceptedLedger> aLedger;
-    if (!pinned || app.config().useTxTables())
+    if (app.config().useTxTables())
     {
         try
         {
@@ -283,7 +283,7 @@ saveValidatedLedger(
             if (!aLedger)
             {
                 aLedger = std::make_shared<AcceptedLedger>(
-                    ledger, app, /*withJson=*/!pinned);
+                    ledger, app, /*withJson=*/false);
 
                 // Only cache if the ledger is NOT in the pinned range
                 if (!pinned)

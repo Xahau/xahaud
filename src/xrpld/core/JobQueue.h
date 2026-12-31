@@ -226,6 +226,17 @@ public:
     bool
     isOverloaded();
 
+    /** Like isOverloaded(), but ignores job types with no outstanding work.
+
+        The latency averages take a while to decay after load clears, so a
+        job type only counts as overloaded here if it also has jobs waiting
+        or running. Special job types, which are not dispatched via the
+        queue, are judged on latency alone.
+     */
+    // Cannot be const because LoadMonitor has no const methods.
+    bool
+    isOverloadedWithBacklog();
+
     // Cannot be const because LoadMonitor has no const methods.
     Json::Value
     getJson(int c = 0);
@@ -324,6 +335,13 @@ private:
     beast::insight::Hook hook;
 
     std::condition_variable cv_;
+
+    // Effective concurrency limit for a job type. Reserves at least 2 worker
+    // threads for client/consensus work when the queue has >= 4 workers so
+    // inbound jtTRANSACTION bursts cannot starve lower-priority client jobs
+    // on smaller submit nodes while keeping large validators near full width.
+    int
+    jobLimit(JobType type) const noexcept;
 
     void
     collect();

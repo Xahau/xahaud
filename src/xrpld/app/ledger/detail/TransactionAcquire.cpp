@@ -90,6 +90,13 @@ TransactionAcquire::done()
 void
 TransactionAcquire::onTimer(bool progress, ScopedLockType& psl)
 {
+    if (stillNeed_.exchange(false, std::memory_order_acq_rel))
+    {
+        if (timeouts_ > NORM_TIMEOUTS)
+            timeouts_ = NORM_TIMEOUTS;
+        failed_ = false;
+    }
+
     if (timeouts_ > MAX_TIMEOUTS)
     {
         failed_ = true;
@@ -187,6 +194,13 @@ TransactionAcquire::takeNodes(
         return SHAMapAddNode();
     }
 
+    if (stillNeed_.exchange(false, std::memory_order_acq_rel))
+    {
+        if (timeouts_ > NORM_TIMEOUTS)
+            timeouts_ = NORM_TIMEOUTS;
+        failed_ = false;
+    }
+
     if (failed_)
     {
         JLOG(journal_.trace()) << "TX set failed";
@@ -258,11 +272,11 @@ TransactionAcquire::init(int numPeers)
 void
 TransactionAcquire::stillNeed()
 {
-    ScopedLockType sl(mtx_);
-
-    if (timeouts_ > NORM_TIMEOUTS)
-        timeouts_ = NORM_TIMEOUTS;
-    failed_ = false;
+    // Avoid acquiring mtx_ here: callers (RCLConsensus -> InboundTransactions)
+    // hold RCLConsensus::mutex_ and InboundTransactions::mLock, so blocking on
+    // TransactionAcquire::mtx_ while recvPeerData runs takeNodes() stalls
+    // heartbeats, proposal handling, and peer TMGetLedger replies.
+    stillNeed_.store(true, std::memory_order_release);
 }
 
 }  // namespace ripple

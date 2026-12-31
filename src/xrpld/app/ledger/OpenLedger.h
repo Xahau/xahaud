@@ -53,7 +53,7 @@ private:
     CachedSLEs& cache_;
     std::mutex mutable modify_mutex_;
     std::mutex mutable current_mutex_;
-    std::shared_ptr<OpenView const> current_;
+    std::shared_ptr<OpenView> current_;
 
 public:
     /** Signature for modification functions.
@@ -111,6 +111,12 @@ public:
     */
     std::shared_ptr<OpenView const>
     current() const;
+
+    /** Returns the Rules of the current open ledger without taking a
+        shared_ptr snapshot of the underlying OpenView.
+    */
+    Rules
+    currentRules() const;
 
     // not mutex guarded, only use if you are sure
     std::shared_ptr<OpenView const>

@@ -23,13 +23,17 @@
 #include <xrpld/app/tx/applySteps.h>
 #include <xrpld/ledger/ApplyView.h>
 #include <xrpld/ledger/OpenView.h>
+#include <xrpl/basics/hardened_hash.h>
 #include <xrpl/protocol/RippleLedgerHash.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/SeqProxy.h>
 #include <xrpl/protocol/TER.h>
 #include <boost/circular_buffer.hpp>
 #include <boost/intrusive/set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
+#include <map>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 namespace ripple {
@@ -289,7 +293,8 @@ public:
         OpenView& view,
         std::shared_ptr<STTx const> const& tx,
         ApplyFlags flags,
-        beast::Journal j);
+        beast::Journal j,
+        PreflightResult const* precomputedPreflight = nullptr);
 
     /**
         Fill the new open ledger with transactions from the queue.
@@ -350,7 +355,11 @@ public:
         that have no candidates under them are removed.
     */
     void
-    processClosedLedger(Application& app, ReadView const& view, bool timeLeap);
+    processClosedLedger(
+        Application& app,
+        ReadView const& view,
+        bool timeLeap,
+        std::vector<std::shared_ptr<STTx const>> const* appliedTxs = nullptr);
 
     /** Return the next sequence that would go in the TxQ for an account. */
     SeqProxy
@@ -482,7 +491,9 @@ private:
             Application& app,
             ReadView const& view,
             bool timeLeap,
-            TxQ::Setup const& setup);
+            TxQ::Setup const& setup,
+            std::vector<std::shared_ptr<STTx const>> const* appliedTxs =
+                nullptr);
 
         /// Snapshot of the externally relevant FeeMetrics
         /// fields at any given time.
@@ -564,6 +575,7 @@ private:
         /// to put each MaybeTx object into more than one
         /// set without copies, pointers, etc.
         boost::intrusive::set_member_hook<> byFeeListHook;
+        boost::intrusive::set_member_hook<> byReadyListHook;
 
         /// The complete transaction.
         std::shared_ptr<STTx const> txn;
@@ -650,6 +662,17 @@ private:
         ApplyResult
         apply(Application& app, OpenView& view, beast::Journal j);
 
+        /// Execute a snapshotted transaction outside TxQ::mutex_.
+        static ApplyResult
+        applyWork(
+            Application& app,
+            OpenView& view,
+            TxID const& txID,
+            ApplyFlags flags,
+            std::optional<PreflightResult const>& pfresult,
+            bool& pfUpdated,
+            beast::Journal j);
+
         /// Potential @ref TxConsequences of applying this transaction
         /// to the open ledger.
         TxConsequences const&
@@ -703,6 +726,35 @@ private:
             if (lhs.feeLevel == rhs.feeLevel)
                 return (lhs.txID ^ MaybeTx::parentHashComp) <
                     (rhs.txID ^ MaybeTx::parentHashComp);
+            return lhs.feeLevel > rhs.feeLevel;
+        }
+    };
+
+    /// Used for sorting @ref MaybeTx in byFee_
+    class OrderByFeeStatic
+    {
+    public:
+        /// Default constructor
+        explicit OrderByFeeStatic() = default;
+
+        /** Sort @ref MaybeTx by fee level descending, then by transaction
+         * ID ascending.
+         *
+         * Unlike @ref OrderCandidates, this order does not depend on the
+         * parent ledger hash, so byFee_ never has to be rebuilt when the
+         * parent ledger changes. byFee_ is only used to find the cheapest
+         * queued transactions (eviction when the queue is full), to drop
+         * expired transactions, and to list the queue; the order in which
+         * queued transactions are tried is decided by byReady_, which keeps
+         * the per-ledger pseudo-random tie-break. Eviction tie-breaks among
+         * equal fees are resolved explicitly with the parent-hash order
+         * (see TxQ::apply), so eviction behaves exactly as before.
+         */
+        bool
+        operator()(const MaybeTx& lhs, const MaybeTx& rhs) const
+        {
+            if (lhs.feeLevel == rhs.feeLevel)
+                return lhs.txID < rhs.txID;
             return lhs.feeLevel > rhs.feeLevel;
         }
     };
@@ -761,14 +813,6 @@ private:
         /// Add a transaction candidate to this account for queuing
         MaybeTx&
         add(MaybeTx&&);
-
-        /** Remove the candidate with given SeqProxy value from this
-            account.
-
-            @return Whether a candidate was removed
-        */
-        bool
-        remove(SeqProxy seqProx);
     };
 
     // Helper function returns requiredFeeLevel.
@@ -787,7 +831,8 @@ private:
         OpenView& view,
         std::shared_ptr<STTx const> const& tx,
         ApplyFlags flags,
-        beast::Journal j);
+        beast::Journal j,
+        PreflightResult const* precomputedPreflight = nullptr);
 
     // Helper function that removes a replaced entry in _byFee.
     std::optional<TxQAccount::TxMap::iterator>
@@ -801,9 +846,20 @@ private:
         &MaybeTx::byFeeListHook>;
 
     using FeeMultiSet = boost::intrusive::
-        multiset<MaybeTx, FeeHook, boost::intrusive::compare<OrderCandidates>>;
+        multiset<MaybeTx, FeeHook, boost::intrusive::compare<OrderByFeeStatic>>;
 
-    using AccountMap = std::map<AccountID, TxQAccount>;
+    using ReadyHook = boost::intrusive::member_hook<
+        MaybeTx,
+        boost::intrusive::set_member_hook<>,
+        &MaybeTx::byReadyListHook>;
+
+    using ReadyMultiSet = boost::intrusive::multiset<
+        MaybeTx,
+        ReadyHook,
+        boost::intrusive::compare<OrderCandidates>>;
+
+    using AccountMap =
+        boost::unordered_node_map<AccountID, TxQAccount, hardened_hash<>>;
 
     /// Setup parameters used to control the behavior of the queue
     Setup const setup_;
@@ -816,11 +872,19 @@ private:
     */
     FeeMetrics feeMetrics_;
     /** The queue itself: the collection of transactions ordered
-        by fee level.
+        by fee level (then transaction ID; independent of the parent
+        ledger hash, so it is never rebuilt on ledger close).
         @note This member must always and only be accessed under
         locked mutex_
     */
     FeeMultiSet byFee_;
+    /** Ready-head index: fee-ordered subset of byFee_ containing only each
+        account's currently eligible front-of-line transactions (lowest
+        sequence tx plus all tickets).
+        @note This member must always and only be accessed under
+        locked mutex_
+    */
+    ReadyMultiSet byReady_;
     /** All of the accounts which currently have any transactions
         in the queue. Entries are created and destroyed dynamically
         as transactions are added and removed.
@@ -835,6 +899,22 @@ private:
         locked mutex_
     */
     std::optional<size_t> maxSize_;
+
+    /** Expiration index: queued transactions that carry a
+        LastLedgerSequence, grouped by that ledger. On ledger close only
+        the buckets up to the closed ledger are visited, instead of
+        scanning the whole queue.
+        @note This member must always and only be accessed under
+        locked mutex_
+    */
+    std::map<LedgerIndex, std::unordered_set<MaybeTx*>> byExpiry_;
+    /** Accounts whose queued-transaction map became empty and that are
+        removed from byAccount_ on the next ledger close (kept until then
+        so their penalty flags survive until the close, as before).
+        @note This member must always and only be accessed under
+        locked mutex_
+    */
+    std::unordered_set<AccountID, hardened_hash<>> emptyAccounts_;
 
     /**
         parentHash_ used for logging only
@@ -865,14 +945,35 @@ private:
         std::optional<TxQAccount::TxMap::iterator> const&,
         std::lock_guard<std::mutex> const& lock);
 
+    /// Insert candidate into byReady_ if not already linked.
+    void
+    insertIntoReady(MaybeTx& candidate);
+
+    /// Add candidate to the expiration index if it has a LastLedgerSequence.
+    void
+    indexExpiry(MaybeTx& candidate);
+
+    /// Remove candidate from the expiration index if present.
+    void
+    unindexExpiry(MaybeTx const& candidate);
+
+    /// Record that an account has no queued transactions left.
+    void
+    noteAccountEmptied(TxQAccount const& txQAccount);
+
+    /// Remove candidate from byReady_ if linked.
+    void
+    removeFromReady(MaybeTx const& candidate);
+
+    /// Erase a specific candidate from byReady_, byFee_, and txQAccount,
+    /// promoting the account's next sequence tx into byReady_ if applicable.
+    void
+    eraseCandidate(
+        TxQAccount& txQAccount,
+        TxQAccount::TxMap::iterator accountIter);
+
     /// Erase and return the next entry in byFee_ (lower fee level)
     FeeMultiSet::iterator_type erase(FeeMultiSet::const_iterator_type);
-    /** Erase and return the next entry for the account (if fee level
-        is higher), or next entry in byFee_ (lower fee level).
-        Used to get the next "applyable" MaybeTx for accept().
-    */
-    FeeMultiSet::iterator_type eraseAndAdvance(
-        FeeMultiSet::const_iterator_type);
     /// Erase a range of items, based on TxQAccount::TxMap iterators
     TxQAccount::TxMap::iterator
     erase(

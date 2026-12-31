@@ -23,6 +23,7 @@
 #include <xrpld/app/main/Application.h>
 #include <xrpld/overlay/PeerSet.h>
 #include <xrpld/shamap/SHAMap.h>
+#include <atomic>
 
 namespace ripple {
 
@@ -57,6 +58,7 @@ private:
     std::shared_ptr<SHAMap> mMap;
     bool mHaveRoot;
     std::unique_ptr<PeerSet> mPeerSet;
+    std::atomic<bool> stillNeed_{false};
 
     void
     onTimer(bool progress, ScopedLockType& peerSetLock) override;

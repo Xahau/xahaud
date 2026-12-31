@@ -10,6 +10,14 @@
  * were then used.
  */
 
+namespace hook {
+struct HookContext;
+struct HookHostBinding
+{
+    HookContext* ctx = nullptr;
+};
+}  // namespace hook
+
 #define LPAREN (
 #define RPAREN )
 #define COMMA ,
@@ -116,7 +124,7 @@
         __VA_OPT__(int _stack = 0;)                                            \
         __VA_OPT__(FOR_VARS(VAR_ASSIGN, 2, __VA_ARGS__);)                      \
         hook::HookContext* hookCtx =                                           \
-            reinterpret_cast<hook::HookContext*>(data_ptr);                    \
+            reinterpret_cast<hook::HookHostBinding*>(data_ptr)->ctx;           \
         auto const& return_code = hook_api::F(                                 \
             *hookCtx,                                                          \
             *const_cast<WasmEdge_CallingFrameContext*>(frameCtx)               \

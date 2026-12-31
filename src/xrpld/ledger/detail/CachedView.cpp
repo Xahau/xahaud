@@ -49,7 +49,13 @@ CachedViewImpl::read(Keylet const& k) const
                 return iter->second;
             }
         }
-        return base_.digest(k.key);
+        auto d = base_.digest(k.key);
+        if (!d)
+        {
+            std::lock_guard lock(mutex_);
+            map_.emplace(k.key, std::nullopt);
+        }
+        return d;
     }();
     if (!digest)
         return nullptr;

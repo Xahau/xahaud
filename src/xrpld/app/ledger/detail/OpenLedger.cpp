@@ -18,6 +18,7 @@
 //==============================================================================
 
 #include <xrpld/app/ledger/OpenLedger.h>
+#include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/TxQ.h>
@@ -53,6 +54,13 @@ OpenLedger::current() const
     return current_;
 }
 
+Rules
+OpenLedger::currentRules() const
+{
+    std::lock_guard lock(current_mutex_);
+    return current_->rules();
+}
+
 std::shared_ptr<OpenView const>
 OpenLedger::current_unsafe() const
 {
@@ -63,11 +71,25 @@ bool
 OpenLedger::modify(modify_type const& f)
 {
     std::lock_guard lock1(modify_mutex_);
-    auto next = std::make_shared<OpenView>(*current_);
-    auto const changed = f(*next, j_);
+    // Execute against a lightweight 4 KB overlay over *current_ so unchanged
+    // calls (e.g. terQUEUED, preclaim failures, fee misses) avoid any copy.
+    OpenView overlay(same_ledger_overlay, *current_);
+    auto const changed = f(overlay, j_);
     if (changed)
     {
-        std::lock_guard lock2(current_mutex_);
+        std::unique_lock lock2(current_mutex_);
+        if (current_.use_count() == 1)
+        {
+            // No external reader holds a snapshot of *current_: apply the
+            // overlay delta in-place in O(B log N) instead of O(N) deep-copying
+            // the entire open ledger's txs_ and items_ maps on every batch.
+            overlay.apply(*current_);
+            return true;
+        }
+        lock2.unlock();
+        auto next = std::make_shared<OpenView>(*current_);
+        overlay.apply(*next);
+        lock2.lock();
         current_ = std::move(next);
     }
     return changed;
@@ -97,23 +119,38 @@ OpenLedger::accept(
     // new tx going into the open ledger
     // would get lost.
     std::lock_guard lock1(modify_mutex_);
-    // Apply tx from the current open view
-    if (!current_->txs.empty())
+    // Apply tx from the current open view, skipping transactions already
+    // validated into the closed ledger before paying STTx deserialization cost.
+    if (current_->txCount() > 0)
     {
-        apply(
-            app,
-            *next,
-            *ledger,
-            boost::adaptors::transform(
-                current_->txs,
-                [](std::pair<
-                    std::shared_ptr<STTx const>,
-                    std::shared_ptr<STObject const>> const& p) {
-                    return p.first;
-                }),
-            retries,
-            flags,
-            j_);
+        std::vector<std::shared_ptr<STTx const>> carryOver;
+        auto& txMaster = app.getMasterTransaction();
+        current_->forEachRawTx(
+            [&](uint256 const& txID,
+                std::shared_ptr<Serializer const> const& txn) {
+                if (!txn || ledger->txExists(txID))
+                    return;
+                if (auto cached = txMaster.fetch_from_cache(txID))
+                {
+                    if (auto const& stx = cached->getSTransaction())
+                    {
+                        carryOver.push_back(stx);
+                        return;
+                    }
+                }
+                try
+                {
+                    SerialIter sit(txn->slice());
+                    carryOver.push_back(std::make_shared<STTx const>(sit));
+                }
+                catch (std::exception const& ex)
+                {
+                    JLOG(j_.warn())
+                        << "Unreadable open ledger tx: " << ex.what();
+                }
+            });
+        if (!carryOver.empty() || !retries.empty())
+            apply(app, *next, *ledger, carryOver, retries, flags, j_);
     }
     // Call the modifier
     if (f)
@@ -122,41 +159,39 @@ OpenLedger::accept(
     for (auto const& item : locals)
         app.getTxQ().apply(app, *next, item.second, flags, j_);
 
-    // The transaction is parsed from its serialization on iterator
-    // dereference, so the try must surround the dereference: an unreadable
-    // entry must not stop the accept.
-    for (auto it = next->txs.begin(), end = next->txs.end(); it != end; ++it)
-    {
-        try
-        {
-            auto const txpair = *it;
-            auto const& tx = txpair.first;
-            auto const txId = tx->getTransactionID();
-
-            // skip emitted txns
-            if (tx->isFieldPresent(sfEmitDetails))
-                continue;
-
+    // Check HashRouter before deserializing: almost all open-ledger
+    // transactions have already been relayed, and raw bytes are already
+    // available when a recovered tx does need relaying.
+    next->forEachRawTx(
+        [&](uint256 const& txId, std::shared_ptr<Serializer const> const& txn) {
+            if (!txn)
+                return;
+            if (app.getHashRouter().getFlags(txId) & SF_EMITTED)
+                return;
             if (auto const toSkip = app.getHashRouter().shouldRelay(txId))
             {
-                JLOG(j_.debug()) << "Relaying recovered tx " << txId;
-                protocol::TMTransaction msg;
-                Serializer s;
+                try
+                {
+                    SerialIter sit(txn->slice());
+                    STTx const tx(sit);
+                    if (tx.isFieldPresent(sfEmitDetails))
+                        return;
 
-                tx->add(s);
-                msg.set_rawtransaction(s.data(), s.size());
-                msg.set_status(protocol::tsNEW);
-                msg.set_receivetimestamp(
-                    app.timeKeeper().now().time_since_epoch().count());
-                app.overlay().relay(txId, msg, *toSkip);
+                    JLOG(j_.debug()) << "Relaying recovered tx " << txId;
+                    protocol::TMTransaction msg;
+                    msg.set_rawtransaction(txn->data(), txn->size());
+                    msg.set_status(protocol::tsNEW);
+                    msg.set_receivetimestamp(
+                        app.timeKeeper().now().time_since_epoch().count());
+                    app.overlay().relay(txId, msg, *toSkip);
+                }
+                catch (std::exception const& ex)
+                {
+                    JLOG(j_.debug()) << "Cannot relay unreadable recovered tx: "
+                                     << ex.what();
+                }
             }
-        }
-        catch (std::exception const& ex)
-        {
-            JLOG(j_.debug())
-                << "Cannot relay unreadable recovered tx: " << ex.what();
-        }
-    }
+        });
 
     // Switch to the new open view
     std::lock_guard lock2(current_mutex_);
