@@ -13,6 +13,7 @@
 #include <xrpl/protocol/digest.h>
 #include <any>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <set>
@@ -408,6 +409,16 @@ public:
         }
     };
 
+    // Turn WasmEdge logging off exactly once per process, shared by
+    // validateWasm() and executeWasm() so the global logger state is
+    // initialized consistently whichever runs first.
+    static void
+    disableWasmLoggingOnce()
+    {
+        static std::once_flag wasmLogOnce;
+        std::call_once(wasmLogOnce, []() { WasmEdge_LogOff(); });
+    }
+
     // if an error occured return a string prefixed with `prefix` followed by
     // the error description
     static std::optional<std::string>
@@ -426,6 +437,8 @@ public:
     static std::optional<std::string>
     validateWasm(const void* wasm, size_t len)
     {
+        disableWasmLoggingOnce();
+
         WasmEdgeVM vm;
 
         if (!vm.sane())
@@ -469,7 +482,8 @@ public:
         JLOG(j.trace()) << "HookInfo[" << HC_ACC()
                         << "]: creating wasm instance";
 
-        WasmEdge_LogOff();
+        // Guard WasmEdge global logger state for concurrent Hook execution.
+        disableWasmLoggingOnce();
 
         WasmEdgeVM vm;
 
@@ -524,7 +538,7 @@ public:
     {
         ctx.module = this;
 
-        WasmEdge_LogSetDebugLevel();
+        // WasmEdge logging is turned off once via disableWasmLoggingOnce().
 
 #pragma push_macro("HOOK_API_DEFINITION")
 #undef HOOK_API_DEFINITION

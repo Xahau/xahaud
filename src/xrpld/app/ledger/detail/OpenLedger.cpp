@@ -63,10 +63,15 @@ bool
 OpenLedger::modify(modify_type const& f)
 {
     std::lock_guard lock1(modify_mutex_);
-    auto next = std::make_shared<OpenView>(*current_);
-    auto const changed = f(*next, j_);
+    // Execute against a lightweight 4 KB overlay over *current_ so unchanged
+    // calls (e.g. terQUEUED, preclaim failures, fee misses) avoid the O(N)
+    // deep copy of current_'s tx and state maps.
+    OpenView overlay(same_ledger_overlay, *current_);
+    auto const changed = f(overlay, j_);
     if (changed)
     {
+        auto next = std::make_shared<OpenView>(*current_);
+        overlay.apply(*next);
         std::lock_guard lock2(current_mutex_);
         current_ = std::move(next);
     }

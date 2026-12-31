@@ -109,7 +109,7 @@ SHAMap::SHAMap(SHAMap const& other, bool isMutable)
     : f_(other.f_)
     , journal_(other.f_.journal())
     , cowid_(other.cowid_ + 1)
-    , ledgerSeq_(other.ledgerSeq_)
+    , ledgerSeq_(other.ledgerSeq_.load(std::memory_order_relaxed))
     , root_(other.root_)
     , state_(isMutable ? SHAMapState::Modifying : SHAMapState::Immutable)
     , type_(other.type_)
@@ -221,9 +221,8 @@ SHAMap::finishFetch(
     {
         if (!object)
         {
-            if (full_)
+            if (full_.exchange(false, std::memory_order_relaxed))
             {
-                full_ = false;
                 f_.missingNodeAcquireBySeq(ledgerSeq_, hash.as_uint256());
             }
             return {};

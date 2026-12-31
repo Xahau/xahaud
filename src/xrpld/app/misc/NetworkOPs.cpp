@@ -45,6 +45,7 @@
 #include <xrpld/app/misc/detail/AccountTxPaging.h>
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
 #include <xrpld/app/tx/apply.h>
+#include <xrpld/app/tx/applySteps.h>
 #include <xrpld/app/tx/detail/SetManifest.h>  // makeSetManifestTx
 #include <xrpld/consensus/Consensus.h>
 #include <xrpld/consensus/ConsensusParms.h>
@@ -58,6 +59,7 @@
 #include <xrpld/rpc/MPTokenIssuanceID.h>
 #include <xrpld/rpc/ServerHandler.h>
 #include <xrpld/rpc/detail/UDPInfoSub.h>
+#include <xrpl/basics/Number.h>
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/basics/UptimeClock.h>
 #include <xrpl/basics/mulDiv.h>
@@ -1625,6 +1627,35 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
     batchLock.unlock();
 
     {
+        // Pre-run stateless preflight (including signature/local validity cache
+        // warm-up) OUTSIDE masterLock, ledgerLock, and
+        // OpenLedger::modify_mutex_ so cryptographic & structural checks do not
+        // serialize RPC/P2P submit. TxQ::apply reuses these results when the
+        // rules and flags still match.
+        auto const snapView = app_.openLedger().current();
+        Rules const snapRules = snapView->rules();
+        bool const fixCanonicalize = snapRules.enabled(fixSTAmountCanonicalize);
+        bool const fixUnivNumber = snapRules.enabled(fixUniversalNumber);
+        std::vector<std::optional<PreflightResult>> preflights(
+            transactions.size());
+        for (std::size_t idx = 0; idx < transactions.size(); ++idx)
+        {
+            auto const& e = transactions[idx];
+            ApplyFlags flags = tapNONE;
+            if (e.admin)
+                flags |= tapUNLIMITED;
+            if (e.failType == FailHard::yes)
+                flags |= tapFAIL_HARD;
+            STAmountSO stAmountSO{fixCanonicalize};
+            NumberSO stNumberSO{fixUnivNumber};
+            preflights[idx].emplace(preflight(
+                app_,
+                snapRules,
+                *e.transaction->getSTransaction(),
+                flags,
+                m_journal));
+        }
+
         std::unique_lock masterLock{app_.getMasterMutex(), std::defer_lock};
         bool changed = false;
         {
@@ -1633,8 +1664,9 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
             std::lock(masterLock, ledgerLock);
 
             app_.openLedger().modify([&](OpenView& view, beast::Journal j) {
-                for (TransactionStatus& e : transactions)
+                for (std::size_t idx = 0; idx < transactions.size(); ++idx)
                 {
+                    TransactionStatus& e = transactions[idx];
                     // we check before adding to the batch
                     ApplyFlags flags = tapNONE;
                     if (e.admin)
@@ -1643,8 +1675,15 @@ NetworkOPsImp::apply(std::unique_lock<std::mutex>& batchLock)
                     if (e.failType == FailHard::yes)
                         flags |= tapFAIL_HARD;
 
+                    PreflightResult const* pfPtr =
+                        preflights[idx] ? &(*preflights[idx]) : nullptr;
                     auto const result = app_.getTxQ().apply(
-                        app_, view, e.transaction->getSTransaction(), flags, j);
+                        app_,
+                        view,
+                        e.transaction->getSTransaction(),
+                        flags,
+                        j,
+                        pfPtr);
                     e.result = result.ter;
                     e.applied = result.applied;
                     changed = changed || result.applied;

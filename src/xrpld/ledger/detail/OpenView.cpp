@@ -23,6 +23,7 @@
 namespace ripple {
 
 open_ledger_t const open_ledger{};
+same_ledger_overlay_t const same_ledger_overlay{};
 
 class OpenView::txs_iter_impl : public txs_type::iter_base
 {
@@ -86,7 +87,8 @@ OpenView::OpenView(OpenView const& rhs)
     , base_{rhs.base_}
     , items_{rhs.items_}
     , hold_{rhs.hold_}
-    , open_{rhs.open_} {};
+    , open_{rhs.open_}
+    , sameLedgerBase_{rhs.sameLedgerBase_} {};
 
 OpenView::OpenView(
     open_ledger_t,
@@ -120,10 +122,26 @@ OpenView::OpenView(ReadView const* base, std::shared_ptr<void const> hold)
 {
 }
 
+OpenView::OpenView(
+    same_ledger_overlay_t,
+    OpenView const& base,
+    std::size_t bufferSize)
+    : monotonic_resource_{std::make_unique<
+          boost::container::pmr::monotonic_buffer_resource>(bufferSize)}
+    , txs_{monotonic_resource_.get()}
+    , rules_(base.rules_)
+    , info_(base.info_)
+    , base_(&base)
+    , items_{bufferSize}
+    , open_(base.open_)
+    , sameLedgerBase_(&base)
+{
+}
+
 std::size_t
 OpenView::txCount() const
 {
-    return txs_.size();
+    return (sameLedgerBase_ ? sameLedgerBase_->txCount() : 0) + txs_.size();
 }
 
 void
@@ -207,7 +225,9 @@ OpenView::txsEnd() const -> std::unique_ptr<txs_type::iter_base>
 bool
 OpenView::txExists(key_type const& key) const
 {
-    return txs_.find(key) != txs_.end();
+    if (txs_.find(key) != txs_.end())
+        return true;
+    return sameLedgerBase_ ? sameLedgerBase_->txExists(key) : false;
 }
 
 auto
