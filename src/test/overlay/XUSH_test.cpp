@@ -418,18 +418,39 @@ class XUSH_test : public beast::unit_test::suite
             BEAST_EXPECT(r.pending() == 2);
         }
 
-        // The number of partial transactions is limited
+        // The number of partial transactions is limited: the oldest gives
+        // way to a new one
         {
             Reassembler r(2, Reassembler::defaultMaxBytes, 30s);
             BEAST_EXPECT(r.add(alice, f1(0), now).status == Status::pending);
-            BEAST_EXPECT(r.add(bob, f1(0), now).status == Status::pending);
-            BEAST_EXPECT(r.add(carol, f1(0), now).status == Status::overloaded);
+            BEAST_EXPECT(r.add(bob, f1(0), now + 1s).status == Status::pending);
+            BEAST_EXPECT(
+                r.add(carol, f1(0), now + 2s).status == Status::pending);
             BEAST_EXPECT(r.pending() == 2);
 
-            // Fragments of transactions already being rebuilt are accepted
-            BEAST_EXPECT(r.add(alice, f1(1), now).status == Status::pending);
-            BEAST_EXPECT(r.add(alice, f1(2), now).status == Status::complete);
-            BEAST_EXPECT(r.add(carol, f1(0), now).status == Status::pending);
+            // Alice's has to start over; bob's and carol's are kept
+            BEAST_EXPECT(r.add(bob, f1(1), now + 2s).status == Status::pending);
+            BEAST_EXPECT(
+                r.add(bob, f1(2), now + 2s).status == Status::complete);
+            BEAST_EXPECT(
+                r.add(alice, f1(1), now + 2s).status == Status::pending);
+            BEAST_EXPECT(r.pending() == 2);
+        }
+
+        // With no room at all, nothing is accepted
+        {
+            Reassembler r(0, Reassembler::defaultMaxBytes, 30s);
+            BEAST_EXPECT(r.add(alice, f1(0), now).status == Status::overloaded);
+            BEAST_EXPECT(r.pending() == 0);
+        }
+        {
+            Reassembler r(
+                Reassembler::defaultMaxPending,
+                Reassembler::defaultMaxBytes,
+                30s,
+                0);
+            BEAST_EXPECT(r.add(alice, f1(0), now).status == Status::overloaded);
+            BEAST_EXPECT(r.pending() == 0);
         }
 
         // The number of bytes buffered is limited
@@ -439,12 +460,212 @@ class XUSH_test : public beast::unit_test::suite
                 maxFragmentPayload + Reassembler::fragmentOverhead,
                 30s);
             BEAST_EXPECT(r.add(alice, f1(0), now).status == Status::pending);
+
+            // A transaction can't pass the limit on its own
             BEAST_EXPECT(r.add(alice, f1(1), now).status == Status::overloaded);
-            BEAST_EXPECT(r.add(bob, f1(0), now).status == Status::overloaded);
             BEAST_EXPECT(r.pending() == 1);
+
+            // but an older partial transaction gives way to a new one
+            BEAST_EXPECT(r.add(bob, f1(0), now + 1s).status == Status::pending);
+            BEAST_EXPECT(r.pending() == 1);
+            BEAST_EXPECT(
+                r.add(bob, f1(1), now + 1s).status == Status::overloaded);
             BEAST_EXPECT(
                 r.bytes() ==
                 maxFragmentPayload + Reassembler::fragmentOverhead);
+        }
+
+        // The oldest gives way to a later fragment of a newer transaction,
+        // and only as many as needed are discarded
+        {
+            std::size_t constexpr cost =
+                maxFragmentPayload + Reassembler::fragmentOverhead;
+            Reassembler r(Reassembler::defaultMaxPending, 3 * cost, 30s);
+            BEAST_EXPECT(r.add(alice, f1(0), now).status == Status::pending);
+            BEAST_EXPECT(r.add(bob, f1(0), now + 1s).status == Status::pending);
+            BEAST_EXPECT(
+                r.add(carol, f1(0), now + 2s).status == Status::pending);
+            BEAST_EXPECT(r.bytes() == 3 * cost);
+
+            BEAST_EXPECT(
+                r.add(carol, f1(1), now + 2s).status == Status::pending);
+            BEAST_EXPECT(r.pending() == 2);
+            BEAST_EXPECT(r.bytes() == 3 * cost);
+
+            // Bob's was kept, and gives way next
+            BEAST_EXPECT(r.add(bob, f1(0), now + 2s).status == Status::pending);
+            BEAST_EXPECT(r.pending() == 2);
+            BEAST_EXPECT(
+                r.add(carol, f1(2), now + 2s).status == Status::complete);
+            BEAST_EXPECT(r.pending() == 0);
+            BEAST_EXPECT(r.bytes() == 0);
+        }
+
+        // A transaction that can't fit on its own doesn't discard others
+        {
+            // Room for a full fragment and the last, 100 byte, one
+            std::size_t constexpr limit =
+                maxFragmentPayload + 100 + 2 * Reassembler::fragmentOverhead;
+            Reassembler r(Reassembler::defaultMaxPending, limit, 30s);
+            BEAST_EXPECT(r.add(alice, f1(2), now).status == Status::pending);
+            BEAST_EXPECT(r.add(bob, f1(0), now + 1s).status == Status::pending);
+            BEAST_EXPECT(
+                r.add(bob, f1(1), now + 1s).status == Status::overloaded);
+            BEAST_EXPECT(r.pending() == 2);
+            BEAST_EXPECT(r.bytes() == limit);
+        }
+    }
+
+    // First fragments from forged senders used to fill the table for 30
+    // seconds, and every multi-fragment transaction was refused meanwhile.
+    void
+    testReassemblyFlood()
+    {
+        testcase("reassembly flood");
+        using namespace xush;
+        using namespace std::chrono_literals;
+
+        auto const now = Reassembler::clock_type::now();
+        auto const txn = makeTxn(2 * maxFragmentPayload + 100);
+
+        // A fragment refers to the memory of its datagram, so the datagrams
+        // have to outlive the call to Reassembler::add
+        auto add = [&](Reassembler& r,
+                       beast::IP::Endpoint const& from,
+                       std::uint64_t id,
+                       std::size_t index,
+                       Reassembler::clock_type::time_point when) {
+            auto const d = encodeTxn(slice(txn), uint256(id));
+            return r.add(from, *decodeTxnFragment(slice(d[index])), when);
+        };
+        auto const honest = ep("203.0.113.50:51235");
+
+        // Forged senders, each in its own /24, fill the table
+        {
+            auto spoofed = [](std::uint32_t i) {
+                return beast::IP::Endpoint(
+                    boost::asio::ip::address_v4(0x0B000000 + (i << 8)), 51235);
+            };
+
+            Reassembler r;
+            for (std::uint32_t i = 0; i < Reassembler::defaultMaxPending; ++i)
+                BEAST_EXPECT(
+                    add(r, spoofed(i), 1000 + i, 0, now).status ==
+                    Status::pending);
+            BEAST_EXPECT(r.pending() == Reassembler::defaultMaxPending);
+
+            // An honest sender's transaction still gets through
+            BEAST_EXPECT(
+                add(r, honest, 7, 0, now + 1s).status == Status::pending);
+            BEAST_EXPECT(
+                add(r, honest, 7, 1, now + 1s).status == Status::pending);
+            auto const result = add(r, honest, 7, 2, now + 1s);
+            BEAST_EXPECT(result.status == Status::complete);
+            BEAST_EXPECT(result.txn == txn);
+            BEAST_EXPECT(r.pending() == Reassembler::defaultMaxPending - 1);
+        }
+
+        // One subnet holds at most defaultMaxPerSubnet partial transactions
+        {
+            std::uint32_t constexpr count = 100;
+            std::uint32_t constexpr firstKept =
+                count - Reassembler::defaultMaxPerSubnet;
+
+            auto from = [](std::uint32_t i) {
+                return beast::IP::Endpoint(
+                    boost::asio::ip::address_v4(0xC6336400 + i), 40000);
+            };
+            // Descending, so that age and not key order decides which one
+            // gives way
+            auto id = [](std::uint32_t i) { return 2000 - i; };
+
+            Reassembler r;
+            BEAST_EXPECT(add(r, honest, 7, 0, now).status == Status::pending);
+            for (std::uint32_t i = 0; i < count; ++i)
+                BEAST_EXPECT(
+                    add(r, from(i), id(i), 0, now + i * 1ms).status ==
+                    Status::pending);
+            BEAST_EXPECT(r.pending() == Reassembler::defaultMaxPerSubnet + 1);
+
+            // The newest are kept
+            for (auto const i : {firstKept, count - 1})
+            {
+                BEAST_EXPECT(
+                    add(r, from(i), id(i), 1, now + 1s).status ==
+                    Status::pending);
+                BEAST_EXPECT(
+                    add(r, from(i), id(i), 2, now + 1s).status ==
+                    Status::complete);
+            }
+
+            // ... the ones before them have to start over
+            auto const evicted = firstKept - 1;
+            BEAST_EXPECT(
+                add(r, from(evicted), id(evicted), 1, now + 1s).status ==
+                Status::pending);
+            BEAST_EXPECT(
+                add(r, from(evicted), id(evicted), 2, now + 1s).status ==
+                Status::pending);
+
+            // ... and an older one from another subnet is not affected
+            BEAST_EXPECT(
+                add(r, honest, 7, 1, now + 1s).status == Status::pending);
+            BEAST_EXPECT(
+                add(r, honest, 7, 2, now + 1s).status == Status::complete);
+        }
+
+        // Partial transactions that time out no longer count against their
+        // subnet
+        {
+            Reassembler r(
+                Reassembler::defaultMaxPending,
+                Reassembler::defaultMaxBytes,
+                30s,
+                2);
+            for (auto const when : {now, now + 31s})
+            {
+                BEAST_EXPECT(
+                    add(r, honest, 1, 0, when).status == Status::pending);
+                BEAST_EXPECT(
+                    add(r, honest, 2, 0, when).status == Status::pending);
+                BEAST_EXPECT(r.pending() == 2);
+            }
+        }
+
+        // An IPv4-mapped IPv6 sender is counted in its IPv4 /24
+        {
+            Reassembler r(
+                Reassembler::defaultMaxPending,
+                Reassembler::defaultMaxBytes,
+                30s,
+                1);
+            beast::IP::Endpoint const mapped(
+                boost::asio::ip::make_address("::ffff:198.51.100.7"), 40000);
+            BEAST_EXPECT(
+                add(r, ep("198.51.100.8:40000"), 1, 0, now).status ==
+                Status::pending);
+            BEAST_EXPECT(add(r, mapped, 2, 0, now).status == Status::pending);
+            BEAST_EXPECT(r.pending() == 1);
+        }
+
+        // Any other IPv6 sender is counted in its /48
+        {
+            Reassembler r(
+                Reassembler::defaultMaxPending,
+                Reassembler::defaultMaxBytes,
+                30s,
+                1);
+            BEAST_EXPECT(
+                add(r, ep("[2001:db8:1:1::1]:40000"), 1, 0, now).status ==
+                Status::pending);
+            BEAST_EXPECT(
+                add(r, ep("[2001:db8:1:2::1]:40000"), 2, 0, now).status ==
+                Status::pending);
+            BEAST_EXPECT(r.pending() == 1);
+            BEAST_EXPECT(
+                add(r, ep("[2001:db8:2:1::1]:40000"), 3, 0, now).status ==
+                Status::pending);
+            BEAST_EXPECT(r.pending() == 2);
         }
     }
 
@@ -457,6 +678,7 @@ public:
         testTxnEncoding();
         testTxnDecoding();
         testReassembly();
+        testReassemblyFlood();
     }
 };
 

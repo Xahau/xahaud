@@ -141,6 +141,12 @@ private:
     std::mutex xushMutex_;
     xush::Reassembler xushReassembler_;
 
+    // XUSH (Xahau UDP Superhighway) senders: rate limits and penalties, kept
+    // apart from m_resourceManager because datagrams are unauthenticated.
+    // Shared with the jobs that check highway transactions.
+    std::shared_ptr<xush::SourceLimiter> xushSources_ =
+        std::make_shared<xush::SourceLimiter>();
+
     // XUSH (Xahau UDP Superhighway) sockets used for sending
     std::mutex xushSendMutex_;
     boost::asio::ip::udp::socket xushSocket4_;
@@ -179,6 +185,13 @@ public:
     resourceManager()
     {
         return m_resourceManager;
+    }
+
+    /** The highway's accounting of datagram senders. */
+    xush::SourceLimiter const&
+    xushSources() const
+    {
+        return *xushSources_;
     }
 
     Setup const&
@@ -663,22 +676,16 @@ private:
         std::vector<beast::IP::Endpoint> const& targets);
 
     void
-    onXUSHPeers(
-        Slice datagram,
-        beast::IP::Endpoint const& remote,
-        Resource::Consumer& usage);
+    onXUSHPeers(Slice datagram, beast::IP::Endpoint const& remote);
 
     void
-    onXUSHTxnFragment(
-        Slice datagram,
-        beast::IP::Endpoint const& remote,
-        Resource::Consumer& usage);
+    onXUSHTxnFragment(Slice datagram, beast::IP::Endpoint const& remote);
 
     void
     onXUSHTransaction(
         Buffer const& blob,
         uint256 const& txid,
-        Resource::Consumer& usage);
+        beast::IP::Endpoint const& remote);
 };
 
 }  // namespace ripple

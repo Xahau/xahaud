@@ -104,6 +104,10 @@ public:
     static NotTEC
     preflight(PreflightContext const& ctx);
 
+    // Hides Transactor::checkFee; applySteps dispatches this as T::checkFee.
+    static TER
+    checkFee(PreclaimContext const& ctx, XRPAmount baseFee);
+
     static TER
     preclaim(PreclaimContext const& ctx);
 
@@ -111,6 +115,11 @@ public:
     doApply() override;
 
 private:
+    // Check the signer(s) against the keys the account has in this ledger,
+    // which checkSign() does not do for an Import
+    static NotTEC
+    checkCurrentSigner(PreclaimContext const& ctx);
+
     void
     doRegularKey(std::shared_ptr<SLE>& sle, STTx const& stpTrans);
 

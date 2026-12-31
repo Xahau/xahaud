@@ -9,6 +9,7 @@
 #include <xrpld/app/tx/detail/NFTokenUtils.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/Slice.h>
+#include <xrpl/hook/Guard.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/ErrorCodes.h>
 #include <xrpl/protocol/Protocol.h>
@@ -868,8 +869,19 @@ hook::setHookState(
     ripple::uint256 const& key,
     ripple::Slice const& data)
 {
-    auto& view = applyCtx.view();
-    auto j = applyCtx.app.journal("View");
+    return setHookState(
+        applyCtx.view(), applyCtx.app.journal("View"), acc, ns, key, data);
+}
+
+TER
+hook::setHookState(
+    ripple::ApplyView& view,
+    beast::Journal const& j,
+    ripple::AccountID const& acc,
+    ripple::uint256 const& ns,
+    ripple::uint256 const& key,
+    ripple::Slice const& data)
+{
     auto const sleAccount = view.peek(ripple::keylet::account(acc));
 
     if (!sleAccount)
@@ -1108,6 +1120,31 @@ hook::apply(
             live.swap(pool);
         }
     } guardRecycle{hookCtx.guard_map.entries, guardScratch};
+
+    // The guard checker used to take the size of each function from the wasm,
+    // while the VM runs each function up to the `end` that closes it. A hook
+    // set with an understated size carries instructions the checker never
+    // saw, to which none of its rules were applied. SetHook now refuses such
+    // a hook, and this stops one that is already in the ledger from being
+    // run. It fails the way a hook the VM cannot load does.
+    bool structureValid = false;
+    try
+    {
+        structureValid = validateCodeStructure(wasm);
+    }
+    catch (std::exception const&)
+    {
+        // malformed leb128
+    }
+
+    if (!structureValid)
+    {
+        JLOG(j.warn()) << "HookError[" << HC_ACC()
+                       << "]: Hook code section is malformed, not executing. "
+                       << "HookHash: " << hookHash;
+        hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
+        return hookCtx.result;
+    }
 
     HookExecutor executor{hookCtx};
 
@@ -1401,6 +1438,18 @@ hook::finalizeHookState(
     ripple::uint256 const& txnID,
     std::set<ripple::AccountID>* written)
 {
+    return finalizeHookState(
+        stateMap, applyCtx, applyCtx.view(), txnID, written);
+}
+
+ripple::TER
+hook::finalizeHookState(
+    HookStateMap const& stateMap,
+    ripple::ApplyContext& applyCtx,
+    ripple::ApplyView& view,
+    ripple::uint256 const& txnID,
+    std::set<ripple::AccountID>* written)
+{
     auto const& j = applyCtx.app.journal("View");
     uint16_t changeCount = 0;
 
@@ -1434,10 +1483,9 @@ hook::finalizeHookState(
                     // deleting an entry that does not exist leaves the
                     // ledger unchanged, so it does not count as a write
                     bool const changesLedger = !written || !blob.empty() ||
-                        applyCtx.view().exists(
-                            ripple::keylet::hookState(acc, key, ns));
+                        view.exists(ripple::keylet::hookState(acc, key, ns));
 
-                    TER result = setHookState(applyCtx, acc, ns, key, slice);
+                    TER result = setHookState(view, j, acc, ns, key, slice);
 
                     if (!isTesSuccess(result))
                     {

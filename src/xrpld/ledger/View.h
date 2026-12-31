@@ -40,6 +40,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -599,6 +600,21 @@ isTrustDefault(
     std::shared_ptr<SLE> const& acc,    // side to check
     std::shared_ptr<SLE> const& line);  // line to check
 
+/** Add two issued amounts, rounding the result in the given direction.
+
+    sfLockedBalance is rounded up and whatever is released from it, or may be
+    spent beside it, is rounded down. The locked balance therefore never falls
+    below the total of the escrows and payment channels it backs, and cannot
+    reach zero while one of them holds value.
+*/
+inline STAmount
+addRounded(STAmount const& lhs, STAmount const& rhs, Number::rounding_mode mode)
+{
+    NumberRoundModeGuard const guard{mode};
+    Number const sum = static_cast<Number>(lhs) + static_cast<Number>(rhs);
+    return STAmount{IOUAmount{sum}, lhs.issue()};
+}
+
 /** Lock or unlock a TrustLine balance.
     If positive deltaAmt lock the amount.
     If negative deltaAmt unlock the amount.
@@ -644,6 +660,9 @@ trustAdjustLockedBalance(
         high ? sleLine->getFieldAmount(sfHighLimit).getIssuer()
              : lowLimit.getIssuer()};
 
+    // adding to an existing channel locks without changing the count
+    bool const locking = deltaLockCount == 1 || deltaAmt > beast::zero;
+
     // check for freezes & auth
     {
         TER const result = trustTransferAllowed(
@@ -651,7 +670,7 @@ trustAdjustLockedBalance(
             parties,
             deltaAmt.issue(),
             j,
-            deltaLockCount == 1 ? lhLOCKING : lhUNLOCKING_RETURN);
+            locking ? lhLOCKING : lhUNLOCKING_RETURN);
 
         JLOG(j.trace())
             << "trustAdjustLockedBalance: trustTransferAllowed result="
@@ -664,15 +683,18 @@ trustAdjustLockedBalance(
     // pull the TL balance from the account's perspective
     STAmount balance = high ? -(*sleLine)[sfBalance] : (*sleLine)[sfBalance];
 
+    // A release is allowed whatever the balance, it moves no tokens. A payment
+    // used to be able to draw a locked balance down to zero or below.
+
     // this would mean somehow the issuer is trying to lock balance
-    if (balance < beast::zero)
+    if (balance < beast::zero && locking)
         return tecINTERNAL;
 
     if (deltaAmt == beast::zero)
         return tesSUCCESS;
 
     // can't lock or unlock a zero balance
-    if (balance == beast::zero)
+    if (balance == beast::zero && locking)
     {
         JLOG(j.trace()) << "trustAdjustLockedBalance failed, zero balance";
         return tecUNFUNDED_PAYMENT;
@@ -688,30 +710,52 @@ trustAdjustLockedBalance(
         priorLockCount = sleLine->getFieldU32(sfLockCount);
 
     uint32_t finalLockCount = priorLockCount + deltaLockCount;
-    STAmount finalLockedBalance = priorLockedBalance + deltaAmt;
+    STAmount finalLockedBalance =
+        addRounded(priorLockedBalance, deltaAmt, Number::upward);
 
-    if (finalLockedBalance > balance)
+    if (!locking)
     {
-        JLOG(j.trace()) << "trustAdjustLockedBalance: "
-                        << "lockedBalance(" << finalLockedBalance
-                        << ") > balance(" << balance << ") = true\n";
-        return tecINSUFFICIENT_FUNDS;
+        // A release must not fail because the stored lock or count fell short
+        // in the past, so both stop at zero.
+        if (deltaLockCount < 0 && priorLockCount == 0)
+            finalLockCount = 0;
+        if (finalLockedBalance < beast::zero)
+            finalLockedBalance = beast::zero;
     }
+    else
+    {
+        // check if there is significant precision loss
+        bool const precisionLoss = !isAddable(balance, deltaAmt) ||
+            !isAddable(priorLockedBalance, deltaAmt) ||
+            !isAddable(finalLockedBalance, balance);
 
-    if (finalLockedBalance < beast::zero)
-        return tecINTERNAL;
+        // rounding up can by itself push the lock above the balance when the
+        // amounts are too far apart, so report the precision loss first
+        if (precisionLoss)
+            return tecPRECISION_LOSS;
 
-    // check if there is significant precision loss
-    if (!isAddable(balance, deltaAmt) ||
-        !isAddable(priorLockedBalance, deltaAmt) ||
-        !isAddable(finalLockedBalance, balance))
-        return tecPRECISION_LOSS;
+        if (finalLockedBalance > balance)
+        {
+            JLOG(j.trace()) << "trustAdjustLockedBalance: "
+                            << "lockedBalance(" << finalLockedBalance
+                            << ") > balance(" << balance << ") = true\n";
+            return tecINSUFFICIENT_FUNDS;
+        }
 
-    // sanity check possible overflows on the lock counter
-    if ((deltaLockCount > 0 && priorLockCount > finalLockCount) ||
-        (deltaLockCount < 0 && priorLockCount < finalLockCount) ||
-        (deltaLockCount == 0 && priorLockCount != finalLockCount))
-        return tecOVERSIZE;
+        if (finalLockedBalance < beast::zero)
+            return tecINTERNAL;
+
+        // sanity check possible overflows on the lock counter
+        if ((deltaLockCount > 0 && priorLockCount > finalLockCount) ||
+            (deltaLockCount < 0 && priorLockCount < finalLockCount) ||
+            (deltaLockCount == 0 && priorLockCount != finalLockCount))
+            return tecOVERSIZE;
+
+        // The channel being added to may have lost its lock in the past.
+        // Count it again, or the tokens would not be locked.
+        if (finalLockCount == 0)
+            finalLockCount = 1;
+    }
 
     // we won't update any SLEs if it is a dry run
     if (dryRun)
@@ -747,6 +791,9 @@ trustAdjustLockedBalance(
     If parties contains 1 entry then noRipple is not a bar to xfer.
     If parties contains more than 1 entry then any party with noRipple
     on issuer side is a bar to xfer.
+    If lockedSource is set, it is the party whose already locked balance is
+    being delivered. Only the issuer's freeze flags are a bar for that party,
+    not the flags set on its own side.
 */
 template <class V>
 [[nodiscard]] TER
@@ -755,7 +802,8 @@ trustTransferAllowed(
     std::vector<AccountID> const& parties,
     Issue const& issue,
     beast::Journal const& j,
-    LockHandling lockHandling = lhUNLOCKING_FORWARD)
+    LockHandling lockHandling = lhUNLOCKING_FORWARD,
+    std::optional<AccountID> const& lockedSource = std::nullopt)
 {
     static_assert(
         std::is_same<V, ReadView const>::value ||
@@ -802,7 +850,13 @@ trustTransferAllowed(
         if (p == issue.account)
             continue;
 
-        if (lockHandling != lhUNLOCKING_RETURN &&
+        // isDeepFrozen considers the flags on both sides of the line. A deep
+        // freeze by the issuer always comes with a regular freeze, so for the
+        // locked source it is still caught by the issuer freeze check below.
+        bool const skipDeepFreeze =
+            lockHandling == lhUNLOCKING_RETURN || lockedSource == p;
+
+        if (!skipDeepFreeze &&
             isDeepFrozen(view, p, issue.currency, issue.account))
         {
             JLOG(j.trace()) << "trustTransferAllowed: "
@@ -974,10 +1028,20 @@ trustTransferLockedBalance(
     bool const srcIssuer = issuerAccID == srcAccID;
     bool const dstIssuer = issuerAccID == dstAccID;
 
+    // releasing a locked balance back to its owner is not a transfer: no fee
+    // is due and the line balance does not change
+    bool const selfRelease =
+        srcAccID == dstAccID && view.rules().enabled(fixIOUSelfEscrow);
+
     // check for freezing, auth, no ripple and TL sanity
     {
         TER const result = trustTransferAllowed(
-            view, {srcAccID, dstAccID}, {currency, issuerAccID}, j);
+            view,
+            {srcAccID, dstAccID},
+            {currency, issuerAccID},
+            j,
+            lhUNLOCKING_FORWARD,
+            srcAccID);
 
         JLOG(j.trace())
             << "trustTransferLockedBalance: trustTransferAlowed result="
@@ -990,8 +1054,8 @@ trustTransferLockedBalance(
     auto dstAmt = amount;
 
     // if tx acct not source issuer or dest issuer
-    // and xfer rate is not parity
-    if ((!srcIssuer && !dstIssuer) && lXferRate != parityRate)
+    // and not a self release and xfer rate is not parity
+    if ((!srcIssuer && !dstIssuer) && !selfRelease && lXferRate != parityRate)
     {
         // compute transfer fee, if any
         auto const xferFee = amount.value() -
@@ -1010,45 +1074,53 @@ trustTransferLockedBalance(
         if (!sleSrcLine)
             return tecNO_LINE;
 
-        // can't transfer a locked balance that does not exist
-        if (!sleSrcLine->isFieldPresent(sfLockedBalance) ||
-            !sleSrcLine->isFieldPresent(sfLockCount))
-        {
-            JLOG(j.trace()) << "trustTransferLockedBalance could not find "
-                               "sfLockedBalance/sfLockCount on source line";
-            return tecINSUFFICIENT_FUNDS;
-        }
+        // A lock that fell short in the past does not block the transfer, as
+        // long as the tokens are still in the line's balance.
+        bool const hasLock = sleSrcLine->isFieldPresent(sfLockedBalance) &&
+            sleSrcLine->isFieldPresent(sfLockCount);
 
         // decrement source balance
         {
             STAmount priorBalance = srcHigh ? -((*sleSrcLine)[sfBalance])
                                             : (*sleSrcLine)[sfBalance];
 
-            STAmount priorLockedBalance = srcHigh
-                ? -((*sleSrcLine)[sfLockedBalance])
-                : (*sleSrcLine)[sfLockedBalance];
-
-            uint32_t priorLockCount = (*sleSrcLine)[sfLockCount];
+            STAmount priorLockedBalance{sfLockedBalance, amount.issue()};
+            uint32_t priorLockCount = 0;
+            if (hasLock)
+            {
+                priorLockedBalance = srcHigh ? -((*sleSrcLine)[sfLockedBalance])
+                                             : (*sleSrcLine)[sfLockedBalance];
+                priorLockCount = (*sleSrcLine)[sfLockCount];
+            }
 
             // check they have sufficient funds
-            if (amount > priorLockedBalance)
+            if (amount > priorBalance)
             {
                 JLOG(j.trace())
-                    << "trustTransferLockedBalance amount > lockedBalance: "
+                    << "trustTransferLockedBalance insufficient funds: "
                     << "amount=" << amount
-                    << " lockedBalance=" << priorLockedBalance;
+                    << " lockedBalance=" << priorLockedBalance
+                    << " balance=" << priorBalance;
                 return tecINSUFFICIENT_FUNDS;
             }
 
-            STAmount finalBalance = priorBalance - amount;
+            // both are rounded the same way, so that the balance continues to
+            // cover the lock
+            STAmount finalBalance =
+                addRounded(priorBalance, -amount, Number::upward);
 
-            STAmount finalLockedBalance = priorLockedBalance - amount;
+            STAmount finalLockedBalance =
+                addRounded(priorLockedBalance, -amount, Number::upward);
 
             uint32_t finalLockCount = priorLockCount + deltaLockCount;
 
+            if (deltaLockCount < 0 && priorLockCount == 0)
+                finalLockCount = 0;
+            if (finalLockedBalance < beast::zero)
+                finalLockedBalance = beast::zero;
+
             // check if there is significant precision loss
-            if (!isAddable(priorBalance, amount) ||
-                !isAddable(priorLockedBalance, amount))
+            if (!isAddable(priorBalance, amount))
                 return tecPRECISION_LOSS;
 
             // sanity check possible overflows on the lock counter
@@ -1160,8 +1232,10 @@ trustTransferLockedBalance(
             }
 
             // if final is more than dest limit and tx acct is not dest acct -
-            // fail
-            if (finalBalance > dstLimit && actingAccID != dstAccID)
+            // fail, except on a self release: there a dry run has not debited
+            // the line, so final overstates the balance by dstAmt
+            if (finalBalance > dstLimit && actingAccID != dstAccID &&
+                !selfRelease)
             {
                 JLOG(j.trace())
                     << "trustTransferLockedBalance would increase dest "

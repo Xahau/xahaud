@@ -25,6 +25,7 @@
 #include <xrpld/app/misc/AmendmentTable.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/ImportHelpers.h>
+#include <xrpld/app/tx/apply.h>
 #include <xrpld/app/tx/detail/Import.h>
 #include <xrpld/core/ConfigSections.h>
 #include <xrpld/ledger/Dir.h>
@@ -32,8 +33,13 @@
 #include <xrpl/json/json_writer.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/STValidation.h>
+#include <xrpl/protocol/Sign.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
+
+#include <limits>
+#include <optional>
 
 #define BEAST_REQUIRE(x)     \
     {                        \
@@ -1834,6 +1840,7 @@ class Import_test : public beast::unit_test::suite
             Blob raw(strJson.begin(), strJson.end());
             auto const xpop = syntaxCheckXPOP(raw, env.journal);
             BEAST_EXPECT(getVLInfo(*xpop, env.journal).has_value() == false);
+            BEAST_EXPECT(!getVLManifestSequence(*xpop, env.journal));
         }
 
         // Import: valid unl blob
@@ -1848,6 +1855,7 @@ class Import_test : public beast::unit_test::suite
                 strHex(masterKey) ==
                 "ED74D4036C6591A4BDF9C54CEFA39B996A5DCE5F86D11FDA1874481CE9D5A1"
                 "CDC1");
+            BEAST_EXPECT(getVLManifestSequence(*xpop, env.journal) == 1u);
         }
     }
 
@@ -6565,6 +6573,546 @@ class Import_test : public beast::unit_test::suite
                 fee(feeDrops * 10),
                 sig(alice));
             env.close();
+
+            // fixImportKeying only reopens imported accounts with no regular
+            // key, so this one stays blackholed
+            auto const sle = env.le(alice);
+            BEAST_REQUIRE(sle);
+            BEAST_EXPECT(sle->isFieldPresent(sfImportSequence));
+            env(import::import(
+                    alice,
+                    import::loadXpop(ImportTCSetRegularKey::w_regular_key)),
+                ter(tefIMPORT_BLACKHOLED),
+                fee(feeDrops * 10),
+                sig(Account("bob")));
+            env.close();
+        }
+    }
+
+    void
+    testKeylessAccount(FeatureBitset features)
+    {
+        bool const withFix = features[fixImportKeying];
+        testcase(
+            std::string("keyless account imports a key ") +
+            (withFix ? "with" : "without") + " fixImportKeying");
+
+        using namespace test::jtx;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const carol = Account("carol");
+        auto const dave = Account("dave");
+
+        // Creates alice with the master key disabled and no other key
+        auto const createKeyless = [&](Env& env, std::string const& xpop) {
+            // make room for the credit in the ledger header
+            env(noop(Account("masterpassphrase")), fee(10'000'000'000));
+            env.fund(XRP(1000), carol, dave);
+            env.close();
+            env.memoize(alice);
+            env.memoize(bob);
+
+            Json::Value tx = import::import(alice, import::loadXpop(xpop));
+            tx[jss::Sequence] = 0;
+            tx[jss::Fee] = 0;
+            env(tx, alice, sig(bob), ter(tesSUCCESS));
+            env.close();
+
+            auto const sle = env.le(alice);
+            BEAST_REQUIRE(sle);
+            BEAST_EXPECT(sle->isFlag(lsfDisableMaster));
+            BEAST_EXPECT(!sle->isFieldPresent(sfRegularKey));
+            BEAST_EXPECT(!env.le(keylet::signers(alice)));
+        };
+
+        for (auto const& first :
+             {ImportTCAccountSet::w_regular_key,
+              ImportTCSetRegularKey::w_regular_key_empty})
+        {
+            // SetRegularKey
+            {
+                Env env{
+                    *this, network::makeNetworkVLConfig(21337, keys), features};
+                auto const feeDrops = env.current()->fees().base;
+                createKeyless(env, first);
+
+                env(import::import(
+                        alice,
+                        import::loadXpop(ImportTCSetRegularKey::w_regular_key)),
+                    sig(bob),
+                    fee(feeDrops * 10),
+                    withFix ? ter(tesSUCCESS) : ter(tefIMPORT_BLACKHOLED));
+                env.close();
+
+                env(noop(alice),
+                    sig(carol),
+                    fee(feeDrops),
+                    withFix ? ter(tesSUCCESS) : ter(tefBAD_AUTH));
+            }
+
+            // SignerListSet
+            {
+                Env env{
+                    *this, network::makeNetworkVLConfig(21337, keys), features};
+                auto const feeDrops = env.current()->fees().base;
+                createKeyless(env, first);
+
+                env(import::import(
+                        alice,
+                        import::loadXpop(ImportTCSignerListSet::w_regular_key)),
+                    sig(bob),
+                    fee(feeDrops * 10),
+                    withFix ? ter(tesSUCCESS) : ter(tefIMPORT_BLACKHOLED));
+                env.close();
+
+                env(noop(alice),
+                    msig(carol, dave),
+                    fee(feeDrops * 3),
+                    withFix ? ter(tesSUCCESS) : ter(tefNOT_MULTI_SIGNING));
+            }
+        }
+    }
+
+    void
+    testKeyRemoval(FeatureBitset features)
+    {
+        bool const withFix = features[fixImportKeying];
+        testcase(
+            std::string("import key removal ") +
+            (withFix ? "with" : "without") + " fixImportKeying");
+
+        using namespace test::jtx;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const carol = Account("carol");
+
+        for (bool const hasRegularKey : {true, false})
+        {
+            for (bool const hasSigners : {true, false})
+            {
+                if (!hasRegularKey && !hasSigners)
+                    continue;
+
+                for (bool const removeRegularKey : {true, false})
+                {
+                    if (removeRegularKey ? !hasRegularKey : !hasSigners)
+                        continue;
+
+                    Env env{
+                        *this,
+                        network::makeNetworkVLConfig(21337, keys),
+                        features};
+                    auto const feeDrops = env.current()->fees().base;
+
+                    // make room for the credit in the ledger header
+                    env(noop(Account("masterpassphrase")), fee(10'000'000'000));
+                    env.fund(XRP(1000), alice, bob, carol);
+                    env.close();
+                    if (hasRegularKey)
+                        env(regkey(alice, bob));
+                    if (hasSigners)
+                        env(signers(alice, 2, {{bob, 1}, {carol, 1}}));
+                    env(fset(alice, asfDisableMaster), sig(alice));
+                    env.close();
+
+                    // signed with a current key, as the import requires
+                    if (hasRegularKey)
+                        env(import::import(
+                                alice,
+                                import::loadXpop(
+                                    removeRegularKey
+                                        ? ImportTCSetRegularKey::
+                                              w_regular_key_empty
+                                        : ImportTCSignerListSet::
+                                              w_regular_key_empty)),
+                            sig(bob),
+                            fee(feeDrops * 10),
+                            ter(tesSUCCESS));
+                    else
+                        env(import::import(
+                                alice,
+                                import::loadXpop(
+                                    ImportTCSignerListSet::w_signers_empty)),
+                            msig(bob, carol),
+                            fee(feeDrops * 30),
+                            ter(tesSUCCESS));
+                    env.close();
+
+                    // the last key is kept, any other is removed
+                    bool const kept = withFix && !(hasRegularKey && hasSigners);
+                    auto const sle = env.le(alice);
+                    BEAST_REQUIRE(sle);
+                    BEAST_EXPECT(sle->isFieldPresent(sfImportSequence));
+                    BEAST_EXPECT(
+                        sle->isFieldPresent(sfRegularKey) ==
+                        (removeRegularKey ? kept : hasRegularKey));
+                    BEAST_EXPECT(
+                        !!env.le(keylet::signers(alice)) ==
+                        (removeRegularKey ? hasSigners : kept));
+                }
+            }
+        }
+    }
+
+    void
+    testImportSigner(FeatureBitset features)
+    {
+        bool const withFix = features[fixImportSigner];
+        testcase(
+            std::string("import signer ") + (withFix ? "with" : "without") +
+            " fixImportSigner");
+
+        using namespace test::jtx;
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        Account const dave{"dave"};
+        Account const elsa{"elsa"};
+
+        // make room in the ledger header for what the imports create
+        auto const burnHeader = [](Env& env) {
+            env(noop(Account("masterpassphrase")), fee(10'000'000'000));
+            env.close();
+        };
+        // the signature of an import made with the given keys
+        enum class Signer { master, regular, multi };
+        auto const submit = [&](Env& env,
+                                std::string const& xpop,
+                                Signer signer,
+                                TER const& expected) {
+            auto const baseFee = env.current()->fees().base * 10;
+            auto const tx = import::import(alice, import::loadXpop(xpop));
+            if (signer == Signer::multi)
+                env(tx, msig(bob, carol), fee(3 * baseFee), ter(expected));
+            else
+                env(tx,
+                    sig(signer == Signer::master ? alice : bob),
+                    fee(baseFee),
+                    ter(expected));
+            env.close();
+        };
+        auto const regularKey = [&](Env& env) -> std::optional<AccountID> {
+            return (*env.le(alice))[~sfRegularKey];
+        };
+        auto const signerAccounts = [&](Env& env) {
+            std::set<AccountID> accounts;
+            if (auto const sle = env.le(keylet::signers(alice)))
+                for (auto const& entry : sle->getFieldArray(sfSignerEntries))
+                    accounts.insert(entry.getAccountID(sfAccount));
+            return accounts;
+        };
+
+        // The keys alice has here before the import
+        struct Keys
+        {
+            std::string name;
+            std::optional<Account> regular;
+            std::vector<signer> list;
+            std::uint32_t quorum = 0;
+        };
+        Keys const none{"no keys", {}, {}};
+        Keys const regularBob{"regular key bob", bob, {}};
+        Keys const regularDave{"regular key dave", dave, {}};
+        Keys const listBobCarol{
+            "signer list bob+carol", {}, {{bob, 1}, {carol, 1}}, 2};
+        Keys const listBobDave{
+            "signer list bob+dave", {}, {{bob, 1}, {dave, 1}}, 2};
+        Keys const listQuorum3{
+            "signer list of quorum 3",
+            {},
+            {{bob, 1}, {carol, 1}, {dave, 1}},
+            3};
+
+        // While the master key is enabled, any key of the source network can
+        // claim the account. Once it is disabled, only a key alice has here
+        // can. Without fixImportSigner every one of these imports succeeds.
+        struct Case
+        {
+            Signer signer;
+            Keys keys;
+            bool disableMaster;
+            TER expected;
+        };
+        std::vector<Case> const cases{
+            // the master key
+            {Signer::master, regularDave, false, tesSUCCESS},
+            {Signer::master, regularDave, true, tefMASTER_DISABLED},
+            // bob, as the regular key
+            {Signer::regular, none, false, tesSUCCESS},
+            {Signer::regular, regularBob, false, tesSUCCESS},
+            {Signer::regular, regularBob, true, tesSUCCESS},
+            {Signer::regular, regularDave, false, tesSUCCESS},
+            {Signer::regular, regularDave, true, tefBAD_AUTH},
+            {Signer::regular, listBobDave, false, tesSUCCESS},
+            {Signer::regular, listBobDave, true, tefBAD_AUTH},
+            // bob and carol, as signers
+            {Signer::multi, none, false, tesSUCCESS},
+            {Signer::multi, listBobCarol, false, tesSUCCESS},
+            {Signer::multi, listBobCarol, true, tesSUCCESS},
+            {Signer::multi, listBobDave, false, tesSUCCESS},
+            {Signer::multi, listBobDave, true, tefBAD_SIGNATURE},
+            {Signer::multi, listQuorum3, false, tesSUCCESS},
+            {Signer::multi, listQuorum3, true, tefBAD_QUORUM},
+            {Signer::multi, regularDave, false, tesSUCCESS},
+            {Signer::multi, regularDave, true, tefNOT_MULTI_SIGNING},
+        };
+
+        // What each fixture installs
+        struct Fixture
+        {
+            std::string const& xpop;
+            std::optional<AccountID> regular;
+            std::set<AccountID> list;
+        };
+        std::map<Signer, std::vector<Fixture>> const fixtures{
+            {Signer::master,
+             {{ImportTCSetRegularKey::w_seed, bob.id(), {}},
+              {ImportTCSignerListSet::w_seed, {}, {bob.id(), carol.id()}}}},
+            {Signer::regular,
+             {{ImportTCSetRegularKey::w_regular_key, carol.id(), {}},
+              {ImportTCSignerListSet::w_regular_key,
+               {},
+               {carol.id(), dave.id()}}}},
+            {Signer::multi,
+             {{ImportTCSetRegularKey::w_signers, dave.id(), {}},
+              {ImportTCSignerListSet::w_signers, {}, {dave.id(), elsa.id()}}}}};
+
+        for (auto const& c : cases)
+        {
+            for (auto const& fixture : fixtures.at(c.signer))
+            {
+                Env env{
+                    *this, network::makeNetworkVLConfig(21337, keys), features};
+                burnHeader(env);
+                env.fund(XRP(1000), alice, bob, carol, dave, elsa);
+                env.close();
+                if (c.keys.regular)
+                    env(regkey(alice, *c.keys.regular));
+                if (!c.keys.list.empty())
+                    env(signers(alice, c.keys.quorum, c.keys.list));
+                if (c.disableMaster)
+                    env(fset(alice, asfDisableMaster), sig(alice));
+                env.close();
+
+                auto const accountBefore = env.le(alice);
+                auto const listBefore = env.le(keylet::signers(alice));
+                auto const coinsBefore = env.current()->info().drops;
+
+                TER const expected = withFix ? c.expected : TER{tesSUCCESS};
+                submit(env, fixture.xpop, c.signer, expected);
+
+                std::string const what = c.keys.name +
+                    (c.disableMaster ? ", master disabled" : "") +
+                    (fixture.regular ? ", SetRegularKey" : ", SignerListSet");
+
+                if (isTesSuccess(expected))
+                {
+                    if (fixture.regular)
+                        expect(regularKey(env) == fixture.regular, what);
+                    else
+                        expect(signerAccounts(env) == fixture.list, what);
+                    continue;
+                }
+
+                // a refused import leaves the keys, balance, Sequence and
+                // ImportSequence as they were
+                auto const listAfter = env.le(keylet::signers(alice));
+                expect(*env.le(alice) == *accountBefore, what);
+                expect(!listAfter == !listBefore, what);
+                if (listAfter && listBefore)
+                    expect(*listAfter == *listBefore, what);
+                expect(env.current()->info().drops == coinsBefore, what);
+            }
+        }
+
+        // An account created by an import: the first import is not checked, the
+        // following ones are (with fixImportSigner), so the order of a
+        // migration matters. bob is the regular key on the source network.
+        auto const createAccount =
+            [&](Env& env, std::string const& xpop, Account const& signer) {
+                burnHeader(env);
+                env.fund(XRP(1000), bob, carol, dave);
+                env.memoize(alice);
+                env.close();
+                Json::Value tx = import::import(alice, import::loadXpop(xpop));
+                tx[jss::Sequence] = 0;
+                tx[jss::Fee] = 0;
+                env(tx, sig(signer), ter(tesSUCCESS));
+                env.close();
+            };
+
+        // signer list first: bob is not a key here, so bob cannot import more
+        {
+            Env env{*this, network::makeNetworkVLConfig(21337, keys), features};
+            createAccount(env, ImportTCSignerListSet::w_regular_key, bob);
+            BEAST_EXPECT(env.le(alice)->isFlag(lsfDisableMaster));
+            BEAST_EXPECT(
+                (signerAccounts(env) ==
+                 std::set<AccountID>{carol.id(), dave.id()}));
+
+            submit(
+                env,
+                ImportTCSetRegularKey::w_regular_key,
+                Signer::regular,
+                withFix ? TER{tefBAD_AUTH} : TER{tesSUCCESS});
+            if (withFix)
+                BEAST_EXPECT(!regularKey(env));
+            else
+                BEAST_EXPECT(regularKey(env) == carol.id());
+        }
+
+        // regular key first: bob is a key here and can import the signer list
+        {
+            Env env{*this, network::makeNetworkVLConfig(21337, keys), features};
+            createAccount(env, ImportTCSetRegularKey::w_seed, alice);
+            BEAST_EXPECT(regularKey(env) == bob.id());
+            env(noop(alice), sig(bob));
+            env(fset(alice, asfDisableMaster), sig(alice));
+            env.close();
+
+            submit(
+                env,
+                ImportTCSignerListSet::w_regular_key,
+                Signer::regular,
+                tesSUCCESS);
+            BEAST_EXPECT(
+                (signerAccounts(env) ==
+                 std::set<AccountID>{carol.id(), dave.id()}));
+        }
+    }
+
+    void
+    testImportFee(FeatureBitset features)
+    {
+        bool const withFix = features[fixImportSigner];
+        testcase(
+            std::string("import fee ") + (withFix ? "with" : "without") +
+            " fixImportSigner");
+
+        using namespace test::jtx;
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        Account const dave{"dave"};
+
+        for (bool const multi : {false, true})
+        {
+            for (bool const disableMaster : {false, true})
+            {
+                // whether the signer has a key of alice here
+                for (bool const current : {false, true})
+                {
+                    // 0: the required fee, 1: a drop more, 2: most of the
+                    // balance, 3: more than the balance, in a closed ledger
+                    for (int const amount : {0, 1, 2, 3})
+                    {
+                        Env env{
+                            *this,
+                            network::makeNetworkVLConfig(21337, keys),
+                            features};
+                        env(noop(Account("masterpassphrase")),
+                            fee(10'000'000'000));
+                        env.fund(XRP(1000), alice, bob, carol, dave);
+                        env.close();
+                        if (!current)
+                            env(regkey(alice, dave));
+                        else if (multi)
+                            env(signers(alice, 2, {{bob, 1}, {carol, 1}}));
+                        else
+                            env(regkey(alice, bob));
+                        if (disableMaster)
+                            env(fset(alice, asfDisableMaster), sig(alice));
+                        env.close();
+
+                        XRPAmount const required =
+                            env.current()->fees().base * (multi ? 30 : 10);
+                        XRPAmount const paid = amount == 0 ? required
+                            : amount == 1 ? required + XRPAmount{1}
+                            : amount == 2 ? XRP(900).value().xrp()
+                                          : XRP(2000).value().xrp();
+
+                        auto const xpop = import::loadXpop(
+                            multi ? ImportTCAccountSet::w_signers
+                                  : ImportTCAccountSet::w_regular_key);
+                        auto const tx = import::import(alice, xpop);
+                        auto const refused = multi ? TER{tefNOT_MULTI_SIGNING}
+                                                   : TER{tefBAD_AUTH};
+                        bool const refuse = withFix && !current && amount > 0;
+
+                        auto const before = env.le(alice);
+
+                        if (amount == 3)
+                        {
+                            // a closed ledger claims what balance there is
+                            auto const jt = multi
+                                ? env.jt(tx, msig(bob, carol), fee(paid))
+                                : env.jt(tx, sig(bob), fee(paid));
+                            auto const parent =
+                                env.app().getLedgerMaster().getClosedLedger();
+                            auto const next = std::make_shared<Ledger>(
+                                *parent, env.app().timeKeeper().closeTime());
+                            OpenView accum(&*next);
+                            auto const result = ripple::apply(
+                                env.app(),
+                                accum,
+                                *jt.stx,
+                                tapNONE,
+                                env.journal);
+                            BEAST_EXPECT(
+                                result.ter ==
+                                (refuse ? refused : TER{tecINSUFF_FEE}));
+                            BEAST_EXPECT(result.applied == !refuse);
+                            auto const balance =
+                                accum.read(keylet::account(alice))
+                                    ->getFieldAmount(sfBalance);
+                            BEAST_EXPECT(
+                                balance ==
+                                (refuse ? before->getFieldAmount(sfBalance)
+                                        : STAmount{0}));
+                            continue;
+                        }
+
+                        auto const expected =
+                            refuse ? refused : TER{tesSUCCESS};
+                        if (multi)
+                            env(tx, msig(bob, carol), fee(paid), ter(expected));
+                        else
+                            env(tx, sig(bob), fee(paid), ter(expected));
+                        env.close();
+
+                        if (refuse)
+                            BEAST_EXPECT(*env.le(alice) == *before);
+                        else
+                            BEAST_EXPECT(env.le(alice)->isFieldPresent(
+                                sfImportSequence));
+                    }
+                }
+            }
+        }
+
+        // the limit applies to a claim as well
+        {
+            Env env{*this, network::makeNetworkVLConfig(21337, keys), features};
+            env(noop(Account("masterpassphrase")), fee(10'000'000'000));
+            env.fund(XRP(1000), alice, bob, carol);
+            env.close();
+            XRPAmount const required = env.current()->fees().base * 10;
+            auto const tx = import::import(
+                alice, import::loadXpop(ImportTCSetRegularKey::w_regular_key));
+            if (withFix)
+            {
+                env(tx, sig(bob), fee(XRP(900)), ter(tefBAD_AUTH));
+                env(tx, sig(bob), fee(required), ter(tesSUCCESS));
+            }
+            else
+                env(tx, sig(bob), fee(XRP(900)), ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(
+                env.le(alice)->getAccountID(sfRegularKey) == carol.id());
         }
     }
 
@@ -6616,6 +7164,160 @@ class Import_test : public beast::unit_test::suite
               R"({"effective":"0","expiration":86400})",
               R"({"effective":-1,"expiration":86400})"})
             BEAST_EXPECT(!getVLWindow(withBlob(bad), j));
+    }
+
+    // The w_seed XPOP with the inner transaction's result replaced by
+    // `result`, proven by a ledger that holds only that transaction and that
+    // was validated by the one validator on a list published by `publisher`.
+    static Json::Value
+    xpopWithResult(jtx::Account const& publisher, std::uint8_t result)
+    {
+        using namespace test::jtx;
+
+        auto const publisherSigning =
+            Account("publisherSigning", KeyType::ed25519);
+        auto const validator = Account("validator", KeyType::ed25519);
+        auto const validatorSigning = Account("validatorSigning");
+
+        Json::Value xpop = import::loadXpop(ImportTCAccountSet::w_seed);
+
+        // metadata
+        auto& txn = xpop[jss::transaction];
+        auto const rawTx = *strUnHex(txn[jss::blob].asString());
+        auto const oldMeta = *strUnHex(txn[jss::meta].asString());
+        STObject meta(SerialIter(oldMeta.data(), oldMeta.size()), sfMetadata);
+        meta.setFieldU8(sfTransactionResult, result);
+        Serializer ms;
+        meta.add(ms);
+        txn[jss::meta] = strHex(ms.peekData());
+
+        // proof: the transaction is the only leaf, on the root's branch 0
+        STTx const stx(SerialIter(rawTx.data(), rawTx.size()));
+        Serializer leaf;
+        leaf.addVL(rawTx);
+        leaf.addVL(ms.peekData());
+        leaf.addBitString(stx.getTransactionID());
+        uint256 const leafHash = sha512Half(HashPrefix::txNode, leaf.slice());
+
+        sha512_half_hasher h;
+        using beast::hash_append;
+        hash_append(h, HashPrefix::innerNode);
+        hash_append(h, leafHash);
+        for (int i = 1; i < 16; ++i)
+            hash_append(h, uint256{});
+        uint256 const txRoot = static_cast<uint256>(h);
+
+        Json::Value node(Json::objectValue);
+        node[jss::children] = Json::objectValue;
+        node[jss::hash] = to_string(leafHash);
+        node[jss::key] = to_string(stx.getTransactionID());
+        Json::Value root(Json::objectValue);
+        root[jss::children] = Json::objectValue;
+        root[jss::children]["0"] = node;
+        root[jss::hash] = to_string(txRoot);
+        root[jss::key] = to_string(uint256{});
+        txn[jss::proof] = root;
+
+        // ledger
+        auto& lgr = xpop[jss::ledger];
+        lgr[jss::txroot] = to_string(txRoot);
+        uint256 parentHash, accountHash;
+        (void)parentHash.parseHex(lgr[jss::phash].asString());
+        (void)accountHash.parseHex(lgr[jss::acroot].asString());
+        uint256 const ledgerHash = sha512Half(
+            HashPrefix::ledgerMaster,
+            std::uint32_t(lgr[jss::index].asUInt()),
+            *parse_uint64(lgr[jss::coins].asString()),
+            parentHash,
+            txRoot,
+            accountHash,
+            std::uint32_t(lgr[jss::pclose].asUInt()),
+            std::uint32_t(lgr[jss::close].asUInt()),
+            std::uint8_t(lgr[jss::cres].asUInt()),
+            std::uint8_t(lgr[jss::flags].asUInt()));
+
+        // validation
+        STValidation const validation(
+            NetClock::time_point{NetClock::duration{lgr[jss::close].asUInt()}},
+            validatorSigning.pk(),
+            validatorSigning.sk(),
+            calcNodeID(validator.pk()),
+            [&](STValidation& v) {
+                v.setFieldH256(sfLedgerHash, ledgerHash);
+                v.setFieldU32(sfLedgerSequence, lgr[jss::index].asUInt());
+                v.setFlag(vfFullValidation);
+            });
+        Json::Value data(Json::objectValue);
+        data[toBase58(TokenType::NodePublic, validatorSigning.pk())] =
+            strHex(validation.getSerialized());
+        xpop[jss::validation][jss::data] = data;
+
+        // validator list
+        Json::Value entry(Json::objectValue);
+        entry[jss::validation_public_key] = strHex(validator.pk());
+        entry[jss::manifest] =
+            base64_encode(makeManifest(validator, validatorSigning, 1));
+        Json::Value list(Json::objectValue);
+        list[jss::sequence] = 1;
+        list[jss::expiration] = 757349624;
+        list[jss::validators] = Json::arrayValue;
+        list[jss::validators].append(entry);
+        std::string const listJson = Json::FastWriter().write(list);
+
+        auto& unl = xpop[jss::validation][jss::unl];
+        unl[jss::public_key] = strHex(publisher.pk());
+        unl[jss::manifest] =
+            base64_encode(makeManifest(publisher, publisherSigning, 1));
+        unl[jss::blob] = base64_encode(listJson);
+        unl[jss::signature] = strHex(ripple::sign(
+            publisherSigning.pk(), publisherSigning.sk(), makeSlice(listJson)));
+
+        return xpop;
+    }
+
+    void
+    testInnerResult(FeatureBitset features)
+    {
+        bool const withFix = features[fixImportInsufficientFee];
+        testcase(
+            std::string("import inner transaction result ") +
+            (withFix ? "with" : "without") + " fixImportInsufficientFee");
+
+        using namespace test::jtx;
+
+        auto const alice = Account("alice");
+        auto const publisher = Account("publisher", KeyType::ed25519);
+        std::vector<std::string> const vlKeys{strHex(publisher.pk())};
+
+        auto const runImport = [&](std::uint8_t result, TER expected) {
+            Env env{
+                *this, network::makeNetworkVLConfig(21337, vlKeys), features};
+
+            // burn 10'000 xrp
+            env(noop(Account("masterpassphrase")),
+                fee(10'000'000'000),
+                ter(tesSUCCESS));
+            env.close();
+
+            env.memoize(alice);
+            Json::Value tx =
+                import::import(alice, xpopWithResult(publisher, result));
+            tx[jss::Sequence] = 0;
+            tx[jss::Fee] = 0;
+            env(tx, alice, ter(expected));
+            env.close();
+            BEAST_EXPECT((env.le(alice) != nullptr) == isTesSuccess(expected));
+        };
+
+        // these results come with the whole declared fee having been destroyed
+        runImport(TERtoInt(tesSUCCESS), tesSUCCESS);
+        runImport(TERtoInt(tecCLAIM), tesSUCCESS);
+        runImport(TERtoInt(tecPATH_DRY), tesSUCCESS);
+
+        // this one means the account held less than the declared fee
+        runImport(
+            TERtoInt(tecINSUFF_FEE),
+            withFix ? TER{temMALFORMED} : TER{tesSUCCESS});
     }
 
     void
@@ -6724,6 +7426,245 @@ class Import_test : public beast::unit_test::suite
         }
     }
 
+    /** Builds a manifest signed by `master` naming `signing`.
+
+        The largest possible sequence makes it a revocation, which names no
+        signing key.
+    */
+    static std::string
+    makeManifest(
+        jtx::Account const& master,
+        jtx::Account const& signing,
+        std::uint32_t seq)
+    {
+        STObject st(sfGeneric);
+        st[sfSequence] = seq;
+        st[sfPublicKey] = master.pk();
+
+        if (seq != std::numeric_limits<std::uint32_t>::max())
+        {
+            st[sfSigningPubKey] = signing.pk();
+            ripple::sign(
+                st,
+                HashPrefix::manifest,
+                *publicKeyType(signing.pk()),
+                signing.sk());
+        }
+
+        ripple::sign(
+            st,
+            HashPrefix::manifest,
+            *publicKeyType(master.pk()),
+            master.sk(),
+            sfMasterSignature);
+
+        Serializer s;
+        st.add(s);
+        return std::string(static_cast<char const*>(s.data()), s.size());
+    }
+
+    void
+    testManifestSequence(FeatureBitset features)
+    {
+        testcase("import vl manifest sequence");
+
+        using namespace test::jtx;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const publisher = Account("publisher", KeyType::ed25519);
+        auto const signing1 = Account("signing1", KeyType::ed25519);
+        auto const signing2 = Account("signing2", KeyType::ed25519);
+        auto const signing3 = Account("signing3", KeyType::ed25519);
+
+        // validator list sequence 1 for both of alice's, 2 for bob's
+        auto const& alice1 = ImportTCAccountSet::unl_seq_1_1;
+        auto const& alice2 = ImportTCAccountSet::unl_seq_1_2;
+        auto const& bob1 = ImportTCAccountSet::unl_seq_2_1;
+
+        // an Import of the fixture, its validator list published by `publisher`
+        auto const importTx = [&](Account const& account,
+                                  std::string const& fixture,
+                                  Account const& signing,
+                                  std::uint32_t manifestSeq) {
+            Json::Value xpop = import::loadXpop(fixture);
+            Json::Value& unl = xpop[jss::validation][jss::unl];
+            std::string const list = base64_decode(unl[jss::blob].asString());
+            unl[jss::public_key] = strHex(publisher.pk());
+            unl[jss::manifest] =
+                base64_encode(makeManifest(publisher, signing, manifestSeq));
+            unl[jss::signature] = strHex(
+                ripple::sign(signing.pk(), signing.sk(), makeSlice(list)));
+            return import::import(account, xpop);
+        };
+
+        auto const makeConfig = [&]() {
+            std::vector<std::string> const vlKeys{strHex(publisher.pk())};
+            return network::makeNetworkVLConfig(21337, vlKeys);
+        };
+
+        auto const setup = [&](Env& env) {
+            env.fund(XRP(1000), alice, bob, publisher);
+            env.close();
+
+            // burn 10'000 xrp
+            auto const master = Account("masterpassphrase");
+            env(noop(master), fee(10'000'000'000), ter(tesSUCCESS));
+            env.close();
+        };
+
+        auto const manifestSequence =
+            [&](Env const& env) -> std::optional<std::uint32_t> {
+            auto const sle = env.le(keylet::import_vlseq(publisher.pk()));
+            if (!sle || !sle->isFieldPresent(sfSequence))
+                return std::nullopt;
+            return sle->getFieldU32(sfSequence);
+        };
+
+        // without the amendment the manifest's sequence is not considered
+        {
+            Env env{*this, makeConfig(), features - fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            env(importTx(alice, alice1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+
+            env(importTx(bob, bob1, signing1, 1),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(importVLSequence(env, publisher.pk()) == 2);
+            BEAST_EXPECT(!manifestSequence(env));
+        }
+
+        // with it, the manifest cannot be older than the last one used
+        {
+            Env env{*this, makeConfig(), features | fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            env(importTx(alice, alice1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(manifestSequence(env) == 2u);
+
+            // even if the validator list has a larger sequence
+            env(importTx(bob, bob1, signing1, 1),
+                fee(feeDrops * 10),
+                ter(tefPAST_MANIFEST_SEQ));
+            env.close();
+            BEAST_EXPECT(importVLSequence(env, publisher.pk()) == 1);
+            BEAST_EXPECT(manifestSequence(env) == 2u);
+
+            // the current manifest stays usable
+            env(importTx(alice, alice2, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(manifestSequence(env) == 2u);
+
+            // and a newer one replaces it
+            env(importTx(bob, bob1, signing3, 3),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(importVLSequence(env, publisher.pk()) == 2);
+            BEAST_EXPECT(manifestSequence(env) == 3u);
+        }
+
+        // an entry from before the amendment gains the manifest's sequence at
+        // the next Import, also when the validator list's is unchanged
+        {
+            Env env{*this, makeConfig(), features - fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            env(importTx(alice, alice1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(!manifestSequence(env));
+
+            env.enableFeature(fixImportManifestSequence);
+            env.close();
+
+            env(importTx(alice, alice2, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(importVLSequence(env, publisher.pk()) == 1);
+            BEAST_EXPECT(manifestSequence(env) == 2u);
+        }
+
+        // a manifest or revocation published on ledger is considered as well
+        {
+            Env env{
+                *this,
+                makeConfig(),
+                features | featureOnChainManifests | fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            auto const setManifest = [&](std::uint32_t seq) {
+                Json::Value params;
+                params[jss::manifest] =
+                    strHex(makeManifest(publisher, signing2, seq));
+                auto const jrr = env.rpc("json", "submit", to_string(params));
+                BEAST_EXPECT(
+                    jrr[jss::result][jss::engine_result] == "tesSUCCESS");
+                env.close();
+            };
+
+            setManifest(2);
+            env(importTx(alice, alice1, signing1, 1),
+                fee(feeDrops * 10),
+                ter(tefPAST_MANIFEST_SEQ));
+            env(importTx(alice, alice1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+
+            setManifest(std::numeric_limits<std::uint32_t>::max());
+            env(importTx(bob, bob1, signing2, 2),
+                fee(feeDrops * 10),
+                ter(tefPAST_MANIFEST_SEQ));
+        }
+
+        // but not another master key's manifest that names this key as its
+        // signing key, although it is found at the same keylet
+        {
+            Env env{
+                *this,
+                makeConfig(),
+                features | featureOnChainManifests | fixImportManifestSequence};
+            setup(env);
+            auto const feeDrops = env.current()->fees().base;
+
+            auto const other = Account("other", KeyType::ed25519);
+            env.fund(XRP(1000), other);
+            env.close();
+
+            Json::Value params;
+            params[jss::manifest] = strHex(makeManifest(other, publisher, 5));
+            auto const jrr = env.rpc("json", "submit", to_string(params));
+            BEAST_EXPECT(jrr[jss::result][jss::engine_result] == "tesSUCCESS");
+            env.close();
+
+            auto const sle = env.le(keylet::manifest(publisher.pk()));
+            BEAST_EXPECT(sle && sle->getAccountID(sfAccount) == other.id());
+
+            env(importTx(alice, alice1, signing1, 1),
+                fee(feeDrops * 10),
+                ter(tesSUCCESS));
+            env.close();
+            BEAST_EXPECT(manifestSequence(env) == 1u);
+        }
+    }
+
 public:
     void
     run() override
@@ -6766,8 +7707,19 @@ public:
         testMinMax(features);
         testHalving(features - featureOwnerPaysFee);
         testBlackhole(features);
+        testKeylessAccount(features);
+        testKeylessAccount(features - fixImportKeying);
+        testKeyRemoval(features);
+        testKeyRemoval(features - fixImportKeying);
+        testImportSigner(features);
+        testImportSigner(features - fixImportSigner);
+        testImportFee(features);
+        testImportFee(features - fixImportSigner);
         testGetVLWindow(features);
         testVLWindowClock(features);
+        testInnerResult(features);
+        testInnerResult(features - fixImportInsufficientFee);
+        testManifestSequence(features);
     }
 };
 

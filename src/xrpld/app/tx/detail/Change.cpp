@@ -270,6 +270,20 @@ Change::doApply()
     }
 }
 
+uint256
+Change::entropyCommitment(
+    Rules const& rules,
+    Slice const& publicKey,
+    uint256 const& secret)
+{
+    static constexpr std::uint32_t rngCommitmentTag = 0x524E4748;  // 'RNGH'
+
+    if (rules.enabled(fixRNGContributions))
+        return sha512Half(rngCommitmentTag, publicKey, secret);
+
+    return sha512Half(secret);
+}
+
 // featureRNG
 //
 // The Random object holds one commitment per validator: the hash of the
@@ -283,15 +297,26 @@ Change::doApply()
 // applied before any other transaction (see BuildLedger), so by the time Hooks
 // run, sfRandomData is the seed for this ledger. The Hook API then iterates it
 // on every draw.
+//
+// With fixRNGContributions a commitment is bound to its validator's public key
+// (see entropyCommitment), and each accepted reveal is XORed into sfRandomData
+// as H(tag, seq, pk, reveal). The seed then depends only on which reveals were
+// accepted, not on the order they were applied in. The public key in each term
+// keeps equal reveals from different validators from cancelling out.
+//
+// Commitments made before fixRNGContributions activates cannot be opened after
+// it does. If featureRNG is already live, no reveal counts in the first ledger
+// built under the fix; its contributions re-register in the new format.
 TER
 Change::applyEntropy()
 {
     // Commitments not refreshed within this many ledgers are forgotten.
     static constexpr std::uint32_t maxCommitmentAge = 8;
 
-    // domain separators for the two hashes computed here
-    static constexpr std::uint32_t rngSeedTag = 0x524E4753;        // 'RNGS'
-    static constexpr std::uint32_t rngAccumulateTag = 0x524E4741;  // 'RNGA'
+    // domain separators for the hashes computed here
+    static constexpr std::uint32_t rngSeedTag = 0x524E4753;          // 'RNGS'
+    static constexpr std::uint32_t rngAccumulateTag = 0x524E4741;    // 'RNGA'
+    static constexpr std::uint32_t rngContributionTag = 0x524E4743;  // 'RNGC'
 
     auto const seq = view().seq();
     auto const& tx = ctx_.tx;
@@ -348,15 +373,21 @@ Change::applyEntropy()
     if (commitment && tx.isFieldPresent(sfRandomData))
     {
         auto const reveal = tx.getFieldH256(sfRandomData);
-        if (sha512Half(reveal) == commitment->getFieldH256(sfNextRandomDigest))
+        if (entropyCommitment(view().rules(), makeSlice(pk), reveal) ==
+            commitment->getFieldH256(sfNextRandomDigest))
         {
-            sle->setFieldH256(
-                sfRandomData,
-                sha512Half(
-                    rngAccumulateTag,
-                    sle->getFieldH256(sfRandomData),
-                    makeSlice(pk),
-                    reveal));
+            auto const previous = sle->getFieldH256(sfRandomData);
+            if (view().rules().enabled(fixRNGContributions))
+                sle->setFieldH256(
+                    sfRandomData,
+                    previous ^
+                        sha512Half(
+                            rngContributionTag, seq, makeSlice(pk), reveal));
+            else
+                sle->setFieldH256(
+                    sfRandomData,
+                    sha512Half(
+                        rngAccumulateTag, previous, makeSlice(pk), reveal));
             sle->setFieldU16(
                 sfEntropyCount, sle->getFieldU16(sfEntropyCount) + 1);
         }
@@ -779,6 +810,14 @@ Change::activateXahauGenesis()
         int hookCount = 0;
         uint32_t hookReserve = 0;
 
+        // The genesis hooks are fixed bytecode compiled into the server, and
+        // one of them declares a local that is not an integer. Exempt them from
+        // the float rule (fixHookFloatDeterminism), or a network that starts
+        // with it enabled would get no governance or reward hook.
+        auto const guardRules =
+            hook_api::getGuardRulesVersion(ctx_.view().rules()) &
+            ~static_cast<std::uint64_t>(hook_api::GuardRuleNoFloat);
+
         for (auto const& [hookOn, wasmBytes, params] : genesis_hooks)
         {
             std::ostringstream loggerStream;
@@ -787,7 +826,7 @@ Change::activateXahauGenesis()
                 loggerStream,
                 "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
                 hook_api::getImportWhitelist(ctx_.view().rules()),
-                hook_api::getGuardRulesVersion(ctx_.view().rules()));
+                guardRules);
 
             if (!result)
             {

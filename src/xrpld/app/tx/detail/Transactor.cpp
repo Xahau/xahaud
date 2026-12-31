@@ -29,6 +29,7 @@
 #include <xrpld/app/tx/detail/Transactor.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/ledger/PaymentSandbox.h>
+#include <xrpld/ledger/Sandbox.h>
 #include <xrpld/ledger/View.h>
 #include <xrpld/ledger/detail/ApplyViewBase.h>
 #include <xrpl/basics/Log.h>
@@ -208,6 +209,23 @@ Transactor::preflight1(PreflightContext const& ctx, std::uint32_t flagMask)
             return temMALFORMED;
     }
 
+    // This must come before the early return for emitted transactions below,
+    // which would otherwise skip it.
+    if (ctx.tx.isFieldPresent(sfHookName) &&
+        ctx.rules.enabled(fixNamedHooksValidation))
+    {
+        if (!ctx.rules.enabled(featureHooks) ||
+            !ctx.rules.enabled(featureNamedHooks))
+            return temMALFORMED;
+
+        auto const& name = ctx.tx.getFieldVL(sfHookName);
+
+        if (name.size() == 0)
+            return temMALFORMED;
+        if (!SetHook::validateHookName(name, ctx.j))
+            return temMALFORMED;
+    }
+
     if (auto const ret = preflight0(ctx, flagMask))
         return ret;
 
@@ -254,7 +272,8 @@ Transactor::preflight1(PreflightContext const& ctx, std::uint32_t flagMask)
         }
     }
 
-    if (ctx.tx.isFieldPresent(sfHookName))
+    if (ctx.tx.isFieldPresent(sfHookName) &&
+        !ctx.rules.enabled(fixNamedHooksValidation))
     {
         if (!ctx.rules.enabled(featureHooks) ||
             !ctx.rules.enabled(featureNamedHooks))
@@ -421,6 +440,22 @@ Transactor::preflightSigValidated(PreflightContext const& ctx)
     return tesSUCCESS;
 }
 
+// Whether the sending account's hook chain executes on, and is charged to, a
+// transaction that was not emitted.
+//
+// A SetManifest is authorized by the manifest's own keys, not by the account.
+// Its envelope is unsigned and consumes no account sequence, so what keeps it
+// from applying twice is the manifest sequence it stores (see
+// SetManifest::preclaim). A hook that rejected it would claim the fee without
+// storing anything, leaving the same transaction valid in later ledgers. Nor
+// can its canonical Fee be raised to cover a hook chain. So the account's hooks
+// do not execute on it.
+static bool
+executesOriginatorHooks(STTx const& tx)
+{
+    return tx.getTxnType() != ttMANIFEST_SET;
+}
+
 XRPAmount
 Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
 {
@@ -486,7 +521,7 @@ Transactor::calculateBaseFee(ReadView const& view, STTx const& tx)
 
             burden = emitDetails.getFieldU64(sfEmitBurden);
         }
-        else
+        else if (executesOriginatorHooks(tx))
             hookExecutionFee += calculateHookChainFee(
                 view, tx, keylet::hook(tx.getAccountID(sfAccount)), true);
 
@@ -1456,6 +1491,27 @@ Transactor::touchHookStateOwners(std::set<AccountID> const& written)
         touchOnce(acc);
 }
 
+bool
+Transactor::commitHookState(hook::HookStateMap const& stateMap)
+{
+    // finalizeHookState stops at the first entry the ledger refuses. The
+    // strong pass answers that by failing the transaction, which discards
+    // what was written before it. Here the transaction has already been
+    // applied and stays applied, so write to a sandbox and keep the result
+    // only if every entry went in.
+    Sandbox sb(&ctx_.view());
+    std::set<AccountID> written;
+    TER const result = hook::finalizeHookState(
+        stateMap, ctx_, sb, ctx_.tx.getTransactionID(), &written);
+
+    if (!isTesSuccess(result))
+        return false;
+
+    sb.apply(ctx_.rawView());
+    touchHookStateOwners(written);
+    return true;
+}
+
 void
 Transactor::discardView()
 {
@@ -1545,17 +1601,41 @@ removeDeletedTrustLines(
     }
 }
 
-/** Reset the context, discarding any changes made and adjust the fee */
-std::pair<TER, XRPAmount>
-Transactor::reset(XRPAmount fee)
+void
+Transactor::discardViewKeepHookMetaData()
 {
     ApplyViewImpl& avi = dynamic_cast<ApplyViewImpl&>(ctx_.view());
     std::vector<STObject> executions;
     std::vector<STObject> emissions;
     avi.copyHookMetaData(executions, emissions);
+
+    // The emitted directory entries are discarded along with the view, so the
+    // transactions emitted so far will never be applied. Keep the record of
+    // the hook executions, but do not report those emissions.
+    if (view().rules().enabled(fixResetHookEmissions))
+    {
+        emissions.clear();
+        for (auto& execution : executions)
+            execution.setFieldU16(sfHookEmitCount, 0);
+    }
+
     discardView();
+
+    // fixOversizeFeeClaim: the emitted transactions were discarded with the
+    // view, so the metadata must not list them. The Hooks did execute, so
+    // their executions stay.
+    if (view().rules().enabled(fixOversizeFeeClaim))
+        emissions.clear();
+
     ApplyViewImpl& avi2 = dynamic_cast<ApplyViewImpl&>(ctx_.view());
     avi2.setHookMetaData(std::move(executions), std::move(emissions));
+}
+
+/** Reset the context, discarding any changes made and adjust the fee */
+std::pair<TER, XRPAmount>
+Transactor::reset(XRPAmount fee)
+{
+    discardViewKeepHookMetaData();
 
     auto const txnAcct =
         view().peek(keylet::account(ctx_.tx.getAccountID(sfAccount)));
@@ -1608,6 +1688,27 @@ Transactor::resetToFeeClaim(TER result, XRPAmount fee)
         return {tefINVARIANT_FAILED, resetFee};
 
     return {result, resetFee};
+}
+
+std::pair<TER, XRPAmount>
+Transactor::resetOversize(XRPAmount fee)
+{
+    if (!view().rules().enabled(fixOversizeFeeClaim) || !isPseudoTx(ctx_.tx))
+        return resetToFeeClaim(tecOVERSIZE, fee);
+
+    // A pseudo-transaction has no account to claim a fee from, and one that is
+    // not applied is generated again for the next ledger. All of its Hooks run
+    // after its own effect (the owner's weak Hooks for ttCRON, the callback for
+    // ttEMIT_FAILURE), so redo that effect alone.
+    discardViewKeepHookMetaData();
+
+    if (TER const result = apply(); !isTesSuccess(result))
+        return {tefINTERNAL, beast::zero};
+
+    if (ctx_.checkInvariants(tecOVERSIZE, beast::zero) != tecOVERSIZE)
+        return {tefINVARIANT_FAILED, beast::zero};
+
+    return {tecOVERSIZE, beast::zero};
 }
 
 TER
@@ -1929,13 +2030,18 @@ Transactor::doHookCallback(
             bool success =
                 callbackResult.exitType == hook_api::ExitType::ACCEPT;
 
-            // write any state changes if cbak resulted in accept()
-            if (success)
+            // write any state changes if cbak resulted in accept(). If the
+            // ledger refuses them the callback was told its writes succeeded
+            // when they did not, so it does not get to emit either.
+            if (success && !commitHookState(stateMap))
             {
-                std::set<AccountID> written;
-                hook::finalizeHookState(
-                    stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
-                touchHookStateOwners(written);
+                JLOG(j_.warn())
+                    << "HookError[" << callbackAccountID << "-"
+                    << ctx_.tx.getAccountID(sfAccount)
+                    << "]: Callback state could not be written, discarding "
+                       "it and the callback's emitted transactions";
+                callbackResult.changedStateCount = 0;
+                success = false;
             }
 
             // write the final result
@@ -2110,7 +2216,28 @@ Transactor::doTSH(
 
                 // now check if they can afford this collect call
                 auto const uOwnerCount = tshAcc->getFieldU32(sfOwnerCount);
-                auto const reserve = view.fees().accountReserve(uOwnerCount);
+
+                // A hook that ran earlier in this pass may already have
+                // written new state entries for this account (under a
+                // HookGrant). They are created when the pass ends, and each
+                // needs reserve that was checked against the balance as it
+                // is now, so this fee must leave that reserve in place.
+                uint32_t pendingOwnerCount = 0;
+                auto const pendingState = stateMap.find(tshAccountID);
+                if (pendingState != stateMap.end())
+                {
+                    for (auto const& [ns, entries] :
+                         std::get<3>(pendingState->second))
+                        for (auto const& [key, entry] : entries)
+                            if (entry.first && !entry.second.empty() &&
+                                !view.exists(
+                                    keylet::hookState(tshAccountID, key, ns)))
+                                pendingOwnerCount +=
+                                    std::get<2>(pendingState->second);
+                }
+
+                auto const reserve =
+                    view.fees().accountReserve(uOwnerCount + pendingOwnerCount);
 
                 if (tshFeeDrops + reserve > priorBalance)
                 {
@@ -2119,6 +2246,23 @@ Transactor::doTSH(
                                      << "hook chain execution skipped due to "
                                         "lack of TSH acc funds.";
                     continue;
+                }
+
+                // The state map counted this account's free reserve slots
+                // from its balance before this fee. Take off the slots the
+                // fee uses up, so that hooks later in this pass are not
+                // promised reserve that is no longer there.
+                if (pendingState != stateMap.end())
+                {
+                    int64_t increment = view.fees().increment.drops();
+                    if (increment <= 0)
+                        increment = 1;
+
+                    int64_t const spare = priorBalance.xrp().drops() -
+                        view.fees().accountReserve(uOwnerCount).drops();
+
+                    std::get<0>(pendingState->second) -= spare / increment -
+                        (spare - tshFeeDrops.drops()) / increment;
                 }
             }
 
@@ -2357,7 +2501,7 @@ Transactor::operator()()
 
         // First check if the Sending account has any hooks that can be fired
         if (hooksOriginator && hooksOriginator->isFieldPresent(sfHooks) &&
-            !ctx_.isEmittedTxn())
+            !ctx_.isEmittedTxn() && executesOriginatorHooks(ctx_.tx))
             result = executeHookChain(
                 hooksOriginator,
                 stateMap,
@@ -3036,25 +3180,61 @@ Transactor::finishApply(
         for (auto const& [accID, requests] : aawMap)
             doAgainAsWeak(accID, requests, stateMap, weakResults, proMeta);
 
-        // write hook results
-        if (!stateMap.empty())
+        // Write hook results. These hooks share one state map and cannot
+        // fail the transaction. If the ledger refuses any entry of the map
+        // then none of it is written and none of these hooks emits: each
+        // was told its writes succeeded, and a hook's emitted transactions
+        // must not go out without the state it wrote alongside them.
+        bool const stateWritten = commitHookState(stateMap);
+        if (!stateWritten)
         {
-            std::set<AccountID> written;
-            hook::finalizeHookState(
-                stateMap, ctx_, ctx_.tx.getTransactionID(), &written);
-            touchHookStateOwners(written);
+            JLOG(j_.warn())
+                << "HookError[TX:" << ctx_.tx.getTransactionID()
+                << "]: Weak hook state could not be written, discarding it "
+                   "and the emitted transactions of the weak hooks";
         }
         // as with its state, a weakly executed hook that did not end in
         // accept does not get to emit
         for (auto& weakResult : weakResults)
+        {
+            if (!stateWritten)
+                weakResult.changedStateCount = 0;
+
             hook::finalizeHookResult(
                 weakResult,
                 ctx_,
-                isTesSuccess(result) &&
+                stateWritten && isTesSuccess(result) &&
                     weakResult.exitType == hook_api::ExitType::ACCEPT);
+        }
 
         if (ctx_.size() > oversizeMetaDataCap)
-            result = tecOVERSIZE;
+        {
+            if (!view().rules().enabled(fixOversizeFeeClaim))
+            {
+                result = tecOVERSIZE;
+            }
+            else if (view().flags() & tapFAIL_HARD)
+            {
+                // As above, with tapFAIL_HARD a tec result must not do
+                // anything.
+                discardView();
+                result = tecOVERSIZE;
+                applied = false;
+            }
+            else
+            {
+                // fixOversizeFeeClaim: a tec result only claims a fee, so
+                // roll back the transaction along with what its hooks wrote.
+                std::tie(result, fee) = resetOversize(fee);
+                applied = isTecClaim(result);
+
+                // The reset also restored the emission entry removed above.
+                // An emitted transaction that only claims a fee still has to
+                // leave the emission directory.
+                if (applied)
+                    hook::removeEmissionEntry(ctx_);
+            }
+        }
     }
 
     std::optional<TxMeta> metadata;
@@ -3082,14 +3262,15 @@ Transactor::finishApply(
         if (outcome.metaDataTooLarge)
         {
             // The metadata does not fit in a transaction entry, so nothing was
-            // written. Replace the result with a tecOVERSIZE fee claim from a
-            // plain reset.
+            // written. Replace the result with tecOVERSIZE: a fee claim from a
+            // plain reset or, under fixOversizeFeeClaim, a pseudo-transaction
+            // without the effects of its Hooks.
             //
             // tapFAIL_HARD is not re-checked here. It is only ever set on the
             // open-ledger submission path, and metadata is only built on a
             // closed ledger or in a dry run, so this branch cannot run with
             // it.
-            std::tie(result, fee) = resetToFeeClaim(tecOVERSIZE, fee);
+            std::tie(result, fee) = resetOversize(fee);
             if (result != tecOVERSIZE)
             {
                 JLOG(j_.trace()) << "not applied " << transToken(result);

@@ -90,6 +90,89 @@ class HighwayPeers_test : public beast::unit_test::suite
         return {v.begin(), v.end()};
     }
 
+    // Endpoints named by a peer connection (here, a redirect)
+    static void
+    confirm(Fixture& f, std::vector<beast::IP::Endpoint> const& endpoints)
+    {
+        std::vector<boost::asio::ip::tcp::endpoint> eps;
+        for (auto const& e : endpoints)
+            eps.push_back(beast::IP::to_asio_endpoint(e));
+        f.manager->onRedirects(
+            beast::IP::to_asio_endpoint(ep("8.8.4.4:51235")), eps);
+    }
+
+    // Endpoints learned only from XUSHPEER advertisements are candidates
+    void
+    testCandidates()
+    {
+        testcase("candidates");
+        Fixture f(journal_, true, false);
+        auto const max = Tuning::highwayPeersMax;
+
+        std::vector<beast::IP::Endpoint> advertised;
+        for (std::uint32_t i = 0; i < max; ++i)
+            advertised.push_back(publicEp(i));
+        f.manager->add_highway_peers(advertised);
+
+        // They are bounded, and neither targets nor advertised
+        BEAST_EXPECT(
+            f.manager->highway_candidates() == Tuning::highwayCandidatesMax);
+        BEAST_EXPECT(f.manager->highway_targets(2 * max).empty());
+        BEAST_EXPECT(f.manager->highway_adverts(2 * max).empty());
+
+        // A peer connection naming one confirms it
+        confirm(f, {advertised.front()});
+        BEAST_EXPECT(
+            f.manager->highway_candidates() ==
+            Tuning::highwayCandidatesMax - 1);
+        BEAST_EXPECT(
+            f.manager->highway_targets(2 * max) ==
+            std::vector<beast::IP::Endpoint>{advertised.front()});
+        BEAST_EXPECT(
+            f.manager->highway_adverts(2 * max) ==
+            std::vector<beast::IP::Endpoint>{advertised.front()});
+
+        // They make room for endpoints named by peer connections
+        std::vector<beast::IP::Endpoint> confirmed{advertised.front()};
+        for (std::uint32_t i = 1; i < max; ++i)
+            confirmed.push_back(publicEp(100000 + i));
+        confirm(f, confirmed);
+        BEAST_EXPECT(f.manager->highway_candidates() == 0);
+        BEAST_EXPECT(
+            asSet(f.manager->highway_targets(2 * max)) == asSet(confirmed));
+
+        // and displace none of them
+        f.manager->add_highway_peers(advertised);
+        BEAST_EXPECT(f.manager->highway_candidates() == 0);
+        BEAST_EXPECT(
+            asSet(f.manager->highway_targets(2 * max)) == asSet(confirmed));
+    }
+
+    void
+    testPorts()
+    {
+        testcase("ports");
+        Fixture f(journal_, true, false);
+
+        // Learned endpoints must use an unprivileged port
+        f.manager->add_highway_peers({ep("8.8.8.8:1023")});
+        BEAST_EXPECT(f.manager->highway_candidates() == 0);
+        confirm(f, {ep("9.9.9.9:443"), ep("1.1.1.1:1023")});
+        BEAST_EXPECT(f.manager->highway_targets(10).empty());
+
+        confirm(f, {ep("1.1.1.1:1024")});
+        BEAST_EXPECT(
+            asSet(f.manager->highway_targets(10)) ==
+            std::set<beast::IP::Endpoint>{ep("1.1.1.1:1024")});
+
+        // A fixed peer may use any port
+        f.manager->addFixedPeer("fixed", {ep("10.0.0.2:443")});
+        BEAST_EXPECT(
+            asSet(f.manager->highway_targets(10)) ==
+            (std::set<beast::IP::Endpoint>{
+                ep("1.1.1.1:1024"), ep("10.0.0.2:443")}));
+    }
+
     void
     testDisabled()
     {
@@ -113,7 +196,8 @@ class HighwayPeers_test : public beast::unit_test::suite
         Fixture f(journal_, true, false);
 
         // Only valid public endpoints are learned from other servers
-        f.manager->add_highway_peers(
+        confirm(
+            f,
             {ep("8.8.8.8:51235"),
              ep("10.0.0.1:51235"),
              ep("127.0.0.1:51235"),
@@ -145,6 +229,13 @@ class HighwayPeers_test : public beast::unit_test::suite
             beast::IP::to_asio_endpoint(ep("8.8.4.4:51235")),
             {beast::IP::to_asio_endpoint(ep("1.1.1.1:51235"))});
         BEAST_EXPECT(f.manager->highway_targets(100).size() == 3);
+
+        // A candidate that is configured as fixed is used
+        f.manager->add_highway_peers({ep("7.7.7.7:51235")});
+        BEAST_EXPECT(f.manager->highway_candidates() == 1);
+        f.manager->addFixedPeer("fixed3", {ep("7.7.7.7:51235")});
+        BEAST_EXPECT(f.manager->highway_candidates() == 0);
+        BEAST_EXPECT(f.manager->highway_targets(100).size() == 4);
     }
 
     void
@@ -156,7 +247,7 @@ class HighwayPeers_test : public beast::unit_test::suite
         std::vector<beast::IP::Endpoint> endpoints;
         for (std::uint32_t i = 0; i < 100; ++i)
             endpoints.push_back(publicEp(i));
-        f.manager->add_highway_peers(endpoints);
+        confirm(f, endpoints);
 
         for (int i = 0; i < 10; ++i)
         {
@@ -177,7 +268,7 @@ class HighwayPeers_test : public beast::unit_test::suite
         Fixture f(journal_, true, true);
 
         f.manager->addFixedPeer("fixed", {ep("10.0.0.2:51235")});
-        f.manager->add_highway_peers({ep("8.8.8.8:51235")});
+        confirm(f, {ep("8.8.8.8:51235")});
 
         // A private server only talks to its fixed peers, and advertises
         // nothing
@@ -195,21 +286,18 @@ class HighwayPeers_test : public beast::unit_test::suite
         Fixture f(journal_, true, false);
 
         auto const ttl = Tuning::highwayPeerSecondsToLive;
-        auto const advertised = ep("8.8.8.8:51235");
+        auto const learned = ep("8.8.8.8:51235");
         auto const redirected = ep("1.1.1.1:51235");
         auto const fixed = ep("10.0.0.2:51235");
 
         f.manager->addFixedPeer("fixed", {fixed});
-        f.manager->add_highway_peers({advertised});
-        f.manager->add_highway_peers({redirected});
+        confirm(f, {learned, redirected});
 
         // Advertisements don't extend the life of an entry, but
         // authenticated sources (here, a redirect) do
         f.clock.advance(ttl / 2);
-        f.manager->add_highway_peers({advertised, redirected});
-        f.manager->onRedirects(
-            beast::IP::to_asio_endpoint(ep("8.8.4.4:51235")),
-            {beast::IP::to_asio_endpoint(redirected)});
+        f.manager->add_highway_peers({learned, redirected});
+        confirm(f, {redirected});
 
         f.clock.advance(ttl / 2);
         f.manager->once_per_second();
@@ -228,8 +316,15 @@ class HighwayPeers_test : public beast::unit_test::suite
             std::set<beast::IP::Endpoint>{fixed});
 
         // An expired entry can be learned again
-        f.manager->add_highway_peers({advertised});
+        confirm(f, {learned});
         BEAST_EXPECT(f.manager->highway_targets(100).size() == 2);
+
+        // Candidates expire too
+        f.manager->add_highway_peers({ep("9.9.9.9:51235")});
+        BEAST_EXPECT(f.manager->highway_candidates() == 1);
+        f.clock.advance(ttl + 1s);
+        f.manager->once_per_second();
+        BEAST_EXPECT(f.manager->highway_candidates() == 0);
     }
 
     void
@@ -243,7 +338,7 @@ class HighwayPeers_test : public beast::unit_test::suite
         std::vector<beast::IP::Endpoint> endpoints;
         for (std::uint32_t i = 0; i < max + 100; ++i)
             endpoints.push_back(publicEp(i));
-        f.manager->add_highway_peers(endpoints);
+        confirm(f, endpoints);
         BEAST_EXPECT(f.manager->highway_targets(max + 100).size() == max);
 
         // Fixed peers don't count towards the limit
@@ -267,6 +362,8 @@ public:
         testPrivate();
         testExpiry();
         testLimit();
+        testCandidates();
+        testPorts();
     }
 };
 

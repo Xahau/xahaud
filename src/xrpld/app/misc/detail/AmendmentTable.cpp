@@ -185,10 +185,17 @@ public:
                 if (val->isFieldPresent(sfAmendments))
                 {
                     auto const& choices = val->getFieldV256(sfAmendments);
-                    iter->second.upVotes.assign(choices.begin(), choices.end());
+                    auto& upVotes = iter->second.upVotes;
+                    upVotes.assign(choices.begin(), choices.end());
+                    // Each validator has one vote per amendment, however many
+                    // times the amendment is listed.
+                    std::sort(upVotes.begin(), upVotes.end());
+                    upVotes.erase(
+                        std::unique(upVotes.begin(), upVotes.end()),
+                        upVotes.end());
                     JLOG(j.debug())
                         << "recordVotes: Validation from trusted " << pkHuman
-                        << " has " << choices.size() << " amendment votes: "
+                        << " has " << upVotes.size() << " amendment votes: "
                         << boost::algorithm::join(
                                iter->second.upVotes |
                                    boost::adaptors::transformed(

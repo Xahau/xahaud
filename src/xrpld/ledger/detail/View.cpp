@@ -367,9 +367,13 @@ accountHolds(
         if (view.rules().enabled(featurePaychanAndEscrowForTokens) &&
             sle->isFieldPresent(sfLockedBalance))
         {
-            STAmount const lockedBalance = sle->getFieldAmount(sfLockedBalance);
+            STAmount lockedBalance = sle->getFieldAmount(sfLockedBalance);
+            if (account > issuer)
+                lockedBalance.negate();
+
+            // rounded down, so that spending it cannot reach the lock
             STAmount const spendableBalance =
-                amount - (account > issuer ? -lockedBalance : lockedBalance);
+                addRounded(amount, -lockedBalance, Number::downward);
 
             // RH NOTE: this is defensively programmed, it should never fire
             // if something bad does happen the trustline acts as a frozen line.

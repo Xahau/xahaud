@@ -22,10 +22,15 @@
 #include <xrpld/app/misc/LoadFeeTrack.h>
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/core/ConfigSections.h>
+#include <xrpld/rpc/detail/Tuning.h>
 #include <xrpl/beast/unit_test.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/resource/Fees.h>
+#include <xrpl/resource/ResourceManager.h>
+#include <xrpl/resource/Tuning.h>
+#include <algorithm>
 #include <tuple>
 
 namespace ripple {
@@ -838,6 +843,84 @@ public:
     }
 
     void
+    testBookSnapshotLimit()
+    {
+        testcase("Book snapshot limit");
+
+        using namespace jtx;
+        int constexpr limit = RPC::Tuning::maxSubscribeBookSnapshots;
+
+        auto const request = [](int count, bool snapshot, bool both) {
+            Json::Value book;
+            book[jss::taker_pays][jss::currency] = "XAH";
+            book[jss::taker_gets][jss::currency] = "USD";
+            book[jss::taker_gets][jss::issuer] = Account{"gateway"}.human();
+            book[jss::snapshot] = snapshot;
+            book[jss::both] = both;
+
+            Json::Value jv;
+            jv[jss::books] = Json::arrayValue;
+            for (int i = 0; i < count; ++i)
+                jv[jss::books].append(book);
+            return jv;
+        };
+
+        auto const accepted = [](WSClient& wsc, Json::Value const& params) {
+            auto const jv = wsc.invoke("subscribe", params);
+            return jv[jss::status] == "success";
+        };
+
+        auto const refused = [](WSClient& wsc, Json::Value const& params) {
+            auto const jr = wsc.invoke("subscribe", params)[jss::result];
+            return jr[jss::error] == "invalidParams" &&
+                jr[jss::error_message] == "Too many book snapshots requested.";
+        };
+
+        {
+            Env env{*this, envconfig(no_admin)};
+            auto wsc = makeWSClient(env.app().config());
+
+            BEAST_EXPECT(accepted(*wsc, request(limit, true, false)));
+
+            // Every snapshot is charged. Expecting half of the full charge
+            // leaves room for the balance to decay.
+            int balance = 0;
+            auto const consumers = env.app().getResourceManager().getJson(1);
+            for (auto const& name : consumers.getMemberNames())
+                balance =
+                    std::max(balance, consumers[name][jss::local].asInt());
+            int const fullCharge = limit * Resource::feeMediumBurdenRPC.cost() /
+                Resource::decayWindowSeconds;
+            BEAST_EXPECT(balance >= fullCharge / 2);
+
+            BEAST_EXPECT(refused(*wsc, request(limit + 1, true, false)));
+
+            // A book with both sides counts as two snapshots.
+            BEAST_EXPECT(accepted(*wsc, request(limit / 2, true, true)));
+            BEAST_EXPECT(refused(*wsc, request(limit / 2 + 1, true, true)));
+
+            // The deprecated field names count as well.
+            auto deprecated = request(limit / 2 + 1, false, false);
+            for (auto& book : deprecated[jss::books])
+            {
+                book[jss::state_now] = true;
+                book[jss::both_sides] = true;
+            }
+            BEAST_EXPECT(refused(*wsc, deprecated));
+
+            // Books without a snapshot do not count.
+            BEAST_EXPECT(accepted(*wsc, request(limit + 1, false, false)));
+        }
+
+        {
+            // An admin client is not limited.
+            Env env{*this};
+            auto wsc = makeWSClient(env.app().config());
+            BEAST_EXPECT(accepted(*wsc, request(limit + 1, true, false)));
+        }
+    }
+
+    void
     testHistoryTxStream()
     {
         testcase("HistoryTxStream");
@@ -1519,6 +1602,7 @@ public:
         testSubErrors(true);
         testSubErrors(false);
         testSubByUrl();
+        testBookSnapshotLimit();
         testHistoryTxStream();
         testAccount(all);
         testAccount(all - featureTouch);
