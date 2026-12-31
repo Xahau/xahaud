@@ -320,6 +320,14 @@ public:
     void
     mapComplete(std::shared_ptr<SHAMap> const& map, bool fromAcquire) override;
 
+    bool
+    processEntropySet(
+        uint256 const& prevLedger,
+        uint256 const& setHash,
+        std::vector<boost::intrusive_ptr<SHAMapItem const>> txns,
+        std::optional<uint256> const& baseHash,
+        Blob const& baseTxns) override;
+
     // Network state machine.
 
     // Used for the "jump" case.
@@ -2343,6 +2351,22 @@ NetworkOPsImp::mapComplete(std::shared_ptr<SHAMap> const& map, bool fromAcquire)
     // We acquired it because consensus asked us to
     if (fromAcquire)
         mConsensus.gotTxSet(app_.timeKeeper().closeTime(), RCLTxSet{map});
+}
+
+bool
+NetworkOPsImp::processEntropySet(
+    uint256 const& prevLedger,
+    uint256 const& setHash,
+    std::vector<boost::intrusive_ptr<SHAMapItem const>> txns,
+    std::optional<uint256> const& baseHash,
+    Blob const& baseTxns)
+{
+    std::optional<entropy_set::BaseInfo> base;
+    if (baseHash)
+        base = entropy_set::BaseInfo{*baseHash, baseTxns};
+
+    return mConsensus.gotEntropySet(
+        prevLedger, setHash, std::move(txns), std::move(base));
 }
 
 void

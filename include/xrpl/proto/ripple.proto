@@ -27,6 +27,13 @@ enum MessageType
     mtREPLAY_DELTA_RESPONSE     = 60;
     mtHAVE_TRANSACTIONS         = 63;
     mtTRANSACTIONS              = 64;
+
+    // Xahau-specific message types. Upstream (rippled) numbers its messages
+    // upwards from the low numbers above, so Xahau takes its own from 100
+    // up: a number upstream later assigns to one of its messages must never
+    // mean something else to a Xahau node. Do not use 100 and above for
+    // anything merged from upstream.
+    mtENTROPY_SET               = 100;
 }
 
 // token, iterations, target, challenge = issue demand for proof of work
@@ -179,6 +186,30 @@ message TMHaveTransactionSet
 {
     required TxSetStatus status     = 1;
     required bytes hash             = 2;
+}
+
+// featureRNG: the transactions a validator added to one of its positions when
+// it closed (its ttENTROPY pseudo-transaction and, where validators vote, its
+// vote pseudo-transactions, with those of other validators it has merged), so
+// that a server holding the rest of that position's transactions can build the
+// transaction set without requesting it.
+//
+// The rest of the position is its base. baseHash is the hash those
+// transactions have as a transaction set of their own, so that a server knows
+// whether it holds them. baseTxns lists them by short ID (6 bytes each, most
+// significant byte first, ascending: see RCLEntropySet.h), so that a server
+// whose own transactions differ can put the base together from the ones it
+// holds. A validator sends baseTxns the first time a base is pushed in a
+// round. Without baseHash there is no baseTxns.
+message TMEntropySet
+{
+    required bytes previousLedger       = 1;
+    required bytes setHash              = 2;    // the transaction set the position names
+    repeated bytes transactions         = 3;    // serialized, ordered by transaction ID
+    required bytes nodePubKey           = 4;
+    required bytes signature            = 5;    // of every other field
+    optional bytes baseHash             = 6;
+    optional bytes baseTxns             = 7;
 }
 
 // Validator list (UNL)

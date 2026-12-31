@@ -101,6 +101,9 @@ struct Peer
         //! Delay in processing validations from remote peers
         std::chrono::milliseconds recvValidation{0};
 
+        //! Delay in getting hold of a transaction set, however it reaches us
+        std::chrono::milliseconds recvTxSet{0};
+
         // Return the receive delay for message type M, default is no delay
         // Received delay is the time from receiving the message to actually
         // handling it.
@@ -115,6 +118,12 @@ struct Peer
         onReceive(Validation const&) const
         {
             return recvValidation;
+        }
+
+        SimDuration
+        onReceive(TxSet const&) const
+        {
+            return recvTxSet;
         }
     };
 
@@ -263,6 +272,16 @@ struct Peer
     //! inclusion (as featureRNG uses for entropy contributions). Unset, it
     //! behaves exactly like an adaptor without the forcedTxOwner hook.
     std::function<std::optional<PeerID>(Tx const&)> txOwner;
+
+    //! How long this peer, when it is not proposing, puts off accepting a
+    //! round the network has moved on from while it is missing peers'
+    //! transaction sets (Consensus::awaitTxSets, as featureRNG uses). Zero,
+    //! it behaves exactly like an adaptor without the txSetGrace hook.
+    std::chrono::milliseconds txSetWait{0};
+
+    //! Transaction sets this peer never gets hold of, however they reach it.
+    //! Unset, it gets every set that reaches it.
+    std::function<bool(TxSet const&)> dropTxSet;
 
     //! The collectors to report events to
     CollectorRefs& collectors;
@@ -481,8 +500,11 @@ struct Peer
                         // requesting peer, where it is handled like a TxSet
                         // that was broadcast over the network
                         to->net.send(to, from, [from, txSet = it->second]() {
-                            from->acquiringTxSets.erase(txSet.id());
-                            from->handle(txSet);
+                            from->schedule(
+                                from->delays.onReceive(txSet), [from, txSet] {
+                                    from->acquiringTxSets.erase(txSet.id());
+                                    from->handle(txSet);
+                                });
                         });
                     }
                 });
@@ -670,6 +692,12 @@ struct Peer
         return txOwner(tx);
     }
 
+    std::chrono::milliseconds
+    txSetGrace(Ledger const&) const
+    {
+        return txSetWait;
+    }
+
     // Not interested in tracking consensus mode changes for now
     void
     onModeChange(ConsensusMode, ConsensusMode)
@@ -829,6 +857,9 @@ struct Peer
     bool
     handle(TxSet const& txs)
     {
+        if (dropTxSet && dropTxSet(txs))
+            return false;
+
         bool const inserted =
             txSets.insert(std::make_pair(txs.id(), txs)).second;
         if (inserted)
