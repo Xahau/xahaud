@@ -3,6 +3,7 @@ name: Check Genesis Hooks
 on:
   push:
   pull_request:
+  merge_group:
 
 jobs:
   check-genesis-hooks:

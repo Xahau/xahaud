@@ -1,9 +1,9 @@
 name: levelization
 
-on: [push, pull_request]
+on: [push, pull_request, merge_group]
 
 jobs:
-  check:
+  levelization:
     runs-on: ubuntu-latest
     env:
       CLANG_VERSION: 10

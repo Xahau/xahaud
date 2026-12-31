@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: ["**"]
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
   schedule:
     - cron: '0 0 * * *'
 

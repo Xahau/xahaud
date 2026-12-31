@@ -1,9 +1,9 @@
 name: clang-format
 
-on: [push, pull_request]
+on: [push, pull_request, merge_group]
 
 jobs:
-  check:
+  clang-format:
     runs-on: ubuntu-24.04
     env:
       CLANG_VERSION: 18
