@@ -508,6 +508,12 @@ Change::applyUNLReport()
             STArray(
                 canonicalize(sfImportVLKeys, sfImportVLKey), sfImportVLKeys));
 
+    if (view().rules().enabled(fixUNLReportReset) && reset)
+    {
+        if (!hasAV && sle->isFieldPresent(sfActiveValidators))
+            sle->setFieldArray(sfActiveValidators, STArray(sfActiveValidators));
+    }
+
     if (created)
         view().insert(sle);
     else
