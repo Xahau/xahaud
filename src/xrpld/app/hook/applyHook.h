@@ -11,10 +11,12 @@
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/digest.h>
+#include <algorithm>
 #include <any>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -299,16 +301,16 @@ gatherHookParameters(
     beast::Journal const& j_);
 
 // RH TODO: call destruct for these on rippled shutdown
-#define ADD_HOOK_FUNCTION(F, ctx)                          \
-    {                                                      \
-        WasmEdge_FunctionInstanceContext* hf =             \
-            WasmEdge_FunctionInstanceCreate(               \
-                hook_api::WasmFunctionType##F,             \
-                hook_api::WasmFunction##F,                 \
-                (void*)(&hook::hookHostBinding()),         \
-                0);                                        \
-        WasmEdge_ModuleInstanceAddFunction(                \
-            importObj, hook_api::WasmFunctionName##F, hf); \
+#define ADD_HOOK_FUNCTION(F, ctx)                    \
+    {                                                \
+        WasmEdge_FunctionInstanceContext* hf =       \
+            WasmEdge_FunctionInstanceCreate(         \
+                hook_api::WasmFunctionType##F,       \
+                hook_api::WasmFunction##F,           \
+                (void*)(&ctx),                       \
+                0);                                  \
+        WasmEdge_ModuleInstanceAddFunction(          \
+            obj, hook_api::WasmFunctionName##F, hf); \
     }
 
 #define HR_ACC() hookResult.account << "-" << hookResult.otxnAccount
@@ -379,7 +381,63 @@ struct WasmThreadPool
     WasmEdge_ValidatorContext* validator = nullptr;
     WasmEdge_ModuleInstanceContext* importObj = nullptr;
     bool importRegistered = false;
-    std::unordered_map<ripple::uint256, WasmEdge_ASTModuleContext*> modules;
+
+    // S1: the per-thread AST cache is bounded. Least recently used entries
+    // are evicted once the cap is reached; eviction only costs a re-parse
+    // and never changes what a hook does.
+    static constexpr std::size_t maxCachedModules = 256;
+    struct CachedModule
+    {
+        WasmEdge_ASTModuleContext* ast = nullptr;
+        // S2: digest of the bytes this AST was parsed from.
+        ripple::uint256 bytesDigest;
+        std::list<ripple::uint256>::iterator lru;
+    };
+    // Front is the most recently used hash.
+    std::list<ripple::uint256> moduleLru;
+    std::unordered_map<ripple::uint256, CachedModule> modules;
+
+    void
+    touchModule(ripple::uint256 const& hash)
+    {
+        auto it = modules.find(hash);
+        if (it != modules.end())
+            moduleLru.splice(moduleLru.begin(), moduleLru, it->second.lru);
+    }
+
+    void
+    dropModule(ripple::uint256 const& hash)
+    {
+        auto it = modules.find(hash);
+        if (it == modules.end())
+            return;
+        if (it->second.ast)
+            WasmEdge_ASTModuleDelete(it->second.ast);
+        moduleLru.erase(it->second.lru);
+        modules.erase(it);
+    }
+
+    void
+    evictModules()
+    {
+        while (modules.size() > maxCachedModules && !moduleLru.empty())
+            dropModule(moduleLru.back());
+    }
+
+    WasmEdge_ASTModuleContext*
+    storeModule(
+        ripple::uint256 const& hash,
+        WasmEdge_ASTModuleContext* ast,
+        ripple::uint256 const& bytesDigest)
+    {
+        dropModule(hash);
+        moduleLru.push_front(hash);
+        modules.emplace(
+            hash, CachedModule{ast, bytesDigest, moduleLru.begin()});
+        evictModules();
+        auto it = modules.find(hash);
+        return it == modules.end() ? nullptr : it->second.ast;
+    }
 
     bool
     ensure()
@@ -404,15 +462,18 @@ struct WasmThreadPool
 
     ~WasmThreadPool()
     {
-        for (auto& [hash, ast] : modules)
-        {
-            if (ast)
-                WasmEdge_ASTModuleDelete(ast);
-        }
-        if (importObj)
-            WasmEdge_ModuleInstanceDelete(importObj);
+        // B1: a module registered with WasmEdge_VMRegisterModuleFromImport is
+        // not owned by the VM, but the VM's store still points at it. Destroy
+        // the VM first, then the import module it had registered.
         if (vm)
             WasmEdge_VMDelete(vm);
+        if (importObj)
+            WasmEdge_ModuleInstanceDelete(importObj);
+        for (auto& [hash, cached] : modules)
+        {
+            if (cached.ast)
+                WasmEdge_ASTModuleDelete(cached.ast);
+        }
         if (loader)
             WasmEdge_LoaderDelete(loader);
         if (validator)
@@ -543,8 +604,45 @@ public:
         }
     }
 
+    // B4: when this executor runs on the pooled import module (reuse on),
+    // that module is registered on the pooled VM. A fresh VM must not link
+    // the same host module instance, so build a private import module for
+    // this run and destroy it after the temporary VM is gone.
     void
     executeFresh(
+        const void* wasm,
+        size_t len,
+        bool callback,
+        uint32_t wasmParam,
+        beast::Journal const& j)
+    {
+        WasmEdge_ModuleInstanceContext* importForRun = this->importObj;
+        WasmEdge_ModuleInstanceContext* privateImport = nullptr;
+        if (!ownsImport)
+        {
+            privateImport = WasmEdge_ModuleInstanceCreate(exportName);
+            if (!privateImport)
+            {
+                JLOG(j.warn()) << "HookError[" << HC_ACC()
+                               << "]: Could not create WASMEDGE instance.";
+                hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
+                return;
+            }
+            buildImport(privateImport, hookHostBinding());
+            importForRun = privateImport;
+        }
+
+        executeFreshOn(importForRun, wasm, len, callback, wasmParam, j);
+
+        // executeFreshOn's temporary VM is destroyed before it returns, so
+        // the private import is no longer referenced by any VM.
+        if (privateImport)
+            WasmEdge_ModuleInstanceDelete(privateImport);
+    }
+
+    void
+    executeFreshOn(
+        WasmEdge_ModuleInstanceContext* importForRun,
         const void* wasm,
         size_t len,
         bool callback,
@@ -562,11 +660,8 @@ public:
             return;
         }
 
-        if (!ownsImport)
-            resetHostImports(this->importObj);
-
         WasmEdge_Result res =
-            WasmEdge_VMRegisterModuleFromImport(vm.ctx, this->importObj);
+            WasmEdge_VMRegisterModuleFromImport(vm.ctx, importForRun);
 
         if (auto err = getWasmError("Import phase failed", res); err)
         {
@@ -607,10 +702,37 @@ public:
         size_t len,
         beast::Journal const& j)
     {
+        // S2: the cache is keyed by hookHash only. That is sound because
+        // hookHash is the hash of the installed hook bytes, so one hash
+        // always names one byte string. As a cheap guard, remember a digest
+        // of the bytes each AST was parsed from and, in debug builds or
+        // under XAHAUD_WASM_VERIFY=1, re-parse if the bytes ever differ.
         auto const& hash = hookCtx.result.hookHash;
-        auto it = pool.modules.find(hash);
-        if (it != pool.modules.end())
-            return it->second;
+        // The digest is only computed when the check can run, so the default
+        // release path pays nothing extra.
+#if defined(NDEBUG)
+        bool const checkBytes = wasmVerifyEnabled();
+#else
+        bool const checkBytes = true;
+#endif
+        ripple::uint256 bytesDigest{};
+        auto digestBytes = [&]() {
+            return ripple::sha512Half(
+                ripple::Slice(static_cast<std::uint8_t const*>(wasm), len));
+        };
+        if (auto it = pool.modules.find(hash); it != pool.modules.end())
+        {
+            if (!checkBytes || it->second.bytesDigest == digestBytes())
+            {
+                pool.touchModule(hash);
+                return it->second.ast;
+            }
+            JLOG(j.warn())
+                << "HookError[" << HC_ACC()
+                << "]: cached WASM module bytes differ from the hook bytes; "
+                   "reparsing";
+            pool.dropModule(hash);
+        }
 
         WasmEdge_ASTModuleContext* ast = nullptr;
         WasmEdge_Result res = WasmEdge_LoaderParseFromBuffer(
@@ -635,8 +757,9 @@ public:
             WasmEdge_ASTModuleDelete(ast);
             return nullptr;
         }
-        pool.modules.emplace(hash, ast);
-        return ast;
+        if (checkBytes)
+            bytesDigest = digestBytes();
+        return pool.storeModule(hash, ast, bytesDigest);
     }
 
     void
@@ -729,6 +852,11 @@ public:
         uint16_t emit_nonce_counter = 0;
         uint16_t ledger_nonce_counter = 0;
         uint16_t rng_draws = 0;
+        // B2: featureRNG state lives outside HookContext. rng_next() advances
+        // sfRandomData on the ledger Random SLE and records the first-draw
+        // state in ApplyViewImpl::randomData_.
+        std::optional<ripple::Blob> randomSle;
+        std::optional<uint256> viewRandomData;
         int64_t expected_etxn_count = -1;
         std::map<ripple::uint256, bool> nonce_used;
         uint32_t generation = 0;
@@ -743,6 +871,11 @@ public:
         int64_t exitCode = -1;
         uint64_t instructionCount = 0;
         uint32_t overrideCount = 0;
+        // B3: hook_param_set changes the override map as well as the counter.
+        std::map<
+            ripple::uint256,
+            std::map<std::vector<uint8_t>, std::vector<uint8_t>>>
+            hookParamOverrides;
         bool foreignStateSetDisabled = false;
         bool executeAgainAsWeak = false;
         std::set<std::pair<AccountID, uint256>> foreignStateGrantCache;
@@ -759,6 +892,17 @@ public:
         snap.emit_nonce_counter = ctx.emit_nonce_counter;
         snap.ledger_nonce_counter = ctx.ledger_nonce_counter;
         snap.rng_draws = ctx.rng_draws;
+        {
+            auto& view = ctx.applyCtx.view();
+            if (auto const sle = view.peek(keylet::random()))
+            {
+                Serializer s;
+                sle->add(s);
+                snap.randomSle = s.peekData();
+            }
+            if (auto const* avi = dynamic_cast<ApplyViewImpl const*>(&view))
+                snap.viewRandomData = avi->getRandomData();
+        }
         snap.expected_etxn_count = ctx.expected_etxn_count;
         snap.nonce_used = ctx.nonce_used;
         snap.generation = ctx.generation;
@@ -773,6 +917,7 @@ public:
         snap.exitCode = ctx.result.exitCode;
         snap.instructionCount = ctx.result.instructionCount;
         snap.overrideCount = ctx.result.overrideCount;
+        snap.hookParamOverrides = ctx.result.hookParamOverrides;
         snap.foreignStateSetDisabled = ctx.result.foreignStateSetDisabled;
         snap.executeAgainAsWeak = ctx.result.executeAgainAsWeak;
         snap.foreignStateGrantCache = ctx.result.foreignStateGrantCache;
@@ -789,6 +934,29 @@ public:
         ctx.emit_nonce_counter = snap.emit_nonce_counter;
         ctx.ledger_nonce_counter = snap.ledger_nonce_counter;
         ctx.rng_draws = snap.rng_draws;
+        {
+            auto& view = ctx.applyCtx.view();
+            auto sle = view.peek(keylet::random());
+            if (snap.randomSle && sle)
+            {
+                Serializer s;
+                sle->add(s);
+                if (s.peekData() != *snap.randomSle)
+                {
+                    SerialIter sit(
+                        snap.randomSle->data(), snap.randomSle->size());
+                    *sle = SLE(sit, sle->key());
+                    view.update(sle);
+                }
+            }
+            else if (!snap.randomSle && sle)
+            {
+                // The Random SLE did not exist before this run.
+                view.erase(sle);
+            }
+            if (auto* avi = dynamic_cast<ApplyViewImpl*>(&view))
+                avi->restoreRandomData(snap.viewRandomData);
+        }
         ctx.expected_etxn_count = snap.expected_etxn_count;
         ctx.nonce_used = snap.nonce_used;
         ctx.generation = snap.generation;
@@ -803,6 +971,7 @@ public:
         ctx.result.exitCode = snap.exitCode;
         ctx.result.instructionCount = snap.instructionCount;
         ctx.result.overrideCount = snap.overrideCount;
+        ctx.result.hookParamOverrides = snap.hookParamOverrides;
         ctx.result.foreignStateSetDisabled = snap.foreignStateSetDisabled;
         ctx.result.executeAgainAsWeak = snap.executeAgainAsWeak;
         ctx.result.foreignStateGrantCache = snap.foreignStateGrantCache;
@@ -820,6 +989,20 @@ public:
                     tx->getSTransaction()->getSerializer().peekData());
             q.pop();
         }
+        return out;
+    }
+
+    // S5: slot_free is a queue; compare it as a sorted vector.
+    static std::vector<uint32_t>
+    sortedSlots(std::queue<uint32_t> q)
+    {
+        std::vector<uint32_t> out;
+        while (!q.empty())
+        {
+            out.push_back(q.front());
+            q.pop();
+        }
+        std::sort(out.begin(), out.end());
         return out;
     }
 
@@ -847,6 +1030,11 @@ public:
                 return false;
             if (v.entry)
             {
+                // NEW-2: add(Serializer&) writes only the field contents,
+                // not which field or type it is, so compare those too.
+                if (v.entry->getFName() != o.entry->getFName() ||
+                    v.entry->getSType() != o.entry->getSType())
+                    return false;
                 Serializer sa, sb;
                 v.entry->add(sa);
                 o.entry->add(sb);
@@ -854,10 +1042,12 @@ public:
                     return false;
             }
         }
-        return a.slot_counter == b.slot_counter &&
+        return sortedSlots(a.slot_free) == sortedSlots(b.slot_free) &&
+            a.slot_counter == b.slot_counter &&
             a.emit_nonce_counter == b.emit_nonce_counter &&
             a.ledger_nonce_counter == b.ledger_nonce_counter &&
-            a.rng_draws == b.rng_draws &&
+            a.rng_draws == b.rng_draws && a.randomSle == b.randomSle &&
+            a.viewRandomData == b.viewRandomData &&
             a.expected_etxn_count == b.expected_etxn_count &&
             a.nonce_used == b.nonce_used && a.generation == b.generation &&
             a.burden == b.burden && a.guard_map == b.guard_map &&
@@ -868,6 +1058,7 @@ public:
             a.exitReason == b.exitReason && a.exitCode == b.exitCode &&
             a.instructionCount == b.instructionCount &&
             a.overrideCount == b.overrideCount &&
+            a.hookParamOverrides == b.hookParamOverrides &&
             a.foreignStateSetDisabled == b.foreignStateSetDisabled &&
             a.executeAgainAsWeak == b.executeAgainAsWeak &&
             a.foreignStateGrantCache == b.foreignStateGrantCache;
@@ -919,6 +1110,9 @@ public:
                     << "HookError[" << HC_ACC()
                     << "]: reused WASM execution differed from fresh execution";
                 std::fprintf(stderr, "wasm reuse verify mismatch\n");
+                // NEW-2: do not leave the fresh leg's state behind; rewind
+                // to the state from before either leg ran, then fail.
+                restoreRun(hookCtx, before);
                 hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
             }
             else if (wasmReuseEnabled())
@@ -960,6 +1154,22 @@ public:
     {
         ctx.module = this;
         auto& binding = hookHostBinding();
+        // S3: verification only compares the reused path against a fresh
+        // run, so with reuse disabled it silently does nothing. Say so once.
+        if (wasmVerifyEnabled() && !wasmReuseEnabled())
+        {
+            static std::once_flag verifyNoReuseOnce;
+            std::call_once(verifyNoReuseOnce, [&ctx]() {
+                JLOG(ctx.j.warn())
+                    << "XAHAUD_WASM_VERIFY=1 has no effect because "
+                       "XAHAUD_WASM_REUSE=0 disables WASM reuse; hooks run "
+                       "once on the fresh path and nothing is compared";
+                std::fprintf(
+                    stderr,
+                    "warning: XAHAUD_WASM_VERIFY=1 has no effect because "
+                    "XAHAUD_WASM_REUSE=0 disables WASM reuse\n");
+            });
+        }
         if (wasmReuseEnabled())
         {
             auto& pool = wasmThreadPool();
