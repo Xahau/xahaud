@@ -425,6 +425,70 @@ class WasmReuse_test : public beast::unit_test::suite
     }
 
     void
+    testHookDefCacheLifecycle()
+    {
+        testcase("HookDefCache create, update, delete, recreate");
+        using namespace jtx;
+        Env env{*this};
+        auto const alice = Account{"alice"};
+        auto const bob = Account{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        // Install hook with default parameter "P" = "11", then run it to
+        // populate HookDefCache.
+        auto makeParam = [](std::string const& nameHex,
+                            std::string const& valHex) {
+            Json::Value p(Json::objectValue);
+            Json::Value inner(Json::objectValue);
+            inner[jss::HookParameterName] = nameHex;
+            inner[jss::HookParameterValue] = valHex;
+            p[jss::HookParameter] = inner;
+            return p;
+        };
+
+        auto hso1 = hso(paramOverride);
+        hso1[jss::HookParameters] = Json::arrayValue;
+        hso1[jss::HookParameters].append(makeParam("50", "11"));
+        env(sethook(alice, {{hso1}}), fee(XRP(100)), ter(tesSUCCESS));
+        env.close();
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)), ter(tesSUCCESS));
+        env.close();
+
+        // Update alice's hook instance with an instance-level parameter
+        // override (same HookDefinition, different HookParameters on hookObj).
+        Json::Value upd(Json::objectValue);
+        upd[jss::HookParameters] = Json::arrayValue;
+        upd[jss::HookParameters].append(makeParam("50", "22"));
+        env(sethook(alice, {{upd}}), fee(XRP(100)), ter(tesSUCCESS));
+        env.close();
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)), ter(tesSUCCESS));
+        env.close();
+
+        // Delete alice's hook (HookDefinition refcount -> 0 and removed).
+        Json::Value del(Json::objectValue);
+        del[jss::CreateCode] = "";
+        del[jss::Flags] = hsfOVERRIDE;
+        env(sethook(alice, {{del}}), fee(XRP(100)), ter(tesSUCCESS));
+        env.close();
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)), ter(tesSUCCESS));
+        env.close();
+        // No hook executions after delete.
+        BEAST_EXPECT(!env.meta()->isFieldPresent(sfHookExecutions));
+
+        // Recreate with the exact same WASM bytes (same HookHash) but a
+        // different default parameter "P" = "33" and a new HookSetTxnID.
+        auto hso2 = hso(paramOverride);
+        hso2[jss::HookParameters] = Json::arrayValue;
+        hso2[jss::HookParameters].append(makeParam("50", "33"));
+        env(sethook(alice, {{hso2}}), fee(XRP(100)), ter(tesSUCCESS));
+        env.close();
+        env(pay(alice, bob, XRP(1)), fee(XRP(1)), ter(tesSUCCESS));
+        env.close();
+        BEAST_EXPECT(env.meta()->isFieldPresent(sfHookExecutions));
+    }
+
+    void
     run() override
     {
         testNoLeftovers();
@@ -434,6 +498,7 @@ class WasmReuse_test : public beast::unit_test::suite
         testParamOverrides();
         testRngHook();
         testCallback();
+        testHookDefCacheLifecycle();
     }
 };
 

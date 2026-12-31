@@ -247,7 +247,10 @@ struct StubHookResult
     ripple::uint256 const hookCanEmit = ripple::uint256();
     ripple::uint256 const hookNamespace = ripple::uint256();
 
-    std::queue<std::shared_ptr<ripple::Transaction>> emittedTxn{};
+    std::queue<
+        std::shared_ptr<ripple::Transaction>,
+        std::list<std::shared_ptr<ripple::Transaction>>>
+        emittedTxn{};
     std::optional<hook::HookStateMap> stateMap = std::nullopt;
     uint16_t changedStateCount = 0;
     std::map<
@@ -279,7 +282,7 @@ struct StubHookResult
 struct StubHookContext
 {
     std::map<uint32_t, hook::SlotEntry> slot{};
-    std::queue<uint32_t> slot_free{};
+    std::queue<uint32_t, std::list<uint32_t>> slot_free{};
     uint32_t slot_counter{0};
     uint16_t emit_nonce_counter{0};
     uint16_t ledger_nonce_counter{0};
@@ -287,7 +290,7 @@ struct StubHookContext
     std::map<ripple::uint256, bool> nonce_used{};
     uint32_t generation = 0;
     uint64_t burden = 0;
-    std::map<uint32_t, uint32_t> guard_map{};
+    hook::FlatGuardMap guard_map{};
     StubHookResult result = {};
     std::optional<ripple::STObject> emitFailure = std::nullopt;
     const hook::HookExecutor* module = 0;

@@ -1655,22 +1655,26 @@ Transactor::executeHookChain(
             // LCOV_EXCL_STOP
         }
 
+        auto const& cachedDef = hook::hookDefCache().get(hookHash, hookDef);
+
         std::optional<Blob> const hookName = hookObj.isFieldPresent(sfHookName)
             ? std::optional<Blob>(hookObj.getFieldVL(sfHookName))
             : std::nullopt;
 
         // check if the hook can fire
-        uint256 hookOn = hook::getHookOn(
-            hookObj, hookDef, isOutgoing ? sfHookOnOutgoing : sfHookOnIncoming);
+        uint256 hookOn =
+            hook::HookDefCache::resolveHookOn(hookObj, cachedDef, isOutgoing);
 
         if (!hook::canHook(ctx_.tx, hookOn, hookName))
             continue;  // skip if it can't
 
-        uint256 hookCanEmit = hook::getHookCanEmit(hookObj, hookDef);
+        uint256 hookCanEmit = hookObj.isFieldPresent(sfHookCanEmit)
+            ? hookObj.getFieldH256(sfHookCanEmit)
+            : cachedDef.hookCanEmit;
 
         uint32_t flags =
             (hookObj.isFieldPresent(sfFlags) ? hookObj.getFieldU32(sfFlags)
-                                             : hookDef->getFieldU32(sfFlags));
+                                             : cachedDef.flags);
 
         JLOG(j_.trace()) << "HookChainExecution: " << hookHash
                          << " strong:" << strong
@@ -1680,23 +1684,37 @@ Transactor::executeHookChain(
         if (!strong && !(flags & hsfCOLLECT))
             continue;
 
-        // fetch the namespace either from the hook object of, if absent,
-        // the hook def
+        // fetch the namespace either from the hook object or, if absent,
+        // the cached hook def
         uint256 const& ns =
             (hookObj.isFieldPresent(sfHookNamespace)
                  ? hookObj.getFieldH256(sfHookNamespace)
-                 : hookDef->getFieldH256(sfHookNamespace));
+                 : cachedDef.hookNamespace);
 
-        // gather parameters
-        std::map<std::vector<uint8_t>, std::vector<uint8_t>> parameters;
-        if (hook::gatherHookParameters(hookDef, hookObj, parameters, j_))
+        // gather parameters (zero-copy fast path when hookObj has no overrides)
+        if (!cachedDef.hasParametersField)
         {
+            JLOG(j_.fatal())
+                << "HookError[]: Failure: hook def missing parameters (send)";
             JLOG(j_.warn())
                 << "HookError[]: Failure: gatherHookParameters failed)";
             return tecINTERNAL;
         }
+        std::map<std::vector<uint8_t>, std::vector<uint8_t>> customParameters;
+        std::map<std::vector<uint8_t>, std::vector<uint8_t>> const* paramsPtr =
+            &cachedDef.defaultParams;
+        if (hookObj.isFieldPresent(sfHookParameters))
+        {
+            customParameters = cachedDef.defaultParams;
+            for (auto const& p : hookObj.getFieldArray(sfHookParameters))
+            {
+                customParameters[p.getFieldVL(sfHookParameterName)] =
+                    p.getFieldVL(sfHookParameterValue);
+            }
+            paramsPtr = &customParameters;
+        }
 
-        bool hasCallback = hookDef->isFieldPresent(sfHookCallbackFee);
+        bool hasCallback = cachedDef.hasCallback;
 
         // A weakly executed hook cannot reject the transaction,
         // so nothing downstream looks at how it exited, and whatever it wrote
@@ -1711,12 +1729,12 @@ Transactor::executeHookChain(
         try
         {
             results.push_back(hook::apply(
-                hookDef->getFieldH256(sfHookSetTxnID),
+                cachedDef.hookSetTxnID,
                 hookHash,
                 hookCanEmit,
                 ns,
-                hookDef->getFieldVL(sfCreateCode),
-                parameters,
+                cachedDef.wasm,
+                *paramsPtr,
                 hookParamOverrides,
                 stateMap,
                 ctx_,

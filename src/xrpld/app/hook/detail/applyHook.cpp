@@ -1092,7 +1092,22 @@ hook::apply(
         .module = nullptr,
         .api_ = nullptr};
 
-    auto const& j = applyCtx.app.journal("View");
+    auto const& j = hookCtx.j;
+
+    // Reuse per-thread guard_map vector capacity across hook calls.
+    thread_local std::vector<std::pair<uint32_t, uint32_t>> guardScratch;
+    guardScratch.clear();
+    hookCtx.guard_map.entries.swap(guardScratch);
+    struct GuardRecycle
+    {
+        std::vector<std::pair<uint32_t, uint32_t>>& live;
+        std::vector<std::pair<uint32_t, uint32_t>>& pool;
+        ~GuardRecycle()
+        {
+            live.clear();
+            live.swap(pool);
+        }
+    } guardRecycle{hookCtx.guard_map.entries, guardScratch};
 
     HookExecutor executor{hookCtx};
 

@@ -230,7 +230,7 @@ public:
                 std::make_shared<ripple::STTx const>(invokeTx),
                 reason,
                 env.app());
-            std::queue<std::shared_ptr<ripple::Transaction>> emittedTxn;
+            decltype(hook::HookResult::emittedTxn) emittedTxn;
             emittedTxn.push(tx);
             auto hookCtx = makeStubHookContext(
                 applyCtx,
@@ -647,7 +647,7 @@ public:
             std::string reason;
             auto const emitted = std::make_shared<ripple::Transaction>(
                 std::make_shared<STTx const>(emitTx), reason, env.app());
-            std::queue<std::shared_ptr<ripple::Transaction>> emittedTxn;
+            decltype(hook::HookResult::emittedTxn) emittedTxn;
             emittedTxn.push(emitted);
 
             auto hookCtx = makeStubHookContext(

@@ -162,7 +162,9 @@ struct HookResult
     ripple::AccountID const otxnAccount;
     ripple::uint256 const hookNamespace;
 
-    std::queue<std::shared_ptr<ripple::Transaction>>
+    std::queue<
+        std::shared_ptr<ripple::Transaction>,
+        std::list<std::shared_ptr<ripple::Transaction>>>
         emittedTxn{};  // etx stored here until accept/rollback
     HookStateMap& stateMap;
     uint16_t changedStateCount = 0;
@@ -198,6 +200,39 @@ struct HookResult
 
 class HookExecutor;
 
+struct FlatGuardMap
+{
+    std::vector<std::pair<uint32_t, uint32_t>> entries;
+
+    uint32_t&
+    operator[](uint32_t id)
+    {
+        for (auto& kv : entries)
+        {
+            if (kv.first == id)
+                return kv.second;
+        }
+        auto it = std::lower_bound(
+            entries.begin(),
+            entries.end(),
+            id,
+            [](auto const& kv, uint32_t key) { return kv.first < key; });
+        return entries.emplace(it, id, 0u)->second;
+    }
+
+    void
+    clear() noexcept
+    {
+        entries.clear();
+    }
+
+    bool
+    operator==(FlatGuardMap const& other) const noexcept
+    {
+        return entries == other.entries;
+    }
+};
+
 struct SlotEntry
 {
     std::shared_ptr<const ripple::STObject> storage;
@@ -218,7 +253,7 @@ struct HookContext
     // duration of the hook's execution slot number -> { keylet or hash, {
     // pointer to current object, storage for that object } }
     std::map<uint32_t, SlotEntry> slot{};
-    std::queue<uint32_t> slot_free{};
+    std::queue<uint32_t, std::list<uint32_t>> slot_free{};
     uint32_t slot_counter{0};  // uint16 to avoid accidental overflow and to
                                // allow more slots in future
     uint16_t emit_nonce_counter{
@@ -232,8 +267,7 @@ struct HookContext
         0;  // used for caching, only generated when txn_generation is called
     uint64_t burden =
         0;  // used for caching, only generated when txn_burden is called
-    std::map<uint32_t, uint32_t>
-        guard_map{};  // iteration guard map <id -> upto_iteration>
+    FlatGuardMap guard_map{};  // iteration guard map <id -> upto_iteration>
     // calls to _g, over all ids, in this execution
     uint32_t guard_calls{0};
     HookResult result;
@@ -373,10 +407,139 @@ wasmVerifyEnabled()
     return on == 1;
 }
 
+// Content-addressed per-thread cache of parsed HookDefinition SLE fields.
+// Keyed by (hookHash, hookSetTxnID) so even if a HookDefinition is deleted
+// (refcount -> 0) and recreated with the same WASM bytes and different
+// defaults, the new HookSetTxnID misses and never serves stale fields.
+struct CachedHookDef
+{
+    ripple::uint256 hookSetTxnID;
+    ripple::Blob wasm;
+    std::optional<ripple::uint256> hookOn;
+    std::optional<ripple::uint256> hookOnOutgoing;
+    std::optional<ripple::uint256> hookOnIncoming;
+    ripple::uint256 hookCanEmit;
+    uint32_t flags = 0;
+    ripple::uint256 hookNamespace;
+    bool hasCallback = false;
+    bool hasParametersField = false;
+    std::map<std::vector<uint8_t>, std::vector<uint8_t>> defaultParams;
+};
+
+struct HookDefCache
+{
+    static constexpr std::size_t maxEntries = 256;
+    struct Key
+    {
+        ripple::uint256 hookHash;
+        ripple::uint256 hookSetTxnID;
+        bool
+        operator==(Key const& o) const noexcept
+        {
+            return hookHash == o.hookHash && hookSetTxnID == o.hookSetTxnID;
+        }
+    };
+    struct KeyHash
+    {
+        std::size_t
+        operator()(Key const& k) const noexcept
+        {
+            return std::hash<ripple::uint256>{}(k.hookHash) ^
+                (std::hash<ripple::uint256>{}(k.hookSetTxnID) *
+                 0x9e3779b97f4a7c15ULL);
+        }
+    };
+    struct Entry
+    {
+        CachedHookDef def;
+        std::list<Key>::iterator lru;
+    };
+
+    std::list<Key> lruOrder;
+    std::unordered_map<Key, Entry, KeyHash> entries;
+
+    CachedHookDef const&
+    get(ripple::uint256 const& hookHash,
+        std::shared_ptr<ripple::STLedgerEntry const> const& hookDef)
+    {
+        Key const key{hookHash, hookDef->getFieldH256(sfHookSetTxnID)};
+        if (auto it = entries.find(key); it != entries.end())
+        {
+            if (it->second.lru != lruOrder.begin())
+                lruOrder.splice(lruOrder.begin(), lruOrder, it->second.lru);
+            return it->second.def;
+        }
+
+        CachedHookDef d;
+        d.hookSetTxnID = key.hookSetTxnID;
+        d.wasm = hookDef->getFieldVL(sfCreateCode);
+        if (hookDef->isFieldPresent(sfHookOn))
+            d.hookOn = hookDef->getFieldH256(sfHookOn);
+        if (hookDef->isFieldPresent(sfHookOnOutgoing))
+            d.hookOnOutgoing = hookDef->getFieldH256(sfHookOnOutgoing);
+        if (hookDef->isFieldPresent(sfHookOnIncoming))
+            d.hookOnIncoming = hookDef->getFieldH256(sfHookOnIncoming);
+        d.hookCanEmit = hookDef->isFieldPresent(sfHookCanEmit)
+            ? hookDef->getFieldH256(sfHookCanEmit)
+            : UINT256_BIT[ttHOOK_SET];
+        d.flags = hookDef->getFieldU32(sfFlags);
+        d.hookNamespace = hookDef->getFieldH256(sfHookNamespace);
+        d.hasCallback = hookDef->isFieldPresent(sfHookCallbackFee);
+        d.hasParametersField = hookDef->isFieldPresent(sfHookParameters);
+        if (d.hasParametersField)
+        {
+            for (auto const& p : hookDef->getFieldArray(sfHookParameters))
+            {
+                d.defaultParams[p.getFieldVL(sfHookParameterName)] =
+                    p.getFieldVL(sfHookParameterValue);
+            }
+        }
+
+        lruOrder.push_front(key);
+        auto [it, _] =
+            entries.emplace(key, Entry{std::move(d), lruOrder.begin()});
+        while (entries.size() > maxEntries && !lruOrder.empty())
+        {
+            entries.erase(lruOrder.back());
+            lruOrder.pop_back();
+        }
+        return it->second.def;
+    }
+
+    static ripple::uint256
+    resolveHookOn(
+        ripple::STObject const& hookObj,
+        CachedHookDef const& def,
+        bool isOutgoing) noexcept
+    {
+        auto const& dirField = isOutgoing ? sfHookOnOutgoing : sfHookOnIncoming;
+        if (hookObj.isFieldPresent(dirField))
+            return hookObj.getFieldH256(dirField);
+        if (hookObj.isFieldPresent(sfHookOn))
+            return hookObj.getFieldH256(sfHookOn);
+        auto const& defDir =
+            isOutgoing ? def.hookOnOutgoing : def.hookOnIncoming;
+        if (defDir)
+            return *defDir;
+        if (def.hookOn)
+            return *def.hookOn;
+        return ripple::uint256{0};
+    }
+};
+
+inline HookDefCache&
+hookDefCache()
+{
+    thread_local HookDefCache cache;
+    return cache;
+}
+
 struct WasmThreadPool
 {
     WasmEdge_ConfigureContext* conf = nullptr;
-    WasmEdge_VMContext* vm = nullptr;
+    WasmEdge_StatisticsContext* stats = nullptr;
+    WasmEdge_ExecutorContext* exec = nullptr;
+    WasmEdge_StoreContext* store = nullptr;
     WasmEdge_LoaderContext* loader = nullptr;
     WasmEdge_ValidatorContext* validator = nullptr;
     WasmEdge_ModuleInstanceContext* importObj = nullptr;
@@ -391,17 +554,36 @@ struct WasmThreadPool
         WasmEdge_ASTModuleContext* ast = nullptr;
         // S2: digest of the bytes this AST was parsed from.
         ripple::uint256 bytesDigest;
+        bool importsHostMemOrTable = true;
         std::list<ripple::uint256>::iterator lru;
     };
     // Front is the most recently used hash.
     std::list<ripple::uint256> moduleLru;
     std::unordered_map<ripple::uint256, CachedModule> modules;
 
+    static bool
+    astImportsHostMemOrTable(WasmEdge_ASTModuleContext const* ast)
+    {
+        uint32_t const n = WasmEdge_ASTModuleListImportsLength(ast);
+        if (n == 0)
+            return false;
+        std::vector<WasmEdge_ImportTypeContext const*> imps(n);
+        uint32_t const got = WasmEdge_ASTModuleListImports(ast, imps.data(), n);
+        for (uint32_t i = 0; i < got; ++i)
+        {
+            auto const ext = WasmEdge_ImportTypeGetExternalType(imps[i]);
+            if (ext == WasmEdge_ExternalType_Memory ||
+                ext == WasmEdge_ExternalType_Table)
+                return true;
+        }
+        return false;
+    }
+
     void
     touchModule(ripple::uint256 const& hash)
     {
         auto it = modules.find(hash);
-        if (it != modules.end())
+        if (it != modules.end() && it->second.lru != moduleLru.begin())
             moduleLru.splice(moduleLru.begin(), moduleLru, it->second.lru);
     }
 
@@ -424,25 +606,27 @@ struct WasmThreadPool
             dropModule(moduleLru.back());
     }
 
-    WasmEdge_ASTModuleContext*
+    CachedModule const*
     storeModule(
         ripple::uint256 const& hash,
         WasmEdge_ASTModuleContext* ast,
         ripple::uint256 const& bytesDigest)
     {
         dropModule(hash);
+        bool const importsMemOrTab = astImportsHostMemOrTable(ast);
         moduleLru.push_front(hash);
         modules.emplace(
-            hash, CachedModule{ast, bytesDigest, moduleLru.begin()});
+            hash,
+            CachedModule{ast, bytesDigest, importsMemOrTab, moduleLru.begin()});
         evictModules();
         auto it = modules.find(hash);
-        return it == modules.end() ? nullptr : it->second.ast;
+        return it == modules.end() ? nullptr : &it->second;
     }
 
     bool
     ensure()
     {
-        if (vm && importObj && loader && validator)
+        if (exec && store && stats && importObj && loader && validator)
             return true;
         if (!conf)
         {
@@ -451,22 +635,28 @@ struct WasmThreadPool
                 return false;
             WasmEdge_ConfigureStatisticsSetInstructionCounting(conf, true);
         }
-        if (!vm)
-            vm = WasmEdge_VMCreate(conf, nullptr);
+        if (!stats)
+            stats = WasmEdge_StatisticsCreate();
+        if (!exec && stats)
+            exec = WasmEdge_ExecutorCreate(conf, stats);
+        if (!store)
+            store = WasmEdge_StoreCreate();
         if (!loader)
             loader = WasmEdge_LoaderCreate(conf);
         if (!validator)
             validator = WasmEdge_ValidatorCreate(conf);
-        return vm && loader && validator;
+        return exec && store && stats && loader && validator;
     }
 
     ~WasmThreadPool()
     {
-        // B1: a module registered with WasmEdge_VMRegisterModuleFromImport is
-        // not owned by the VM, but the VM's store still points at it. Destroy
-        // the VM first, then the import module it had registered.
-        if (vm)
-            WasmEdge_VMDelete(vm);
+        // B1: the store holds a non-owning reference to importObj. Destroy
+        // exec and store first, then importObj, then cached ASTs, then support
+        // contexts.
+        if (exec)
+            WasmEdge_ExecutorDelete(exec);
+        if (store)
+            WasmEdge_StoreDelete(store);
         if (importObj)
             WasmEdge_ModuleInstanceDelete(importObj);
         for (auto& [hash, cached] : modules)
@@ -474,6 +664,8 @@ struct WasmThreadPool
             if (cached.ast)
                 WasmEdge_ASTModuleDelete(cached.ast);
         }
+        if (stats)
+            WasmEdge_StatisticsDelete(stats);
         if (loader)
             WasmEdge_LoaderDelete(loader);
         if (validator)
@@ -695,7 +887,7 @@ public:
             WasmEdge_StatisticsGetInstrCount(statsCtx);
     }
 
-    WasmEdge_ASTModuleContext*
+    WasmThreadPool::CachedModule const*
     cachedModule(
         WasmThreadPool& pool,
         const void* wasm,
@@ -725,7 +917,7 @@ public:
             if (!checkBytes || it->second.bytesDigest == digestBytes())
             {
                 pool.touchModule(hash);
-                return it->second.ast;
+                return &it->second;
             }
             JLOG(j.warn())
                 << "HookError[" << HC_ACC()
@@ -781,8 +973,8 @@ public:
 
         if (!pool.importRegistered)
         {
-            WasmEdge_Result reg =
-                WasmEdge_VMRegisterModuleFromImport(pool.vm, pool.importObj);
+            WasmEdge_Result reg = WasmEdge_ExecutorRegisterImport(
+                pool.exec, pool.store, pool.importObj);
             if (auto err = getWasmError("Import phase failed", reg); err)
             {
                 hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
@@ -792,62 +984,68 @@ public:
             pool.importRegistered = true;
         }
 
-        WasmEdge_ASTModuleContext* ast = cachedModule(pool, wasm, len, j);
-        if (!ast)
+        auto const* mod = cachedModule(pool, wasm, len, j);
+        if (!mod || !mod->ast)
         {
             hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
             return;
         }
 
-        // Drop the previous anonymous instance and statistics, but keep the
-        // registered import module.
-        resetHostImports(pool.importObj);
-        WasmEdge_VMCleanup(pool.vm);
-        if (auto* stats = WasmEdge_VMGetStatisticsContext(pool.vm))
-            WasmEdge_StatisticsClear(stats);
+        // Only zero host env.memory/env.table if this module actually imports
+        // memory or table (valid hooks cannot, per SetHook guard).
+        if (mod->importsHostMemOrTable)
+            resetHostImports(pool.importObj);
+        WasmEdge_StatisticsClear(pool.stats);
 
-        WasmEdge_Result res = WasmEdge_VMLoadWasmFromASTModule(pool.vm, ast);
-        if (WasmEdge_ResultOK(res))
-        {
-            res = WasmEdge_VMValidate(pool.vm);
-        }
-        if (WasmEdge_ResultOK(res))
-        {
-            res = WasmEdge_VMInstantiate(pool.vm);
-        }
+        // Fresh module instance per hook call from the already-validated AST.
+        WasmEdge_ModuleInstanceContext* modInst = nullptr;
+        WasmEdge_Result res = WasmEdge_ExecutorInstantiate(
+            pool.exec, &modInst, pool.store, mod->ast);
 
         WasmEdge_Value params[1] = {WasmEdge_ValueGenI32((int64_t)wasmParam)};
         WasmEdge_Value returns[1];
-        if (WasmEdge_ResultOK(res))
+        if (WasmEdge_ResultOK(res) && modInst)
         {
-            res = WasmEdge_VMExecute(
-                pool.vm,
-                callback ? cbakFunctionName : hookFunctionName,
-                params,
-                1,
-                returns,
-                1);
+            auto* fnInst = WasmEdge_ModuleInstanceFindFunction(
+                modInst, callback ? cbakFunctionName : hookFunctionName);
+            if (!fnInst)
+            {
+                JLOG(j.warn()) << "HookError[" << HC_ACC()
+                               << "]: WASM VM error: function not found";
+                hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
+                WasmEdge_ModuleInstanceDelete(modInst);
+                return;
+            }
+            res = WasmEdge_ExecutorInvoke(
+                pool.exec, fnInst, params, 1, returns, 1);
         }
 
-        if (auto err = getWasmError("WASM VM error", res); err)
+        bool const okOrTerm = WasmEdge_ResultOK(res) ||
+            (WasmEdge_ResultGetCategory(res) ==
+                 WasmEdge_ResultGetCategory(WasmEdge_Result_Terminate) &&
+             WasmEdge_ResultGetCode(res) ==
+                 WasmEdge_ResultGetCode(WasmEdge_Result_Terminate));
+        if (!okOrTerm)
         {
-            JLOG(j.warn()) << "HookError[" << HC_ACC() << "]: " << *err;
+            if (auto err = getWasmError("WASM VM error", res); err)
+                JLOG(j.warn()) << "HookError[" << HC_ACC() << "]: " << *err;
             hookCtx.result.exitType = hook_api::ExitType::WASM_ERROR;
-            WasmEdge_VMCleanup(pool.vm);
+            if (modInst)
+                WasmEdge_ModuleInstanceDelete(modInst);
             return;
         }
 
-        auto* statsCtx = WasmEdge_VMGetStatisticsContext(pool.vm);
         hookCtx.result.instructionCount =
-            WasmEdge_StatisticsGetInstrCount(statsCtx);
-        WasmEdge_VMCleanup(pool.vm);
+            WasmEdge_StatisticsGetInstrCount(pool.stats);
+        if (modInst)
+            WasmEdge_ModuleInstanceDelete(modInst);
     }
 
     struct HookRunSnapshot
     {
         HookStateMap state;
         std::map<uint32_t, SlotEntry> slot;
-        std::queue<uint32_t> slot_free;
+        std::queue<uint32_t, std::list<uint32_t>> slot_free;
         uint32_t slot_counter = 0;
         uint16_t emit_nonce_counter = 0;
         uint16_t ledger_nonce_counter = 0;
@@ -861,9 +1059,12 @@ public:
         std::map<ripple::uint256, bool> nonce_used;
         uint32_t generation = 0;
         uint64_t burden = 0;
-        std::map<uint32_t, uint32_t> guard_map;
+        FlatGuardMap guard_map;
         uint32_t guard_calls = 0;
-        std::queue<std::shared_ptr<ripple::Transaction>> emittedTxn;
+        std::queue<
+            std::shared_ptr<ripple::Transaction>,
+            std::list<std::shared_ptr<ripple::Transaction>>>
+            emittedTxn;
         uint16_t changedStateCount = 0;
         std::set<ripple::uint256> hookSkips;
         hook_api::ExitType exitType = hook_api::ExitType::ROLLBACK;
@@ -978,7 +1179,9 @@ public:
     }
 
     static std::vector<ripple::Blob>
-    emittedBlobs(std::queue<std::shared_ptr<ripple::Transaction>> q)
+    emittedBlobs(std::queue<
+                 std::shared_ptr<ripple::Transaction>,
+                 std::list<std::shared_ptr<ripple::Transaction>>> q)
     {
         std::vector<ripple::Blob> out;
         while (!q.empty())
@@ -994,7 +1197,7 @@ public:
 
     // S5: slot_free is a queue; compare it as a sorted vector.
     static std::vector<uint32_t>
-    sortedSlots(std::queue<uint32_t> q)
+    sortedSlots(std::queue<uint32_t, std::list<uint32_t>> q)
     {
         std::vector<uint32_t> out;
         while (!q.empty())
