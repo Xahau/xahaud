@@ -18,7 +18,20 @@ umask 0000
 
 cd /io
 mkdir -p src/certs
-curl --silent -k https://raw.githubusercontent.com/RichardAH/rippled-release-builder/main/ca-bundle/certbundle.h -o src/certs/certbundle.h
+# Embed the CA certificates of the builder image, i.e. the distribution's
+# ca-certificates package.
+CA_BUNDLE=/etc/pki/tls/certs/ca-bundle.crt
+if ! grep -q '^-----BEGIN CERTIFICATE-----$' "$CA_BUNDLE"; then
+  echo "ERR no certificates found in $CA_BUNDLE"
+  exit 1
+fi
+{
+  echo '#include <string>'
+  echo '#define EMBEDDED_CA_BUNDLE'
+  echo 'const std::string ca_bundle = R"endofcabundle('
+  sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p' "$CA_BUNDLE"
+  echo ')endofcabundle";'
+} >src/certs/certbundle.h
 if [ "$(grep certbundle.h src/xrpld/net/detail/RegisterSSLCerts.cpp | wc -l)" -eq "0" ]; then
   cp src/xrpld/net/detail/RegisterSSLCerts.cpp src/xrpld/net/detail/RegisterSSLCerts.cpp.old
   perl -i -pe "s/^{/{

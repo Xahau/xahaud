@@ -376,7 +376,16 @@ DirectIOfferCrossingStep::quality(ReadView const&, QualityDirection qDir) const
 std::pair<IOUAmount, DebtDirection>
 DirectIPaymentStep::maxFlow(ReadView const& sb, IOUAmount const&) const
 {
-    return maxPaymentFlow(sb);
+    auto const result = maxPaymentFlow(sb);
+
+    // Redeeming never needs authorization, but issuing does. This has to be
+    // evaluated on every pass, not only in check(), because a step can switch
+    // from redeeming to issuing while the payment executes.
+    if (issues(result.second) && sb.rules().enabled(fixIOUPaymentAuth) &&
+        !isTesSuccess(requireAuth(sb, Issue{currency_, src_}, dst_)))
+        return {IOUAmount(beast::zero), DebtDirection::issues};
+
+    return result;
 }
 
 std::pair<IOUAmount, DebtDirection>
@@ -418,9 +427,16 @@ DirectIPaymentStep::check(
 
         auto const authField = (src_ > dst_) ? lsfHighAuth : lsfLowAuth;
 
+        // With fixIOUPaymentAuth an unauthorized line can only be used while
+        // src redeems, whatever the current balance is.
+        auto const needsAuth = [&]() -> bool {
+            if (ctx.view.rules().enabled(fixIOUPaymentAuth))
+                return issues(maxPaymentFlow(ctx.view).second);
+            return (*sleLine)[sfBalance] == beast::zero;
+        };
+
         if (((*sleSrc)[sfFlags] & lsfRequireAuth) &&
-            !((*sleLine)[sfFlags] & authField) &&
-            (*sleLine)[sfBalance] == beast::zero)
+            !((*sleLine)[sfFlags] & authField) && needsAuth())
         {
             JLOG(j_.warn())
                 << "DirectStepI: can't receive IOUs from issuer without auth."
@@ -470,15 +486,44 @@ DirectIOfferCrossingStep::check(
 
 //------------------------------------------------------------------------------
 
+// accountHolds reports only the spendable part of a line that carries an
+// sfLockedBalance. Once that part is used up, src can neither redeem the rest
+// nor issue to dst: src still holds dst's tokens, so issuing would draw the
+// line balance down through the locked amount.
+static bool
+holdsOnlyLockedBalance(
+    ReadView const& sb,
+    AccountID const& src,
+    AccountID const& dst,
+    Currency const& currency,
+    STAmount const& spendable)
+{
+    if (spendable.signum() > 0)
+        return false;
+
+    auto const sle = sb.read(keylet::line(src, dst, currency));
+    if (!sle || !sle->isFieldPresent(sfLockedBalance))
+        return false;
+
+    STAmount balance = sle->getFieldAmount(sfBalance);
+    if (src > dst)
+        balance.negate();
+    return balance.signum() > 0;
+}
+
 template <class TDerived>
 std::pair<IOUAmount, DebtDirection>
 DirectStepI<TDerived>::maxPaymentFlow(ReadView const& sb) const
 {
-    auto const srcOwed = toAmount<IOUAmount>(
-        accountHolds(sb, src_, currency_, dst_, fhIGNORE_FREEZE, j_));
+    auto const held =
+        accountHolds(sb, src_, currency_, dst_, fhIGNORE_FREEZE, j_);
+    auto const srcOwed = toAmount<IOUAmount>(held);
 
     if (srcOwed.signum() > 0)
         return {srcOwed, DebtDirection::redeems};
+
+    if (holdsOnlyLockedBalance(sb, src_, dst_, currency_, held))
+        return {IOUAmount{beast::zero}, DebtDirection::redeems};
 
     // srcOwed is negative or zero
     return {
@@ -496,6 +541,8 @@ DirectStepI<TDerived>::debtDirection(ReadView const& sb, StrandDirection dir)
 
     auto const srcOwed =
         accountHolds(sb, src_, currency_, dst_, fhIGNORE_FREEZE, j_);
+    if (holdsOnlyLockedBalance(sb, src_, dst_, currency_, srcOwed))
+        return DebtDirection::redeems;
     return srcOwed.signum() > 0 ? DebtDirection::redeems
                                 : DebtDirection::issues;
 }

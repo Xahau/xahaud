@@ -976,6 +976,31 @@ struct LedgerReplayer_test : public beast::unit_test::suite
                 r.back()++;
                 reply->set_ledgerheader(r);
                 BEAST_EXPECT(server.msgHandler.processProofPathResponse(reply));
+                // fields with an unexpected size are rejected
+                auto const good = *reply;
+                auto const rejected = [&](auto&& modify) {
+                    auto bad =
+                        std::make_shared<protocol::TMProofPathResponse>(good);
+                    modify(*bad);
+                    return !server.msgHandler.processProofPathResponse(bad);
+                };
+                for (std::size_t const size : {0, 4, 31, 33})
+                {
+                    // keep the valid bytes, so that only the size is wrong
+                    std::string hash(good.ledgerhash());
+                    hash.resize(size);
+                    BEAST_EXPECT(
+                        rejected([&](auto& m) { m.set_ledgerhash(hash); }));
+                    std::string key(good.key());
+                    key.resize(size);
+                    BEAST_EXPECT(rejected([&](auto& m) { m.set_key(key); }));
+                }
+                for (std::size_t const size : {std::size_t{0}, r.size() - 1})
+                {
+                    BEAST_EXPECT(rejected([&](auto& m) {
+                        m.set_ledgerheader(r.substr(0, size));
+                    }));
+                }
                 // bad proof path
                 reply->mutable_path()->RemoveLast();
                 BEAST_EXPECT(
@@ -1029,6 +1054,29 @@ struct LedgerReplayer_test : public beast::unit_test::suite
                 reply->set_ledgerheader(r);
                 BEAST_EXPECT(
                     server.msgHandler.processReplayDeltaResponse(reply));
+                // fields with an unexpected size are rejected
+                auto const good = *reply;
+                auto const rejected = [&](auto&& modify) {
+                    auto bad =
+                        std::make_shared<protocol::TMReplayDeltaResponse>(good);
+                    modify(*bad);
+                    return !server.msgHandler.processReplayDeltaResponse(bad);
+                };
+                BEAST_EXPECT(rejected([](auto& m) { m.clear_ledgerhash(); }));
+                for (std::size_t const size : {0, 4, 31, 33})
+                {
+                    // keep the valid bytes, so that only the size is wrong
+                    std::string hash(good.ledgerhash());
+                    hash.resize(size);
+                    BEAST_EXPECT(
+                        rejected([&](auto& m) { m.set_ledgerhash(hash); }));
+                }
+                for (std::size_t const size : {std::size_t{0}, r.size() - 1})
+                {
+                    BEAST_EXPECT(rejected([&](auto& m) {
+                        m.set_ledgerheader(r.substr(0, size));
+                    }));
+                }
                 // bad txns
                 reply->mutable_transaction()->RemoveLast();
                 BEAST_EXPECT(

@@ -167,10 +167,14 @@ STLedgerEntry::thread(
 
     if (oldPrevTxID == txID)
     {
-        // this transaction is already threaded
+        // This transaction is already threaded, normally in this same ledger.
+        // It can be from an earlier one: servers used to claim the fee for a
+        // SetManifest that a hook rejected without making it invalid, so it can
+        // apply again in a later ledger. The recorded ledger sequence is left
+        // as it is, as changing it would change the ledger.
         XRPL_ASSERT(
-            getFieldU32(sfPreviousTxnLgrSeq) == ledgerSeq,
-            "ripple::STLedgerEntry::thread : ledger sequence match");
+            getFieldU32(sfPreviousTxnLgrSeq) <= ledgerSeq,
+            "ripple::STLedgerEntry::thread : not threaded in a later ledger");
         return false;
     }
 

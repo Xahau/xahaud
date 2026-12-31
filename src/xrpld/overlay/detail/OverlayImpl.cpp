@@ -1531,6 +1531,20 @@ OverlayImpl::deleteIdlePeers()
 
 namespace {
 
+// Penalizes the sender of a highway transaction in the highway's own table.
+struct XUSHUsage
+{
+    std::shared_ptr<xush::SourceLimiter> sources;
+    beast::IP::Address address;
+
+    void
+    charge(Resource::Charge const& fee, char const*) const
+    {
+        sources->penalize(
+            address, fee.cost(), xush::SourceLimiter::clock_type::now());
+    }
+};
+
 // Called from the JobQueue. Performs the expensive checks and then hands the
 // transaction to NetworkOPs which, if it applies, relays it over both the peer
 // protocol and the highway.
@@ -1539,7 +1553,7 @@ checkXUSHTransaction(
     Application& app,
     beast::Journal j,
     std::shared_ptr<STTx const> const& stx,
-    Resource::Consumer usage)
+    XUSHUsage const& usage)
 {
     auto const txID = stx->getTransactionID();
 
@@ -1618,23 +1632,25 @@ OverlayImpl::processXUSH(
 
     auto const remote = beast::IPAddressConversion::from_asio(remoteEndpoint);
 
-    // Datagrams are unauthenticated, so they are accounted for against the
-    // sender's IP address exactly like an inbound peer connection.
-    auto usage = m_resourceManager.newInboundEndpoint(remote);
-    if (usage.disconnect(journal_))
+    // Datagrams are unauthenticated, so their source address says nothing
+    // about who sent them. They are accounted for in the highway's own table,
+    // never in the resource manager that peer connections and RPC clients are
+    // charged to. A source over its rate, or penalized for bad transactions,
+    // is ignored here.
+    if (!xushSources_->admit(
+            remote.address(), xush::SourceLimiter::clock_type::now()))
         return;
-    usage.charge(Resource::feeTrivialPeer, "XUSH datagram");
 
     Slice const datagram(message.data(), message.size());
 
     switch (xush::classify(datagram))
     {
         case xush::MessageType::peers:
-            onXUSHPeers(datagram, remote, usage);
+            onXUSHPeers(datagram, remote);
             break;
 
         case xush::MessageType::txn:
-            onXUSHTxnFragment(datagram, remote, usage);
+            onXUSHTxnFragment(datagram, remote);
             break;
 
         case xush::MessageType::unknown:
@@ -1645,15 +1661,13 @@ OverlayImpl::processXUSH(
 }
 
 void
-OverlayImpl::onXUSHPeers(
-    Slice datagram,
-    beast::IP::Endpoint const& remote,
-    Resource::Consumer& usage)
+OverlayImpl::onXUSHPeers(Slice datagram, beast::IP::Endpoint const& remote)
 {
+    // A malformed datagram is dropped, and nobody is charged for it.
     auto const endpoints = xush::decodePeers(datagram);
     if (!endpoints)
     {
-        usage.charge(Resource::feeMalformedRequest, "XUSHPEER malformed");
+        JLOG(journal_.trace()) << "XUSHPEER: malformed from " << remote;
         return;
     }
 
@@ -1666,13 +1680,13 @@ OverlayImpl::onXUSHPeers(
 void
 OverlayImpl::onXUSHTxnFragment(
     Slice datagram,
-    beast::IP::Endpoint const& remote,
-    Resource::Consumer& usage)
+    beast::IP::Endpoint const& remote)
 {
+    // A malformed datagram is dropped, and nobody is charged for it.
     auto const fragment = xush::decodeTxnFragment(datagram);
     if (!fragment)
     {
-        usage.charge(Resource::feeMalformedRequest, "XUSHTXNF malformed");
+        JLOG(journal_.trace()) << "XUSHTXNF: malformed from " << remote;
         return;
     }
 
@@ -1694,11 +1708,12 @@ OverlayImpl::onXUSHTxnFragment(
             break;
 
         case xush::Reassembler::Status::invalid:
-            usage.charge(Resource::feeInvalidData, "XUSHTXNF inconsistent");
+            JLOG(journal_.trace())
+                << "XUSHTXNF: inconsistent fragment from " << remote;
             break;
 
         case xush::Reassembler::Status::complete:
-            onXUSHTransaction(result.txn, fragment->txid, usage);
+            onXUSHTransaction(result.txn, fragment->txid, remote);
             break;
     }
 }
@@ -1707,8 +1722,12 @@ void
 OverlayImpl::onXUSHTransaction(
     Buffer const& blob,
     uint256 const& txid,
-    Resource::Consumer& usage)
+    beast::IP::Endpoint const& remote)
 {
+    // A complete transaction that turns out to be bad is penalized, in the
+    // highway's table only.
+    XUSHUsage const usage{xushSources_, remote.address()};
+
     // If we've never been in sync, there's nothing we can do with it
     if (app_.getOPs().isNeedNetworkLedger())
         return;

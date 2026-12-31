@@ -263,6 +263,16 @@ setHookState(
     ripple::uint256 const& key,
     ripple::Slice const& data);
 
+// as above, writing to `view` instead of the view of an ApplyContext
+ripple::TER
+setHookState(
+    ripple::ApplyView& view,
+    beast::Journal const& j,
+    ripple::AccountID const& acc,
+    ripple::uint256 const& ns,
+    ripple::uint256 const& key,
+    ripple::Slice const& data);
+
 // write hook execution metadata and remove emitted transaction ledger entries
 ripple::TER
 finalizeHookResult(
@@ -278,6 +288,18 @@ ripple::TER
 finalizeHookState(
     HookStateMap const&,
     ripple::ApplyContext&,
+    ripple::uint256 const&,
+    std::set<ripple::AccountID>* written = nullptr);
+
+// As above, writing to `view` instead of the view of the ApplyContext. It
+// stops at the first entry the ledger refuses and leaves the entries before
+// it written, so a caller that cannot afford half a state map passes a
+// Sandbox here and applies it only if this returns tesSUCCESS.
+ripple::TER
+finalizeHookState(
+    HookStateMap const&,
+    ripple::ApplyContext&,
+    ripple::ApplyView& view,
     ripple::uint256 const&,
     std::set<ripple::AccountID>* written = nullptr);
 
@@ -355,7 +377,20 @@ public:
             if (!conf)
                 return;
             WasmEdge_ConfigureStatisticsSetInstructionCounting(conf, true);
+            // Every instruction costs 1 in the default cost table and the
+            // hook api functions are registered at no cost, so the cost of an
+            // execution is its instruction count.
+            WasmEdge_ConfigureStatisticsSetCostMeasuring(conf, true);
             ctx = WasmEdge_VMCreate(conf, NULL);
+            if (!ctx)
+                return;
+            // Guards are enforced by the guard checker when a hook is set.
+            // This is the backstop for a hook the checker was wrong about:
+            // the VM ends the execution with an error at the limit, which is
+            // handled as any other WASM_ERROR.
+            WasmEdge_StatisticsSetCostLimit(
+                WasmEdge_VMGetStatisticsContext(ctx),
+                hook_api::max_execution_instructions);
         }
 
         bool

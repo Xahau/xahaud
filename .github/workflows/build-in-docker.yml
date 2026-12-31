@@ -16,8 +16,12 @@ env:
 jobs:
   checkout:
     # build publishes to build.xahau.tech, so this workflow only runs from
-    # Xahau/xahaud. build and tests are skipped along with this job.
-    if: github.repository == 'Xahau/xahaud'
+    # Xahau/xahaud, and for pull requests only when the head branch is in that
+    # repository too. The other jobs are skipped along with this one.
+    if: >
+      github.repository == 'Xahau/xahaud' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, vanity]
     outputs:
       checkout_path: ${{ steps.vars.outputs.checkout_path }}
@@ -55,7 +59,7 @@ jobs:
       # Shows the published binary version (e.g. 2026.10.24-HEAD+4205) in the
       # PR merge box so nobody has to dig it out of the build log.
       - name: Report build version as commit status
-        # Fork PRs get a read-only GITHUB_TOKEN; never fail the build over this.
+        # The status is informational; never fail the build over it.
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -111,7 +115,7 @@ jobs:
   cleanup:
     runs-on: [self-hosted, xahaud-build]
     needs: [tests, checkout]
-    if: always() && github.repository == 'Xahau/xahaud'
+    if: always() && needs.checkout.result != 'skipped'
     steps:
       - name: Cleanup workspace
         run: |

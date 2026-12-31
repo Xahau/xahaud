@@ -475,6 +475,67 @@ public:
     }
 
     void
+    testNonAdmin(FeatureBitset features)
+    {
+        testcase("Non-admin features");
+
+        using namespace test::jtx;
+        using namespace std::chrono_literals;
+        Env env{*this, no_admin(envconfig(validator, ""))};
+
+        // Close ledgers until amendments have been voted on. Use a specific
+        // consensus delay, because the ledger_accept RPC needs admin access.
+        for (auto i = 0; i <= 256; ++i)
+        {
+            env.close(env.now() + 5s, 100ms);
+            if (!getMajorityAmendments(*env.closed()).empty())
+                break;
+        }
+        if (!BEAST_EXPECT(!getMajorityAmendments(*env.closed()).empty()))
+            return;
+
+        // The table holds vote details, which only an admin is shown.
+        bool tableHasVotes = false;
+        for (auto const& feature : env.app().getAmendmentTable().getJson(true))
+        {
+            if (feature.isMember(jss::vetoed) && feature.isMember(jss::count) &&
+                feature.isMember(jss::validations) &&
+                feature.isMember(jss::threshold))
+                tableHasVotes = true;
+        }
+        BEAST_EXPECT(tableHasVotes);
+
+        auto const jrr = env.rpc("server_definitions")[jss::result];
+        BEAST_EXPECT(jrr.isMember(jss::hash));
+        if (!BEAST_EXPECT(jrr.isMember(jss::features)))
+            return;
+
+        bool sawMajority = false;
+        for (auto const& feature : jrr[jss::features])
+        {
+            if (!BEAST_EXPECT(feature.isMember(jss::name)))
+                return;
+            auto const name = feature[jss::name].asString();
+            BEAST_EXPECTS(feature.isMember(jss::enabled), name + " enabled");
+            BEAST_EXPECTS(
+                feature.isMember(jss::ledger_enabled),
+                name + " ledger_enabled");
+            BEAST_EXPECTS(
+                feature.isMember(jss::supported), name + " supported");
+            BEAST_EXPECTS(!feature.isMember(jss::vetoed), name + " vetoed");
+            BEAST_EXPECTS(!feature.isMember(jss::count), name + " count");
+            BEAST_EXPECTS(
+                !feature.isMember(jss::validations), name + " validations");
+            BEAST_EXPECTS(
+                !feature.isMember(jss::threshold), name + " threshold");
+            if (feature.isMember(jss::majority))
+                sawMajority = true;
+        }
+        // Majorities are on-ledger, so they are shown to everyone.
+        BEAST_EXPECT(sawMajority);
+    }
+
+    void
     testConfigForced(FeatureBitset features)
     {
         testcase("Config-forced features ([features] stanza)");
@@ -588,6 +649,7 @@ public:
         testNoParams(features);
         testSomeEnabled(features);
         testWithMajorities(features);
+        testNonAdmin(features);
         testConfigForced(features);
         testOnLedger(features);
     }

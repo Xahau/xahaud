@@ -3778,6 +3778,76 @@ struct Escrow_test : public beast::unit_test::suite
     }
 
     void
+    testIOUSelfEscrow(FeatureBitset features)
+    {
+        testcase("IOU Self Escrow");
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+        bool const withFix = features[fixIOUSelfEscrow];
+
+        // alice holds 10000 USD and is both owner and destination of an escrow
+        // of delta, which finisher then finishes
+        auto const check = [&](STAmount const& delta,
+                               double xferRate,
+                               STAmount const& limit,
+                               Account const& finisher,
+                               TER const& result,
+                               STAmount const& expected) {
+            Env env{*this, features};
+            env.fund(XRP(10000), alice, bob, gw);
+            env(rate(gw, xferRate));
+            env.close();
+            env.trust(limit, alice);
+            env.close();
+            env(pay(gw, alice, USD(10000)));
+            env.close();
+
+            auto const seq1 = env.seq(alice);
+            env(escrow(alice, alice, delta), finish_time(env.now() + 1s));
+            env.close();
+            BEAST_EXPECT(env.balance(alice, USD.issue()) == USD(10000));
+
+            env(finish(finisher, alice, seq1), ter(result));
+            env.close();
+
+            bool const finished = isTesSuccess(result);
+            BEAST_EXPECT(finished == !env.le(keylet::escrow(alice.id(), seq1)));
+            BEAST_EXPECT(
+                finished == (lockedAmount(env, alice, gw, USD) == USD(0)));
+            BEAST_EXPECT(env.balance(alice, USD.issue()) == expected);
+        };
+
+        STAmount const part = USD(125);
+        STAmount const highLimit = USD(100000);
+        STAmount const atLimit = USD(10000);
+        STAmount const full = USD(10000);
+        STAmount const partResult = withFix ? USD(10000) : USD(9975);
+        STAmount const fullResult = withFix ? USD(10000) : USD(8000);
+
+        // no transfer fee is charged, whoever finishes the escrow
+        check(part, 1.25, highLimit, alice, tesSUCCESS, partResult);
+        check(part, 1.25, highLimit, bob, tesSUCCESS, partResult);
+
+        // the whole balance is locked, so the line passes through zero
+        check(full, 1.25, highLimit, alice, tesSUCCESS, fullResult);
+        check(full, 1.25, highLimit, bob, tesSUCCESS, fullResult);
+
+        // parity rate
+        check(part, 1.00, highLimit, alice, tesSUCCESS, full);
+        check(part, 1.00, highLimit, bob, tesSUCCESS, full);
+
+        // the balance does not increase, so the line limit does not apply
+        TER const limitResult = withFix ? TER{tesSUCCESS} : TER{tecPATH_DRY};
+        check(part, 1.25, atLimit, bob, limitResult, full);
+        check(part, 1.00, atLimit, bob, limitResult, full);
+    }
+
+    void
     testIOUTLLimitAmount(FeatureBitset features)
     {
         testcase("IOU Trustline Require Auth");
@@ -4102,6 +4172,72 @@ struct Escrow_test : public beast::unit_test::suite
             env(cancel(bob, alice, seq1), fee(baseFee), ter(tesSUCCESS));
             env.close();
         }
+
+        // test Deep Freeze set by the holders on their own side of the line
+        {
+            // Env Setup
+            Env env{*this, features};
+            auto const baseFee = env.current()->fees().base;
+            env.fund(XRP(10'000), alice, bob, gw);
+            env.close();
+            env(trust(alice, USD(100'000)));
+            env(trust(bob, USD(100'000)));
+            env.close();
+            env(pay(gw, alice, USD(10'000)));
+            env(pay(gw, bob, USD(10'000)));
+            env.close();
+
+            // create escrow success
+            auto const delta = USD(125);
+            auto const seq1 = env.seq(alice);
+            env(escrow(alice, bob, delta),
+                condition(cb1),
+                finish_time(env.now() + 1s),
+                fee(baseFee * 150));
+            env.close();
+
+            auto const finishEscrow = [&](TER const& expected) {
+                env(finish(bob, alice, seq1),
+                    condition(cb1),
+                    fulfillment(fb1),
+                    fee(baseFee * 150),
+                    ter(expected));
+                env.close();
+            };
+
+            // set deep freeze on alice's own side of the trustline
+            env(trust(alice, USD(100'000), tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+
+            // create escrow fails - deep frozen trustline
+            env(escrow(alice, bob, delta),
+                condition(cb1),
+                finish_time(env.now() + 1s),
+                fee(baseFee * 150),
+                ter(tecFROZEN));
+            env.close();
+
+            // the issuer's deep freeze on alice always applies
+            env(trust(gw, USD(0), alice, tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+            finishEscrow(tecFROZEN);
+            env(trust(gw, USD(0), alice, tfClearFreeze | tfClearDeepFreeze));
+            env.close();
+
+            // the destination's own deep freeze always applies
+            env(trust(bob, USD(100'000), tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+            finishEscrow(tecFROZEN);
+            env(trust(bob, USD(100'000), tfClearFreeze | tfClearDeepFreeze));
+            env.close();
+
+            // alice's own deep freeze is not a bar to delivery
+            auto const preAlice = env.balance(alice, USD.issue());
+            auto const preBob = env.balance(bob, USD.issue());
+            finishEscrow(tesSUCCESS);
+            BEAST_EXPECT(env.balance(alice, USD.issue()) == preAlice - delta);
+            BEAST_EXPECT(env.balance(bob, USD.issue()) == preBob + delta);
+        }
     }
 
     void
@@ -4266,6 +4402,402 @@ struct Escrow_test : public beast::unit_test::suite
                 fulfillment(fb1),
                 fee(1500));
             env.close();
+        }
+    }
+
+    void
+    testIOULockedBalanceRounding(FeatureBitset features)
+    {
+        bool const number = features[fixUniversalNumber];
+        testcase << "IOU Locked Balance Rounding "
+                 << (number ? "with" : "without") << " fixUniversalNumber";
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const carol = Account("carol");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+
+        // 133.33333333333333 does not fit in the precision of an amount
+        STAmount const third{USD.issue(), std::uint64_t{3333333333333333}, -14};
+
+        auto const setup = [&](Env& env) {
+            env.fund(XRP(10000), alice, bob, carol, gw);
+            env.close();
+            env.trust(USD(10000), alice, bob, carol);
+            env.close();
+            env(pay(gw, alice, USD(1000)));
+            env.close();
+        };
+
+        auto const hasLock = [&](Env& env) {
+            return env.le(keylet::line(alice, gw, USD.currency))
+                ->isFieldPresent(sfLockedBalance);
+        };
+
+        // alice sends everything that is not locked
+        auto const spendAll = [&](Env& env) {
+            STAmount const spendable = accountHolds(
+                *env.current(),
+                alice,
+                USD.currency,
+                gw,
+                fhZERO_IF_FROZEN,
+                env.journal);
+            env(pay(alice, gw, spendable));
+            env.close();
+        };
+
+        // an escrow can be finished after another lock is released
+        {
+            Env env{*this, features};
+            setup(env);
+
+            auto const seq = env.seq(alice);
+            env(escrow(alice, bob, third),
+                condition(cb1),
+                cancel_time(env.now() + 1000s));
+            env.close();
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::unchecked(chan)));
+
+            spendAll(env);
+
+            env(finish(bob, alice, seq),
+                condition(cb1),
+                fulfillment(fb1),
+                fee(1500));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)));
+            env.require(balance(bob, third));
+            BEAST_EXPECT(!hasLock(env));
+        }
+
+        // an escrow can be cancelled after another lock is released
+        {
+            Env env{*this, features};
+            setup(env);
+
+            auto const seq = env.seq(alice);
+            auto const cancelAfter = env.now() + 100s;
+            env(escrow(alice, bob, third),
+                condition(cb1),
+                cancel_time(cancelAfter));
+            env.close();
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close(cancelAfter + 60s);
+
+            env(cancel(alice, alice, seq));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)));
+            env.require(balance(alice, USD(1000)));
+            BEAST_EXPECT(!hasLock(env));
+        }
+
+        // a lock that is tiny next to the line balance is kept when another
+        // lock is released, and its escrow can still be cancelled after
+        // everything else on the line has been spent
+        {
+            Env env{*this, features};
+            setup(env);
+
+            STAmount const tiny{USD.issue(), std::uint64_t{1}, -10};
+
+            auto const seq = env.seq(alice);
+            auto const cancelAfter = env.now() + 100s;
+            env(escrow(alice, bob, tiny),
+                condition(cb1),
+                cancel_time(cancelAfter));
+            env.close();
+            BEAST_EXPECT(hasLock(env));
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close();
+            BEAST_EXPECT(hasLock(env));
+
+            spendAll(env);
+            env.require(balance(alice, tiny));
+            env.close(cancelAfter + 60s);
+
+            env(cancel(alice, alice, seq));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)));
+            BEAST_EXPECT(!hasLock(env));
+        }
+
+        // a partly claimed channel releases no more than it locked
+        {
+            Env env{*this, features};
+            setup(env);
+
+            auto const seq = env.seq(alice);
+            env(escrow(alice, bob, USD(10)),
+                condition(cb1),
+                cancel_time(env.now() + 1000s));
+            env.close();
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, USD(100), 100s, alice.pk()));
+            env.close();
+            // The channel's remainder of 96.99999999999994 is exact, but the
+            // locked total of 106.99999999999994 does not fit and must not be
+            // rounded down.
+            STAmount const claimed{
+                USD.issue(), std::uint64_t{3000000000000060}, -15};
+            env(paychan::claim(alice, chan, claimed, claimed));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::unchecked(chan)));
+
+            spendAll(env);
+
+            env(finish(bob, alice, seq),
+                condition(cb1),
+                fulfillment(fb1),
+                fee(1500));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)));
+            env.require(balance(bob, USD(10)));
+            BEAST_EXPECT(!hasLock(env));
+        }
+
+        // a topped up channel releases no more than it locked
+        {
+            Env env{*this, features};
+            setup(env);
+
+            // The locked total stays exact, but the channel's own total of
+            // 166.66666666666666 does not fit and must not be rounded up.
+            STAmount const escrowed{
+                USD.issue(), std::uint64_t{1000000000000004}, -14};
+            STAmount const initial{
+                USD.issue(), std::uint64_t{6666666666666666}, -14};
+
+            auto const seq = env.seq(alice);
+            env(escrow(alice, bob, escrowed),
+                condition(cb1),
+                cancel_time(env.now() + 1000s));
+            env.close();
+
+            auto const chan = channel(alice, carol, env.seq(alice));
+            env(paychan::create(alice, carol, initial, 100s, alice.pk()));
+            env.close();
+            env(paychan::fund(alice, chan, USD(100)));
+            env.close();
+            env(paychan::claim(carol, chan), txflags(tfClose));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::unchecked(chan)));
+
+            spendAll(env);
+
+            env(finish(bob, alice, seq),
+                condition(cb1),
+                fulfillment(fb1),
+                fee(1500));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)));
+            env.require(balance(bob, escrowed));
+            // the top-up does not keep the lock on the line for good
+            BEAST_EXPECT(!hasLock(env));
+        }
+    }
+
+    void
+    testIOULockedBalance(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        testcase("IOU Locked Balance");
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const carol = Account("carol");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+
+        auto const setup = [&](Env& env, STAmount const& funds) {
+            env.fund(XRP(10000), alice, bob, carol, gw);
+            env.close();
+            env.trust(USD(10000000), alice, bob, carol);
+            env.close();
+            env(pay(gw, alice, funds));
+            env.close();
+        };
+
+        auto const create =
+            [&](Env& env, Account const& dest, STAmount const& amount) {
+                auto const seq = env.seq(alice);
+                env(escrow(alice, dest, amount), finish_time(env.now() + 1s));
+                env.close();
+                return seq;
+            };
+
+        auto const lockCount = [&](Env& env) -> std::uint32_t {
+            auto const sle = env.le(keylet::line(alice, gw, USD.currency));
+            return sle->isFieldPresent(sfLockCount) ? (*sle)[sfLockCount] : 0;
+        };
+
+        // the lock is kept while any escrow is open, even when the escrows
+        // differ in size by more than the precision of an amount
+        {
+            Env env{*this, features};
+            setup(env, USD(1000001));
+
+            STAmount const small{USD.issue(), std::uint64_t{1000099}, -11};
+            STAmount const smaller{USD.issue(), std::uint64_t{99}, -11};
+
+            auto const seq1 = create(env, carol, USD(1000000));
+            auto const seq2 = create(env, carol, small);
+            BEAST_EXPECT(lockCount(env) == 2);
+            env(cancel(carol, alice, seq1));
+            env.close();
+            env(pay(alice, carol, USD(1000000)));
+            env.close();
+
+            auto const seq3 = create(env, carol, smaller);
+            BEAST_EXPECT(lockCount(env) == 2);
+            env(cancel(carol, alice, seq2));
+            env.close();
+            // seq3 is still open
+            BEAST_EXPECT(lockCount(env) == 1u);
+
+            env(pay(carol, alice, USD(10)));
+            env.close();
+            auto const seq4 = create(env, bob, USD(10));
+            BEAST_EXPECT(lockCount(env) == 2u);
+            env(cancel(carol, alice, seq3));
+            env.close();
+            BEAST_EXPECT(lockCount(env) == 1u);
+
+            // the tokens in the last escrow are not spendable
+            env(pay(alice, carol, USD(10)), ter(tecPATH_PARTIAL));
+            env.close();
+            env(finish(bob, alice, seq4));
+            env.close();
+            BEAST_EXPECT(env.balance(bob, USD) == USD(10));
+            BEAST_EXPECT(lockCount(env) == 0);
+            BEAST_EXPECT(lockedAmount(env, alice, gw, USD) == USD(0));
+        }
+
+        // the spendable part of a balance never includes locked tokens
+        {
+            Env env{*this, features};
+            setup(env, USD(1000000));
+
+            STAmount const amount{
+                USD.issue(), std::uint64_t{9000000000000099}, -11};
+            auto const seq = create(env, bob, amount);
+            env(pay(alice, carol, USD(910000)), ter(tecPATH_PARTIAL));
+            env.close();
+            env(finish(bob, alice, seq));
+            env.close();
+            BEAST_EXPECT(env.balance(bob, USD).value() == amount);
+        }
+
+        // a trust limit set by the issuer does not make locked tokens spendable
+        {
+            Env env{*this, features};
+            setup(env, USD(100));
+
+            auto const seq = create(env, bob, USD(100));
+            env(trust(gw, alice["USD"](1000)));
+            env.close();
+            env(pay(alice, gw, USD(50)), ter(std::ignore));
+            BEAST_EXPECT(!isTesSuccess(env.ter()));
+            env.close();
+            env(finish(bob, alice, seq));
+            env.close();
+            BEAST_EXPECT(env.balance(bob, USD) == USD(100));
+        }
+
+        // Servers used to let the lock fall short of the escrows it backs, and
+        // let payments overdraw a locked balance. Lines left like that cannot
+        // be made any more, so put them in the open ledger directly.
+        auto const editLine = [&](Env& env, auto&& edit) {
+            env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+                auto const line = std::make_shared<SLE>(
+                    *view.read(keylet::line(alice, gw, USD.currency)));
+                edit(*line);
+                view.rawReplace(line);
+                return true;
+            });
+        };
+        bool const aliceHigh = alice.id() > gw.id();
+
+        // an escrow can be finished although its lock is short, or gone
+        for (bool const gone : {false, true})
+        {
+            Env env{*this, features};
+            setup(env, USD(100));
+
+            auto const seq = create(env, bob, USD(100));
+            env.close();
+            editLine(env, [&](SLE& line) {
+                if (gone)
+                {
+                    line.makeFieldAbsent(sfLockedBalance);
+                    line.makeFieldAbsent(sfLockCount);
+                    return;
+                }
+                STAmount const locked = line[sfLockedBalance];
+                line.setFieldAmount(
+                    sfLockedBalance,
+                    locked -
+                        STAmount{
+                            locked.issue(),
+                            std::uint64_t{1},
+                            -10,
+                            locked.negative()});
+            });
+            BEAST_EXPECT(lockCount(env) == (gone ? 0 : 1));
+            BEAST_EXPECT(-lockedAmount(env, alice, gw, USD) < USD(100));
+
+            env(finish(bob, alice, seq));
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)));
+            BEAST_EXPECT(env.balance(bob, USD) == USD(100));
+            BEAST_EXPECT(env.balance(alice, USD) == USD(0));
+            BEAST_EXPECT(lockCount(env) == 0);
+        }
+
+        // an escrow can be cancelled although its line is overdrawn
+        {
+            Env env{*this, features};
+            setup(env, USD(100));
+
+            auto const seq = create(env, bob, USD(100));
+            env.close();
+            editLine(env, [&](SLE& line) {
+                line.setFieldAmount(
+                    sfBalance,
+                    STAmount{
+                        line.getFieldAmount(sfBalance).issue(),
+                        std::uint64_t{50},
+                        0,
+                        !aliceHigh});
+            });
+            BEAST_EXPECT(env.balance(alice, USD) == USD(-50));
+            BEAST_EXPECT(lockCount(env) == 1);
+
+            env(cancel(bob, alice, seq));
+            BEAST_EXPECT(!env.le(keylet::escrow(alice.id(), seq)));
+            BEAST_EXPECT(lockCount(env) == 0);
+            BEAST_EXPECT(env.balance(alice, USD) == USD(-50));
         }
     }
 
@@ -5096,6 +5628,8 @@ struct Escrow_test : public beast::unit_test::suite
         testIOURippleState(features);
         testIOUGateway(features);
         testIOULockedRate(features);
+        testIOUSelfEscrow(features);
+        testIOUSelfEscrow(features - fixIOUSelfEscrow);
         testIOUTLLimitAmount(features);
         testIOUTLRequireAuth(features);
         testIOUTLFreeze(features);
@@ -5122,6 +5656,16 @@ public:
         testCredentials(all);
         testDestinationCancel(legacy);
         testDestinationCancel(all);
+        for (auto const& features : {all, all - fixUniversalNumber})
+        {
+            testIOULockedBalanceRounding(features);
+        }
+        // fixUniversalNumber selects the arithmetic used for issued amounts,
+        // and the invariant would mask the results being tested
+        FeatureBitset const locked{
+            all - fixUniversalNumber - fixIOULockedBalanceInvariant};
+        testIOULockedBalance(locked);
+        testIOULockedBalance(all);
     }
 };
 

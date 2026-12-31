@@ -5976,6 +5976,140 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
     }
 
     void
+    testIOUWithLockedBalance(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        using namespace std::chrono_literals;
+
+        testcase("Payments with IOU transfer fees and a locked balance");
+
+        enum class Mode { buyOffer, sellOffer, brokered, brokeredWithFee };
+
+        // The buyer holds XAU 1000, has part of it locked in an escrow, and
+        // buys an NFT for XAU 500 plus the IOU transfer fee. The ledger stores
+        // both balances negated if the buyer is the high account of the line.
+        // With a broker fee the price is split into two payments: XAU 100 to
+        // the broker, then XAU 400 to the minter.
+        auto const testPurchase = [this](
+                                      FeatureBitset const& feats,
+                                      Mode mode,
+                                      double transferRate,
+                                      int locked,
+                                      bool removeLimit,
+                                      TER const& expected,
+                                      int balanceAfter,
+                                      bool buyerHigh = true) {
+            Env env{*this, feats};
+
+            Account const minter{"minter"};
+            Account const buyer{buyerHigh ? "alice2" : "carol0"};
+            Account const gw{buyerHigh ? "gw0" : "gw1"};
+            Account const broker{"broker"};
+            IOU const gwXAU(gw["XAU"]);
+            BEAST_EXPECT((buyer.id() > gw.id()) == buyerHigh);
+
+            env.fund(XRP(1000), gw, minter, buyer, broker);
+            env.close();
+            env(trust(minter, gwXAU(2000)));
+            env(trust(buyer, gwXAU(2000)));
+            env(trust(broker, gwXAU(2000)));
+            env.close();
+            env(pay(gw, buyer, gwXAU(1000)));
+            env(pay(gw, broker, gwXAU(1000)));
+            env(rate(gw, transferRate));
+            env.close();
+            if (removeLimit)
+            {
+                env(trust(buyer, gwXAU(0)));
+                env.close();
+            }
+
+            uint256 const nftID =
+                token::getNextID(env, minter, 0, tfTransferable);
+            env(token::mint(minter), txflags(tfTransferable));
+            env.close();
+
+            uint256 const buyOffer =
+                keylet::nftoffer(buyer, env.seq(buyer)).key;
+            if (mode != Mode::sellOffer)
+                env(token::createOffer(buyer, nftID, gwXAU(500)),
+                    token::owner(minter));
+            uint256 const sellOffer =
+                keylet::nftoffer(minter, env.seq(minter)).key;
+            int const askPrice = mode == Mode::brokeredWithFee ? 400 : 500;
+            if (mode != Mode::buyOffer)
+                env(token::createOffer(minter, nftID, gwXAU(askPrice)),
+                    txflags(tfSellNFToken));
+            env.close();
+
+            auto const escrowSeq = env.seq(buyer);
+            env(escrow(buyer, broker, gwXAU(locked)),
+                finish_time(env.now() + 1s));
+            env.close();
+
+            if (mode == Mode::buyOffer)
+                env(token::acceptBuyOffer(minter, buyOffer), ter(expected));
+            else if (mode == Mode::sellOffer)
+                env(token::acceptSellOffer(buyer, sellOffer), ter(expected));
+            else if (mode == Mode::brokered)
+                env(token::brokerOffers(broker, buyOffer, sellOffer),
+                    ter(expected));
+            else
+                env(token::brokerOffers(broker, buyOffer, sellOffer),
+                    token::brokerFee(gwXAU(100)),
+                    ter(expected));
+            env.close();
+            BEAST_EXPECT(env.balance(buyer, gwXAU) == gwXAU(balanceAfter));
+
+            // The escrow can be finished if the buyer still holds its tokens.
+            if (balanceAfter >= locked)
+            {
+                env(finish(broker, buyer, escrowSeq));
+                env.close();
+                BEAST_EXPECT(
+                    env.balance(buyer, gwXAU) == gwXAU(balanceAfter - locked));
+            }
+        };
+
+        // Leave out the invariant so that only the transactor is tested.
+        FeatureBitset const without =
+            features - fixIOULockedBalanceInvariant - fixNFTokenAcceptFunds;
+        FeatureBitset const with = without | fixNFTokenAcceptFunds;
+
+        for (auto const mode :
+             {Mode::buyOffer,
+              Mode::sellOffer,
+              Mode::brokered,
+              Mode::brokeredWithFee})
+        {
+            // The price is spendable, but the price plus the fee is not.
+            testPurchase(without, mode, 1.02, 500, false, tesSUCCESS, 490);
+            testPurchase(
+                with, mode, 1.02, 500, false, tecINSUFFICIENT_FUNDS, 1000);
+
+            // The payment would empty a trust line that has no limit.
+            testPurchase(
+                with, mode, 2.0, 500, true, tecINSUFFICIENT_FUNDS, 1000);
+
+            // The price plus the fee is exactly what is spendable.
+            testPurchase(with, mode, 1.02, 490, false, tesSUCCESS, 490);
+        }
+
+        // The same checks with the buyer as the low account of the line.
+        testPurchase(
+            with,
+            Mode::buyOffer,
+            1.02,
+            500,
+            false,
+            tecINSUFFICIENT_FUNDS,
+            1000,
+            false);
+        testPurchase(
+            with, Mode::buyOffer, 1.02, 490, false, tesSUCCESS, 490, false);
+    }
+
+    void
     testBrokeredSaleToSelf(FeatureBitset features)
     {
         // There was a bug that if an account had...
@@ -7743,6 +7877,285 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
     }
 
     void
+    testAcceptOfferRequireAuth(FeatureBitset features)
+    {
+        testcase("Accept offer for an IOU that requires authorization");
+
+        using namespace test::jtx;
+
+        enum class Mode { buyOffer, sellOffer, brokered };
+
+        Account const gw{"gw"};
+        Account const minter{"minter"};
+        Account const seller{"seller"};
+        Account const buyer{"buyer"};
+        Account const broker{"broker"};
+        IOU const gwUSD(gw["USD"]);
+
+        // Without fixNonFungibleTokensV1_2 the broker needs funds as well.
+        //
+        // We remove the fixRemoveNFTokenAutoTrustLine amendment.  Otherwise
+        // we can't create NFTokens with tfTrustLine enabled.
+        FeatureBitset const localFeatures =
+            (features | fixNonFungibleTokensV1_2) -
+            fixRemoveNFTokenAutoTrustLine;
+
+        // seller sells an NFToken with a 5% transfer fee to buyer for USD(100).
+        // Every account has an authorized trust line, except for the
+        // unauthorized account, if there is one.  The offers are created
+        // before fixNFTokenAcceptAuth is enabled.
+        auto const testAccept = [&](bool withFix,
+                                    Mode mode,
+                                    std::optional<Account> const& unauthorized,
+                                    bool hasLine) {
+            Env env{*this, localFeatures - fixNFTokenAcceptAuth};
+            env.fund(XRP(10000), gw, minter, seller, buyer, broker);
+            env.close();
+            env(fset(gw, asfRequireAuth));
+            env.close();
+
+            auto const authorize = [&](Account const& account) {
+                env(trust(account, gwUSD(1000)));
+                env.close();
+                env(trust(gw, gwUSD(0), account, tfSetfAuth));
+                env.close();
+            };
+
+            for (auto const& account : {minter, seller, buyer, broker})
+            {
+                if (!unauthorized || account.id() != unauthorized->id())
+                    authorize(account);
+                else if (hasLine)
+                    env(trust(account, gwUSD(1000)));
+            }
+            env(pay(gw, buyer, gwUSD(1000)));
+            env.close();
+
+            // minter mints the NFToken and gives it to seller.
+            // If minter has no trust line then offers for an IOU can only be
+            // created if the NFToken has the tfTrustLine flag set.
+            std::uint16_t const xferFee = 5000;  // 5%
+            std::uint32_t mintFlags = tfTransferable;
+            if (unauthorized && unauthorized->id() == minter.id() && !hasLine)
+                mintFlags |= tfTrustLine;
+            uint256 const nftID =
+                token::getNextID(env, minter, 0u, mintFlags, xferFee);
+            env(token::mint(minter, 0u),
+                token::xferFee(xferFee),
+                txflags(mintFlags));
+            env.close();
+            uint256 const giftOffer =
+                keylet::nftoffer(minter, env.seq(minter)).key;
+            env(token::createOffer(minter, nftID, XRP(0)),
+                token::destination(seller),
+                txflags(tfSellNFToken));
+            env.close();
+            env(token::acceptSellOffer(seller, giftOffer));
+            env.close();
+
+            bool const brokered = mode == Mode::brokered;
+            uint256 const buyOffer =
+                keylet::nftoffer(buyer, env.seq(buyer)).key;
+            if (mode != Mode::sellOffer)
+                env(token::createOffer(buyer, nftID, gwUSD(100)),
+                    token::owner(seller));
+            uint256 const sellOffer =
+                keylet::nftoffer(seller, env.seq(seller)).key;
+            if (mode != Mode::buyOffer)
+                env(token::createOffer(
+                        seller, nftID, gwUSD(brokered ? 80 : 100)),
+                    txflags(tfSellNFToken));
+            env.close();
+
+            if (withFix)
+            {
+                env.enableFeature(fixNFTokenAcceptAuth);
+                env.close();
+            }
+
+            auto const accept = [&](TER const& expected) {
+                if (mode == Mode::buyOffer)
+                    env(token::acceptBuyOffer(seller, buyOffer), ter(expected));
+                else if (mode == Mode::sellOffer)
+                    env(token::acceptSellOffer(buyer, sellOffer),
+                        ter(expected));
+                else
+                    env(token::brokerOffers(broker, buyOffer, sellOffer),
+                        token::brokerFee(gwUSD(20)),
+                        ter(expected));
+                env.close();
+            };
+
+            if (unauthorized && withFix)
+            {
+                // Nobody is paid if any of the recipients is unauthorized.
+                accept(hasLine ? TER{tecNO_AUTH} : TER{tecNO_LINE});
+                BEAST_EXPECT(nftCount(env, seller) == 1);
+                BEAST_EXPECT(nftCount(env, buyer) == 0);
+                BEAST_EXPECT(env.balance(buyer, gwUSD) == gwUSD(1000));
+                BEAST_EXPECT(env.balance(seller, gwUSD) == gwUSD(0));
+                BEAST_EXPECT(env.balance(minter, gwUSD) == gwUSD(0));
+                BEAST_EXPECT(env.balance(broker, gwUSD) == gwUSD(0));
+
+                // The same offers can be accepted after authorization.
+                authorize(*unauthorized);
+            }
+            accept(tesSUCCESS);
+
+            BEAST_EXPECT(nftCount(env, seller) == 0);
+            BEAST_EXPECT(nftCount(env, buyer) == 1);
+            BEAST_EXPECT(env.balance(buyer, gwUSD) == gwUSD(900));
+            BEAST_EXPECT(
+                env.balance(seller, gwUSD) == gwUSD(brokered ? 76 : 95));
+            BEAST_EXPECT(env.balance(minter, gwUSD) == gwUSD(brokered ? 4 : 5));
+            BEAST_EXPECT(
+                env.balance(broker, gwUSD) == gwUSD(brokered ? 20 : 0));
+        };
+
+        for (bool const withFix : {false, true})
+        {
+            for (auto const mode :
+                 {Mode::buyOffer, Mode::sellOffer, Mode::brokered})
+            {
+                testAccept(withFix, mode, std::nullopt, true);
+                testAccept(withFix, mode, seller, true);
+                testAccept(withFix, mode, seller, false);
+                testAccept(withFix, mode, minter, true);
+                testAccept(withFix, mode, minter, false);
+            }
+            testAccept(withFix, Mode::brokered, broker, true);
+            testAccept(withFix, Mode::brokered, broker, false);
+        }
+    }
+
+    void
+    testCreateOfferRequireAuth(FeatureBitset features)
+    {
+        testcase("Create offer for an IOU that requires authorization");
+
+        using namespace test::jtx;
+
+        Account const gw{"gw"};
+        Account const alice{"alice"};
+        Account const becky{"becky"};
+        Account const carol{"carol"};
+        IOU const gwUSD(gw["USD"]);
+
+        // Without fixNonFungibleTokensV1_2 gw can't buy with its own IOU.
+        Env env{
+            *this,
+            (features | fixNonFungibleTokensV1_2) - fixNFTokenAcceptAuth};
+        env.fund(XRP(10000), gw, alice, becky, carol);
+        env.close();
+        env(fset(gw, asfRequireAuth));
+        env.close();
+
+        // becky's trust line is authorized, alice's isn't, carol has none.
+        env(trust(alice, gwUSD(1000)));
+        env(trust(becky, gwUSD(1000)));
+        env.close();
+        env(trust(gw, gwUSD(0), becky, tfSetfAuth));
+        env.close();
+        env(pay(gw, becky, gwUSD(500)));
+        env.close();
+
+        auto const mint = [&](Account const& account) {
+            uint256 const nftID =
+                token::getNextID(env, account, 0u, tfTransferable);
+            env(token::mint(account, 0u), txflags(tfTransferable));
+            env.close();
+            return nftID;
+        };
+        uint256 const aliceNftID1 = mint(alice);
+        uint256 const aliceNftID2 = mint(alice);
+        uint256 const beckyNftID = mint(becky);
+        uint256 const carolNftID = mint(carol);
+        uint256 const gwNftID = mint(gw);
+
+        // Without fixNFTokenAcceptAuth alice's trust line gets a balance.
+        uint256 const aliceSellOffer =
+            keylet::nftoffer(alice, env.seq(alice)).key;
+        env(token::createOffer(alice, aliceNftID1, gwUSD(100)),
+            txflags(tfSellNFToken));
+        env.close();
+        env(token::acceptSellOffer(becky, aliceSellOffer));
+        env.close();
+        BEAST_EXPECT(env.balance(alice, gwUSD) == gwUSD(100));
+        BEAST_EXPECT(env.balance(becky, gwUSD) == gwUSD(400));
+
+        uint256 const aliceBuyOffer =
+            keylet::nftoffer(alice, env.seq(alice)).key;
+        env(token::createOffer(alice, beckyNftID, gwUSD(50)),
+            token::owner(becky));
+        uint256 const beckySellOffer =
+            keylet::nftoffer(becky, env.seq(becky)).key;
+        env(token::createOffer(becky, beckyNftID, gwUSD(50)),
+            txflags(tfSellNFToken));
+        env.close();
+
+        env.enableFeature(fixNFTokenAcceptAuth);
+        env.close();
+
+        // Neither sell nor buy offers can be created without authorization.
+        env(token::createOffer(alice, aliceNftID2, gwUSD(10)),
+            txflags(tfSellNFToken),
+            ter(tecNO_AUTH));
+        env(token::createOffer(alice, beckyNftID, gwUSD(10)),
+            token::owner(becky),
+            ter(tecNO_AUTH));
+        env(token::createOffer(carol, carolNftID, gwUSD(10)),
+            txflags(tfSellNFToken),
+            ter(tecNO_LINE));
+        env.close();
+
+        // The same applies to a sell offer created by NFTokenMint.
+        if (features[featureNFTokenMintOffer])
+        {
+            env(token::mint(alice, 0u),
+                token::amount(gwUSD(10)),
+                ter(tecNO_AUTH));
+            env(token::mint(carol, 0u),
+                token::amount(gwUSD(10)),
+                ter(tecNO_LINE));
+            env(token::mint(becky, 0u), token::amount(gwUSD(10)));
+            env.close();
+            BEAST_EXPECT(nftCount(env, alice) == 1);
+            BEAST_EXPECT(nftCount(env, carol) == 1);
+            BEAST_EXPECT(nftCount(env, becky) == 3);
+        }
+
+        // The existing balance can't be used to pay for an NFToken.
+        env(token::acceptBuyOffer(becky, aliceBuyOffer), ter(tecNO_AUTH));
+        env(token::acceptSellOffer(alice, beckySellOffer), ter(tecNO_AUTH));
+        env(token::brokerOffers(carol, aliceBuyOffer, beckySellOffer),
+            ter(tecNO_AUTH));
+        env.close();
+        BEAST_EXPECT(env.balance(alice, gwUSD) == gwUSD(100));
+        BEAST_EXPECT(env.balance(becky, gwUSD) == gwUSD(400));
+
+        // Offers for XRP are unaffected.
+        env(token::createOffer(alice, aliceNftID2, XRP(10)),
+            txflags(tfSellNFToken));
+
+        // The IOU issuer doesn't need authorization for its own IOU.
+        env(token::createOffer(gw, gwNftID, gwUSD(10)), txflags(tfSellNFToken));
+        env(token::createOffer(gw, beckyNftID, gwUSD(10)), token::owner(becky));
+        env.close();
+
+        // Once authorized, alice can create offers and pay.
+        env(trust(gw, gwUSD(0), alice, tfSetfAuth));
+        env.close();
+        env(token::createOffer(alice, aliceNftID2, gwUSD(10)),
+            txflags(tfSellNFToken));
+        env(token::createOffer(alice, beckyNftID, gwUSD(10)),
+            token::owner(becky));
+        env(token::acceptBuyOffer(becky, aliceBuyOffer));
+        env.close();
+        BEAST_EXPECT(env.balance(alice, gwUSD) == gwUSD(50));
+        BEAST_EXPECT(env.balance(becky, gwUSD) == gwUSD(450));
+    }
+
+    void
     testNFTokenModify(FeatureBitset features)
     {
         testcase("Test NFTokenModify");
@@ -8057,6 +8470,7 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
         testNftXxxOffers(features);
         testFixNFTokenNegOffer(features);
         testIOUWithTransferFee(features);
+        testIOUWithLockedBalance(features);
         testBrokeredSaleToSelf(features);
         testFixNFTokenRemint(features);
         testFeatMintWithOffer(features);
@@ -8064,6 +8478,8 @@ class NFTokenBaseUtil_test : public beast::unit_test::suite
         testFixNFTokenBuyerReserve(features);
         testUnaskedForAutoTrustline(features);
         testNFTIssuerIsIOUIssuer(features);
+        testAcceptOfferRequireAuth(features);
+        testCreateOfferRequireAuth(features);
         testNFTokenModify(features);
     }
 

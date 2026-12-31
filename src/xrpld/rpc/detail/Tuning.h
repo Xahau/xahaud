@@ -48,6 +48,11 @@ static LimitRange constexpr accountOffers = {10, 200, 400};
 /** Limits for the book_offers command. */
 static LimitRange constexpr bookOffers = {0, 60, 100};
 
+/** Maximum number of book snapshots a client without unlimited resources may
+    request in one subscribe command. A book with both sides counts as two.
+*/
+static int constexpr maxSubscribeBookSnapshots = 50;
+
 /** Limits for the no_ripple_check command. */
 static LimitRange constexpr noRippleCheck = {10, 300, 400};
 

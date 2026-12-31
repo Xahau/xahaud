@@ -28,6 +28,7 @@
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/jss.h>
 #include <chrono>
+#include <limits>
 
 namespace ripple {
 namespace test {
@@ -604,6 +605,54 @@ struct PayChan_test : public beast::unit_test::suite
             BEAST_EXPECT(env.balance(alice) == preAlice + chanAmt - chanBal);
             BEAST_EXPECT(env.balance(bob) == preBob - feeDrops);
         }
+    }
+
+    void
+    testMaxSettleDelay(FeatureBitset features)
+    {
+        testcase("max settle delay");
+        using namespace jtx;
+        using namespace std::literals::chrono_literals;
+
+        Env env{*this, features};
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        std::uint32_t const maxTime = std::numeric_limits<std::uint32_t>::max();
+        auto const pk = alice.pk();
+        auto const chan = channel(alice, bob, env.seq(alice));
+        env(paychan::create(
+            alice, bob, XRP(1000), NetClock::duration{maxTime}, pk));
+        env.close();
+        BEAST_EXPECT(channelExists(*env.current(), chan));
+
+        auto const parentCloseTime = env.current()->info().parentCloseTime;
+
+        // the expiration cannot be earlier than the settle delay allows
+        env(paychan::fund(
+                alice,
+                chan,
+                XRP(1),
+                NetClock::time_point{parentCloseTime + 100s}),
+            ter(temBAD_EXPIRATION));
+
+        // When the owner closes, the expiration is capped at the largest
+        // representable time instead of wrapping into the past.
+        env(paychan::claim(alice, chan), txflags(tfClose));
+        BEAST_EXPECT(channelExpiration(*env.current(), chan) == maxTime);
+        env.close();
+
+        // so the owner cannot close the channel yet
+        env(paychan::claim(alice, chan), txflags(tfClose));
+        BEAST_EXPECT(channelExists(*env.current(), chan));
+
+        // receiver can still claim
+        STAmount const amt = XRP(500);
+        auto const sig = signClaimAuth(pk, alice.sk(), chan, amt);
+        env(paychan::claim(bob, chan, amt, amt, Slice(sig), pk));
+        BEAST_EXPECT(channelBalance(*env.current(), chan) == amt);
     }
 
     void
@@ -5107,6 +5156,133 @@ struct PayChan_test : public beast::unit_test::suite
     }
 
     void
+    testIOUIssuerClose(FeatureBitset features)
+    {
+        testcase("IOU Issuer Close");
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        auto const gw = Account{"gateway"};
+        auto const bob = Account{"bob"};
+        auto const carol = Account{"carol"};
+        auto const USD = gw["USD"];
+        auto const settleDelay = 100s;
+
+        for (bool const withFix : {false, true})
+        {
+            auto const amend = withFix ? features | fixPayChanIssuerClose
+                                       : features - fixPayChanIssuerClose;
+            TER const closeResult = withFix ? TER{tesSUCCESS} : TER{tecNO_LINE};
+
+            auto checkChannel = [&](Env& env, uint256 const& chan, bool open) {
+                BEAST_EXPECT(channelExists(*env.current(), chan) == open);
+                BEAST_EXPECT(ownerCount(env, gw) == (open ? 1u : 0u));
+            };
+
+            // the destination closes, without having a trust line
+            {
+                Env env{*this, amend};
+                env.fund(XRP(10000), gw, bob);
+                env.close();
+
+                auto const chan = channel(gw, bob, env.seq(gw));
+                env(paychan::create(gw, bob, USD(1000), settleDelay, gw.pk()));
+                env.close();
+                checkChannel(env, chan, true);
+
+                env(paychan::claim(bob, chan),
+                    txflags(tfClose),
+                    ter(closeResult));
+                env.close();
+                checkChannel(env, chan, !withFix);
+
+                if (!withFix)
+                {
+                    // a channel from before the amendment can be closed after
+                    env.enableFeature(fixPayChanIssuerClose);
+                    env.close();
+                    env(paychan::claim(bob, chan), txflags(tfClose));
+                    env.close();
+                    checkChannel(env, chan, false);
+                }
+
+                BEAST_EXPECT(
+                    dirIsEmpty(*env.current(), keylet::ownerDir(gw.id())));
+                BEAST_EXPECT(
+                    dirIsEmpty(*env.current(), keylet::ownerDir(bob.id())));
+            }
+
+            // the issuer closes a fully claimed channel
+            {
+                Env env{*this, amend};
+                env.fund(XRP(10000), gw, bob);
+                env.close();
+                env.trust(USD(100000), bob);
+                env.close();
+
+                auto const chan = channel(gw, bob, env.seq(gw));
+                env(paychan::create(gw, bob, USD(1000), settleDelay, gw.pk()));
+                env.close();
+                env(paychan::claim(
+                    gw, chan, USD(1000).value(), USD(1000).value()));
+                env.close();
+
+                env(paychan::claim(gw, chan),
+                    txflags(tfClose),
+                    ter(closeResult));
+                env.close();
+                checkChannel(env, chan, !withFix);
+                BEAST_EXPECT(env.balance(bob, USD.issue()) == USD(1000));
+            }
+
+            // anyone closes a partly claimed channel once it has expired
+            {
+                Env env{*this, amend};
+                env.fund(XRP(10000), gw, bob, carol);
+                env.close();
+                env.trust(USD(100000), bob);
+                env.close();
+
+                auto const chan = channel(gw, bob, env.seq(gw));
+                env(paychan::create(gw, bob, USD(1000), settleDelay, gw.pk()));
+                env.close();
+                env(paychan::claim(
+                    gw, chan, USD(400).value(), USD(400).value()));
+                env(paychan::claim(gw, chan), txflags(tfClose));
+                env.close();
+                checkChannel(env, chan, true);
+
+                env.close(env.now() + settleDelay + 10s);
+                env(paychan::claim(carol, chan), ter(closeResult));
+                env.close();
+                checkChannel(env, chan, !withFix);
+
+                // the unclaimed part is not paid to anyone
+                BEAST_EXPECT(env.balance(bob, USD.issue()) == USD(400));
+            }
+
+            // the issuer funding an expired channel closes it
+            {
+                Env env{*this, amend};
+                env.fund(XRP(10000), gw, bob);
+                env.close();
+
+                auto const chan = channel(gw, bob, env.seq(gw));
+                env(paychan::create(gw, bob, USD(1000), settleDelay, gw.pk()));
+                env.close();
+                env(paychan::claim(gw, chan), txflags(tfClose));
+                env.close();
+                checkChannel(env, chan, true);
+
+                env.close(env.now() + settleDelay + 10s);
+                env(paychan::fund(gw, chan, USD(1000)), ter(closeResult));
+                env.close();
+                checkChannel(env, chan, !withFix);
+            }
+        }
+    }
+
+    void
     testIOULockedRate(FeatureBitset features)
     {
         testcase("IOU Locked Rate");
@@ -5621,6 +5797,66 @@ struct PayChan_test : public beast::unit_test::suite
                 bob, chan, reqBal, authAmt, Slice(sig), alice.pk()));
             env.close();
         }
+
+        // test Deep Freeze set by the holders on their own side of the line
+        {
+            // Env Setup
+            Env env{*this, features};
+            env.fund(XRP(10000), alice, bob, gw);
+            env.close();
+            env(trust(alice, USD(100000)));
+            env(trust(bob, USD(100000)));
+            env.close();
+            env(pay(gw, alice, USD(10000)));
+            env(pay(gw, bob, USD(10000)));
+            env.close();
+
+            // create paychan success
+            auto const pk = alice.pk();
+            auto const settleDelay = 100s;
+            auto const chan = channel(alice, bob, env.seq(alice));
+            env(paychan::create(alice, bob, USD(1000), settleDelay, pk));
+            env.close();
+
+            // set deep freeze on alice's own side of the trustline
+            env(trust(alice, USD(100000), tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+
+            // paychan fields
+            auto const delta = USD(10);
+            auto const reqBal = channelBalance(*env.current(), chan) + delta;
+            auto const authAmt = reqBal + USD(100);
+            auto const sig =
+                signClaimIOUAuth(alice.pk(), alice.sk(), chan, authAmt);
+
+            auto const claimChannel = [&](TER const& expected) {
+                env(paychan::claim(
+                        bob, chan, reqBal, authAmt, Slice(sig), alice.pk()),
+                    ter(expected));
+                env.close();
+            };
+
+            // the issuer's deep freeze on alice always applies
+            env(trust(gw, USD(0), alice, tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+            claimChannel(tecFROZEN);
+            env(trust(gw, USD(0), alice, tfClearFreeze | tfClearDeepFreeze));
+            env.close();
+
+            // the destination's own deep freeze always applies
+            env(trust(bob, USD(100000), tfSetFreeze | tfSetDeepFreeze));
+            env.close();
+            claimChannel(tecFROZEN);
+            env(trust(bob, USD(100000), tfClearFreeze | tfClearDeepFreeze));
+            env.close();
+
+            // alice's own deep freeze is not a bar to the claim
+            auto const preAlice = env.balance(alice, USD.issue());
+            auto const preBob = env.balance(bob, USD.issue());
+            claimChannel(tesSUCCESS);
+            BEAST_EXPECT(env.balance(alice, USD.issue()) == preAlice - delta);
+            BEAST_EXPECT(env.balance(bob, USD.issue()) == preBob + delta);
+        }
     }
 
     void
@@ -5788,13 +6024,15 @@ struct PayChan_test : public beast::unit_test::suite
             auto postLocked = -lockedAmount(env, alice, gw, USD);
             BEAST_EXPECT(postLocked == USD(0));
 
-            // alice can fund again
+            // the line can lock 1 again, but the channel amount is too large to
+            // record it, so it is not locked either
             env(pay(gw, alice, USD(1)));
             env.close();
-            env(paychan::fund(alice, chan, USD(1)));
+            env(paychan::fund(alice, chan, USD(1)), ter(tecPRECISION_LOSS));
             env.close();
+            BEAST_EXPECT(channelAmount(*env.current(), chan) == chanAmt);
             postLocked = -lockedAmount(env, alice, gw, USD);
-            BEAST_EXPECT(postLocked == USD(1));
+            BEAST_EXPECT(postLocked == USD(0));
         }
         // test min create precision loss
         {
@@ -5835,6 +6073,119 @@ struct PayChan_test : public beast::unit_test::suite
             env(paychan::claim(
                 bob, chan, reqBal, authAmt, Slice(sig), alice.pk()));
         }
+    }
+
+    void
+    testIOULockCount(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        testcase("IOU Lock Count");
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+
+        Env env(*this, features);
+        env.fund(XRP(10000), alice, bob, gw);
+        env.close();
+        env.trust(USD(100000), alice, bob);
+        env.close();
+        env(pay(gw, alice, USD(10000)));
+        env.close();
+
+        auto const expectLock = [&](STAmount const& locked,
+                                    std::uint32_t count) {
+            env.close();
+            auto const sle = env.le(keylet::line(alice, gw, USD.currency));
+            BEAST_EXPECT(-lockedAmount(env, alice, gw, USD) == locked);
+            BEAST_EXPECT(sle->isFieldPresent(sfLockCount) == (count != 0));
+            if (count != 0)
+                BEAST_EXPECT((*sle)[sfLockCount] == count);
+        };
+
+        auto const chan1 = channel(alice, bob, env.seq(alice));
+        env(paychan::create(alice, bob, USD(1000), 100s, alice.pk()));
+        auto const chan2 = channel(alice, bob, env.seq(alice));
+        env(paychan::create(alice, bob, USD(1000), 100s, alice.pk()));
+        expectLock(USD(2000), 2);
+
+        // adding to a channel that holds value does not change the count
+        env(paychan::fund(alice, chan1, USD(1000)));
+        expectLock(USD(3000), 2);
+
+        // a fully claimed channel is no longer counted, until it is refilled
+        env(paychan::claim(alice, chan1, USD(2000).value(), USD(2000).value()));
+        expectLock(USD(1000), 1);
+        env(paychan::fund(alice, chan1, USD(500)));
+        expectLock(USD(1500), 2);
+
+        env(paychan::claim(bob, chan1), txflags(tfClose));
+        expectLock(USD(1000), 1);
+        env(paychan::claim(bob, chan2), txflags(tfClose));
+        expectLock(USD(0), 0);
+    }
+
+    void
+    testIOUFundLostLock(FeatureBitset features)
+    {
+        testcase("IOU Fund Lost Lock");
+        using namespace test::jtx;
+        using namespace std::literals;
+
+        auto const alice = Account("alice");
+        auto const bob = Account("bob");
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+
+        Env env(*this, features);
+        env.fund(XRP(10000), alice, bob, gw);
+        env.close();
+        env.trust(USD(10000000), alice, bob);
+        env.close();
+        env(pay(gw, alice, USD(1)));
+        env.close();
+
+        auto const create = [&](STAmount const& amount) {
+            auto const chan = channel(alice, bob, env.seq(alice));
+            env(paychan::create(alice, bob, amount, 100s, alice.pk()));
+            env.close();
+            return chan;
+        };
+
+        auto const lockCount = [&]() -> std::uint32_t {
+            auto const sle = env.le(keylet::line(alice, gw, USD.currency));
+            return sle->isFieldPresent(sfLockCount) ? (*sle)[sfLockCount] : 0;
+        };
+
+        auto const chan = create(STAmount{USD.issue(), std::uint64_t{99}, -11});
+        BEAST_EXPECT(lockCount() == 1);
+
+        // Rounding used to wipe the lock while a channel was still open. That
+        // cannot happen any more, so remove it from the open ledger directly.
+        env.app().openLedger().modify([&](OpenView& view, beast::Journal) {
+            auto const line = std::make_shared<SLE>(
+                *view.read(keylet::line(alice, gw, USD.currency)));
+            line->makeFieldAbsent(sfLockedBalance);
+            line->makeFieldAbsent(sfLockCount);
+            view.rawReplace(line);
+            return true;
+        });
+        BEAST_EXPECT(channelExists(*env.current(), chan));
+        BEAST_EXPECT(lockCount() == 0);
+
+        // tokens added to the channel are locked
+        env(paychan::fund(alice, chan, USD(1)));
+        BEAST_EXPECT(lockCount() == 1);
+        BEAST_EXPECT(-lockedAmount(env, alice, gw, USD) == USD(1));
+
+        // closing it releases them, although it holds more than was locked
+        env(paychan::claim(bob, chan), txflags(tfClose));
+        BEAST_EXPECT(!channelExists(*env.current(), chan));
+        BEAST_EXPECT(lockCount() == 0);
+        BEAST_EXPECT(lockedAmount(env, alice, gw, USD) == USD(0));
     }
 
     void
@@ -5890,6 +6241,7 @@ struct PayChan_test : public beast::unit_test::suite
         testSimple(features);
         testCancelAfter(features);
         testSettleDelay(features);
+        testMaxSettleDelay(features);
         testExpiration(features);
         testCloseDry(features);
         testDefaultAmount(features);
@@ -5972,6 +6324,7 @@ struct PayChan_test : public beast::unit_test::suite
         testIOUAutoTL(features);
         testIOURippleState(features);
         testIOUGateway(features);
+        testIOUIssuerClose(features);
         testIOULockedRate(features);
         testIOUTLLimitAmount(features);
         testIOUTLRequireAuth(features);
@@ -5996,6 +6349,9 @@ public:
         testIOUWithFeats(all - featureClawback);
         testIOUWithFeats(all);
         testDepositAuthCreds(all);
+        testIOULockCount(all);
+        testIOUFundLostLock(all);
+        testIOUFundLostLock(all - fixUniversalNumber);
     }
 };
 

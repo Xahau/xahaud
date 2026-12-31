@@ -538,7 +538,7 @@ doServerDefinitions(RPC::JsonContext& context)
         majorityAmendments_t const majorities =
             getMajorityAmendments(*validated);
         auto& table = context.app.getAmendmentTable();
-        bool const isAdmin = true;
+        bool const isAdmin = context.role == Role::ADMIN;
         auto features = table.getJson(isAdmin);
         for (auto const& [h, t] : majorities)
             features[to_string(h)][jss::majority] =
