@@ -87,6 +87,14 @@ Choices for 'type' (not case-sensitive)
 
  Facebook's RocksDB database, builds on LevelDB.
 
+* **mmap**
+
+ A memory-mapped store written for xahaud (experimental, Linux and macOS).
+ An append-only data log and a sparse, open-addressing index are mapped into
+ the process and the kernel's page cache does all the caching. Fetches are
+ lock free. The design notes are at the top of
+ `backend/MmapFactory.cpp`.
+
 * **SQLite**
 
  Use SQLite.
