@@ -7,8 +7,6 @@ on:
 jobs:
   check-genesis-hooks:
     runs-on: ubuntu-24.04
-    env:
-      CLANG_VERSION: 18
     name: Verify xahau.h is in sync with genesis hooks
 
     steps:
@@ -24,16 +22,7 @@ jobs:
           wasm-opt --version
 
       - name: Install clang-format
-        run: |
-          codename=$( lsb_release --codename --short )
-          sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null <<EOF
-          deb http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${CLANG_VERSION} main
-          deb-src http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${CLANG_VERSION} main
-          EOF
-          wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add
-          sudo apt-get update
-          sudo apt-get install clang-format-${CLANG_VERSION}
-          clang-format --version
+        uses: ./.github/actions/xahau-ga-clang-format
 
       # Install wasienv (WebAssembly SDK)
       - name: Install wasienv
