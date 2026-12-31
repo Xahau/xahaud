@@ -20,9 +20,9 @@
 #include <xrpld/app/misc/AMMHelpers.h>
 #include <xrpld/app/misc/AMMUtils.h>
 #include <xrpld/app/tx/detail/AMMDeposit.h>
-#include <xrpld/ledger/Sandbox.h>
-#include <xrpld/ledger/View.h>
 
+#include <xrpl/ledger/Sandbox.h>
+#include <xrpl/ledger/View.h>
 #include <xrpl/protocol/AMMCore.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -485,8 +485,10 @@ AMMDeposit::applyGuts(Sandbox& sb)
                 j_);
             !isTesSuccess(ter))
         {
+            // LCOV_EXCL_START
             UNREACHABLE("ripple::AMMDeposit::applyGuts : AMM precision loss");
-            return {ter, false};  // LCOV_EXCL_LINE
+            return {ter, false};
+            // LCOV_EXCL_STOP
         }
         ammSle->setFieldAmount(sfLPTokenBalance, newLPTokenBalance);
         // LP depositing into AMM empty state gets the auction slot

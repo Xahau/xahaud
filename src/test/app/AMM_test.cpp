@@ -96,8 +96,8 @@ private:
             AMM ammAlice(env, alice, USD(20'000), BTC(0.5));
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(20'000), BTC(0.5), IOUAmount{100, 0}));
-            BEAST_EXPECT(expectLine(env, alice, USD(0)));
-            BEAST_EXPECT(expectLine(env, alice, BTC(0)));
+            BEAST_EXPECT(expectHolding(env, alice, USD(0)));
+            BEAST_EXPECT(expectHolding(env, alice, BTC(0)));
         }
 
         // Require authorization is set, account is authorized
@@ -1367,7 +1367,7 @@ private:
             BEAST_EXPECT(ammAlice.expectBalances(
                 XRP(11'000), USD(11'000), IOUAmount{11'000'000, 0}));
             // 30,000 less deposited 1,000
-            BEAST_EXPECT(expectLine(env, carol, USD(29'000)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(29'000)));
             // 30,000 less deposited 1,000 and 10 drops tx fee
             BEAST_EXPECT(expectLedgerEntryRoot(
                 env, carol, XRPAmount{29'000'000'000 - baseFee}));
@@ -1422,7 +1422,8 @@ private:
                     IOUAmount{1, 7} + newLPTokens));
 
                 // 30,000 less deposited depositUSD
-                BEAST_EXPECT(expectLine(env, carol, USD(30'000) - depositUSD));
+                BEAST_EXPECT(
+                    expectHolding(env, carol, USD(30'000) - depositUSD));
                 // 30,000 less deposited depositXRP and 10 drops tx fee
                 BEAST_EXPECT(expectLedgerEntryRoot(
                     env, carol, XRP(30'000) - depositXRP - txfee(env, 1)));
@@ -1526,15 +1527,15 @@ private:
             AMM ammAlice(env, alice, USD(20'000), BTC(0.5));
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(20'000), BTC(0.5), IOUAmount{100, 0}));
-            BEAST_EXPECT(expectLine(env, alice, USD(0)));
-            BEAST_EXPECT(expectLine(env, alice, BTC(0)));
+            BEAST_EXPECT(expectHolding(env, alice, USD(0)));
+            BEAST_EXPECT(expectHolding(env, alice, BTC(0)));
             fund(env, gw, {carol}, {USD(2'000), BTC(0.05)}, Fund::Acct);
             // no transfer fee on deposit
             ammAlice.deposit(carol, 10);
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(22'000), BTC(0.55), IOUAmount{110, 0}));
-            BEAST_EXPECT(expectLine(env, carol, USD(0)));
-            BEAST_EXPECT(expectLine(env, carol, BTC(0)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(0)));
+            BEAST_EXPECT(expectHolding(env, carol, BTC(0)));
         }
 
         // Tiny deposits
@@ -2260,7 +2261,7 @@ private:
             BEAST_EXPECT(
                 ammAlice.expectLPTokens(carol, IOUAmount{1'000'000, 0}));
             // 30,000 less deposited 1,000
-            BEAST_EXPECT(expectLine(env, carol, USD(29'000)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(29'000)));
             // 30,000 less deposited 1,000 and 10 drops tx fee
             BEAST_EXPECT(expectLedgerEntryRoot(
                 env, carol, XRPAmount{29'000'000'000 - baseFee}));
@@ -2269,7 +2270,7 @@ private:
             ammAlice.withdraw(carol, 1'000'000);
             BEAST_EXPECT(
                 ammAlice.expectLPTokens(carol, IOUAmount(beast::Zero())));
-            BEAST_EXPECT(expectLine(env, carol, USD(30'000)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(30'000)));
             BEAST_EXPECT(expectLedgerEntryRoot(
                 env, carol, XRPAmount{30'000'000'000 - 2 * baseFee}));
         });
@@ -2469,22 +2470,22 @@ private:
             AMM ammAlice(env, alice, USD(20'000), BTC(0.5));
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(20'000), BTC(0.5), IOUAmount{100, 0}));
-            BEAST_EXPECT(expectLine(env, alice, USD(0)));
-            BEAST_EXPECT(expectLine(env, alice, BTC(0)));
+            BEAST_EXPECT(expectHolding(env, alice, USD(0)));
+            BEAST_EXPECT(expectHolding(env, alice, BTC(0)));
             fund(env, gw, {carol}, {USD(2'000), BTC(0.05)}, Fund::Acct);
             // no transfer fee on deposit
             ammAlice.deposit(carol, 10);
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(22'000), BTC(0.55), IOUAmount{110, 0}));
-            BEAST_EXPECT(expectLine(env, carol, USD(0)));
-            BEAST_EXPECT(expectLine(env, carol, BTC(0)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(0)));
+            BEAST_EXPECT(expectHolding(env, carol, BTC(0)));
             // no transfer fee on withdraw
             ammAlice.withdraw(carol, 10);
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(20'000), BTC(0.5), IOUAmount{100, 0}));
             BEAST_EXPECT(ammAlice.expectLPTokens(carol, IOUAmount{0, 0}));
-            BEAST_EXPECT(expectLine(env, carol, USD(2'000)));
-            BEAST_EXPECT(expectLine(env, carol, BTC(0.05)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(2'000)));
+            BEAST_EXPECT(expectHolding(env, carol, BTC(0.05)));
         }
 
         // Tiny withdraw
@@ -3352,7 +3353,7 @@ private:
             // Alice doesn't have anymore lp tokens
             env(amm.bid({.account = alice, .bidMin = 500}));
             BEAST_EXPECT(amm.expectAuctionSlot(100, 0, IOUAmount{500}));
-            BEAST_EXPECT(expectLine(env, alice, STAmount{lpIssue, 0}));
+            BEAST_EXPECT(expectHolding(env, alice, STAmount{lpIssue, 0}));
             // But trades with the discounted fee since she still owns the slot.
             // Alice pays 10011 drops in fees
             env(pay(alice, bob, USD(10)), path(~USD), sendmax(XRP(11)));
@@ -3480,7 +3481,7 @@ private:
             auto const settleDelay = 100s;
             NetClock::time_point const cancelAfter =
                 env.current()->info().parentCloseTime + 200s;
-            env(create(
+            env(paychan::create(
                     carol,
                     ammAlice.ammAccount(),
                     XRP(1'000),
@@ -3612,7 +3613,7 @@ private:
                 BEAST_EXPECT(ammAlice.expectBalances(
                     XRP(10'100), USD(10'000), ammAlice.tokens()));
                 // Initial balance 30,000 + 100
-                BEAST_EXPECT(expectLine(env, carol, USD(30'100)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(30'100)));
                 // Initial balance 30,000 - 100(sendmax) - 10(tx fee)
                 BEAST_EXPECT(expectLedgerEntryRoot(
                     env, bob, XRP(30'000) - XRP(100) - txfee(env, 1)));
@@ -3632,7 +3633,7 @@ private:
                 BEAST_EXPECT(ammAlice.expectBalances(
                     XRP(10'100), USD(10'000), ammAlice.tokens()));
                 // Initial balance 30,000 + 100
-                BEAST_EXPECT(expectLine(env, carol, USD(30'100)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(30'100)));
                 // Initial balance 30,000 - 100(sendmax) - 10(tx fee)
                 BEAST_EXPECT(expectLedgerEntryRoot(
                     env, bob, XRP(30'000) - XRP(100) - txfee(env, 1)));
@@ -3653,7 +3654,7 @@ private:
                 BEAST_EXPECT(ammAlice.expectBalances(
                     XRP(10'100), USD(10'000), ammAlice.tokens()));
                 // Initial balance 30,000 + 100
-                BEAST_EXPECT(expectLine(env, carol, USD(30'100)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(30'100)));
                 // Initial balance 30,000 - 100(sendmax) - 10(tx fee)
                 BEAST_EXPECT(expectLedgerEntryRoot(
                     env, bob, XRP(30'000) - XRP(100) - txfee(env, 1)));
@@ -3679,7 +3680,7 @@ private:
                 BEAST_EXPECT(ammAlice.expectBalances(
                     XRP(10'010), USD(10'000), ammAlice.tokens()));
                 // Initial balance 30,000 + 10(limited by limitQuality)
-                BEAST_EXPECT(expectLine(env, carol, USD(30'010)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(30'010)));
                 // Initial balance 30,000 - 10(limited by limitQuality) - 10(tx
                 // fee)
                 BEAST_EXPECT(expectLedgerEntryRoot(
@@ -3719,7 +3720,7 @@ private:
                 BEAST_EXPECT(ammAlice.expectBalances(
                     XRP(10'010), USD(10'000), ammAlice.tokens()));
                 // 10USD - 10% transfer fee
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount{USD, UINT64_C(30'009'09090909091), -11}));
@@ -3788,7 +3789,7 @@ private:
             BEAST_EXPECT(expectOffers(env, alice, 1, {{expectedAmounts}}));
 
             // Initial 30,000 + 100
-            BEAST_EXPECT(expectLine(env, carol, STAmount{USD, 30'100}));
+            BEAST_EXPECT(expectHolding(env, carol, STAmount{USD, 30'100}));
             // Initial 1,000 - 30082730(AMM pool) - 70798251(offer) - 10(tx fee)
             BEAST_EXPECT(expectLedgerEntryRoot(
                 env,
@@ -3831,7 +3832,7 @@ private:
                           STAmount(EUR, UINT64_C(49'98750312422), -11),
                           STAmount(USD, UINT64_C(49'98750312422), -11)}}}));
                 // Initial 30,000 + 99.99999999999
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount{USD, UINT64_C(30'099'99999999999), -11}));
@@ -3865,7 +3866,7 @@ private:
                     XRP(10'100),
                     STAmount(USD, UINT64_C(10'000'00000000001), -11),
                     ammAlice.tokens()));
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount(USD, UINT64_C(30'199'99999999999), -11)));
@@ -3900,7 +3901,7 @@ private:
             env.close();
             BEAST_EXPECT(ammAlice.expectBalances(
                 XRP(1'050), USD(1'000), ammAlice.tokens()));
-            BEAST_EXPECT(expectLine(env, carol, USD(2'200)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(2'200)));
             BEAST_EXPECT(expectOffers(env, bob, 0));
         }
 
@@ -3914,7 +3915,7 @@ private:
                 BEAST_EXPECT(ammAlice.expectBalances(
                     XRP(10'100), USD(10'000), ammAlice.tokens()));
                 // Initial 1,000 + 100
-                BEAST_EXPECT(expectLine(env, bob, USD(1'100)));
+                BEAST_EXPECT(expectHolding(env, bob, USD(1'100)));
                 // Initial 30,000 - 100(offer) - 10(tx fee)
                 BEAST_EXPECT(expectLedgerEntryRoot(
                     env, bob, XRP(30'000) - XRP(100) - txfee(env, 1)));
@@ -3941,9 +3942,9 @@ private:
                 BEAST_EXPECT(ammAlice.expectBalances(
                     GBP(1'100), EUR(1'000), ammAlice.tokens()));
                 // Initial 30,000 - 100(offer) - 25% transfer fee
-                BEAST_EXPECT(expectLine(env, carol, GBP(29'875)));
+                BEAST_EXPECT(expectHolding(env, carol, GBP(29'875)));
                 // Initial 30,000 + 100(offer)
-                BEAST_EXPECT(expectLine(env, carol, EUR(30'100)));
+                BEAST_EXPECT(expectHolding(env, carol, EUR(30'100)));
                 BEAST_EXPECT(expectOffers(env, bob, 0));
             },
             {{GBP(1'000), EUR(1'100)}},
@@ -4053,20 +4054,20 @@ private:
                 //     = 88.35 = ~29911.64
                 // carol bought ~72.93EUR at the cost of ~70.68GBP
                 // the offer is partially consumed
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount{GBP, UINT64_C(29'911'64396400896), -11}));
                 // Initial 30,000 + ~72.93(offers = 62.93(AMM) + 10(LOB))
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount{EUR, UINT64_C(30'072'93416277865), -11}));
 
                 // Initial 2000 + 10 = 2010
-                BEAST_EXPECT(expectLine(env, bob, GBP(2'010)));
+                BEAST_EXPECT(expectHolding(env, bob, GBP(2'010)));
                 // Initial 2000 - 10 * 1.25 = 1987.5
-                BEAST_EXPECT(expectLine(env, ed, EUR(1'987.5)));
+                BEAST_EXPECT(expectHolding(env, ed, EUR(1'987.5)));
             },
             {{GBP(1'000), EUR(1'100)}},
             0,
@@ -4092,8 +4093,8 @@ private:
                 env.close();
                 BEAST_EXPECT(ammAlice.expectBalances(
                     GBP(1'100), EUR(1'000), ammAlice.tokens()));
-                BEAST_EXPECT(expectLine(env, bob, GBP(75)));
-                BEAST_EXPECT(expectLine(env, carol, EUR(30'080)));
+                BEAST_EXPECT(expectHolding(env, bob, GBP(75)));
+                BEAST_EXPECT(expectHolding(env, carol, EUR(30'080)));
             },
             {{GBP(1'000), EUR(1'100)}},
             0,
@@ -4130,12 +4131,12 @@ private:
                     sendmax(CAN(195.3125)),
                     txflags(tfPartialPayment));
                 env.close();
-                BEAST_EXPECT(expectLine(env, bob, CAN(0)));
-                BEAST_EXPECT(expectLine(env, dan, CAN(356.25), GBP(43.75)));
+                BEAST_EXPECT(expectHolding(env, bob, CAN(0)));
+                BEAST_EXPECT(expectHolding(env, dan, CAN(356.25), GBP(43.75)));
                 BEAST_EXPECT(ammAlice.expectBalances(
                     GBP(10'125), EUR(10'000), ammAlice.tokens()));
-                BEAST_EXPECT(expectLine(env, ed, EUR(300), USD(100)));
-                BEAST_EXPECT(expectLine(env, carol, USD(80)));
+                BEAST_EXPECT(expectHolding(env, ed, EUR(300), USD(100)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(80)));
             },
             {{GBP(10'000), EUR(10'125)}},
             0,
@@ -4227,7 +4228,7 @@ private:
             BEAST_EXPECT(btc_usd.expectBalances(
                 BTC(10'100), USD(10'000), btc_usd.tokens()));
 
-            BEAST_EXPECT(expectLine(env, carol, USD(300)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(300)));
         }
 
         // Dependent AMM
@@ -4271,7 +4272,7 @@ private:
                 STAmount{ETH, UINT64_C(10'982'58927222004), -11},
                 STAmount{EUR, UINT64_C(10'917'2945958102), -10},
                 eth_eur.tokens()));
-            BEAST_EXPECT(expectLine(env, carol, USD(300)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(300)));
         }
 
         // AMM offers limit
@@ -4295,7 +4296,7 @@ private:
                     XRP(10'030),
                     STAmount{USD, UINT64_C(9'970'089730807827), -12},
                     ammAlice.tokens()));
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount{USD, UINT64_C(30'029'91026919217), -11}));
@@ -4323,7 +4324,7 @@ private:
                     txflags(tfPartialPayment | tfNoRippleDirect));
                 BEAST_EXPECT(ammAlice.expectBalances(
                     XRPAmount{10'101'010'102}, USD(9'900), ammAlice.tokens()));
-                BEAST_EXPECT(expectLine(env, carol, USD(30'100)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(30'100)));
                 BEAST_EXPECT(expectOffers(
                     env,
                     alice,
@@ -4355,7 +4356,7 @@ private:
                 1,
                 {{{XRPAmount{50'074'628},
                    STAmount{USD, UINT64_C(50'07512950697), -11}}}}));
-            BEAST_EXPECT(expectLine(env, carol, USD(30'100)));
+            BEAST_EXPECT(expectHolding(env, carol, USD(30'100)));
         }
 
         // Individually frozen account
@@ -4446,11 +4447,11 @@ private:
             env(offer(carol, STAmount{token2, 100}, STAmount{token1, 100}));
             env.close();
             BEAST_EXPECT(
-                expectLine(env, alice, STAmount{token1, 10'000'100}) &&
-                expectLine(env, alice, STAmount{token2, 9'999'900}));
+                expectHolding(env, alice, STAmount{token1, 10'000'100}) &&
+                expectHolding(env, alice, STAmount{token2, 9'999'900}));
             BEAST_EXPECT(
-                expectLine(env, carol, STAmount{token2, 1'000'100}) &&
-                expectLine(env, carol, STAmount{token1, 999'900}));
+                expectHolding(env, carol, STAmount{token2, 1'000'100}) &&
+                expectHolding(env, carol, STAmount{token1, 999'900}));
             BEAST_EXPECT(
                 expectOffers(env, alice, 0) && expectOffers(env, carol, 0));
         });
@@ -4664,7 +4665,7 @@ private:
                 BEAST_EXPECT(ammAlice.expectLPTokens(carol, IOUAmount{1'000}));
                 ammAlice.withdrawAll(carol, USD(3'000));
                 BEAST_EXPECT(ammAlice.expectLPTokens(carol, IOUAmount{0}));
-                BEAST_EXPECT(expectLine(env, carol, USD(30'000)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(30'000)));
                 // Set fee to 1%
                 ammAlice.vote(alice, 1'000);
                 BEAST_EXPECT(ammAlice.expectTradingFee(1'000));
@@ -4673,12 +4674,12 @@ private:
                 ammAlice.deposit(carol, USD(3'000));
                 BEAST_EXPECT(ammAlice.expectLPTokens(
                     carol, IOUAmount{994'981155689671, -12}));
-                BEAST_EXPECT(expectLine(env, carol, USD(27'000)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(27'000)));
                 // Set fee to 0
                 ammAlice.vote(alice, 0);
                 ammAlice.withdrawAll(carol, USD(0));
                 // Carol gets back less than the original deposit
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount{USD, UINT64_C(29'994'96220068281), -11}));
@@ -4739,13 +4740,13 @@ private:
                 ammAlice.deposit(carol, USD(3'000));
 
                 BEAST_EXPECT(ammAlice.expectLPTokens(carol, IOUAmount{1'000}));
-                BEAST_EXPECT(expectLine(env, carol, USD(27'000)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(27'000)));
                 // Set fee to 1%
                 ammAlice.vote(alice, 1'000);
                 BEAST_EXPECT(ammAlice.expectTradingFee(1'000));
                 // Single withdrawal. Carol gets ~5USD less than deposited.
                 ammAlice.withdrawAll(carol, USD(0));
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount{USD, UINT64_C(29'994'97487437186), -11}));
@@ -4797,9 +4798,9 @@ private:
                     {USD(1'000), EUR(1'000)},
                     Fund::Acct);
                 // Alice contributed 1010EUR and 1000USD to the pool
-                BEAST_EXPECT(expectLine(env, alice, EUR(28'990)));
-                BEAST_EXPECT(expectLine(env, alice, USD(29'000)));
-                BEAST_EXPECT(expectLine(env, carol, USD(30'000)));
+                BEAST_EXPECT(expectHolding(env, alice, EUR(28'990)));
+                BEAST_EXPECT(expectHolding(env, alice, USD(29'000)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(30'000)));
                 // Carol pays to Alice with no fee
                 env(pay(carol, alice, EUR(10)),
                     path(~EUR),
@@ -4807,9 +4808,9 @@ private:
                     txflags(tfNoRippleDirect));
                 env.close();
                 // Alice has 10EUR more and Carol has 10USD less
-                BEAST_EXPECT(expectLine(env, alice, EUR(29'000)));
-                BEAST_EXPECT(expectLine(env, alice, USD(29'000)));
-                BEAST_EXPECT(expectLine(env, carol, USD(29'990)));
+                BEAST_EXPECT(expectHolding(env, alice, EUR(29'000)));
+                BEAST_EXPECT(expectHolding(env, alice, USD(29'000)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(29'990)));
 
                 // Set fee to 1%
                 ammAlice.vote(alice, 1'000);
@@ -4821,10 +4822,10 @@ private:
                     txflags(tfNoRippleDirect));
                 env.close();
                 // Bob sends 10.1~EUR to pay 10USD
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env, bob, STAmount{EUR, UINT64_C(989'8989898989899), -13}));
                 // Carol got 10USD
-                BEAST_EXPECT(expectLine(env, carol, USD(30'000)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(30'000)));
                 BEAST_EXPECT(ammAlice.expectBalances(
                     USD(1'000),
                     STAmount{EUR, UINT64_C(1'010'10101010101), -11},
@@ -4841,8 +4842,8 @@ private:
                 // No fee
                 env(offer(carol, EUR(10), USD(10)));
                 env.close();
-                BEAST_EXPECT(expectLine(env, carol, USD(29'990)));
-                BEAST_EXPECT(expectLine(env, carol, EUR(30'010)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(29'990)));
+                BEAST_EXPECT(expectHolding(env, carol, EUR(30'010)));
                 // Change pool composition back
                 env(offer(carol, USD(10), EUR(10)));
                 env.close();
@@ -4853,11 +4854,11 @@ private:
                 env.close();
                 // Alice gets fewer ~4.97EUR for ~5.02USD, the difference goes
                 // to the pool
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount{USD, UINT64_C(29'995'02512562814), -11}));
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     carol,
                     STAmount{EUR, UINT64_C(30'004'97487437186), -11}));
@@ -4897,8 +4898,8 @@ private:
                 path(~USD),
                 sendmax(EUR(15)),
                 txflags(tfNoRippleDirect));
-            BEAST_EXPECT(expectLine(env, ed, USD(2'010)));
-            BEAST_EXPECT(expectLine(
+            BEAST_EXPECT(expectHolding(env, ed, USD(2'010)));
+            BEAST_EXPECT(expectHolding(
                 env, bob, STAmount(EUR, UINT64_C(1989'999999999999), -12)));
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(1'000),
@@ -4925,8 +4926,8 @@ private:
                 path(~USD),
                 sendmax(EUR(15)),
                 txflags(tfNoRippleDirect));
-            BEAST_EXPECT(expectLine(env, ed, USD(2'010)));
-            BEAST_EXPECT(expectLine(
+            BEAST_EXPECT(expectHolding(env, ed, USD(2'010)));
+            BEAST_EXPECT(expectHolding(
                 env, bob, STAmount{EUR, UINT64_C(1'989'987453007628), -12}));
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(1'000),
@@ -4954,8 +4955,8 @@ private:
                 path(~USD),
                 sendmax(EUR(15)),
                 txflags(tfNoRippleDirect));
-            BEAST_EXPECT(expectLine(env, ed, USD(2'010)));
-            BEAST_EXPECT(expectLine(env, bob, EUR(1'990)));
+            BEAST_EXPECT(expectHolding(env, ed, USD(2'010)));
+            BEAST_EXPECT(expectHolding(env, bob, EUR(1'990)));
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(1'005), EUR(1'000), ammAlice.tokens()));
             BEAST_EXPECT(expectOffers(env, carol, 0));
@@ -4981,8 +4982,8 @@ private:
                 path(~USD),
                 sendmax(EUR(15)),
                 txflags(tfNoRippleDirect));
-            BEAST_EXPECT(expectLine(env, ed, USD(2'010)));
-            BEAST_EXPECT(expectLine(
+            BEAST_EXPECT(expectHolding(env, ed, USD(2'010)));
+            BEAST_EXPECT(expectHolding(
                 env, bob, STAmount{EUR, UINT64_C(1'989'993923296712), -12}));
             BEAST_EXPECT(ammAlice.expectBalances(
                 USD(1'004),
@@ -5044,17 +5045,17 @@ private:
                     XRP(10'000),
                     STAmount{USD, UINT64_C(10'000'0000000003), -10},
                     IOUAmount{10'000'000}));
-                BEAST_EXPECT(expectLine(env, ben, USD(1'500'000)));
-                BEAST_EXPECT(expectLine(env, simon, USD(1'500'000)));
-                BEAST_EXPECT(expectLine(env, chris, USD(1'500'000)));
-                BEAST_EXPECT(expectLine(env, dan, USD(1'500'000)));
-                BEAST_EXPECT(expectLine(env, carol, USD(30'000)));
-                BEAST_EXPECT(expectLine(env, ed, USD(1'500'000)));
-                BEAST_EXPECT(expectLine(env, paul, USD(1'500'000)));
-                BEAST_EXPECT(expectLine(env, nataly, USD(1'500'000)));
+                BEAST_EXPECT(expectHolding(env, ben, USD(1'500'000)));
+                BEAST_EXPECT(expectHolding(env, simon, USD(1'500'000)));
+                BEAST_EXPECT(expectHolding(env, chris, USD(1'500'000)));
+                BEAST_EXPECT(expectHolding(env, dan, USD(1'500'000)));
+                BEAST_EXPECT(expectHolding(env, carol, USD(30'000)));
+                BEAST_EXPECT(expectHolding(env, ed, USD(1'500'000)));
+                BEAST_EXPECT(expectHolding(env, paul, USD(1'500'000)));
+                BEAST_EXPECT(expectHolding(env, nataly, USD(1'500'000)));
                 ammAlice.withdrawAll(alice);
                 BEAST_EXPECT(!ammAlice.ammExists());
-                BEAST_EXPECT(expectLine(
+                BEAST_EXPECT(expectHolding(
                     env,
                     alice,
                     STAmount{USD, UINT64_C(30'000'0000000003), -10}));
@@ -5390,7 +5391,7 @@ private:
                         BEAST_EXPECT(amm->expectBalances(
                             USD(1'000), ETH(1'000), amm->tokens()));
                     }
-                    BEAST_EXPECT(expectLine(env, bob, USD(2'100)));
+                    BEAST_EXPECT(expectHolding(env, bob, USD(2'100)));
                     q[i] = Quality(Amounts{
                         ETH(2'000) - env.balance(carol, ETH),
                         env.balance(bob, USD) - USD(2'000)});
@@ -5498,7 +5499,7 @@ private:
                                         -13}}}}));
                         }
                     }
-                    BEAST_EXPECT(expectLine(env, bob, USD(2'100)));
+                    BEAST_EXPECT(expectHolding(env, bob, USD(2'100)));
                     q[i] = Quality(Amounts{
                         ETH(2'000) - env.balance(carol, ETH),
                         env.balance(bob, USD) - USD(2'000)});
@@ -5605,7 +5606,7 @@ private:
                         sendmax(ETH(600)));
                     env.close();
 
-                    BEAST_EXPECT(expectLine(env, bob, USD(2'100)));
+                    BEAST_EXPECT(expectHolding(env, bob, USD(2'100)));
                     if (i == 2)
                     {
                         if (rates.first == 1.5)
@@ -6750,6 +6751,51 @@ private:
     }
 
     void
+    testFailedPseudoAccount()
+    {
+        using namespace test::jtx;
+
+        auto const testCase = [&](std::string suffix, FeatureBitset features) {
+            testcase("Fail pseudo-account allocation " + suffix);
+            std::string logs;
+            Env env{*this, features, std::make_unique<CaptureLogs>(&logs)};
+            env.fund(XRP(30'000), gw, alice);
+            env.close();
+            env(trust(alice, gw["USD"](30'000), 0));
+            env(pay(gw, alice, USD(10'000)));
+            env.close();
+
+            STAmount amount = XRP(10'000);
+            STAmount amount2 = USD(10'000);
+            auto const keylet = keylet::amm(amount.issue(), amount2.issue());
+            for (int i = 0; i < 256; ++i)
+            {
+                AccountID const accountId =
+                    ripple::pseudoAccountAddress(*env.current(), keylet.key);
+
+                env(pay(env.master.id(), accountId, XRP(1000)),
+                    seq(autofill),
+                    fee(autofill),
+                    sig(autofill));
+            }
+
+            AMM ammAlice(
+                env,
+                alice,
+                amount,
+                amount2,
+                features[featureSingleAssetVault] ? ter{terADDRESS_COLLISION}
+                                                  : ter{tecDUPLICATE});
+        };
+
+        testCase(
+            "tecDUPLICATE", testable_amendments() - featureSingleAssetVault);
+        testCase(
+            "terADDRESS_COLLISION",
+            testable_amendments() | featureSingleAssetVault);
+    }
+
+    void
     testDepositAndWithdrawRounding(FeatureBitset features)
     {
         testcase("Deposit and Withdraw Rounding V2");
@@ -7115,50 +7161,6 @@ private:
             0,
             std::nullopt,
             {all});
-    }
-
-    void
-    testFailedPseudoAccount()
-    {
-        using namespace test::jtx;
-
-        auto const testCase = [&](std::string suffix, FeatureBitset features) {
-            testcase("Failed pseudo-account allocation " + suffix);
-            Env env{*this, features};
-            env.fund(XRP(30'000), gw, alice);
-            env.close();
-            env(trust(alice, gw["USD"](30'000), 0));
-            env(pay(gw, alice, USD(10'000)));
-            env.close();
-
-            STAmount amount = XRP(10'000);
-            STAmount amount2 = USD(10'000);
-            auto const keylet = keylet::amm(amount.issue(), amount2.issue());
-            for (int i = 0; i < 256; ++i)
-            {
-                AccountID const accountId =
-                    ripple::pseudoAccountAddress(*env.current(), keylet.key);
-
-                env(pay(env.master.id(), accountId, XRP(1000)),
-                    seq(autofill),
-                    fee(autofill),
-                    sig(autofill));
-            }
-
-            AMM ammAlice(
-                env,
-                alice,
-                amount,
-                amount2,
-                features[featureSingleAssetVault] ? ter{terADDRESS_COLLISION}
-                                                  : ter{tecDUPLICATE});
-        };
-
-        testCase(
-            "tecDUPLICATE", testable_amendments() - featureSingleAssetVault);
-        testCase(
-            "terADDRESS_COLLISION",
-            testable_amendments() | featureSingleAssetVault);
     }
 
     void
