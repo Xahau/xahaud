@@ -19,6 +19,7 @@
 
 #include <test/jtx.h>
 #include <test/jtx/hook.h>
+
 #include <xrpl/hook/Enum.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
@@ -43,7 +44,7 @@ struct WeakTSHDeletedLines_test : public beast::unit_test::suite
 private:
     // tsh.c from SetHookTSH_test: accepts, and returns 0 when run strongly
     // and 1 when run weakly.
-    const std::vector<uint8_t> TshHook = {
+    std::vector<uint8_t> const TshHook = {
         0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x28U,
         0x06U, 0x60U, 0x05U, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x01U, 0x7EU,
         0x60U, 0x04U, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x01U, 0x7EU, 0x60U, 0x00U,

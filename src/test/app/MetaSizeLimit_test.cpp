@@ -27,8 +27,10 @@
 #include <test/jtx.h>
 #include <test/jtx/WSClient.h>
 #include <test/jtx/hook.h>
+
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/tx/apply.h>
+
 #include <xrpl/hook/Enum.h>
 #include <xrpl/hook/Misc.h>
 #include <xrpl/protocol/LedgerFormats.h>
@@ -36,6 +38,7 @@
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
+
 #include <map>
 
 namespace ripple {
@@ -274,10 +277,10 @@ class MetaSizeLimit_test : public beast::unit_test::suite
     // Submit through the normal RPC path (this enforces the request size
     // limit), close the ledger and return the metadata from it.
     std::shared_ptr<STObject const>
-    submit(jtx::Env& env, Json::Value const& jv, jtx::Account const& acct)
+    submit(jtx::Env& env, Json::Value const& jv)
     {
         using namespace jtx;
-        auto const jt = env.jt(jv, acct, fee(XRP(1000)));
+        auto const jt = env.jt(jv, fee(XRP(1000)));
         auto const id = jt.stx->getTransactionID();
         env(jt);
         BEAST_EXPECT(env.close());
@@ -366,7 +369,7 @@ class MetaSizeLimit_test : public beast::unit_test::suite
         env.close();
         createIds(env, bob, 100, chainLen - maxCreate);
 
-        auto const meta = submit(env, mixed(alice, 0, 100, 0), alice);
+        auto const meta = submit(env, mixed(alice, 0, 100, 0));
         check(
             meta,
             {{"CreatedNode/HookDefinition", {6, defCreated}},
@@ -417,7 +420,7 @@ class MetaSizeLimit_test : public beast::unit_test::suite
             return sle ? sle->getFieldU64(sfReferenceCount) : 0;
         };
 
-        auto const jt = env.jt(jv, alice, fee(XRP(1000)));
+        auto const jt = env.jt(jv, fee(XRP(1000)));
         auto const id = jt.stx->getTransactionID();
         env(jt);  // applies in the open ledger, which builds no metadata
         BEAST_EXPECT(env.close());

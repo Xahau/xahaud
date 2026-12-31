@@ -17,12 +17,14 @@
 
 #include <test/jtx.h>
 #include <test/jtx/CaptureLogs.h>
+
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/app/misc/Transaction.h>
 #include <xrpld/app/tx/apply.h>
+
 #include <xrpl/protocol/Feature.h>
-#include <xrpl/protocol/STAccount.h>
+
 #include <string>
 #include <vector>
 

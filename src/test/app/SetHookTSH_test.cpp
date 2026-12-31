@@ -23,11 +23,13 @@
 #include <test/jtx/Import_json.h>
 #include <test/jtx/Oracle.h>
 #include <test/jtx/TestHelpers.h>
+
 #include <xrpld/app/hook/applyHook.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/tx/apply.h>
 #include <xrpld/app/tx/detail/NFTokenUtils.h>
+
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/hook/Enum.h>
 #include <xrpl/protocol/Feature.h>
@@ -36,6 +38,7 @@
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/Sign.h>
 #include <xrpl/protocol/jss.h>
+
 #include <vector>
 
 namespace ripple {
@@ -51,11 +54,11 @@ namespace test {
 struct SetHookTSH0_test : public beast::unit_test::suite
 {
 private:
-    const uint64_t tshSTRONG = 0;
-    const uint64_t tshWEAK = 1;
-    const uint64_t tshNONE = 2;
+    uint64_t const tshSTRONG = 0;
+    uint64_t const tshWEAK = 1;
+    uint64_t const tshNONE = 2;
 
-    const std::vector<uint8_t> CallbackHook = {
+    std::vector<uint8_t> const CallbackHook = {
         0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x35U,
         0x08U, 0x60U, 0x03U, 0x7FU, 0x7FU, 0x7EU, 0x01U, 0x7EU, 0x60U, 0x05U,
         0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x01U, 0x7EU, 0x60U, 0x02U, 0x7FU,
@@ -299,7 +302,7 @@ private:
         0x00U, 0x73U, 0x21U, 0x00U, 0x41U, 0x9BU, 0x0AU, 0x0BU, 0x02U, 0x81U,
         0x14U, 0x00U, 0x41U, 0xB1U, 0x0AU, 0x0BU, 0x02U, 0x83U, 0x14U};
 
-    const std::vector<uint8_t> EmitTenHook = {
+    std::vector<uint8_t> const EmitTenHook = {
         0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x35U,
         0x08U, 0x60U, 0x05U, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x01U, 0x7EU,
         0x60U, 0x02U, 0x7FU, 0x7FU, 0x01U, 0x7EU, 0x60U, 0x01U, 0x7FU, 0x01U,
@@ -508,7 +511,7 @@ private:
         0x02U, 0x81U, 0x14U, 0x00U, 0x41U, 0xC1U, 0x0CU, 0x0BU, 0x02U, 0x83U,
         0x14U};
 
-    const std::vector<uint8_t> TshHook = {
+    std::vector<uint8_t> const TshHook = {
         0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x28U,
         0x06U, 0x60U, 0x05U, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x01U, 0x7EU,
         0x60U, 0x04U, 0x7FU, 0x7FU, 0x7FU, 0x7FU, 0x01U, 0x7EU, 0x60U, 0x00U,
@@ -2005,7 +2008,7 @@ private:
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2021,7 +2024,9 @@ private:
             setTSHHook(env, account, testStrong);
 
             // cancel escrow
-            env(cancel(account, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::cancel(account, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2050,7 +2055,7 @@ private:
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2066,7 +2071,9 @@ private:
             setTSHHook(env, dest, testStrong);
 
             // cancel escrow
-            env(cancel(account, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::cancel(account, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2099,7 +2106,7 @@ private:
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2115,7 +2122,9 @@ private:
             setTSHHook(env, dest, testStrong);
 
             // cancel escrow
-            env(cancel(dest, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::cancel(dest, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2146,7 +2155,7 @@ private:
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2162,7 +2171,9 @@ private:
             setTSHHook(env, account, testStrong);
 
             // cancel escrow
-            env(cancel(dest, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::cancel(dest, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2201,7 +2212,7 @@ private:
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, USD(10));
+            auto createTx = escrow::create(account, dest, USD(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2217,7 +2228,9 @@ private:
             setTSHHook(env, gw, testStrong);
 
             // cancel escrow
-            env(cancel(account, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::cancel(account, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2260,7 +2273,7 @@ private:
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2276,8 +2289,8 @@ private:
             setTSHHook(env, account, testStrong);
 
             // cancel escrow
-            env(cancel(account, account),
-                escrow_id(escrowId),
+            env(escrow::cancel(account, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -2308,7 +2321,7 @@ private:
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2324,8 +2337,8 @@ private:
             setTSHHook(env, dest, testStrong);
 
             // cancel escrow
-            env(cancel(account, account),
-                escrow_id(escrowId),
+            env(escrow::cancel(account, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -2360,7 +2373,7 @@ private:
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2376,8 +2389,8 @@ private:
             setTSHHook(env, dest, testStrong);
 
             // cancel escrow
-            env(cancel(dest, account),
-                escrow_id(escrowId),
+            env(escrow::cancel(dest, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -2410,7 +2423,7 @@ private:
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2426,8 +2439,8 @@ private:
             setTSHHook(env, account, testStrong);
 
             // cancel escrow
-            env(cancel(dest, account),
-                escrow_id(escrowId),
+            env(escrow::cancel(dest, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -2468,7 +2481,7 @@ private:
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, USD(10));
+            auto createTx = escrow::create(account, dest, USD(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2484,8 +2497,8 @@ private:
             setTSHHook(env, gw, testStrong);
 
             // cancel escrow
-            env(cancel(account, account),
-                escrow_id(escrowId),
+            env(escrow::cancel(account, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -2536,7 +2549,7 @@ private:
             // create escrow
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2573,7 +2586,7 @@ private:
             // create escrow
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2620,7 +2633,7 @@ private:
             // create escrow
             NetClock::time_point const finishTime = env.now() + 1s;
             NetClock::time_point const cancelTime = env.now() + 2s;
-            auto createTx = escrow(account, dest, USD(10));
+            auto createTx = escrow::create(account, dest, USD(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             createTx[sfCancelAfter.jsonName] =
@@ -2667,7 +2680,7 @@ private:
             // create escrow
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -2681,7 +2694,9 @@ private:
             setTSHHook(env, account, testStrong);
 
             // finish escrow
-            env(finish(account, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::finish(account, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2706,7 +2721,7 @@ private:
             // create escrow
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -2720,7 +2735,9 @@ private:
             setTSHHook(env, dest, testStrong);
 
             // finish escrow
-            env(finish(account, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::finish(account, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2745,7 +2762,7 @@ private:
             // create escrow
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -2759,7 +2776,9 @@ private:
             setTSHHook(env, dest, testStrong);
 
             // finish escrow
-            env(finish(dest, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::finish(dest, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2784,7 +2803,7 @@ private:
             // create escrow
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -2798,7 +2817,9 @@ private:
             setTSHHook(env, account, testStrong);
 
             // finish escrow
-            env(finish(dest, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::finish(dest, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2833,7 +2854,7 @@ private:
             // create escrow
             auto const seq1 = env.seq(account);
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, USD(10));
+            auto createTx = escrow::create(account, dest, USD(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -2847,7 +2868,9 @@ private:
             setTSHHook(env, gw, testStrong);
 
             // finish escrow
-            env(finish(account, account, seq1), fee(XRP(1)), ter(tesSUCCESS));
+            env(escrow::finish(account, account, seq1),
+                fee(XRP(1)),
+                ter(tesSUCCESS));
             env.close();
 
             // verify tsh hook triggered
@@ -2889,7 +2912,7 @@ private:
             // create escrow
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -2903,8 +2926,8 @@ private:
             setTSHHook(env, account, testStrong);
 
             // finish escrow
-            env(finish(account, account),
-                escrow_id(escrowId),
+            env(escrow::finish(account, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -2931,7 +2954,7 @@ private:
             // create escrow
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -2945,8 +2968,8 @@ private:
             setTSHHook(env, dest, testStrong);
 
             // finish escrow
-            env(finish(account, account),
-                escrow_id(escrowId),
+            env(escrow::finish(account, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -2974,7 +2997,7 @@ private:
             // create escrow
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -2988,8 +3011,8 @@ private:
             setTSHHook(env, dest, testStrong);
 
             // finish escrow
-            env(finish(dest, account),
-                escrow_id(escrowId),
+            env(escrow::finish(dest, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -3016,7 +3039,7 @@ private:
             // create escrow
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, XRP(10));
+            auto createTx = escrow::create(account, dest, XRP(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -3030,8 +3053,8 @@ private:
             setTSHHook(env, account, testStrong);
 
             // finish escrow
-            env(finish(dest, account),
-                escrow_id(escrowId),
+            env(escrow::finish(dest, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -3069,7 +3092,7 @@ private:
             // create escrow
             uint256 const escrowId{getEscrowIndex(account, env.seq(account))};
             NetClock::time_point const finishTime = env.now() + 1s;
-            auto createTx = escrow(account, dest, USD(10));
+            auto createTx = escrow::create(account, dest, USD(10));
             createTx[sfFinishAfter.jsonName] =
                 finishTime.time_since_epoch().count();
             env(createTx, ter(tesSUCCESS));
@@ -3083,8 +3106,8 @@ private:
             setTSHHook(env, gw, testStrong);
 
             // finish escrow
-            env(finish(dest, account),
-                escrow_id(escrowId),
+            env(escrow::finish(dest, account),
+                escrow::escrow_id(escrowId),
                 fee(XRP(1)),
                 ter(tesSUCCESS));
             env.close();
@@ -7569,6 +7592,69 @@ private:
     }
 
     void
+    testDelegateSetTSH(FeatureBitset features)
+    {
+        testcase("delegate set tsh");
+
+        BEAST_EXPECT(!features[featurePermissionDelegation]);
+    }
+
+    void
+    testVaultCreateTSH(FeatureBitset features)
+    {
+        testcase("vault create tsh");
+
+        BEAST_EXPECT(!features[featureSingleAssetVault]);
+    }
+
+    void
+    testVaultSetTSH(FeatureBitset features)
+    {
+        testcase("vault set tsh");
+
+        BEAST_EXPECT(!features[featureSingleAssetVault]);
+    }
+    void
+    testVaultDeleteTSH(FeatureBitset features)
+    {
+        testcase("vault delete tsh");
+
+        BEAST_EXPECT(!features[featureSingleAssetVault]);
+    }
+
+    void
+    testVaultDepositTSH(FeatureBitset features)
+    {
+        testcase("vault deposit tsh");
+
+        BEAST_EXPECT(!features[featureSingleAssetVault]);
+    }
+
+    void
+    testVaultWithdrawTSH(FeatureBitset features)
+    {
+        testcase("vault withdraw tsh");
+
+        BEAST_EXPECT(!features[featureSingleAssetVault]);
+    }
+
+    void
+    testVaultClawbackTSH(FeatureBitset features)
+    {
+        testcase("vault clawback tsh");
+
+        BEAST_EXPECT(!features[featureSingleAssetVault]);
+    }
+
+    void
+    testBatchTSH(FeatureBitset features)
+    {
+        testcase("batch tsh");
+
+        BEAST_EXPECT(!features[featureBatch]);
+    }
+
+    void
     testEmittedTxnReliability(FeatureBitset features)
     {
         testcase("emitted txn reliability");
@@ -8544,8 +8630,7 @@ private:
 #pragma push_macro("TRANSACTION")
 #undef TRANSACTION
 
-#define TRANSACTION(tag, value, name, amendment, fields) \
-    test##name##TSH(features);
+#define TRANSACTION(tag, value, name, ...) test##name##TSH(features);
 
 #include <xrpl/protocol/detail/transactions.macro>
 

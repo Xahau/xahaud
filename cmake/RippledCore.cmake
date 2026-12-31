@@ -93,7 +93,7 @@ target_link_libraries(xrpl.libxrpl.beast PUBLIC
 # file that uses it, so the other compile commands do not depend on where the
 # source tree is checked out.
 set_source_files_properties(
-  src/libxrpl/beast/utility/src/beast_EnhancedLogging.cpp
+  src/libxrpl/beast/utility/beast_EnhancedLogging.cpp
   PROPERTIES COMPILE_DEFINITIONS
     "SOURCE_ROOT_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/src/\""
 )
@@ -171,6 +171,9 @@ if(xrpld)
   add_executable(rippled)
   if(tests)
     target_compile_definitions(rippled PUBLIC ENABLE_TESTS)
+    target_compile_definitions(rippled PRIVATE
+                                       UNIT_TEST_REFERENCE_FEE=${UNIT_TEST_REFERENCE_FEE}
+    )
   endif()
   target_include_directories(rippled
     PRIVATE

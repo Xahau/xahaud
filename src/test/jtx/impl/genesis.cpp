@@ -19,6 +19,7 @@
 
 #include <test/jtx/genesis.h>
 #include <test/jtx/hook.h>
+
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/jss.h>
 

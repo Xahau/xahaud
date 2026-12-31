@@ -21,7 +21,9 @@
 #include <xrpld/app/misc/Manifest.h>
 #include <xrpld/app/tx/detail/Import.h>
 #include <xrpld/app/tx/detail/SetSignerList.h>
+#include <xrpld/core/TimeKeeper.h>
 #include <xrpld/ledger/View.h>
+
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/base64.h>
 #include <xrpl/json/json_reader.h>
@@ -33,9 +35,9 @@
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/STValidation.h>
 #include <xrpl/protocol/st.h>
+
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -401,7 +403,7 @@ Import::preflight(PreflightContext const& ctx)
     // check inner txns signature
     // we do this with a custom ruleset which should be kept up to date with
     // network 0's signing rules
-    const std::unordered_set<uint256, beast::uhash<>> rulesFeatures{
+    std::unordered_set<uint256, beast::uhash<>> const rulesFeatures{
         featureExpandedSignerList};
     if (!stpTrans->checkSign(
             STTx::RequireFullyCanonicalSig::yes, Rules(rulesFeatures)))
@@ -610,7 +612,7 @@ Import::preflight(PreflightContext const& ctx)
                             int depth = 0,
                             auto const& hashProof =
                                 nullptr) -> std::optional<uint256> {
-            const uint256 nullhash;
+            uint256 const nullhash;
 
             if (depth > 64)
                 return std::nullopt;
@@ -624,7 +626,7 @@ Import::preflight(PreflightContext const& ctx)
 
             if (proof.isArray())
             {
-                for (const auto& entry : proof)
+                for (auto const& entry : proof)
                 {
                     if (entry.isString())
                     {
@@ -816,7 +818,7 @@ Import::preflight(PreflightContext const& ctx)
     {
         auto const& data = (*xpop)[jss::validation][jss::data];
         std::set<std::string> used_key;
-        for (const auto& key : data.getMemberNames())
+        for (auto const& key : data.getMemberNames())
         {
             auto nodepub = key;
             auto const datakey = nodepub;
@@ -958,8 +960,23 @@ Import::preflight(PreflightContext const& ctx)
 NotTEC
 Import::checkCurrentSigner(PreclaimContext const& ctx)
 {
-    return ctx.tx.getSigningPubKey().empty() ? checkMultiSign(ctx)
-                                             : checkSingleSign(ctx);
+    auto const pkSigner = ctx.tx.getSigningPubKey();
+    auto const idAccount = ctx.tx[~sfDelegate].value_or(ctx.tx[sfAccount]);
+
+    if (pkSigner.empty())
+    {
+        STArray const& txSigners(ctx.tx.getFieldArray(sfSigners));
+        return checkMultiSign(ctx.view, idAccount, txSigners, ctx.flags, ctx.j);
+    }
+
+    auto const idSigner = calcAccountID(PublicKey(makeSlice(pkSigner)));
+    auto const sleAccount = ctx.view.read(keylet::account(idAccount));
+
+    if (!sleAccount)
+        return terNO_ACCOUNT;
+
+    return checkSingleSign(
+        idSigner, idAccount, sleAccount, ctx.view.rules(), ctx.j);
 }
 
 TER
@@ -1037,7 +1054,7 @@ Import::preclaim(PreclaimContext const& ctx)
         if (!sleIssuer)
             return tecNO_ISSUER;
 
-        if (sleIssuer->isFieldPresent(sfAMMID))
+        if (isPseudoAccount(sleIssuer))
             return tecNO_PERMISSION;
     }
 
@@ -1068,9 +1085,9 @@ Import::preclaim(PreclaimContext const& ctx)
             if (sle->isFieldPresent(sfRegularKey))
             {
                 AccountID rk = sle->getAccountID(sfRegularKey);
-                static const AccountID ACCOUNT_ZERO(0);
-                static const AccountID ACCOUNT_ONE(1);
-                static const AccountID ACCOUNT_TWO(2);
+                static AccountID const ACCOUNT_ZERO(0);
+                static AccountID const ACCOUNT_ONE(1);
+                static AccountID const ACCOUNT_TWO(2);
 
                 if (rk != ACCOUNT_ZERO && rk != ACCOUNT_ONE &&
                     rk != ACCOUNT_TWO)

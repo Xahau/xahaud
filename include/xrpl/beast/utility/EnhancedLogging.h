@@ -31,7 +31,7 @@ should_log_use_colors();
 
 // Get the log highlight color - can be overridden via
 // LOG_HIGHLIGHT_COLOR
-const char*
+char const*
 get_log_highlight_color();
 
 // Check if location info should be shown - cached at startup
@@ -40,7 +40,7 @@ should_show_location();
 
 // Helper to write location string (no leading/trailing space)
 void
-log_write_location_string(std::ostream& os, const char* file, int line);
+log_write_location_string(std::ostream& os, char const* file, int line);
 
 }  // namespace detail
 }  // namespace beast
