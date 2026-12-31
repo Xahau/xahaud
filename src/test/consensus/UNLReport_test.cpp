@@ -529,12 +529,57 @@ class UNLReport_test : public beast::unit_test::suite
     }
 
     void
+    testFirstReportVLOnly(FeatureBitset features)
+    {
+        testcase(
+            "Active validators stay absent when the first report is VL-only");
+        using namespace jtx;
+
+        for (bool const withFix : {false, true})
+        {
+            auto const amend =
+                withFix ? features : features - fixUNLReportReset;
+
+            test::jtx::Env env{
+                *this,
+                jtx::network::makeNetworkVLConfig(21337, keys),
+                amend,
+                nullptr};
+
+            auto const pkHex = strUnHex(_ivlKeys[0]);
+            PublicKey const ivlKey{makeSlice(*pkHex)};
+
+            BEAST_EXPECT(!env.le(keylet::UNLReport()));
+
+            env.app().openLedger().modify(
+                [&](OpenView& view, beast::Journal j) -> bool {
+                    STTx tx =
+                        createUNLRTxVLOnly(env.current()->seq() + 1, ivlKey);
+                    uint256 txID = tx.getTransactionID();
+                    auto s = std::make_shared<ripple::Serializer>();
+                    tx.add(*s);
+                    env.app().getHashRouter().setFlags(txID, SF_PRIVATE2);
+                    view.rawTxInsert(txID, std::move(s), nullptr);
+                    return true;
+                });
+            env.close();
+
+            auto const sle = env.le(keylet::UNLReport());
+            if (!BEAST_EXPECT(sle))
+                continue;
+            BEAST_EXPECT(sle->getFieldArray(sfImportVLKeys).size() == 1);
+            BEAST_EXPECT(!sle->isFieldPresent(sfActiveValidators));
+        }
+    }
+
+    void
     testWithFeats(FeatureBitset features)
     {
         testNoImportVL(features);
         testImportVL(features);
         testValidMulitple(features);
         testActiveValidatorResetAV(features);
+        testFirstReportVLOnly(features);
     }
 
     void

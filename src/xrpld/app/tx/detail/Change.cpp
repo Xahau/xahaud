@@ -510,7 +510,7 @@ Change::applyUNLReport()
 
     if (view().rules().enabled(fixUNLReportReset) && reset)
     {
-        if (!hasAV)
+        if (!hasAV && sle->isFieldPresent(sfActiveValidators))
             sle->setFieldArray(sfActiveValidators, STArray(sfActiveValidators));
     }
 
