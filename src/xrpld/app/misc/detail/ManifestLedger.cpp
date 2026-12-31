@@ -137,6 +137,10 @@ writeManifestObjects(
             sleMan->setFieldH256(sfManifestID, *other);
         if (dirPage)
             sleMan->setFieldU64(sfOwnerNode, *dirPage);
+        // Threading sets the same value when a closed ledger is built, but
+        // nothing is threaded in an open view, and SetManifest::preclaim
+        // reads it in both.
+        sleMan->setFieldU32(sfPreviousTxnLgrSeq, view.seq());
         view.insert(sleMan);
     };
 

@@ -138,6 +138,7 @@ LEDGER_ENTRY(ltHOOK, 'H', Hook, hook, ({
 LEDGER_ENTRY(ltIMPORT_VLSEQ, 0x0049, ImportVLSequence, import_vlseq, ({
     {sfPublicKey,            soeREQUIRED},
     {sfImportSequence,       soeREQUIRED},
+    {sfSequence,             soeOPTIONAL}, /* largest manifest sequence used with the key (fixImportManifestSequence) */
     {sfPreviousTxnID,        soeOPTIONAL},
     {sfPreviousTxnLgrSeq,    soeOPTIONAL},
 }))

@@ -1234,6 +1234,11 @@ TxQ::apply(
     if (!pcresult.likelyToClaimFee)
         return {pcresult.ter, false};
 
+    // A dry run must leave the queue as it found it. Everything above only
+    // reads the queue, everything below may modify it.
+    if (flags & tapDRY_RUN)
+        return {telCAN_NOT_QUEUE, false};
+
     // Too low of a fee should get caught by preclaim
     XRPL_ASSERT(feeLevelPaid >= baseLevel, "ripple::TxQ::apply : minimum fee");
 
@@ -2110,6 +2115,8 @@ TxQ::tryDirectApply(
     // Import: letting it fall through to the queue would reject it outright on
     // sequence rather than hold it. Manifests are therefore exempt from fee
     // escalation, since requiredFeeLevel is not consulted for them.
+    // SetManifest::preclaim limits them to one per master key per ledger
+    // instead, plus a revocation.
     const bool isManifest = view.rules().enabled(featureOnChainManifests) &&
         tx->getTxnType() == ttMANIFEST_SET;
 

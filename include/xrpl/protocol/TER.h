@@ -70,6 +70,7 @@ enum TELcodes : TERUnderlyingType {
     telCAN_NOT_QUEUE_IMPORT,
     telENV_RPC_FAILED,
     telMANIFEST_FEE_MISMATCH,
+    telMANIFEST_ONE_PER_LEDGER,
 };
 
 //------------------------------------------------------------------------------

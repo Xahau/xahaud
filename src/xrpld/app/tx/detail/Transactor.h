@@ -264,6 +264,12 @@ protected:
     void
     touchHookStateOwners(std::set<AccountID> const& written);
 
+    // Write the state map of a pass whose hooks cannot fail the transaction
+    // (weak, again-as-weak, callback): all of it, or none of it if the ledger
+    // refuses any entry. Returns whether it was written.
+    bool
+    commitHookState(hook::HookStateMap const& stateMap);
+
     // Discard every change made to the view, together with the record of
     // which accounts were touched in it.
     void
@@ -349,6 +355,12 @@ protected:
     static bool
     validNumericRange(std::optional<T> value, T max, T min = {});
 
+    // Check the signer(s) against the keys the account has in the ledger
+    static NotTEC
+    checkSingleSign(PreclaimContext const& ctx);
+    static NotTEC
+    checkMultiSign(PreclaimContext const& ctx);
+
 private:
     std::pair<TER, XRPAmount>
     reset(XRPAmount fee);
@@ -371,14 +383,31 @@ private:
     std::pair<TER, XRPAmount>
     resetToFeeClaim(TER result, XRPAmount fee);
 
+    /**
+     * Replace the transaction's effects with those of a tecOVERSIZE result.
+     *
+     * That is a fee claim or, under fixOversizeFeeClaim, for a
+     * pseudo-transaction its own effect without that of any Hook.
+     *
+     * @param fee the fee the transaction specified.
+     *
+     * @return tecOVERSIZE and the fee actually charged, or a tef code when
+     *         the transaction cannot be applied (see resetToFeeClaim).
+     */
+    std::pair<TER, XRPAmount>
+    resetOversize(XRPAmount fee);
+
+    // Discard every change made to the view, but keep the record of the Hook
+    // executions for the metadata. The record of the (discarded) emissions is
+    // kept as well unless fixOversizeFeeClaim or fixResetHookEmissions is
+    // enabled; the latter also sets each execution's sfHookEmitCount to 0.
+    void
+    discardViewKeepHookMetaData();
+
     TER
     consumeSeqProxy(SLE::pointer const& sleAccount);
     TER
     payFee();
-    static NotTEC
-    checkSingleSign(PreclaimContext const& ctx);
-    static NotTEC
-    checkMultiSign(PreclaimContext const& ctx);
 
     void trapTransaction(uint256) const;
 

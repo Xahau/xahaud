@@ -20,6 +20,7 @@
 #include <test/jtx.h>
 #include <test/jtx/Env.h>
 #include <test/jtx/envconfig.h>
+#include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
 #include <xrpld/rpc/CTID.h>
 #include <xrpl/protocol/ErrorCodes.h>
@@ -464,6 +465,77 @@ class Simulate_test : public beast::unit_test::suite
                     "Fee of 8889 exceeds the requested tx limit of 100");
             }
         }
+    }
+
+    void
+    testQueueUnchanged()
+    {
+        testcase("Transaction queue is unchanged");
+
+        using namespace jtx;
+
+        Env env(*this, envconfig([](std::unique_ptr<Config> cfg) {
+            cfg->section("transaction_queue")
+                .set("minimum_txn_in_ledger_standalone", "3");
+            return cfg;
+        }));
+
+        Account const alice{"alice"};
+        env.fund(XRP(1000000), alice);
+        env.close();
+
+        // fill the open ledger, so that the base fee no longer gets into it
+        auto const& txQ = env.app().getTxQ();
+        auto const metrics = txQ.getMetrics(*env.current());
+        for (int i = metrics.txInLedger; i <= metrics.txPerLedger; ++i)
+            env(noop(alice));
+
+        auto const baseFee = env.current()->fees().base;
+        auto const seq = env.seq(alice);
+
+        auto simulate = [&](std::uint32_t txSeq, XRPAmount const& txFee) {
+            Json::Value tx = noop(alice);
+            tx[jss::Sequence] = txSeq;
+            tx[jss::Fee] = to_string(txFee);
+            Json::Value params;
+            params[jss::tx_json] = tx;
+
+            auto const resp = env.rpc("json", "simulate", to_string(params));
+            auto const result = resp[jss::result];
+            BEAST_EXPECT(result[jss::applied] == false);
+            BEAST_EXPECTS(
+                result[jss::engine_result] == "telCAN_NOT_QUEUE",
+                result.toStyledString());
+        };
+
+        // nothing is added to an empty queue
+        simulate(seq, baseFee);
+        BEAST_EXPECT(txQ.getTxs().empty());
+
+        // a queued transaction is neither replaced nor followed by another
+        env(noop(alice), fee(baseFee), ter(terQUEUED));
+        auto const before = txQ.getTxs();
+        if (!BEAST_EXPECT(before.size() == 1))
+            return;
+        simulate(seq, baseFee * 2);
+        simulate(seq + 1, baseFee);
+        // nor does a fee high enough to clear the queue use up its retries
+        simulate(seq + 1, baseFee * 5000);
+        auto const after = txQ.getTxs();
+        if (BEAST_EXPECT(after.size() == 1))
+        {
+            BEAST_EXPECT(
+                after[0].txn->getTransactionID() ==
+                before[0].txn->getTransactionID());
+            BEAST_EXPECT(
+                after[0].retriesRemaining == before[0].retriesRemaining);
+            BEAST_EXPECT(after[0].lastResult == before[0].lastResult);
+        }
+
+        // and it is applied as usual
+        env.close();
+        BEAST_EXPECT(txQ.getTxs().empty());
+        BEAST_EXPECT(env.seq(alice) == seq + 1);
     }
 
     void
@@ -1166,6 +1238,7 @@ public:
     {
         testParamErrors();
         testFeeError();
+        testQueueUnchanged();
         testSuccessfulTransaction();
         testTransactionNonTecFailure();
         testTransactionTecFailure();

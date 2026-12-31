@@ -110,6 +110,7 @@ public:
             {
                 m_highwayPeers.clear();
                 m_highwayLearned = 0;
+                m_highwayCandidates = 0;
             }
         }
 
@@ -295,7 +296,7 @@ public:
     {
         std::lock_guard lock(m_highwayMutex);
         return sampleHighwayPeers(n, [this](HighwayPeer const& peer) {
-            return peer.fixed || !m_highwayPrivate;
+            return !peer.candidate && (peer.fixed || !m_highwayPrivate);
         });
     }
 
@@ -306,8 +307,16 @@ public:
         if (m_highwayPrivate)
             return {};
 
-        return sampleHighwayPeers(
-            n, [](HighwayPeer const& peer) { return !peer.fixed; });
+        return sampleHighwayPeers(n, [](HighwayPeer const& peer) {
+            return !peer.fixed && !peer.candidate;
+        });
+    }
+
+    std::size_t
+    highway_candidates() override
+    {
+        std::lock_guard lock(m_highwayMutex);
+        return m_highwayCandidates;
     }
 
     //--------------------------------------------------------------------------
@@ -355,8 +364,13 @@ private:
         // Fixed peers never expire and are never advertised.
         bool fixed = false;
 
-        // When the endpoint was last learned from a fixed or authenticated
-        // source. Learned entries expire once this is too old.
+        // Learned only from unauthenticated XUSHPEER advertisements. A
+        // candidate is never sent highway traffic and never advertised, until
+        // a peer connection names it.
+        bool candidate = false;
+
+        // When the endpoint was learned, or last learned from a fixed or
+        // authenticated source. Learned entries expire once this is too old.
         clock_type::time_point learned;
     };
 
@@ -364,7 +378,42 @@ private:
     bool m_highwayEnabled = false;
     bool m_highwayPrivate = true;
     std::size_t m_highwayLearned = 0;  // Number of entries that are not fixed
+    std::size_t m_highwayCandidates = 0;  // Of those, how many are candidates
     std::map<beast::IP::Endpoint, HighwayPeer> m_highwayPeers;
+
+    // Requires m_highwayMutex
+    void
+    eraseHighwayPeer(std::map<beast::IP::Endpoint, HighwayPeer>::iterator it)
+    {
+        if (!it->second.fixed)
+            --m_highwayLearned;
+        if (it->second.candidate)
+            --m_highwayCandidates;
+        m_highwayPeers.erase(it);
+    }
+
+    // Requires m_highwayMutex. Drops the oldest candidate, if there is one.
+    bool
+    evictHighwayCandidate()
+    {
+        // Don't search a full table that has no candidates for every endpoint
+        // a peer names.
+        if (m_highwayCandidates == 0)
+            return false;
+
+        auto oldest = m_highwayPeers.end();
+        for (auto it = m_highwayPeers.begin(); it != m_highwayPeers.end(); ++it)
+        {
+            if (it->second.candidate &&
+                (oldest == m_highwayPeers.end() ||
+                 it->second.learned < oldest->second.learned))
+                oldest = it;
+        }
+        if (oldest == m_highwayPeers.end())
+            return false;
+        eraseHighwayPeer(oldest);
+        return true;
+    }
 
     // Requires m_highwayMutex
     void
@@ -382,33 +431,66 @@ private:
         {
             if (it == m_highwayPeers.end())
             {
-                m_highwayPeers.emplace(ep, HighwayPeer{true, now});
+                m_highwayPeers.emplace(ep, HighwayPeer{true, false, now});
             }
             else if (!it->second.fixed)
             {
                 it->second.fixed = true;
                 --m_highwayLearned;
+                if (it->second.candidate)
+                {
+                    it->second.candidate = false;
+                    --m_highwayCandidates;
+                }
             }
             return;
         }
 
-        // Endpoints learned from other servers must be publicly routable.
-        if (!is_public(ep))
+        // Endpoints learned from other servers must be publicly routable and
+        // use an unprivileged port. Only [ips_fixed] may name a port below
+        // highwayMinPort.
+        if (!is_public(ep) || ep.port() < Tuning::highwayMinPort)
             return;
+
+        bool const advertised = source == HighwaySource::advertised;
 
         if (it != m_highwayPeers.end())
         {
             // Only authenticated sources extend the life of an entry, so that
             // unauthenticated advertisements can't keep stale entries alive.
-            if (source == HighwaySource::authenticated)
+            // An authenticated source also confirms a candidate.
+            if (!advertised)
+            {
                 it->second.learned = now;
+                if (it->second.candidate)
+                {
+                    it->second.candidate = false;
+                    --m_highwayCandidates;
+                }
+            }
             return;
         }
 
-        if (m_highwayLearned >= Tuning::highwayPeersMax)
+        if (advertised)
+        {
+            // Candidates take at most highwayCandidatesMax of the table, and
+            // never displace anything.
+            if (m_highwayCandidates >= Tuning::highwayCandidatesMax ||
+                m_highwayLearned >= Tuning::highwayPeersMax)
+                return;
+            m_highwayPeers.emplace(ep, HighwayPeer{false, true, now});
+            ++m_highwayLearned;
+            ++m_highwayCandidates;
+            return;
+        }
+
+        // An endpoint named by a peer connection takes the place of the
+        // oldest candidate if the table is full.
+        if (m_highwayLearned >= Tuning::highwayPeersMax &&
+            !evictHighwayCandidate())
             return;
 
-        m_highwayPeers.emplace(ep, HighwayPeer{false, now});
+        m_highwayPeers.emplace(ep, HighwayPeer{false, false, now});
         ++m_highwayLearned;
     }
 
@@ -422,14 +504,9 @@ private:
         {
             if (!it->second.fixed &&
                 now - it->second.learned > Tuning::highwayPeerSecondsToLive)
-            {
-                it = m_highwayPeers.erase(it);
-                --m_highwayLearned;
-            }
+                eraseHighwayPeer(it++);
             else
-            {
                 ++it;
-            }
         }
     }
 

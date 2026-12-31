@@ -35,6 +35,7 @@
 #include <xrpld/app/misc/TxQ.h>
 #include <xrpld/app/misc/ValidatorKeys.h>
 #include <xrpld/app/misc/ValidatorList.h>
+#include <xrpld/app/tx/detail/Change.h>
 #include <xrpld/consensus/LedgerTiming.h>
 #include <xrpld/overlay/Overlay.h>
 #include <xrpld/overlay/predicates.h>
@@ -499,7 +500,8 @@ RCLConsensus::Adaptor::makeEntropyTx(
 
     uint256 secret;
     beast::rngfill(secret.begin(), secret.size(), crypto_prng());
-    uint256 const nextCommitment = sha512Half(secret);
+    uint256 const nextCommitment = Change::entropyCommitment(
+        prevLedger->rules(), masterKey.slice(), secret);
     rngSecret_.emplace(nextCommitment, secret);
 
     auto const seq = prevLedger->info().seq + 1;

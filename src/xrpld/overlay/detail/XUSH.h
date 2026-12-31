@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -169,6 +170,12 @@ decodeTxnFragment(Slice datagram);
     fragments. Memory use is bounded by the number of partial transactions,
     the number of bytes buffered and a timeout.
 
+    Senders are not authenticated, so a flood of first fragments from forged
+    sources must not be able to hold the table: a subnet (IPv4 /24, IPv6 /48)
+    holds at most maxPerSubnet partial transactions, past which its oldest
+    gives way, and when the table is full, or a fragment would pass the byte
+    limit, the oldest other partial transactions give way to it.
+
     This class is not thread-safe.
 */
 class Reassembler
@@ -187,7 +194,8 @@ public:
             discarded. */
         invalid,
 
-        /** The fragment was dropped because a limit was reached. */
+        /** The fragment was dropped because it could not fit even with every
+            other partial transaction discarded. */
         overloaded
     };
 
@@ -202,6 +210,7 @@ public:
     static std::size_t constexpr defaultMaxPending = 256;
     static std::size_t constexpr defaultMaxBytes = 32 * 1024 * 1024;
     static constexpr std::chrono::seconds defaultTimeout{30};
+    static std::size_t constexpr defaultMaxPerSubnet = 32;
 
     /** Bookkeeping cost charged against the byte limit for each buffered
         fragment, so that many tiny fragments can't exhaust memory. */
@@ -210,7 +219,8 @@ public:
     explicit Reassembler(
         std::size_t maxPending = defaultMaxPending,
         std::size_t maxBytes = defaultMaxBytes,
-        std::chrono::seconds timeout = defaultTimeout);
+        std::chrono::seconds timeout = defaultTimeout,
+        std::size_t maxPerSubnet = defaultMaxPerSubnet);
 
     Result
     add(beast::IP::Endpoint const& source,
@@ -251,11 +261,110 @@ private:
     void
     erase(Map::iterator it);
 
+    /** The subnet a sender is counted in: an IPv4 /24 or an IPv6 /48. */
+    static beast::IP::Address
+    subnet(beast::IP::Address const& address);
+
+    /** Discard the oldest partial transaction that satisfies `pred`.
+
+        @return Whether one was discarded.
+    */
+    template <class Predicate>
+    bool
+    evictOldest(Predicate&& pred);
+
     std::size_t const maxPending_;
     std::size_t const maxBytes_;
     std::chrono::seconds const timeout_;
+    std::size_t const maxPerSubnet_;
     Map partials_;
+    std::map<beast::IP::Address, std::size_t> perSubnet_;
     std::size_t bytes_ = 0;
+};
+
+/** The highway's own accounting of senders, separate from the resource
+    manager that peer connections and RPC clients are charged to.
+
+    A datagram's source address is not authenticated, so nothing a datagram
+    does is charged where it could affect that address's peer connections or
+    RPC, and nothing here is gossiped to other servers.
+
+    Each source (an IPv4 address, or an IPv6 /64) has a token bucket. Every
+    datagram takes one token, so a source can send a burst of up to
+    defaultBurst datagrams (enough for the largest transaction) and then
+    defaultRate a second; past that its datagrams are dropped. A transaction
+    found to be bad takes further tokens (penalize), down to a floor, which
+    silences the source for a while. The table is bounded: once it is full,
+    sources whose buckets have refilled are dropped, and if there are none, a
+    new source is not admitted.
+
+    This class is thread-safe.
+*/
+class SourceLimiter
+{
+public:
+    using clock_type = std::chrono::steady_clock;
+
+    static constexpr double defaultRate = 500.0;
+    static constexpr double defaultBurst = 2048.0;
+    static constexpr double defaultFloor = -8 * defaultBurst;
+    static std::size_t constexpr defaultMaxSources = 8192;
+
+    /** The least time between two sweeps of a full table. */
+    static constexpr std::chrono::milliseconds sweepInterval{100};
+
+    explicit SourceLimiter(
+        double rate = defaultRate,
+        double burst = defaultBurst,
+        std::size_t maxSources = defaultMaxSources);
+
+    /** Take one token for a datagram from `source`.
+
+        @return Whether the datagram may be processed.
+    */
+    bool
+    admit(beast::IP::Address const& source, clock_type::time_point now);
+
+    /** Take `cost` more tokens from `source`, for a bad transaction. */
+    void
+    penalize(
+        beast::IP::Address const& source,
+        int cost,
+        clock_type::time_point now);
+
+    /** Total of the penalties taken from `source` while it was tracked. */
+    std::uint64_t
+    penalties(beast::IP::Address const& source) const;
+
+    /** Number of sources tracked. */
+    std::size_t
+    size() const;
+
+private:
+    struct Bucket
+    {
+        double tokens;
+        clock_type::time_point last;
+        std::uint64_t penalties = 0;
+    };
+
+    using Map = std::map<beast::IP::Address, Bucket>;
+
+    static beast::IP::Address
+    key(beast::IP::Address const& address);
+
+    void
+    refill(Bucket& bucket, clock_type::time_point now) const;
+
+    Map::iterator
+    find(beast::IP::Address const& address, clock_type::time_point now);
+
+    double const rate_;
+    double const burst_;
+    std::size_t const maxSources_;
+    mutable std::mutex mutex_;
+    Map buckets_;
+    clock_type::time_point nextSweep_{};
 };
 
 }  // namespace xush

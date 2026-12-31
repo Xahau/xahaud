@@ -693,8 +693,8 @@ private:
 
 class ValidLockedBalance
 {
-    std::optional<STAmount> iouIOULockedBalanceAfter_;
-    std::optional<STAmount> iouIOUBalanceAfter_;
+    // sfLockedBalance and sfBalance of each trust line left with a lock
+    std::vector<std::pair<STAmount, STAmount>> lines_;
 
 public:
     ValidLockedBalance()

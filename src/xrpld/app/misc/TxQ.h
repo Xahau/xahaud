@@ -274,6 +274,12 @@ public:
         Add a new transaction to the open ledger, hold it in the queue,
         or reject it.
 
+        @note With `tapDRY_RUN` the queue is never modified. A transaction
+        that cannot be applied directly, but is likely to claim a fee, is
+        rejected with `telCAN_NOT_QUEUE`. That includes one that would
+        otherwise be queued, clear the account's queue, or find the queue
+        full.
+
         @return A pair with the `TER` and a `bool` indicating
                 whether or not the transaction was applied to
                 the open ledger. If the transaction is queued,

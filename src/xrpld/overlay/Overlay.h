@@ -239,7 +239,8 @@ public:
     /** Process a datagram received on the UDP Superhighway (XUSH).
 
         Datagrams arrive on the peer port. They are unauthenticated and are
-        accounted for against the sender's IP address.
+        accounted for against the sender's IP address in the highway's own
+        table, never in the resource manager.
     */
     virtual void
     processXUSH(

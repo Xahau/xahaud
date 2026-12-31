@@ -19,12 +19,15 @@
 
 #include <test/jtx.h>
 #include <test/jtx/network.h>
+#include <xrpld/app/ledger/Ledger.h>
+#include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/misc/HashRouter.h>
 #include <xrpld/app/misc/Manifest.h>
 #include <xrpld/app/misc/ManifestLedger.h>
 #include <xrpld/app/misc/NetworkOPs.h>
 #include <xrpld/app/tx/apply.h>
+#include <xrpld/app/tx/applySteps.h>
 #include <xrpld/app/tx/detail/SetManifest.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/ledger/OpenView.h>
@@ -42,6 +45,7 @@
 
 #include <functional>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -1224,6 +1228,171 @@ struct SetManifest_test : public beast::unit_test::suite
         BEAST_EXPECT(cache.applyLedgerDirectory(*env.closed()) == 0);
     }
 
+    /** The account's own hooks do not execute on its manifest.
+
+        The transaction's authority is the manifest's, and only a stored
+        manifest sequence keeps it from applying twice, so it does
+        not depend on the account's hook chain.
+    */
+    void
+    testAccountHooks(FeatureBitset features)
+    {
+        testcase("account hooks");
+        using namespace jtx;
+
+        // (module
+        //   (import "env" "_g" (func $_g (param i32 i32) (result i32)))
+        //   (import "env" "rollback"
+        //     (func $rollback (param i32 i32 i64) (result i64)))
+        //   (memory 1)
+        //   (func $hook (param i32) (result i64)
+        //     (drop (call $_g (i32.const 1) (i32.const 1)))
+        //     (call $rollback (i32.const 0) (i32.const 0) (i64.const 0)))
+        //   (export "memory" (memory 0))
+        //   (export "hook" (func $hook)))
+        static std::vector<std::uint8_t> const rollbackWasm = {
+            0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U,
+            0x13U, 0x03U, 0x60U, 0x02U, 0x7FU, 0x7FU, 0x01U, 0x7FU, 0x60U,
+            0x03U, 0x7FU, 0x7FU, 0x7EU, 0x01U, 0x7EU, 0x60U, 0x01U, 0x7FU,
+            0x01U, 0x7EU, 0x02U, 0x19U, 0x02U, 0x03U, 0x65U, 0x6EU, 0x76U,
+            0x02U, 0x5FU, 0x67U, 0x00U, 0x00U, 0x03U, 0x65U, 0x6EU, 0x76U,
+            0x08U, 0x72U, 0x6FU, 0x6CU, 0x6CU, 0x62U, 0x61U, 0x63U, 0x6BU,
+            0x00U, 0x01U, 0x03U, 0x02U, 0x01U, 0x02U, 0x05U, 0x03U, 0x01U,
+            0x00U, 0x01U, 0x07U, 0x11U, 0x02U, 0x06U, 0x6DU, 0x65U, 0x6DU,
+            0x6FU, 0x72U, 0x79U, 0x02U, 0x00U, 0x04U, 0x68U, 0x6FU, 0x6FU,
+            0x6BU, 0x00U, 0x02U, 0x0AU, 0x13U, 0x01U, 0x11U, 0x00U, 0x41U,
+            0x01U, 0x41U, 0x01U, 0x10U, 0x00U, 0x1AU, 0x41U, 0x00U, 0x41U,
+            0x00U, 0x42U, 0x00U, 0x10U, 0x01U, 0x0BU,
+        };
+
+        Env env{*this, makeConfig(), features};
+
+        auto const master = Account("master", KeyType::ed25519);
+        auto const ephemeral = Account("ephemeral", KeyType::ed25519);
+        env.fund(XRP(1000), master);
+        env.close();
+
+        auto const manifest = makeManifest(master, ephemeral, 1);
+        auto const tx = envelope(env, manifest, master.id());
+        auto const manifestFee = (*tx)[sfFee].xrp();
+        auto const baseFee = calculateBaseFee(*env.current(), *tx);
+
+        // Rejects every transaction it executes on.
+        env(sethook(master, {{hso(rollbackWasm)}}),
+            fee(XRP(1)),
+            ter(tesSUCCESS));
+        env.close();
+        env(noop(master), fee(XRP(1)), ter(tecHOOK_REJECTED));
+        env.close();
+
+        auto const balance = [&] {
+            return env.closed()
+                ->read(keylet::account(master.id()))
+                ->getFieldAmount(sfBalance)
+                .xrp();
+        };
+
+        // The hook chain does not execute, so it is not charged for.
+        auto const hookedFee = calculateBaseFee(*env.current(), *tx);
+        BEAST_EXPECT(hookedFee == baseFee);
+
+        auto const before = balance();
+        auto const first = engineResult(submit(env, manifest));
+        env.close();
+        auto const after = balance();
+        BEAST_EXPECT(after == before - manifestFee);
+
+        // Applied, once.
+        BEAST_EXPECT(first == "tesSUCCESS");
+        BEAST_EXPECT(env.le(keylet::manifest(master.pk())));
+        BEAST_EXPECT(env.le(keylet::manifest(ephemeral.pk())));
+
+        BEAST_EXPECT(
+            engineResult(submit(env, manifest)) == "tefPAST_MANIFEST_SEQ");
+        env.close();
+        BEAST_EXPECT(balance() == after);
+
+        // Hooks still execute on the account's other transactions.
+        env(noop(master), fee(XRP(1)), ter(tecHOOK_REJECTED));
+    }
+
+    /** A master key gets one manifest per ledger, open or closed, plus a
+        revocation. */
+    void
+    testOnePerLedger(FeatureBitset features)
+    {
+        testcase("one per ledger");
+        using namespace jtx;
+
+        Env env{*this, makeConfig(), features};
+        auto const revoke = std::numeric_limits<std::uint32_t>::max();
+        TER const second = telMANIFEST_ONE_PER_LEDGER;
+
+        auto const master = Account("master", KeyType::ed25519);
+        auto const other = Account("other", KeyType::ed25519);
+        auto const otherEph = Account("otherEph", KeyType::ed25519);
+        auto const otherEph2 = Account("otherEph2", KeyType::ed25519);
+        std::vector<Account> ephs;
+        for (int i = 0; i < 4; ++i)
+            ephs.emplace_back("oe" + std::to_string(i), KeyType::ed25519);
+        env.fund(XRP(1000), master, other);
+        env.close();
+
+        auto const tx = [&](std::uint32_t seq) {
+            return envelope(
+                env, makeManifest(master, ephs[seq % 4], seq), master.id());
+        };
+
+        // Open ledger. A refusal leaves the other master keys alone.
+        BEAST_EXPECT(
+            engineResult(submit(env, makeManifest(master, ephs[1], 1))) ==
+            "tesSUCCESS");
+        BEAST_EXPECT(applyDirect(env, tx(2)) == second);
+        BEAST_EXPECT(
+            applyDirect(
+                env,
+                envelope(env, makeManifest(master, ephs[0], 1), master.id())) ==
+            tefPAST_MANIFEST_SEQ);
+        BEAST_EXPECT(applyDirect(env, tx(revoke)) == tesSUCCESS);
+        BEAST_EXPECT(
+            engineResult(submit(env, makeManifest(other, otherEph, 1))) ==
+            "tesSUCCESS");
+
+        // The same limit through submission, where TxQ exempts a manifest from
+        // fee escalation.
+        BEAST_EXPECT(
+            engineResult(submit(env, makeManifest(other, otherEph2, 2))) ==
+            transToken(second));
+        env.close();
+
+        // Good in the next ledger.
+        BEAST_EXPECT(applyDirect(env, tx(2)) == tesSUCCESS);
+
+        // Closed ledger, where a manifest is already stored from an earlier
+        // one.
+        auto const parent = env.app().getLedgerMaster().getClosedLedger();
+        auto const next = std::make_shared<Ledger>(
+            *parent, env.app().timeKeeper().closeTime());
+        OpenView accum(&*next);
+        BEAST_EXPECT(!accum.open());
+
+        auto const applyClosed = [&](std::uint32_t seq) {
+            return ripple::apply(
+                       env.app(), accum, *tx(seq), tapNONE, env.journal)
+                .ter;
+        };
+        auto const storedSeq = [&] {
+            auto const sle = accum.read(keylet::manifest(master.pk()));
+            return sle ? sle->getFieldU32(sfSequence) : 0;
+        };
+
+        BEAST_EXPECT(applyClosed(2) == tesSUCCESS);
+        BEAST_EXPECT(applyClosed(3) == second);
+        BEAST_EXPECT(storedSeq() == 2u);
+        BEAST_EXPECT(applyClosed(revoke) == tesSUCCESS);
+        BEAST_EXPECT(storedSeq() == revoke);
+    }
+
     void
     testDisabled(FeatureBitset features)
     {
@@ -1268,6 +1437,8 @@ public:
         testGossipSelection(sa);
         testLedgerOutranksGossip(sa);
         testDirectory(sa);
+        testAccountHooks(sa);
+        testOnePerLedger(sa);
         testDisabled(sa);
     }
 };

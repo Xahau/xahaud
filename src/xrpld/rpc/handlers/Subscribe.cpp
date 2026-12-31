@@ -232,6 +232,42 @@ doSubscribe(RPC::JsonContext& context)
         if (!context.params[jss::books].isArray())
             return rpcError(rpcINVALID_PARAMS);
 
+        auto const bothSides = [](Json::Value const& j) {
+            // both_sides is deprecated.
+            return (j.isMember(jss::both) && j[jss::both].asBool()) ||
+                (j.isMember(jss::both_sides) && j[jss::both_sides].asBool());
+        };
+
+        // The number of snapshots an entry requests, one per side.
+        auto const snapshotCount = [&bothSides](Json::Value const& j) {
+            // state_now is deprecated.
+            bool const snapshot =
+                (j.isMember(jss::snapshot) && j[jss::snapshot].asBool()) ||
+                (j.isMember(jss::state_now) && j[jss::state_now].asBool());
+            if (!snapshot)
+                return 0;
+            return bothSides(j) ? 2 : 1;
+        };
+
+        // Check the total before subscribing to any book.
+        if (!isUnlimited(context.role))
+        {
+            int requested = 0;
+            for (auto const& j : context.params[jss::books])
+            {
+                // Malformed entries are reported below.
+                if (j.isObject())
+                    requested += snapshotCount(j);
+            }
+
+            if (requested > RPC::Tuning::maxSubscribeBookSnapshots)
+                return RPC::make_param_error(
+                    "Too many book snapshots requested.");
+        }
+
+        // Keep the charge for an account history subscription made above.
+        int mediumCharges =
+            context.params.isMember(jss::account_history_tx_stream) ? 1 : 0;
         for (auto& j : context.params[jss::books])
         {
             if (!j.isObject() || !j.isMember(jss::taker_pays) ||
@@ -312,19 +348,16 @@ doSubscribe(RPC::JsonContext& context)
 
             context.netOps.subBook(ispSub, book);
 
-            // both_sides is deprecated.
-            bool const both =
-                (j.isMember(jss::both) && j[jss::both].asBool()) ||
-                (j.isMember(jss::both_sides) && j[jss::both_sides].asBool());
+            bool const both = bothSides(j);
 
             if (both)
                 context.netOps.subBook(ispSub, reversed(book));
 
-            // state_now is deprecated.
-            if ((j.isMember(jss::snapshot) && j[jss::snapshot].asBool()) ||
-                (j.isMember(jss::state_now) && j[jss::state_now].asBool()))
+            if (int const snapshots = snapshotCount(j); snapshots > 0)
             {
-                context.loadType = Resource::feeMediumBurdenRPC;
+                // Charge each snapshot as a book_offers request is charged.
+                mediumCharges += snapshots;
+                context.loadType = Resource::feeMediumBurdenRPC * mediumCharges;
                 std::shared_ptr<ReadView const> lpLedger =
                     context.app.getLedgerMaster().getPublishedLedger();
                 if (lpLedger)
