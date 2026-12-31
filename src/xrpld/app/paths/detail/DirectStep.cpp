@@ -439,7 +439,7 @@ DirectIPaymentStep::check(
         if (((*sleSrc)[sfFlags] & lsfRequireAuth) &&
             !((*sleLine)[sfFlags] & authField) && needsAuth())
         {
-            JLOG(j_.warn())
+            JLOG(j_.debug())
                 << "DirectStepI: can't receive IOUs from issuer without auth."
                 << " src: " << src_;
             return terNO_AUTH;

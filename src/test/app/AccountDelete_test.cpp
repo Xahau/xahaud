@@ -1239,9 +1239,7 @@ public:
         };
 
         using namespace test::jtx;
-        auto const sa = (supported_amendments() | featureCredentials |
-                         featureDeletableAccounts) -
-            featureXahauGenesis;
+        auto const sa = testable_amendments();
         testWithFeatures(sa);
     }
 };

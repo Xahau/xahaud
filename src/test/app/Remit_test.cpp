@@ -3114,8 +3114,8 @@ public:
     run() override
     {
         using namespace test::jtx;
-        auto const sa = supported_amendments();
-        testWithFeats((sa | featureDeletableAccounts) - featureXahauGenesis);
+        auto const sa = testable_amendments();
+        testWithFeats(sa - featureXahauGenesis);
         testWithFeats(sa);
     }
 };

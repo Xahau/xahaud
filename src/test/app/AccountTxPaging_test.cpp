@@ -267,9 +267,8 @@ public:
     run() override
     {
         using namespace test::jtx;
-        auto const sa = supported_amendments();
-        testAccountTxPaging(
-            (sa | featureDeletableAccounts) - featureXahauGenesis);
+        auto const sa = testable_amendments();
+        testAccountTxPaging(sa - featureXahauGenesis);
     }
 };
 
