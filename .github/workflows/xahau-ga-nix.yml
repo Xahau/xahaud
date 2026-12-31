@@ -283,6 +283,10 @@ jobs:
           main_branch: ${{ env.MAIN_BRANCH_NAME }}
           stdlib: ${{ matrix.stdlib }}
           clang_gcc_toolchain: ${{ matrix.clang_gcc_toolchain || '' }}
+          # Build the Debug test jobs with -O1: it cuts the CPU time of the unit
+          # tests by about 80%, and asserts stay enabled because the build type
+          # is still Debug. The coverage job keeps -O0.
+          cmake-args: '-DCMAKE_CXX_FLAGS_DEBUG="-g -O1" -DCMAKE_C_FLAGS_DEBUG="-g -O1"'
           ccache_max_size: '100G'
 
       - name: Build (Coverage)

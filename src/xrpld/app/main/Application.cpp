@@ -1577,9 +1577,9 @@ ApplicationImp::start(bool withTimers)
     {
         setSweepTimer();
         setEntropyTimer();
+        m_io_latency_sampler.start();
     }
 
-    m_io_latency_sampler.start();
     m_resolver->start();
     m_loadManager->start();
     m_shaMapStore->start();
