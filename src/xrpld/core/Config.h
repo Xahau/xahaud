@@ -421,10 +421,13 @@ public:
         return isMem;
     }
 
-    /** True when [node_db] type=rwdb.
+    /** True when state trees live only in memory: [node_db] type=rwdb
+        or type=flat.
 
-        The app node store is the existing NullFactory (type=none).
-        Nodes stay alive through Ledger and SHAMap pointers.
+        For rwdb the app node store is the existing NullFactory
+        (type=none); for flat it is DatabaseFlatImp, which persists state
+        entries and history but never state tree nodes. Either way nodes
+        stay alive through Ledger and SHAMap pointers.
         The result is read from this configuration, so two
         applications in one process do not share it.
     */
@@ -432,8 +435,22 @@ public:
     nullBackend() const
     {
         auto const& node = section(ConfigSection::nodeDatabase());
+        if (node.empty())
+            return false;
+        auto const type = get(node, "type");
+        return boost::beast::iequals(type, "rwdb") ||
+            boost::beast::iequals(type, "flat");
+    }
+
+    /** True when [node_db] type=flat: resident state trees persisted as
+        a flat key/value state store plus append-only history segments.
+    */
+    bool
+    flatBackend() const
+    {
+        auto const& node = section(ConfigSection::nodeDatabase());
         return !node.empty() &&
-            boost::beast::iequals(get(node, "type"), "rwdb");
+            boost::beast::iequals(get(node, "type"), "flat");
     }
 
     bool

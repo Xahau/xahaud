@@ -87,6 +87,21 @@ Choices for 'type' (not case-sensitive)
 
  Facebook's RocksDB database, builds on LevelDB.
 
+* **flat**
+
+ Resident state trees persisted without tree nodes (experimental). Built by
+ `SHAMapStoreImp` as `DatabaseFlatImp` (`app/misc/detail`), which drops
+ every state tree node it is given and instead diffs each flushed validated
+ ledger against the previous one into a `FlatStateStore`: size-classed slab
+ files of fixed slots keyed by ledger object key, updated in place, with a
+ redo log and checkpoint for crash safety. Ledger headers and transaction
+ tree nodes go to a `HistorySegmentStore` of append-only files split by
+ ledger range, which online_delete expires by unlinking whole files. On
+ startup the last persisted ledger's state tree is rebuilt in memory from
+ the slabs and checked against its account hash; `--net` skips this and
+ replaces the persisted ledger with the first one acquired from the
+ network.
+
 * **SQLite**
 
  Use SQLite.

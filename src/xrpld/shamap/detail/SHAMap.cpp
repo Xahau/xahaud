@@ -1167,8 +1167,9 @@ SHAMap::writeNode(
     canonicalize(node->getHash(), node);
 
     // A null node store keeps nothing, so serializing would be wasted; the
-    // tree stays resident through the cache canonicalized above.
-    if (f_.isNullBackend())
+    // tree stays resident through the cache canonicalized above. type=flat
+    // is not one here: it keeps transaction tree nodes.
+    if (!f_.storesNodes())
         return node;
 
     Serializer s;

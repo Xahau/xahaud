@@ -86,11 +86,14 @@ test.net > xrpld.core
 test.net > xrpld.net
 test.net > xrpl.json
 test.nodestore > test.jtx
+test.nodestore > test.shamap
 test.nodestore > test.toplevel
 test.nodestore > test.unit_test
 test.nodestore > xrpl.basics
+test.nodestore > xrpld.app
 test.nodestore > xrpld.core
 test.nodestore > xrpld.nodestore
+test.nodestore > xrpld.shamap
 test.nodestore > xrpld.unity
 test.nodestore > xrpl.protocol
 test.overlay > test.jtx

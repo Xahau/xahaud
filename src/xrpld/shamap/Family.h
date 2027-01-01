@@ -83,13 +83,25 @@ public:
     virtual void
     reset() = 0;
 
-    /** True when this family's node store does not persist nodes.
+    /** True when this family's node store does not persist state tree nodes.
 
-        type=rwdb uses NullFactory. Tree nodes live only through
-        in-memory SHAMap pointers. The flag is per family.
+        type=rwdb uses NullFactory; type=flat persists state entries, not
+        nodes. State tree nodes live only through in-memory SHAMap
+        pointers. The flag is per family.
     */
     virtual bool
     isNullBackend() const = 0;
+
+    /** True when flushed nodes must be handed to the node store.
+
+        Differs from !isNullBackend() for type=flat only: its store drops
+        state tree nodes but keeps transaction tree nodes.
+    */
+    virtual bool
+    storesNodes() const
+    {
+        return !isNullBackend();
+    }
 };
 
 }  // namespace ripple

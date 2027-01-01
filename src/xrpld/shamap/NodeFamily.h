@@ -93,9 +93,16 @@ public:
         return nullBackend_;
     }
 
+    bool
+    storesNodes() const override
+    {
+        return storesNodes_;
+    }
+
 private:
     Application& app_;
     bool const nullBackend_;
+    bool const storesNodes_;
     NodeStore::Database& db_;
     beast::Journal const j_;
 

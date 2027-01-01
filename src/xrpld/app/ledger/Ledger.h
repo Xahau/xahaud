@@ -128,6 +128,19 @@ public:
         Family& family,
         SHAMap const& baseState);
 
+    /** Used when the state tree was rebuilt outside the node store.
+
+        The state map is shared, not copied, and must hash to
+        info.accountHash. The transaction tree is read from the node store.
+        Throws if either is missing or the ledger cannot be set up.
+    */
+    Ledger(
+        LedgerInfo const& info,
+        Config const& config,
+        Family& family,
+        SHAMap const& stateMap,
+        beast::Journal j);
+
     /** Create a new ledger following a previous ledger
 
         The ledger will have the sequence number that

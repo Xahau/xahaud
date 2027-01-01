@@ -310,6 +310,38 @@ Ledger::Ledger(
 {
 }
 
+Ledger::Ledger(
+    LedgerInfo const& info,
+    Config const& config,
+    Family& family,
+    SHAMap const& stateMap,
+    beast::Journal j)
+    : mImmutable(true)
+    , txMap_(SHAMapType::TRANSACTION, info.txHash, family)
+    , stateMap_(stateMap, false)
+    , rules_(config.features)
+    , info_(info)
+    , j_(j)
+{
+    if (stateMap_.getHash().as_uint256() != info_.accountHash)
+        Throw<std::runtime_error>(
+            "state map does not match ledger " + std::to_string(info_.seq));
+
+    if (info_.txHash.isNonZero() &&
+        !txMap_.fetchRoot(SHAMapHash{info_.txHash}, nullptr))
+        Throw<std::runtime_error>(
+            "missing transaction tree for ledger " + std::to_string(info_.seq));
+
+    txMap_.setImmutable();
+    stateMap_.setImmutable();
+
+    defaultFees(config);
+    if (!setup())
+        Throw<std::runtime_error>(
+            "cannot read fees and rules of ledger " +
+            std::to_string(info_.seq));
+}
+
 // Create a new ledger that follows this one
 Ledger::Ledger(Ledger const& prevLedger, NetClock::time_point closeTime)
     : mImmutable(false)
@@ -320,6 +352,11 @@ Ledger::Ledger(Ledger const& prevLedger, NetClock::time_point closeTime)
     , j_(beast::Journal(beast::Journal::getNullSink()))
 {
     info_.seq = prevLedger.info_.seq + 1;
+    // The new transaction tree belongs to this ledger: nodes it flushes
+    // (see buildLedgerImpl) must be stored under this ledger's sequence,
+    // not 0, or a sequence-aware node store cannot tell which history they
+    // belong to.
+    txMap_.setLedgerSeq(info_.seq);
     info_.parentCloseTime = prevLedger.info_.closeTime;
     info_.hash = prevLedger.info().hash + uint256(1);
     info_.drops = prevLedger.info().drops;
@@ -1124,6 +1161,24 @@ Ledger::invariants() const
 std::shared_ptr<Ledger>
 loadLedgerHelper(LedgerInfo const& info, Application& app, bool acquire)
 {
+    if (app.config().flatBackend())
+    {
+        // [node_db] type=flat keeps no state tree nodes, and the
+        // transaction trees of ledgers validated after its last flush may
+        // not survive a crash. The ledgers it holds are the resident ones,
+        // found in the ledger history cache. Building one from its
+        // relational database header would give a ledger whose trees are
+        // read lazily from nodes that are only in memory for as long as some
+        // other ledger, or an acquisition still in progress, holds them; it
+        // could be marked full and then miss nodes. Nor is its absence a
+        // missing node to acquire: callers acquire the ledgers they need,
+        // and this also runs at startup, before there is an overlay to ask.
+        JLOG(app.journal("Ledger").debug())
+            << "flat: not loading ledger " << info.seq
+            << " from the relational database";
+        return {};
+    }
+
     bool loaded;
     auto ledger = std::make_shared<Ledger>(
         info,
