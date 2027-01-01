@@ -369,8 +369,8 @@ int64_t hook(uint32_t r)
         trace(SBUF("topic"), topic, 2, 1);
     }
    
-    int64_t q80 = member_count * 0.8;
-    int64_t q51 = member_count * 0.51;
+    int64_t q80 = member_count * 4 / 5;
+    int64_t q51 = member_count * 51 / 100;
 
     if (q80 < 2)
         q80 = 2;
