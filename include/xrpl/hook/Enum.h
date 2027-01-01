@@ -18,6 +18,7 @@
 #define featureRNG "1"
 #define fix20250131 "1"
 #define fixGuardDepth32 "1"
+#define fixHookFloatDeterminism "1"
 namespace hook_api {
 struct Rules
 {
@@ -249,7 +250,7 @@ enum hook_log_code : uint16_t {
     HOOK_CBAK_DIFF_TYPES =
         82,  // hook and cbak function definitions were different
     PARAMETERS_NAME_REPEATED = 83,
-    NESTING_LIMIT = 84,  // the hook nested blocks/loops/ifs beyond 16 levels
+    NESTING_LIMIT = 84,  // the hook nested blocks/loops/ifs beyond the limit
     SECTIONS_OUT_OF_SEQUENCE =
         85,  // the wasm contained sections out of sequence
     CUSTOM_SECTION_DISALLOWED =
@@ -259,6 +260,9 @@ enum hook_log_code : uint16_t {
     MEMORY_EXCESS = 89,   // the wasm declared a memory that is too large
     LIMITS_INVALID = 90,  // a table or memory used an unsupported limits type
     MEMORY_MISSING = 91,  // the wasm declared no memory of at least one page
+    CODE_SIZE_INVALID =
+        92,  // a function or the code section does not end where it declares
+    LOCALS_EXCESS = 93,  // a function declared too many local variables
     // RH NOTE: only HookSet msgs got log codes, possibly all Hook log lines
     // should get a code?
 };
@@ -410,6 +414,16 @@ const uint32_t max_memory_pages = 64;
 // call_indirect is not available to hooks, so tables are of no use to them,
 // but some toolchains emit a small one regardless.
 const uint32_t max_table_elements = 1024;
+// The most local variables a single function of a hook may declare. The VM
+// allocates every declared local each time the function is entered, at no
+// cost to the hook. This is enforced when a hook is set and again before a
+// hook is executed.
+const uint32_t max_function_locals = 4096;
+// The most instructions the VM will run in one execution of a hook. The guard
+// checker refuses any hook whose worst case reaches 0xFFFF instructions, so a
+// hook it checked correctly stops far short of this. It is here so that a
+// hook which got past the checker some other way is still ended.
+const uint64_t max_execution_instructions = 0x100000ULL;
 const double fee_base_multiplier = 1.1f;
 
 // HookFeeV2 execution cost units: every wasm instruction costs one unit and
@@ -468,6 +482,7 @@ getImportWhitelist(Rules const& rules)
 enum GuardRulesVersion : uint64_t {
     GuardRuleFix20250131 = 0x00000001,
     GuardRuleDepth32 = 0x00000002,
+    GuardRuleNoFloat = 0x00000004,
 };
 
 inline uint64_t
@@ -478,6 +493,8 @@ getGuardRulesVersion(Rules const& rules)
         version |= GuardRuleFix20250131;
     if (rules.enabled(fixGuardDepth32))
         version |= GuardRuleDepth32;
+    if (rules.enabled(fixHookFloatDeterminism))
+        version |= GuardRuleNoFloat;
     return version;
 }
 

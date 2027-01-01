@@ -899,6 +899,66 @@ public:
         }
     }
 
+    // Each validator counts once per amendment
+    void
+    testOneVotePerValidator(FeatureBitset const& feat)
+    {
+        testcase("oneVotePerValidator");
+
+        auto const testAmendment = amendmentId("oneVotePerValidator");
+        test::jtx::Env env{*this, feat};
+        auto table = makeTable(
+            env,
+            weeks(2),
+            makeDefaultYes(testAmendment),
+            emptySection_,
+            emptySection_);
+
+        auto const validators = makeValidators(10, table);
+
+        std::vector<uint256> ourVotes;
+        std::set<uint256> enabled;
+        majorityAmendments_t majority;
+
+        // At most half of the validators vote for the amendment (doRound casts
+        // one vote fewer without fixAmendmentMajorityCalc), and each of them
+        // lists it three times. That is still too few votes for a majority.
+        std::vector<std::pair<uint256, int>> votes(
+            3, {testAmendment, validators.size() / 2});
+        // Separate the repeats, so that they are not all adjacent.
+        votes.emplace(
+            votes.begin() + 1,
+            amendmentId("otherAmendment"),
+            validators.size() / 2);
+
+        doRound(
+            env.current()->rules(),
+            *table,
+            weeks{1},
+            validators,
+            votes,
+            ourVotes,
+            enabled,
+            majority);
+        BEAST_EXPECT(enabled.empty());
+        BEAST_EXPECT(majority.empty());
+
+        // Now enough validators for a majority vote for it, in the same way.
+        votes.assign(3, {testAmendment, validators.size()});
+
+        doRound(
+            env.current()->rules(),
+            *table,
+            weeks{2},
+            validators,
+            votes,
+            ourVotes,
+            enabled,
+            majority);
+        BEAST_EXPECT(enabled.empty());
+        BEAST_EXPECT(majority.contains(testAmendment));
+    }
+
     // Detect loss of majority
     void
     testLostMajority(FeatureBitset const& feat)
@@ -1351,6 +1411,7 @@ public:
         testNoOnVetoed(feat);
         testVoteEnable(feat);
         testDetectMajority(feat);
+        testOneVotePerValidator(feat);
         testLostMajority(feat);
         testChangedUNL(feat);
         testValidatorFlapping(feat);

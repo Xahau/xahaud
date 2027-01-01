@@ -13,6 +13,11 @@
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/messages.h>
 
+#include <chrono>
+#include <optional>
+#include <string>
+#include <thread>
+
 namespace xrpl {
 namespace test {
 
@@ -69,7 +74,10 @@ class TMGetObjectByHash_test : public beast::unit_test::suite
         void
         send(std::shared_ptr<Message> const& m) override
         {
-            lastSentMessage_ = m;
+            if (m == messageToQueue_)
+                PeerImp::send(m);
+            else
+                lastSentMessage_ = m;
         }
 
         std::shared_ptr<Message>
@@ -90,6 +98,21 @@ class TMGetObjectByHash_test : public beast::unit_test::suite
             processGetObjectByHash(m);
         }
 
+        // Put a message on the real send queue. PeerImp::send reposts itself to
+        // the strand with a virtual call, so send() has to let it through.
+        void
+        queueMessage(std::shared_ptr<Message> const& m)
+        {
+            messageToQueue_ = m;
+            send(m);
+        }
+
+        std::size_t
+        queuedBytes() const
+        {
+            return sendQueueBytes();
+        }
+
         static void
         resetId()
         {
@@ -99,6 +122,7 @@ class TMGetObjectByHash_test : public beast::unit_test::suite
     private:
         inline static Peer::id_t id_ = 0;
         std::shared_ptr<Message> lastSentMessage_;
+        std::shared_ptr<Message> messageToQueue_;
     };
 
     shared_context context_{make_SSLContext("")};
@@ -265,6 +289,166 @@ class TMGetObjectByHash_test : public beast::unit_test::suite
         BEAST_EXPECT(reply.seq() == 7);
     }
 
+    /**
+     * Parse the last reply `peer` sent.
+     */
+    std::optional<protocol::TMGetObjectByHash>
+    lastReply(PeerTest const& peer)
+    {
+        auto const sentMessage = peer.getLastSentMessage();
+        if (!BEAST_EXPECT(sentMessage != nullptr))
+            return std::nullopt;
+        auto const& buffer =
+            sentMessage->getBuffer(compression::Compressed::Off);
+        protocol::TMGetObjectByHash reply;
+        if (!BEAST_EXPECT(
+                buffer.size() > 6 &&
+                reply.ParseFromArray(buffer.data() + 6, buffer.size() - 6)))
+            return std::nullopt;
+        return reply;
+    }
+
+    /**
+     * A hash listed more than once is served once, and its repeats are billed
+     * as misses.
+     */
+    void
+    testRepeatedHashes()
+    {
+        testcase("Repeated hashes");
+
+        Env env(*this, [] {
+            auto cfg = envconfig();
+            cfg->section(ConfigSection::nodeDatabase()).set("type", "memory");
+            return cfg;
+        }());
+        PeerTest::resetId();
+
+        auto peer = createPeer(env);
+
+        auto& nodeStore = env.app().getNodeStore();
+        uint256 const hash(sha512Half(std::string("repeated object")));
+        nodeStore.store(
+            hotLEDGER, Blob(4096, 0xAB), hash, nodeStore.earliestLedgerSeq());
+
+        auto request = std::make_shared<protocol::TMGetObjectByHash>();
+        request->set_type(protocol::TMGetObjectByHash_ObjectType_otLEDGER);
+        request->set_query(true);
+        int const listed = static_cast<int>(Tuning::hardMaxReplyNodes);
+        for (int i = 0; i < listed; ++i)
+            request->add_objects()->set_hash(hash.data(), hash.size());
+
+        peer->runProcessGetObjectByHash(request);
+
+        if (auto const reply = lastReply(*peer))
+            BEAST_EXPECT(reply->objects_size() == 1);
+
+        // Billed as misses, the repeats raise the balance by about 3100; billed
+        // as hits, by about 415. Leave room for the balance to decay.
+        beast::IP::Endpoint const remote(
+            boost::asio::ip::make_address("172.1.1.2"), 51235);
+        auto consumer = dynamic_cast<OverlayImpl&>(env.app().overlay())
+                            .resourceManager()
+                            .newInboundEndpoint(remote);
+        BEAST_EXPECT(consumer.balance() >= 1500);
+    }
+
+    /**
+     * Distinct objects are served until the reply holds softMaxReplyBytes,
+     * counting the index echoed with each one.
+     */
+    void
+    testReplyBudget()
+    {
+        testcase("Reply budget");
+
+        Env env(*this, [] {
+            auto cfg = envconfig();
+            cfg->section(ConfigSection::nodeDatabase()).set("type", "memory");
+            return cfg;
+        }());
+        PeerTest::resetId();
+
+        auto peer = createPeer(env);
+
+        auto& nodeStore = env.app().getNodeStore();
+        std::size_t const dataBytes = 48 * 1024;
+        std::size_t const indexBytes = 16 * 1024;
+        int const expected = static_cast<int>(
+            Tuning::softMaxReplyBytes / (dataBytes + indexBytes));
+
+        auto request = std::make_shared<protocol::TMGetObjectByHash>();
+        request->set_type(protocol::TMGetObjectByHash_ObjectType_otLEDGER);
+        request->set_query(true);
+        for (int i = 0; i < 2 * expected; ++i)
+        {
+            uint256 const hash(sha512Half(i, std::string("budget")));
+            nodeStore.store(
+                hotLEDGER,
+                Blob(dataBytes, static_cast<unsigned char>(i % 256)),
+                hash,
+                nodeStore.earliestLedgerSeq());
+            auto object = request->add_objects();
+            object->set_hash(hash.data(), hash.size());
+            object->set_nodeid(std::string(indexBytes, 'n'));
+        }
+
+        peer->runProcessGetObjectByHash(request);
+
+        if (auto const reply = lastReply(*peer))
+            BEAST_EXPECT(reply->objects_size() == expected);
+    }
+
+    /**
+     * Queries are not served while the messages waiting to be sent hold
+     * dropSendQueueBytes, however few they are. This holds in legacy mode too.
+     */
+    void
+    testSendQueueBytes(bool const legacy)
+    {
+        testcase(legacy ? "Send queue bytes, legacy" : "Send queue bytes");
+
+        Env env(*this, [legacy] {
+            auto cfg = envconfig();
+            cfg->section(ConfigSection::nodeDatabase()).set("type", "memory");
+            cfg->LEGACY_GET_OBJECT_BY_HASH = legacy;
+            return cfg;
+        }());
+        PeerTest::resetId();
+
+        auto peer = createPeer(env);
+        auto request = createRequest(1, env);
+
+        protocol::TMGetObjectByHash large;
+        large.set_type(protocol::TMGetObjectByHash_ObjectType_otLEDGER);
+        large.set_query(false);
+        large.add_objects()->set_data(
+            std::string(Tuning::dropSendQueueBytes / 2, 'x'));
+        auto const message =
+            std::make_shared<Message>(large, protocol::mtGET_OBJECTS);
+
+        // The queue is filled on the peer's strand. The peer's socket is not
+        // open, so nothing leaves it.
+        auto const queue = [&](std::size_t const expected) {
+            using namespace std::chrono_literals;
+            peer->queueMessage(message);
+            for (int i = 0; i < 1000 && peer->queuedBytes() < expected; ++i)
+                std::this_thread::sleep_for(10ms);
+            return BEAST_EXPECT(peer->queuedBytes() == expected);
+        };
+
+        if (!queue(message->getBufferSize()))
+            return;
+        peer->runProcessGetObjectByHash(request);
+        auto const served = peer->getLastSentMessage();
+        BEAST_EXPECT(served != nullptr);
+
+        if (!queue(2 * message->getBufferSize()))
+            return;
+        peer->runProcessGetObjectByHash(request);
+        BEAST_EXPECT(peer->getLastSentMessage() == served);
+    }
+
     void
     run() override
     {
@@ -274,6 +458,10 @@ class TMGetObjectByHash_test : public beast::unit_test::suite
         testReplyLimit(limit - 1, limit - 1);
         testOversizedOnMessage(false);
         testOversizedOnMessage(true);
+        testRepeatedHashes();
+        testReplyBudget();
+        testSendQueueBytes(false);
+        testSendQueueBytes(true);
     }
 };
 

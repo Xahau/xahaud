@@ -27,30 +27,48 @@
 #include <xrpl/basics/chrono.h>
 #include <xrpl/json/json_reader.h>
 #include <xrpl/protocol/jss.h>
+#include <algorithm>
+#include <array>
 #include <charconv>
 
 namespace ripple {
 
+// lookup table: true for each character of chars
+template <std::size_t N>
+constexpr std::array<bool, 256>
+charTable(char const (&chars)[N])
+{
+    std::array<bool, 256> table{};
+    for (std::size_t i = 0; i + 1 < N; ++i)
+        table[static_cast<unsigned char>(chars[i])] = true;
+    return table;
+}
+
 inline bool
 isHex(std::string const& str)
 {
-    return str.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+    static constexpr auto valid = charTable("0123456789abcdefABCDEF");
+    return std::all_of(
+        str.begin(), str.end(), [](unsigned char c) { return valid[c]; });
 }
 
 inline bool
 isBase58(std::string const& str)
 {
-    return str.find_first_not_of(
-               "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz") ==
-        std::string::npos;
+    static constexpr auto valid =
+        charTable("rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz");
+    return std::all_of(
+        str.begin(), str.end(), [](unsigned char c) { return valid[c]; });
 }
 
 inline bool
 isBase64(std::string const& str)
 {
-    return str.find_first_not_of(
-               "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
-               "/=") == std::string::npos;
+    static constexpr auto valid = charTable(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
+        "/=");
+    return std::all_of(
+        str.begin(), str.end(), [](unsigned char c) { return valid[c]; });
 }
 
 inline std::optional<uint64_t>
@@ -470,6 +488,20 @@ getVLInfo(Json::Value const& xpop, beast::Journal const& j)
         return {};
     }
     return {{sequence, m->masterKey}};
+}
+
+// sequence of the manifest that names the unl blob's signing key
+inline std::optional<std::uint32_t>
+getVLManifestSequence(Json::Value const& xpop, beast::Journal const& j)
+{
+    auto const m = deserializeManifest(base64_decode(
+        xpop[jss::validation][jss::unl][jss::manifest].asString()));
+    if (!m)
+    {
+        JLOG(j.warn()) << "Import: failed to deserialize manifest";
+        return {};
+    }
+    return m->sequence;
 }
 
 // <effective, expiration> of the unl blob, effective defaulting to the epoch

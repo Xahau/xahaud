@@ -282,16 +282,22 @@ public:
     //
     // Highway endpoints are learned from fixed peers, from endpoint gossip
     // and redirects received over authenticated peer connections, and from
-    // XUSHPEER advertisements received over UDP. Nothing is tracked unless
-    // the highway is enabled in the configuration.
+    // XUSHPEER advertisements received over UDP. Advertised endpoints are
+    // only candidates, never used or advertised, until a peer connection
+    // names them. Nothing is tracked unless the highway is enabled in the
+    // configuration.
     //
     //--------------------------------------------------------------------------
 
     /** Add highway endpoints advertised by another server over UDP.
 
-        Advertisements are unauthenticated, so only valid public addresses
-        are accepted, they never extend the lifetime of an existing entry,
-        and the number of learned (non-fixed) entries is bounded.
+        Advertisements are unauthenticated, so the endpoints are only kept as
+        candidates, which are not returned by highway_targets or
+        highway_adverts until endpoint gossip or a redirect over a peer
+        connection names them. Only valid public addresses with a port of at
+        least 1024 are accepted, they never extend the lifetime of an existing
+        entry, candidates are bounded, and they give way to endpoints learned
+        from peer connections.
     */
     virtual void
     add_highway_peers(std::vector<beast::IP::Endpoint> const& endpoints) = 0;
@@ -308,11 +314,16 @@ public:
     /** Returns up to `n` distinct highway endpoints, chosen at random, that
         may be advertised to other servers.
 
-        Fixed peers are never advertised, and a server whose own address is
-        private advertises nothing.
+        Fixed peers and candidates are never advertised, and a server whose
+        own address is private advertises nothing.
     */
     virtual std::vector<beast::IP::Endpoint>
     highway_adverts(std::size_t n) = 0;
+
+    /** Returns how many highway endpoints are candidates, learned only from
+        advertisements. */
+    virtual std::size_t
+    highway_candidates() = 0;
 };
 
 }  // namespace PeerFinder

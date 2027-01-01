@@ -1988,8 +1988,16 @@ SetHook::setHook()
                 // change which definition we're using to the new target
                 defNamespace = newDefSLE->getFieldH256(sfHookNamespace);
 
+                // fixHookCanEmitInstall: the definition default must come
+                // from the new definition only. Without the fix a slot whose
+                // previous definition had sfHookCanEmit kept that value as
+                // the default when the new definition lacks the field, so a
+                // request equal to it was dropped and the hook ran with the
+                // built-in default instead of the requested value.
                 if (newDefSLE->isFieldPresent(sfHookCanEmit))
                     defHookCanEmit = newDefSLE->getFieldH256(sfHookCanEmit);
+                else if (view().rules().enabled(fixHookCanEmitInstall))
+                    defHookCanEmit.reset();
 
                 // set the namespace if it differs from the definition namespace
                 if (newNamespace && *defNamespace != *newNamespace)

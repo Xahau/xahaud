@@ -830,7 +830,11 @@ ServerHandler::resolvePWADomain(
             if (res.res_h_errno == HOST_NOT_FOUND || res.res_h_errno == NO_DATA)
                 dns.status = Status::none;
         }
-        else if (ns_initparse(buf, n, &msg) == 0)
+        // res_nquery returns the full length of the answer, which can be more
+        // than it stored. An answer cut short does not parse: a failed lookup.
+        else if (
+            ns_initparse(
+                buf, std::min(n, static_cast<int>(sizeof(buf))), &msg) == 0)
         {
             // Exactly one distinct address across the TXT records; other
             // strings are ignored, two or more addresses count as none.

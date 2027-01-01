@@ -21,6 +21,7 @@
 #define RIPPLE_PEERFINDER_TUNING_H_INCLUDED
 
 #include <array>
+#include <cstdint>
 
 namespace ripple {
 namespace PeerFinder {
@@ -133,6 +134,17 @@ std::chrono::seconds constexpr recentAttemptDuration(60);
 
 // The most learned (non-fixed) UDP Superhighway endpoints we will track.
 std::size_t constexpr highwayPeersMax = 2000;
+
+// The most of those that may be candidates: endpoints learned only from
+// XUSHPEER advertisements, which are unauthenticated. Candidates are never
+// used or advertised until a peer connection names them, and an endpoint
+// named by a peer connection takes the place of the oldest candidate when
+// the table is full.
+std::size_t constexpr highwayCandidatesMax = 500;
+
+// The lowest port a learned (non-fixed) UDP Superhighway endpoint may use.
+// Ports below it are only accepted from [ips_fixed].
+std::uint16_t constexpr highwayMinPort = 1024;
 
 // How long a learned UDP Superhighway endpoint is kept after it was last
 // learned from an authenticated source (endpoint gossip or a redirect).

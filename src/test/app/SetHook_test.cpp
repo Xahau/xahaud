@@ -22,6 +22,7 @@
 #include <test/jtx/hook.h>
 #include <xrpld/app/ledger/LedgerMaster.h>
 #include <xrpld/app/tx/detail/SetHook.h>
+#include <xrpl/basics/StringUtilities.h>
 #include <xrpl/hook/Enum.h>
 #include <xrpl/hook/Guard.h>
 #include <xrpl/json/json_reader.h>
@@ -2344,7 +2345,8 @@ public:
         // Call named hook with the wrong hook name (size == 0)
         for (auto const fix : {true, false})
         {
-            auto f = features - fix20260929;
+            // fixNamedHooksValidation also rejects an empty name
+            auto f = features - fix20260929 - fixNamedHooksValidation;
             if (fix)
                 f = f | fix20260929;
             Env env{*this, f};
@@ -2358,6 +2360,19 @@ public:
                 M("Call named hook with the wrong hook name (size == 0)"),
                 HSFEE,
                 ter(expected));
+            env.close();
+        }
+
+        // fixNamedHooksValidation rejects an empty name without fix20260929
+        {
+            Env env{*this, (features - fix20260929) | fixNamedHooksValidation};
+            env.fund(XRP(10000), alice);
+
+            env(invoke::invoke(alice),
+                hookname(""),
+                M("Call named hook with an empty hook name"),
+                HSFEE,
+                ter(temMALFORMED));
             env.close();
         }
 
@@ -3537,6 +3552,715 @@ public:
                     M("Must declare a memory of at least one page"),
                     HSFEE,
                     ter(temMALFORMED));
+            }
+
+            // fixHookFloatDeterminism: reject raw IEEE-754 float types/opcodes
+            // and SIMD vector opcodes under the amendment while keeping
+            // pre-amendment replay behavior and pure integer hooks intact.
+            {
+                auto buildWithBody =
+                    [](std::vector<uint8_t> const& globalSection,
+                       std::vector<uint8_t> const& locals,
+                       std::vector<uint8_t> const& bodyInstrs) {
+                        std::vector<uint8_t> wasm = {
+                            0x00,
+                            0x61,
+                            0x73,
+                            0x6D,
+                            0x01,
+                            0x00,
+                            0x00,
+                            0x00,
+                            // type: (i32, i32) -> i32; (i32) -> i64
+                            0x01,
+                            0x0C,
+                            0x02,
+                            0x60,
+                            0x02,
+                            0x7F,
+                            0x7F,
+                            0x01,
+                            0x7F,
+                            0x60,
+                            0x01,
+                            0x7F,
+                            0x01,
+                            0x7E,
+                            // import: env._g
+                            0x02,
+                            0x0A,
+                            0x01,
+                            0x03,
+                            'e',
+                            'n',
+                            'v',
+                            0x02,
+                            '_',
+                            'g',
+                            0x00,
+                            0x00,
+                            // function: one function of type 1
+                            0x03,
+                            0x02,
+                            0x01,
+                            0x01,
+                            // memory: 1 page
+                            0x05,
+                            0x03,
+                            0x01,
+                            0x00,
+                            0x01};
+                        wasm.insert(
+                            wasm.end(),
+                            globalSection.begin(),
+                            globalSection.end());
+                        wasm.insert(
+                            wasm.end(),
+                            {// export: hook = func 1
+                             0x07,
+                             0x08,
+                             0x01,
+                             0x04,
+                             'h',
+                             'o',
+                             'o',
+                             'k',
+                             0x00,
+                             0x01});
+                        // code section: 1 function
+                        std::vector<uint8_t> funcBody;
+                        funcBody.insert(
+                            funcBody.end(), locals.begin(), locals.end());
+                        funcBody.insert(
+                            funcBody.end(),
+                            bodyInstrs.begin(),
+                            bodyInstrs.end());
+                        funcBody.push_back(0x0B);  // end
+                        wasm.push_back(0x0A);      // code section id
+                        wasm.push_back(
+                            static_cast<uint8_t>(2 + funcBody.size()));
+                        wasm.push_back(0x01);  // 1 func
+                        wasm.push_back(static_cast<uint8_t>(funcBody.size()));
+                        wasm.insert(
+                            wasm.end(), funcBody.begin(), funcBody.end());
+                        return wasm;
+                    };
+
+                auto const wl =
+                    hook_api::getImportWhitelist(env.current()->rules());
+                uint64_t const preRules =
+                    hook_api::getGuardRulesVersion(env.current()->rules()) &
+                    ~static_cast<uint64_t>(hook_api::GuardRuleNoFloat);
+                uint64_t const postRules =
+                    preRules | hook_api::GuardRuleNoFloat;
+
+                // 1. Valid integer hook with sign-extension opcodes (0xA7,
+                //    0xAC, 0xC0) and i32 global passes under GuardRuleNoFloat.
+                {
+                    auto const wasm = buildWithBody(
+                        // global: 1 immutable i32 = 0
+                        {0x06, 0x06, 0x01, 0x7F, 0x00, 0x41, 0x00, 0x0B},
+                        {0x01, 0x01, 0x7F},  // 1 i32 local
+                        {0x42,
+                         0x00,    // i64.const 0
+                         0xA7,    // i32.wrap_i64
+                         0xC0,    // i32.extend8_s
+                         0xAC});  // i64.extend_i32_s
+                    std::stringstream log;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, log, "", false, wl, postRules));
+                }
+
+                // 2. f64.const 0.0 / 0.0 + i64.reinterpret_f64 (NaN bit split)
+                //    passes pre-amendment and is rejected post-amendment.
+                {
+                    auto const wasm = buildWithBody(
+                        {},
+                        {0x00},
+                        {0x44, 0, 0, 0, 0, 0, 0, 0, 0,  // f64.const 0.0
+                         0x44, 0, 0, 0, 0, 0, 0, 0, 0,  // f64.const 0.0
+                         0xA3,                          // f64.div
+                         0xBD});                        // i64.reinterpret_f64
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", false, wl, preRules));
+                    BEAST_EXPECT(!validateGuards(
+                        wasm, logPost, "", false, wl, postRules));
+                }
+
+                // 3. f64 and f32 local declarations rejected post-amendment.
+                for (uint8_t type = 0x7C; type <= 0x7D; ++type)
+                {
+                    auto const wasm =
+                        buildWithBody({}, {0x01, 0x01, type}, {0x42, 0x00});
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", false, wl, preRules));
+                    BEAST_EXPECT(!validateGuards(
+                        wasm, logPost, "", false, wl, postRules));
+                }
+
+                // 4. f64, f32 and v128 globals rejected post-amendment, as is a
+                //    float initializer on an i32 global.
+                // clang-format off
+                std::vector<std::vector<uint8_t>> const badGlobals = {
+                    {0x7C, 0x00, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x0B},  // f64
+                    {0x7D, 0x00, 0x43, 0, 0, 0, 0, 0x0B},              // f32
+                    {0x7B, 0x00, 0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0,
+                     0, 0, 0, 0, 0, 0, 0, 0, 0x0B},                    // v128
+                    {0x7F, 0x00, 0x43, 0, 0, 0, 0, 0x0B}};  // i32 = f32.const
+                // clang-format on
+                for (auto const& global : badGlobals)
+                {
+                    std::vector<uint8_t> section = {
+                        0x06, static_cast<uint8_t>(1 + global.size()), 0x01};
+                    section.insert(section.end(), global.begin(), global.end());
+                    auto const wasm =
+                        buildWithBody(section, {0x00}, {0x42, 0x00});
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", false, wl, preRules));
+                    BEAST_EXPECT(!validateGuards(
+                        wasm, logPost, "", false, wl, postRules));
+                }
+
+                // 5. Saturating float truncation (0xFC 0x00) rejected
+                //    post-amendment.
+                {
+                    auto const wasm = buildWithBody(
+                        {},
+                        {0x00},
+                        {0x43,
+                         0,
+                         0,
+                         0,
+                         0,  // f32.const 0.0
+                         0xFC,
+                         0x00,    // i32.trunc_sat_f32_s
+                         0xAC});  // i64.extend_i32_s
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", false, wl, preRules));
+                    BEAST_EXPECT(!validateGuards(
+                        wasm, logPost, "", false, wl, postRules));
+                }
+
+                // 6. SIMD vector instruction (0xFD 0x0C v128.const) rejected
+                //    post-amendment.
+                {
+                    auto const wasm = buildWithBody(
+                        {}, {0x00}, {0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0,
+                                     0,    0,    0, 0, 0, 0, 0, 0, 0,
+                                     0x1A,  // drop
+                                     0x42, 0x00});
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", false, wl, preRules));
+                    BEAST_EXPECT(!validateGuards(
+                        wasm, logPost, "", false, wl, postRules));
+                }
+
+                // 7. End-to-end SetHook tx with fixHookFloatDeterminism enabled
+                //    rejects float hook with temMALFORMED.
+                {
+                    Env envFloat{*this, features | fixHookFloatDeterminism};
+                    envFloat.fund(XRP(10000), alice);
+                    auto const wasm = buildWithBody(
+                        {}, {0x00}, {0x44, 0, 0, 0, 0, 0, 0, 0, 0,    0x44,
+                                     0,    0, 0, 0, 0, 0, 0, 0, 0xA3, 0xBD});
+                    envFloat(
+                        sethook(alice, {{hso(wasm)}}),
+                        M("Reject float hook under fixHookFloatDeterminism"),
+                        HSFEE,
+                        ter(temMALFORMED));
+                    BEAST_EXPECT(
+                        hook_api::getGuardRulesVersion(
+                            envFloat.current()->rules()) &
+                        hook_api::GuardRuleNoFloat);
+
+                    // the same hook is still accepted without the amendment
+                    Env envPre{*this, features - fixHookFloatDeterminism};
+                    envPre.fund(XRP(10000), alice);
+                    envPre(
+                        sethook(alice, {{hso(wasm)}}),
+                        M("Accept float hook before fixHookFloatDeterminism"),
+                        HSFEE);
+                    BEAST_EXPECT(
+                        !(hook_api::getGuardRulesVersion(
+                              envPre.current()->rules()) &
+                          hook_api::GuardRuleNoFloat));
+                }
+
+                // The guard checker does not type check, so a lone instruction
+                // is enough to exercise it. Pad with nops to clear the minimum
+                // hook size.
+                auto const checkBody = [&](std::vector<uint8_t> body,
+                                           bool allowedPost) {
+                    body.insert(body.end(), 8, 0x01);
+                    auto const wasm = buildWithBody({}, {0x00}, body);
+                    std::stringstream logPre, logPost;
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPre, "", false, wl, preRules));
+                    BEAST_EXPECT(
+                        validateGuards(wasm, logPost, "", false, wl, postRules)
+                            .has_value() == allowedPost);
+                };
+
+                // 8. Every numeric opcode without an immediate: only the
+                //    integer ones are allowed post-amendment.
+                for (int op = 0x45; op <= 0xC4; ++op)
+                {
+                    bool const isInteger = op <= 0x5A ||
+                        (op >= 0x67 && op <= 0x8A) || op == 0xA7 ||
+                        op == 0xAC || op == 0xAD || op >= 0xC0;
+                    checkBody({static_cast<uint8_t>(op)}, isInteger);
+                }
+
+                // 9. Saturating truncations.
+                for (uint8_t op = 0; op <= 7; ++op)
+                    checkBody({0xFC, op}, false);
+
+                // 10. Loads and stores: f32.load, f64.load, f32.store and
+                //     f64.store are rejected.
+                for (uint8_t op = 0x28; op <= 0x3E; ++op)
+                {
+                    bool const isFloat =
+                        op == 0x2A || op == 0x2B || op == 0x38 || op == 0x39;
+                    checkBody({op, 0x00, 0x00}, !isFloat);
+                }
+
+                // 11. Block result types and typed select: v128, f64, f32,
+                //     i64, i32.
+                for (uint8_t type = 0x7B; type <= 0x7F; ++type)
+                {
+                    bool const isInteger = type >= 0x7E;
+                    checkBody({0x02, type, 0x0B}, isInteger);
+                    checkBody({0x1C, 0x01, type}, isInteger);
+                }
+                // v128, f64 and f32 block types spelled as a two byte signed
+                // LEB128 are rejected too. A type index is still allowed.
+                for (uint8_t type = 0xFB; type <= 0xFD; ++type)
+                    checkBody({0x02, type, 0x7F, 0x0B}, false);
+                checkBody({0x02, 0x01, 0x0B}, true);
+
+                // 12. A global section that ends the binary while claiming one
+                //     more global than it holds is rejected as truncated.
+                {
+                    std::vector<uint8_t> globals = {0x06, 0x15, 0x05};
+                    for (int g = 0; g < 4; ++g)
+                        globals.insert(
+                            globals.end(), {0x7F, 0x00, 0x41, 0x00, 0x0B});
+                    auto wasm = buildWithBody(globals, {0x00}, {0x42, 0x00});
+                    // 43 bytes precede the global section
+                    wasm.resize(43 + globals.size());
+                    std::stringstream log;
+                    BEAST_EXPECT(
+                        !validateGuards(wasm, log, "", false, wl, postRules));
+                    BEAST_EXPECT(
+                        log.str().find("Hook truncated") != std::string::npos);
+                }
+            }
+
+            // LEB128 lengths/counts that would wrap negative when truncated to
+            // signed 32-bit int must be rejected immediately without looping.
+            // The reason is checked too: a binary under 63 bytes is refused
+            // before any of these are read.
+            auto const rejects = [&](std::string const& wasmHex,
+                                     std::string const& reason) {
+                auto const wasm = *strUnHex(wasmHex);
+                std::stringstream log;
+                BEAST_EXPECT(!validate(wasm, log));
+                BEAST_EXPECTS(
+                    log.str().find(reason) != std::string::npos, log.str());
+
+                Json::Value jv;
+                jv[jss::Account] = alice.human();
+                jv[jss::TransactionType] = jss::SetHook;
+                jv[jss::Hooks] = Json::Value{Json::arrayValue};
+                jv[jss::Hooks][0u][jss::Hook] = hso(wasm);
+                env(jv, M(reason), HSFEE, ter(temMALFORMED));
+            };
+
+            std::string const pad(128, '0');
+            std::string const header = "0061736D01000000";
+            // type, import env._g, function, memory
+            std::string const base = header +
+                "010C0260027F7F017F60017F017E"
+                "020A0103656E76025F670000"
+                "03020101"
+                "0503010001";
+            // export: hook = func 1
+            std::string const code = base + "07080104686F6F6B0001";
+
+            // section_length = 0xFFFFFFF8
+            rejects(header + "01F8FFFFFF0F" + pad, "section length exceeds");
+            // export_count = 0x7FFFFFFF, name_len = 0xFFFFFFFE
+            rejects(base + "070BFFFFFFFF07FEFFFFFF0F00" + pad, "export count");
+            // export_count = 1, name_len = 0xFFFFFFFE
+            rejects(base + "070701FEFFFFFF0F00" + pad, "export name exceeds");
+            // func_count = 0x7FFFFFFF, code_size = 0xFFFFFFFA
+            rejects(code + "0A0CFFFFFFFF07FAFFFFFF0F000B", "body count");
+            // func_count = 1, code_size = 0xFFFFFFFA
+            rejects(code + "0A0801FAFFFFFF0F000B", "body size is invalid");
+            // code_size = 1, but one local is declared
+            rejects(code + "0A08010101017F01010B", "local declarations");
+            // the binary ends after the locals, with no function expression
+            rejects(code + "0A09010703017F017F017F", "Hook truncated");
+            // br_table with a label count of 0xFFFFFFFF
+            rejects(
+                code + "0A0D010B0041000EFFFFFFFF0F000B",
+                "br_table label count");
+            // br_table with 5 labels: more than its own body has bytes left,
+            // but few enough to be read out of the next body
+            rejects(
+                code + "0A1002070041000E05000B0600010101010B",
+                "br_table label count");
+            // import_count = 0xFFFFFFFF
+            rejects(header + "0206FFFFFFFF0F" + pad, "import count exceeds");
+            // function_count = 0xFFFFFFFF
+            rejects(header + "0306FFFFFFFF0F" + pad, "function count exceeds");
+            // code: 2 nops, i64.const 0
+            std::string const body = "0A08010600010142000B";
+            // hook = func 0, which is the _g import: subtracting the import
+            // count from it must not wrap around
+            rejects(
+                base + "07080104686F6F6B0000" + body,
+                "did not have a corresponding type");
+            // type_count = 0xFFFFFFFF, read once the other sections have
+            // passed. The code section is needed for that: a binary that ends
+            // with its export section is refused as truncated.
+            std::string const types = header + "010C0260027F7F017F60017F017E";
+            rejects(
+                header + "0116FFFFFFFF0F" + std::string(34, '0') +
+                    code.substr(types.size()) + body,
+                "type count exceeds");
+        }
+
+        {
+            // The VM runs each function up to the `end` that closes it and
+            // ignores the size the function declares, so the checker must
+            // refuse any function that does not end where it says it does.
+            // Otherwise the bytes after the declared size are run without
+            // ever having been checked. None of these are executed here.
+            auto const build = [](std::vector<uint8_t> const& code) {
+                // clang-format off
+                std::vector<uint8_t> wasm = {
+                    0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,  // header
+                    0x01, 0x0C, 0x02,                    // type: 2 types
+                    0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F,  // (i32,i32)->i32
+                    0x60, 0x01, 0x7F, 0x01, 0x7E,        // (i32)->i64
+                    0x02, 0x0A, 0x01,                    // import: env._g
+                    0x03, 'e',  'n',  'v',  0x02, '_',  'g',  0x00, 0x00,
+                    0x03, 0x02, 0x01, 0x01,        // function: 1 of type 1
+                    0x05, 0x03, 0x01, 0x00, 0x01,  // memory: one page
+                    0x07, 0x08, 0x01, 0x04, 'h',  'o',  'o',  'k',  // export
+                    0x00, 0x01,                                     // func 1
+                    0x0A,  // code section, its length and contents follow
+                };
+                // clang-format on
+                wasm.push_back(static_cast<uint8_t>(code.size()));
+                wasm.insert(wasm.end(), code.begin(), code.end());
+                return wasm;
+            };
+
+            // GuardRuleNoFloat refuses every vector instruction before its
+            // opcode is read, so it is left out here to reach the opcode check.
+            // The SetHook transactions below still run under all of the rules.
+            auto const validate = [&](std::vector<uint8_t> const& wasm,
+                                      std::stringstream& log) {
+                return validateGuards(
+                    wasm,
+                    log,
+                    "",
+                    false,
+                    hook_api::getImportWhitelist(env.current()->rules()),
+                    hook_api::getGuardRulesVersion(env.current()->rules()) &
+                        ~static_cast<uint64_t>(hook_api::GuardRuleNoFloat));
+            };
+
+            // control: nop, nop, i64.const 0, end. Declared size is correct.
+            {
+                // clang-format off
+                auto const wasm = build({
+                    0x01,                          // one function
+                    0x06, 0x00,                    // size 6, no locals
+                    0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                });
+                // clang-format on
+                std::stringstream log;
+                BEAST_EXPECT(validate(wasm, log));
+                BEAST_EXPECT(validateCodeStructure(wasm));
+            }
+
+            // control: 4096 locals is the most a function may declare
+            {
+                // clang-format off
+                auto const wasm = build({
+                    0x01,                          // one function
+                    0x09, 0x01, 0x80, 0x20, 0x7F,  // size 9, 4096 x i32
+                    0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                });
+                // clang-format on
+                std::stringstream log;
+                BEAST_EXPECT(validate(wasm, log));
+                BEAST_EXPECT(validateCodeStructure(wasm));
+            }
+
+            // An unguarded loop with a correct size is refused for its
+            // missing guard. Its layout is fine, which is all
+            // validateCodeStructure looks at.
+            {
+                // clang-format off
+                auto const wasm = build({
+                    0x01,                          // one function
+                    0x09, 0x00,                    // size 9, no locals
+                    0x03, 0x40, 0x0C, 0x00, 0x0B,  // loop, br 0, end
+                    0x42, 0x00, 0x0B,              // i64.const 0, end
+                });
+                // clang-format on
+                std::stringstream log;
+                BEAST_EXPECT(!validate(wasm, log));
+                BEAST_EXPECT(
+                    log.str().find("after loop instruction") !=
+                    std::string::npos);
+                BEAST_EXPECT(validateCodeStructure(wasm));
+            }
+
+            struct Case
+            {
+                char const* name;
+                std::vector<uint8_t> code;
+                char const* expectLog;
+            };
+
+            // clang-format off
+            Case const cases[] = {
+                {"the same loop hidden behind a declared size of 3",
+                 {
+                     0x01,                          // one function
+                     0x03, 0x00, 0x01, 0x01,        // size 3: two nops
+                     0x03, 0x40, 0x0C, 0x00, 0x0B,  // not checked: loop
+                     0x42, 0x00, 0x0B,              // not checked
+                 },
+                 "does not end where its declared size says"},
+                {"a declared size of 1, which leaves no instructions",
+                 {
+                     0x01,                          // one function
+                     0x01, 0x00,                    // size 1: locals only
+                     0x03, 0x40, 0x0C, 0x00, 0x0B,  // not checked: loop
+                     0x42, 0x00, 0x0B,              // not checked
+                 },
+                 "Function body has no instructions"},
+                {"a declared size that ends inside an instruction",
+                 {
+                     0x01,                    // one function
+                     0x03, 0x00,              // size 3
+                     0x42, 0x80, 0x80, 0x00,  // i64.const 0, 4 bytes long
+                     0x0B,                    // end
+                 },
+                 "does not end where its declared size says"},
+                {"a declared size that runs past the code section",
+                 {
+                     0x01,                          // one function
+                     0x07, 0x00,                    // size 7, body is 6
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                 },
+                 "runs past the end of the code section"},
+                {"a declared size that runs past the end of the body",
+                 {
+                     0x01,                          // one function
+                     0x07, 0x00,                    // size 7, body is 6
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                     0x01,                          // nop after the end
+                 },
+                 "Illegal block end"},
+                {"a function count higher than the bodies present",
+                 {
+                     0x02,                          // two functions
+                     0x06, 0x00,                    // size 6, no locals
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // the only body
+                 },
+                 "ends before the last of its functions"},
+                {"bytes in the code section after its last function",
+                 {
+                     0x01,                          // one function
+                     0x06, 0x00,                    // size 6, no locals
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                     0x01, 0x0B,                    // belongs to no function
+                 },
+                 "continues after the last of its functions"},
+                {"4097 locals in one group",
+                 {
+                     0x01,                          // one function
+                     0x09, 0x01, 0x81, 0x20, 0x7F,  // size 9, 4097 x i32
+                     0x01, 0x01, 0x42, 0x00, 0x0B,  // body
+                 },
+                 "more than 4096 locals"},
+                {"4097 locals over two groups",
+                 {
+                     0x01,                    // one function
+                     0x0B, 0x02,              // size 11, two groups
+                     0x80, 0x20, 0x7F,        // 4096 x i32
+                     0x01, 0x7E,              // 1 x i64
+                     0x01, 0x01, 0x42, 0x00,  // nop, nop, i64.const 0
+                     0x0B,                    // end
+                 },
+                 "more than 4096 locals"},
+                {"a vector opcode that wraps to a call in 16 bits",
+                 {
+                     0x01,              // one function
+                     0x08, 0x00,        // size 8, no locals
+                     0x20, 0x00,        // local.get 0
+                     0xFD, 0x90, 0x06,  // vector opcode 0x310
+                     0x01,              // nop, or the function to call
+                     0x0B,              // end
+                 },
+                 "Illegal 0xFD instruction"},
+                {"a br_table label count that is negative as an int",
+                 {
+                     0x01,                                // one function
+                     0x0B, 0x00,                          // size 11
+                     0x41, 0x00,                          // i32.const 0
+                     0x0E, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,  // 2^32 - 1 labels
+                     0x00,                                // default label
+                     0x0B,                                // end
+                 },
+                 "Hook truncated or otherwise invalid"},
+            };
+            // clang-format on
+
+            for (auto const& c : cases)
+            {
+                auto const wasm = build(c.code);
+                std::stringstream log;
+                BEAST_EXPECTS(!validate(wasm, log), c.name);
+                BEAST_EXPECTS(
+                    log.str().find(c.expectLog) != std::string::npos, c.name);
+                BEAST_EXPECTS(!validateCodeStructure(wasm), c.name);
+
+                env(sethook(alice, {{hso(wasm)}}),
+                    M(c.name),
+                    HSFEE,
+                    ter(temMALFORMED));
+            }
+        }
+
+        {
+            // The block nesting limit is enforced while the code is parsed. It
+            // is 16 levels, or 32 with fixGuardDepth32.
+
+            // hook() is `depth` nested empty blocks, with `inner` placed in
+            // the innermost one, and returns 0
+            auto const build = [](int depth,
+                                  std::vector<uint8_t> const& inner) {
+                std::vector<uint8_t> body = {0x00};  // no locals
+                for (int i = 0; i < depth; ++i)
+                    body.insert(body.end(), {0x02, 0x40});
+                body.insert(body.end(), inner.begin(), inner.end());
+                body.insert(body.end(), depth, 0x0B);
+                body.insert(body.end(), {0x42, 0x00, 0x0B});
+
+                std::vector<uint8_t> wasm = {
+                    0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,  // header
+                    0x01, 0x0C, 0x02,                         // type: 2 types
+                    0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F,       // (i32,i32)->i32
+                    0x60, 0x01, 0x7F, 0x01, 0x7E,             // (i32)->i64
+                    0x02, 0x0A, 0x01, 0x03, 'e',  'n',  'v',  // import: env
+                    0x02, '_',  'g',  0x00, 0x00,             // _g, type 0
+                    0x03, 0x02, 0x01, 0x01,                   // function
+                    0x05, 0x03, 0x01, 0x00, 0x01,             // memory
+                    0x07, 0x08, 0x01, 0x04, 'h',  'o',  'o',  'k',  // export
+                    0x00, 0x01,  // hook = func 1
+                    0x0A,        // code
+                };
+                // both lengths fit in a single LEB128 byte
+                wasm.push_back(static_cast<uint8_t>(body.size() + 2));
+                wasm.push_back(0x01);
+                wasm.push_back(static_cast<uint8_t>(body.size()));
+                wasm.insert(wasm.end(), body.begin(), body.end());
+                return wasm;
+            };
+
+            std::string const nestingError =
+                "Maximum allowable depth of blocks reached";
+
+            for (bool const withFix : {false, true})
+            {
+                auto const f = withFix ? features | fixGuardDepth32
+                                       : features - fixGuardDepth32;
+                Env env{*this, f};
+                env.fund(XRP(10000), alice);
+
+                int const limit = withFix ? 32 : 16;
+
+                auto const validate = [&](std::vector<uint8_t> const& wasm,
+                                          std::stringstream& log) {
+                    return validateGuards(
+                        wasm,
+                        log,
+                        "",
+                        false,
+                        hook_api::getImportWhitelist(env.current()->rules()),
+                        hook_api::getGuardRulesVersion(env.current()->rules()));
+                };
+
+                // control: nesting up to the limit is accepted, and the
+                // installed hook is run
+                {
+                    auto const wasm = build(limit, {});
+                    std::stringstream log;
+                    BEAST_EXPECT(validate(wasm, log));
+                    BEAST_EXPECT(validateCodeStructure(wasm));
+
+                    env(sethook(alice, {{hso(wasm)}}),
+                        M("Nesting up to the limit is accepted"),
+                        HSFEE);
+                    env.close();
+
+                    env(invoke::invoke(alice),
+                        M("A hook nested up to the limit is run"),
+                        fee(XRP(1)),
+                        ter(std::ignore));
+                    auto const meta = env.meta();
+                    if (BEAST_EXPECT(
+                            meta && meta->isFieldPresent(sfHookExecutions)))
+                    {
+                        auto const& execs =
+                            meta->getFieldArray(sfHookExecutions);
+                        if (BEAST_EXPECT(execs.size() == 1))
+                            BEAST_EXPECT(
+                                execs[0].getFieldU8(sfHookResult) !=
+                                static_cast<uint8_t>(
+                                    hook_api::ExitType::WASM_ERROR));
+                    }
+                    env.close();
+                }
+
+                // one level more is rejected
+                {
+                    auto const wasm = build(limit + 1, {});
+                    std::stringstream log;
+                    BEAST_EXPECT(!validate(wasm, log));
+                    BEAST_EXPECT(
+                        log.str().find(nestingError) != std::string::npos);
+
+                    env(sethook(alice, {{hso(wasm)}}),
+                        M("Must not exceed the block nesting limit"),
+                        HSFEE,
+                        ter(temMALFORMED));
+                }
+
+                // parsing stops at the block that exceeds the limit: the
+                // unknown opcode inside it is never reached
+                {
+                    std::stringstream log;
+                    BEAST_EXPECT(!validate(build(limit + 1, {0x06}), log));
+                    BEAST_EXPECT(
+                        log.str().find(nestingError) != std::string::npos);
+                    BEAST_EXPECT(
+                        log.str().find("Unknown instruction") ==
+                        std::string::npos);
+                }
             }
         }
     }
@@ -5170,6 +5894,70 @@ public:
 
             env.close();
             expectAppliedWithCallback(env, emit->first, bobBefore);
+        }
+    }
+
+    void
+    test_emit_reset(FeatureBitset features)
+    {
+        bool const withFix = features[fixResetHookEmissions];
+        testcase(
+            std::string("Test emit metadata after a fee claim ") +
+            (withFix ? "with" : "without") + " fixResetHookEmissions");
+        using namespace jtx;
+
+        Env env{*this, features};
+        auto const alice = Account{"alice"};
+        auto const gw = Account{"gateway"};
+        auto const USD = gw["USD"];
+        env.fund(XRP(10000), alice, gw);
+        env.close();
+
+        env(sethook(alice, {{hso(emit_invoke_wasm, hookflags(hsfOVERRIDE))}}),
+            M("set emit"),
+            HSFEE);
+        env.close();
+
+        // The hook accepts and emits, then the offer is killed. That discards
+        // the emitted directory entry along with everything else.
+        env(offer(alice, USD(100), XRP(100), tfFillOrKill),
+            M("emit, then only claim the fee"),
+            HSFEE,
+            ter(tecKILLED));
+        env.close();
+        {
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta);
+            BEAST_EXPECT(!env.closed()->exists(keylet::emittedDir()));
+
+            // the execution itself is still reported
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+            auto const executions = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(executions.size() == 1);
+            BEAST_EXPECT(
+                executions[0].getFieldH256(sfHookHash) == emit_invoke_hash);
+            BEAST_EXPECT(executions[0].getFieldU8(sfHookResult) == 3);
+
+            BEAST_EXPECT(
+                executions[0].getFieldU16(sfHookEmitCount) ==
+                (withFix ? 0 : 1));
+            BEAST_EXPECT(meta->isFieldPresent(sfHookEmissions) == !withFix);
+        }
+
+        // An emission that is kept is reported either way.
+        env(invoke::invoke(alice), M("emit"), HSFEE, ter(tesSUCCESS));
+        env.close();
+        {
+            auto const meta = env.meta();
+            BEAST_REQUIRE(meta);
+            BEAST_EXPECT(env.closed()->exists(keylet::emittedDir()));
+
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookExecutions));
+            auto const executions = meta->getFieldArray(sfHookExecutions);
+            BEAST_REQUIRE(executions.size() == 1);
+            BEAST_EXPECT(executions[0].getFieldU16(sfHookEmitCount) == 1);
+            BEAST_REQUIRE(meta->isFieldPresent(sfHookEmissions));
+            BEAST_EXPECT(meta->getFieldArray(sfHookEmissions).size() == 1);
         }
     }
 
@@ -16966,6 +17754,386 @@ public:
         }
     }
 
+    // fixHookCanEmitInstall: when SetHook installs a definition into a hook
+    // slot (by HookHash, or a CreateCode whose definition already exists), the
+    // HookCanEmit it stores on the hook must be judged against the NEW
+    // definition. Before the fix the slot's previous definition supplied the
+    // comparison value whenever the new definition had no sfHookCanEmit, so a
+    // request equal to the old definition's value was dropped and the hook ran
+    // with the built-in default (which allows a Payment) instead.
+    // HookCanEmit is active low like HookOn: bit 0 (ttPAYMENT) set refuses a
+    // Payment, bit 3 (ttACCOUNT_SET) set refuses an AccountSet.
+    static constexpr char const* const kNoPayment =
+        "0000000000000000000000000000000000000000000000000000000000000001";
+    static constexpr char const* const kNoAccountSet =
+        "0000000000000000000000000000000000000000000000000000000000000008";
+
+    static uint256
+    hashOf(std::vector<uint8_t> const& w)
+    {
+        return sha512Half_s(Slice(w.data(), w.size()));
+    }
+
+    static uint256
+    h256(char const* hex)
+    {
+        uint256 v;
+        (void)v.parseHex(hex);
+        return v;
+    }
+
+    static void
+    submit(
+        test::jtx::Env& env,
+        test::jtx::Account const& acc,
+        Json::Value const& hso,
+        TER expected = tesSUCCESS)
+    {
+        using namespace test::jtx;
+        env(sethook(acc, {{hso}}), fee(100'000'000), ter(expected));
+        env.close();
+    }
+
+    // Definition A: accept_wasm, created with HookCanEmit = kNoPayment.
+    // Definition B: rollback_wasm, created without HookCanEmit.
+    // Each is created on its own account so it stays on ledger.
+    void
+    createDefinitions(test::jtx::Env& env)
+    {
+        using namespace test::jtx;
+        Account const makerA{"makerA"};
+        Account const makerB{"makerB"};
+        env.fund(XRP(10000), makerA, makerB);
+        env.close();
+
+        Json::Value a = hso(accept_wasm, hookflags(hsfOVERRIDE));
+        a[jss::HookCanEmit] = kNoPayment;
+        submit(env, makerA, a);
+        submit(env, makerB, hso(rollback_wasm, hookflags(hsfOVERRIDE)));
+
+        auto const defA = env.le(keylet::hookDefinition(hashOf(accept_wasm)));
+        auto const defB = env.le(keylet::hookDefinition(hashOf(rollback_wasm)));
+        if (!BEAST_EXPECT(defA && defB))
+            return;
+        if (!BEAST_EXPECT(defA->isFieldPresent(sfHookCanEmit)))
+            return;
+        BEAST_EXPECT(defA->getFieldH256(sfHookCanEmit) == h256(kNoPayment));
+        if (!BEAST_EXPECT(!defB->isFieldPresent(sfHookCanEmit)))
+            return;
+    }
+
+    static Json::Value
+    installByHash(
+        uint256 const& hash,
+        std::optional<char const*> canEmit,
+        bool override)
+    {
+        Json::Value iv;
+        iv[jss::HookHash] = to_string(hash);
+        if (override)
+            iv[jss::Flags] = hsfOVERRIDE;
+        if (canEmit)
+            iv[jss::HookCanEmit] = *canEmit;
+        return iv;
+    }
+
+    struct Slot
+    {
+        std::optional<uint256> stored;  // sfHookCanEmit on the hook, if any
+        uint256 effective;              // what emit() is checked against
+    };
+
+    Slot
+    slot0(test::jtx::Env& env, test::jtx::Account const& acc)
+    {
+        auto const hookSLE = env.le(keylet::hook(acc.id()));
+        if (!BEAST_EXPECT(hookSLE))
+            return {};
+        auto const& hooks = hookSLE->getFieldArray(sfHooks);
+        if (!BEAST_EXPECT(hooks.size() >= 1))
+            return {};
+        auto const& h = hooks[0];
+        if (!BEAST_EXPECT(h.isFieldPresent(sfHookHash)))
+            return {};
+        auto const def =
+            env.le(keylet::hookDefinition(h.getFieldH256(sfHookHash)));
+        if (!BEAST_EXPECT(def))
+            return {};
+        Slot s;
+        if (h.isFieldPresent(sfHookCanEmit))
+            s.stored = h.getFieldH256(sfHookCanEmit);
+        // the same function Transactor uses before running a hook
+        s.effective = hook::getHookCanEmit(h, def);
+        return s;
+    }
+
+    void
+    testEmptySlot(FeatureBitset features)
+    {
+        testcase("install into an empty slot");
+        using namespace test::jtx;
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env.fund(XRP(10000), alice, bob, carol);
+        env.close();
+
+        // new definition without the field, request kNoPayment: stored
+        submit(
+            env,
+            alice,
+            installByHash(hashOf(rollback_wasm), kNoPayment, false));
+        {
+            auto const s = slot0(env, alice);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+
+        // new definition with the field, request equal to it: nothing
+        // stored, the definition supplies it
+        submit(env, bob, installByHash(hashOf(accept_wasm), kNoPayment, false));
+        {
+            auto const s = slot0(env, bob);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(s.effective == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+
+        // new definition with the field, a different request: stored
+        submit(
+            env,
+            carol,
+            installByHash(hashOf(accept_wasm), kNoAccountSet, false));
+        {
+            auto const s = slot0(env, carol);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(!hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+    }
+
+    void
+    testReplaceWithDefinitionWithoutField(FeatureBitset features)
+    {
+        testcase("replace with a definition that has no HookCanEmit");
+        using namespace test::jtx;
+        bool const fixed = features[fixHookCanEmitInstall];
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const carol{"carol"};
+        env.fund(XRP(10000), alice, bob, carol);
+        env.close();
+
+        for (auto const& acc : {alice, bob, carol})
+        {
+            // the slot holds definition A, which refuses a Payment
+            submit(env, acc, installByHash(hashOf(accept_wasm), {}, false));
+            auto const s = slot0(env, acc);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+
+        // replace A with B asking for exactly A's value (the bug)
+        submit(
+            env, alice, installByHash(hashOf(rollback_wasm), kNoPayment, true));
+        {
+            auto const s = slot0(env, alice);
+            if (fixed)
+            {
+                BEAST_EXPECT(s.stored && *s.stored == h256(kNoPayment));
+                BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+            }
+            else
+            {
+                // pre-fix: the request is dropped and B runs with the
+                // built-in default, which allows a Payment
+                BEAST_EXPECT(!s.stored);
+                BEAST_EXPECT(s.effective == UINT256_BIT[ttHOOK_SET]);
+                BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            }
+        }
+
+        // replace A with B asking for a different value: stored either way
+        submit(
+            env,
+            bob,
+            installByHash(hashOf(rollback_wasm), kNoAccountSet, true));
+        {
+            auto const s = slot0(env, bob);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(!hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+
+        // replace A with B and no request: B's (built-in) default either way
+        submit(env, carol, installByHash(hashOf(rollback_wasm), {}, true));
+        {
+            auto const s = slot0(env, carol);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(s.effective == UINT256_BIT[ttHOOK_SET]);
+        }
+    }
+
+    void
+    testReplaceWithDefinitionWithField(FeatureBitset features)
+    {
+        testcase("replace with a definition that has HookCanEmit");
+        using namespace test::jtx;
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        for (auto const& acc : {alice, bob})
+        {
+            // the slot holds definition B with a stored per-hook value
+            submit(
+                env,
+                acc,
+                installByHash(hashOf(rollback_wasm), kNoAccountSet, false));
+            auto const s = slot0(env, acc);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+        }
+
+        // replace B with A asking for A's own value: nothing stored, A
+        // supplies it
+        submit(
+            env, alice, installByHash(hashOf(accept_wasm), kNoPayment, true));
+        {
+            auto const s = slot0(env, alice);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(s.effective == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+
+        // replace B with A asking for another value: stored
+        submit(
+            env, bob, installByHash(hashOf(accept_wasm), kNoAccountSet, true));
+        {
+            auto const s = slot0(env, bob);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(!hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+    }
+
+    void
+    testUpdateKeepsDefinition(FeatureBitset features)
+    {
+        testcase("update that keeps the definition");
+        using namespace test::jtx;
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        env.fund(XRP(10000), alice, bob);
+        env.close();
+
+        // definition with the field
+        submit(env, alice, installByHash(hashOf(accept_wasm), {}, false));
+        {
+            Json::Value iv;
+            iv[jss::HookCanEmit] = kNoAccountSet;
+            submit(env, alice, iv);
+            auto const s = slot0(env, alice);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoAccountSet));
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+            BEAST_EXPECT(!hook::canEmit(ttACCOUNT_SET, s.effective));
+        }
+        {
+            // back to the definition's own value: the field is removed
+            Json::Value iv;
+            iv[jss::HookCanEmit] = kNoPayment;
+            submit(env, alice, iv);
+            auto const s = slot0(env, alice);
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+
+        // definition without the field
+        submit(env, bob, installByHash(hashOf(rollback_wasm), {}, false));
+        {
+            Json::Value iv;
+            iv[jss::HookCanEmit] = kNoPayment;
+            submit(env, bob, iv);
+            auto const s = slot0(env, bob);
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+    }
+
+    void
+    testCreateFallsThroughToInstall(FeatureBitset features)
+    {
+        testcase("create of an existing definition over a filled slot");
+        using namespace test::jtx;
+        bool const fixed = features[fixHookCanEmitInstall];
+        Env env{*this, features};
+        createDefinitions(env);
+
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+
+        submit(env, alice, installByHash(hashOf(accept_wasm), {}, false));
+
+        // CreateCode for B, which already exists: SetHook falls through to
+        // the install path with the slot's old definition A still loaded
+        Json::Value iv = hso(rollback_wasm, hookflags(hsfOVERRIDE));
+        iv[jss::HookCanEmit] = kNoPayment;
+        submit(env, alice, iv);
+
+        auto const s = slot0(env, alice);
+        auto const hookSLE = env.le(keylet::hook(alice.id()));
+        if (!BEAST_EXPECT(hookSLE))
+            return;
+        BEAST_EXPECT(
+            hookSLE->getFieldArray(sfHooks)[0].getFieldH256(sfHookHash) ==
+            hashOf(rollback_wasm));
+        if (fixed)
+        {
+            BEAST_EXPECT(s.stored && *s.stored == h256(kNoPayment));
+            BEAST_EXPECT(!hook::canEmit(ttPAYMENT, s.effective));
+        }
+        else
+        {
+            BEAST_EXPECT(!s.stored);
+            BEAST_EXPECT(hook::canEmit(ttPAYMENT, s.effective));
+        }
+    }
+
+    void
+    testHookCanEmitInstall(FeatureBitset features)
+    {
+        using namespace test::jtx;
+        // Only meaningful while HookCanEmit itself is enabled; the
+        // SetHook1 instance runs with featureHookCanEmit disabled.
+        if (!features[featureHookCanEmit])
+            return;
+        for (auto const& f :
+             {features - fixHookCanEmitInstall,
+              features | fixHookCanEmitInstall})
+        {
+            testEmptySlot(f);
+            testReplaceWithDefinitionWithoutField(f);
+            testReplaceWithDefinitionWithField(f);
+            testUpdateKeepsDefinition(f);
+            testCreateFallsThroughToInstall(f);
+        }
+    }
+
     // fixNamedHooksAgainAsWeak: a hook that calls hook_again() in its strong
     // execution is executed again as weak after the transaction has applied.
     // Only the hook position that made the request may be run again. Before the
@@ -17239,6 +18407,8 @@ public:
         testGrants(features);
         testHookCanEmit(features);
 
+        testHookCanEmitInstall(features);
+
         testDelete(features);
         testInstall(features);
         testCreate(features);
@@ -17277,6 +18447,11 @@ public:
         testGuardCost(features);
 
         test_emit(features);  //
+        test_emit_reset(features);
+        // fixOversizeFeeClaim also drops the discarded emissions, so test the
+        // amendment on its own as well
+        test_emit_reset(features - fixOversizeFeeClaim);
+        test_emit_reset(features - fixResetHookEmissions - fixOversizeFeeClaim);
         test_emit_failure_callback(features);
         test_prepare(features);
         test_prepare_write_len(features);

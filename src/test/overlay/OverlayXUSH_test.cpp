@@ -26,7 +26,6 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/resource/ResourceManager.h>
-#include <xrpl/resource/Tuning.h>
 
 #include <boost/asio/ip/udp.hpp>
 
@@ -197,27 +196,27 @@ class OverlayXUSH_test : public beast::unit_test::suite
                 deliver(d, remote);
         }
 
-        // Tracks the resource balance charged to `remote`
-        Resource::Consumer
-        probe(beast::IP::Endpoint const& remote)
+        // The penalties the highway has taken from `remote`'s address, in its
+        // own table (never in the resource manager)
+        std::uint64_t
+        penalties(beast::IP::Endpoint const& remote)
         {
-            return resources.newInboundEndpoint(remote);
+            env.app().getJobQueue().rendezvous();
+            return overlay.xushSources().penalties(remote.address());
+        }
+
+        // Whether the resource manager has charged `remote`'s address
+        bool
+        resourceCharged(beast::IP::Endpoint const& remote)
+        {
+            env.app().getJobQueue().rendezvous();
+            return resources.newInboundEndpoint(remote).balance() > 0;
         }
 
         std::set<beast::IP::Endpoint>
         targets()
         {
             return asSet(peerFinder.highway_targets(1000));
-        }
-
-        // Whether `probe` was charged at least `fee` since `before`. Balances
-        // are normalized by the decay window, so a charge of `fee` raises the
-        // balance by at least fee / decayWindowSeconds.
-        static bool
-        charged(Resource::Consumer& probe, int before, int fee)
-        {
-            return probe.balance() - before >=
-                fee / Resource::decayWindowSeconds;
         }
 
         bool
@@ -259,26 +258,33 @@ class OverlayXUSH_test : public beast::unit_test::suite
         testcase("XUSHPEER");
         Fixture f(*this, true);
         auto const remote = ep("203.0.113.2:51235");
-        auto probe = f.probe(remote);
 
         BEAST_EXPECT(f.targets().empty());
 
+        // Advertised endpoints are only candidates until a peer connection
+        // names them
         f.deliver(
             xush::encodePeers({ep("8.8.8.8:51235"), ep("1.1.1.1:51235")}),
             remote);
+        BEAST_EXPECT(f.targets().empty());
+        BEAST_EXPECT(f.peerFinder.highway_candidates() == 2);
+        f.peerFinder.onRedirects(
+            beast::IP::to_asio_endpoint(ep("8.8.4.4:51235")),
+            {beast::IP::to_asio_endpoint(ep("8.8.8.8:51235")),
+             beast::IP::to_asio_endpoint(ep("1.1.1.1:51235"))});
         BEAST_EXPECT(
             f.targets() == asSet({ep("8.8.8.8:51235"), ep("1.1.1.1:51235")}));
-        auto const balance = probe.balance();
 
-        // Unknown datagram types are ignored and cost almost nothing
+        // Unknown datagram types are ignored
         f.deliver(Buffer("XUSHPING", 8), remote);
-        BEAST_EXPECT(!Fixture::charged(probe, balance, 100));
+        BEAST_EXPECT(f.penalties(remote) == 0);
 
-        // A malformed advertisement is charged for
+        // A malformed advertisement is dropped, and nobody is charged
         Buffer malformed(xush::tagSize + 2);
         std::memcpy(malformed.data(), "XUSHPEER\x05\x00", malformed.size());
         f.deliver(malformed, remote);
-        BEAST_EXPECT(Fixture::charged(probe, balance, 200));
+        BEAST_EXPECT(f.penalties(remote) == 0);
+        BEAST_EXPECT(!f.resourceCharged(remote));
         BEAST_EXPECT(f.targets().size() == 2);
     }
 
@@ -324,9 +330,6 @@ class OverlayXUSH_test : public beast::unit_test::suite
         using namespace jtx;
         Fixture f(*this, true);
         auto& env = f.env;
-        auto const remote = ep("203.0.113.4:51235");
-        auto probe = f.probe(remote);
-
         Account const alice("alice");
         Account const bob("bob");
         env.fund(XRP(10000), alice, bob);
@@ -336,63 +339,64 @@ class OverlayXUSH_test : public beast::unit_test::suite
         auto const blob = serialize(*good.stx);
         auto const txid = good.stx->getTransactionID();
 
+        // Delivers datagrams from an address of their own, since penalties add
+        // up and silence a source. Returns what the source was penalized.
+        int n = 0;
+        auto penalty = [&](std::vector<Buffer> const& datagrams) {
+            auto const from =
+                ep("203.0.113." + std::to_string(100 + n++) + ":51235");
+            f.deliver(datagrams, from);
+            auto const p = f.penalties(from);
+            BEAST_EXPECT(!f.resourceCharged(from));
+            return p;
+        };
+
         // The ID in the header must match the transaction
-        auto balance = probe.balance();
-        f.deliver(xush::encodeTxn(slice(blob), uint256(1)), remote);
-        BEAST_EXPECT(Fixture::charged(probe, balance, 400));
+        BEAST_EXPECT(penalty(xush::encodeTxn(slice(blob), uint256(1))) >= 400);
         BEAST_EXPECT(!f.isBad(txid));
 
         // Garbage that doesn't parse as a transaction
-        balance = probe.balance();
-        f.deliver(
-            xush::encodeTxn(makeSlice(std::string("garbage")), uint256(2)),
-            remote);
-        BEAST_EXPECT(Fixture::charged(probe, balance, 400));
+        std::string const garbage("garbage");
+        BEAST_EXPECT(
+            penalty(xush::encodeTxn(makeSlice(garbage), uint256(2))) >= 400);
 
-        // Fragments of one transaction that disagree with each other
-        balance = probe.balance();
-        f.deliver(xush::encodeTxn(slice(blob), uint256(3), 40).front(), remote);
-        f.deliver(xush::encodeTxn(slice(blob), uint256(3), 60).front(), remote);
-        BEAST_EXPECT(Fixture::charged(probe, balance, 400));
+        // Fragments of one transaction that disagree with each other are
+        // dropped, and nobody is charged
+        BEAST_EXPECT(
+            penalty(
+                {xush::encodeTxn(slice(blob), uint256(3), 40).front(),
+                 xush::encodeTxn(slice(blob), uint256(3), 60).front()}) == 0);
 
-        // A malformed fragment
-        balance = probe.balance();
-        f.deliver(Buffer("XUSHTXNF", 8), remote);
-        BEAST_EXPECT(Fixture::charged(probe, balance, 200));
+        // So is a malformed fragment
+        BEAST_EXPECT(penalty({Buffer("XUSHTXNF", 8)}) == 0);
 
         // Pseudo-transactions are never accepted
-        balance = probe.balance();
         auto const pseudo = pseudoTx();
-        f.deliver(
-            xush::encodeTxn(
-                slice(serialize(pseudo)), pseudo.getTransactionID()),
-            remote);
-        BEAST_EXPECT(Fixture::charged(probe, balance, 2000));
+        BEAST_EXPECT(
+            penalty(xush::encodeTxn(
+                slice(serialize(pseudo)), pseudo.getTransactionID())) >= 2000);
 
         // An expired transaction is remembered as bad
         auto const expired =
             env.jt(pay(alice, bob, XRP(100)), last_ledger_seq(1));
         auto const expiredId = expired.stx->getTransactionID();
-        balance = probe.balance();
-        f.deliver(
-            xush::encodeTxn(slice(serialize(*expired.stx)), expiredId), remote);
+        BEAST_EXPECT(
+            penalty(xush::encodeTxn(
+                slice(serialize(*expired.stx)), expiredId)) >= 150);
         BEAST_EXPECT(f.isBad(expiredId));
-        BEAST_EXPECT(Fixture::charged(probe, balance, 150));
 
         // A badly signed transaction is remembered as bad
         auto corrupted = good.stx->getJson(JsonOptions::none);
         corrupted[jss::TxnSignature] = std::string(128, '0');
         STTx const badSig(parse(corrupted));
         auto const badSigId = badSig.getTransactionID();
-        balance = probe.balance();
-        f.deliver(xush::encodeTxn(slice(serialize(badSig)), badSigId), remote);
+        auto const badSigDatagrams =
+            xush::encodeTxn(slice(serialize(badSig)), badSigId);
+        BEAST_EXPECT(penalty(badSigDatagrams) >= 2000);
         BEAST_EXPECT(f.isBad(badSigId));
-        BEAST_EXPECT(Fixture::charged(probe, balance, 2000));
 
         // A known bad transaction is charged for again
-        balance = probe.balance();
-        f.deliver(xush::encodeTxn(slice(serialize(badSig)), badSigId), remote);
-        BEAST_EXPECT(Fixture::charged(probe, balance, 150));
+        BEAST_EXPECT(penalty(badSigDatagrams) >= 150);
 
         env.close();
         BEAST_EXPECT(env.balance(bob) == XRP(10000));
@@ -406,7 +410,6 @@ class OverlayXUSH_test : public beast::unit_test::suite
         Fixture f(*this, true, supported_amendments() - featureJsonTx);
         auto& env = f.env;
         auto const remote = ep("203.0.113.8:51235");
-        auto probe = f.probe(remote);
         Account const alice("alice"), bob("bob");
         env.fund(XRP(10000), alice, bob);
         env.close();
@@ -416,34 +419,131 @@ class OverlayXUSH_test : public beast::unit_test::suite
         json[sfJsonTxDelta.fieldName] = "010004";
         STTx const tx(parse(json));
         auto const txid = tx.getTransactionID();
-        auto const balance = probe.balance();
         f.deliver(xush::encodeTxn(slice(serialize(tx)), txid), remote);
         BEAST_EXPECT(!f.isBad(txid));
-        BEAST_EXPECT(!Fixture::charged(probe, balance, 2000));
+        BEAST_EXPECT(f.penalties(remote) < 2000);
     }
 
     void
-    testDisconnect()
+    testPenalizedSource()
     {
-        testcase("resource limit");
+        testcase("penalized source");
         Fixture f(*this, true);
         auto const remote = ep("203.0.113.5:51235");
-        auto probe = f.probe(remote);
 
-        // A sender that keeps misbehaving is ignored
-        Buffer const blob(64);
-        for (int i = 0; i < 10000 && probe.balance() < Resource::dropThreshold;
-             ++i)
+        // Penalties past its burst silence a source on the highway
+        Buffer blob(64);
+        std::memset(blob.data(), 0, blob.size());
+        for (int i = 0; i < 40; ++i)
             f.deliver(xush::encodeTxn(slice(blob), uint256(1)), remote);
-        BEAST_EXPECT(probe.balance() >= Resource::dropThreshold);
+        BEAST_EXPECT(
+            f.penalties(remote) >
+            static_cast<std::uint64_t>(xush::SourceLimiter::defaultBurst));
 
         f.deliver(xush::encodePeers({ep("8.8.8.8:51235")}), remote);
-        BEAST_EXPECT(f.targets().empty());
+        BEAST_EXPECT(f.peerFinder.highway_candidates() == 0);
 
-        // Other senders are not affected
+        // Other sources are not affected
         f.deliver(
             xush::encodePeers({ep("8.8.8.8:51235")}), ep("203.0.113.6:51235"));
-        BEAST_EXPECT(f.targets() == asSet({ep("8.8.8.8:51235")}));
+        BEAST_EXPECT(f.peerFinder.highway_candidates() == 1);
+    }
+
+    // Datagrams are accounted for on the highway only: they change nothing for
+    // peer connections and RPC clients at the address they claim to be from
+    void
+    testSeparateAccounting()
+    {
+        testcase("separate accounting");
+        Fixture f(*this, true);
+        auto const remote = ep("198.51.100.7:40000");
+
+        Buffer fragment(xush::txnHeaderSize);
+        std::memset(fragment.data(), 0, fragment.size());
+        std::memcpy(fragment.data(), "XUSHTXNF", xush::tagSize);
+        Buffer peers(xush::tagSize + 2);
+        std::memcpy(peers.data(), "XUSHPEER\x05\x00", peers.size());
+        Buffer blob(64);
+        std::memset(blob.data(), 0, blob.size());
+        for (int i = 0; i < 20; ++i)
+        {
+            f.deliver(fragment, remote);
+            f.deliver(peers, remote);
+            f.deliver(xush::encodeTxn(slice(blob), uint256(1)), remote);
+        }
+        BEAST_EXPECT(f.penalties(remote) > 0);
+
+        auto usage = f.resources.newInboundEndpoint(ep("198.51.100.7:51235"));
+        BEAST_EXPECT(!usage.disconnect(f.env.journal));
+        BEAST_EXPECT(usage.balance() == 0);
+    }
+
+    // An address is one source, whatever port its datagrams come from
+    void
+    testSources()
+    {
+        testcase("sources");
+        Fixture f(*this, true);
+        auto const& sources = f.overlay.xushSources();
+        BEAST_EXPECT(sources.size() == 0);
+        f.deliver(Buffer("XUSHPING", 8), ep("203.0.113.9:51235"));
+        f.deliver(Buffer("XUSHPING", 8), ep("203.0.113.9:51236"));
+        BEAST_EXPECT(sources.size() == 1);
+        f.deliver(Buffer("XUSHPING", 8), ep("203.0.113.10:51235"));
+        BEAST_EXPECT(sources.size() == 2);
+    }
+
+    void
+    testSourceLimiter()
+    {
+        testcase("source limiter");
+        using namespace std::chrono_literals;
+        using Limiter = xush::SourceLimiter;
+        auto const t0 = Limiter::clock_type::now();
+        auto const addr = [](char const* s) {
+            return boost::asio::ip::make_address(s);
+        };
+
+        // A burst, then the rate
+        Limiter l(10.0, 20.0, 4);
+        auto const a = addr("203.0.113.1");
+        int admitted = 0;
+        for (int i = 0; i < 100; ++i)
+            admitted += l.admit(a, t0) ? 1 : 0;
+        BEAST_EXPECT(admitted == 20);
+        admitted = 0;
+        for (int i = 0; i < 100; ++i)
+            admitted += l.admit(a, t0 + 1s) ? 1 : 0;
+        BEAST_EXPECT(admitted == 10);
+
+        // A penalty silences the source until it has refilled
+        auto const b = addr("203.0.113.2");
+        l.penalize(b, 40, t0);
+        BEAST_EXPECT(l.penalties(b) == 40);
+        BEAST_EXPECT(!l.admit(b, t0 + 2s));
+        BEAST_EXPECT(l.admit(b, t0 + 3s));
+
+        // An IPv6 /64 is one source; a v4-mapped address is the v4 address
+        l.penalize(addr("2001:db8::1"), 100, t0);
+        BEAST_EXPECT(!l.admit(addr("2001:db8::2"), t0));
+        BEAST_EXPECT(l.penalties(addr("2001:db8::2")) == 100);
+        BEAST_EXPECT(l.penalties(addr("::ffff:203.0.113.2")) == 40);
+
+        // The table is bounded: idle sources make room, busy ones are kept
+        BEAST_EXPECT(l.size() == 3);
+        BEAST_EXPECT(l.admit(addr("10.0.0.1"), t0));
+        BEAST_EXPECT(!l.admit(addr("10.0.0.2"), t0));
+        BEAST_EXPECT(l.size() == 4);
+
+        BEAST_EXPECT(l.admit(addr("10.0.0.2"), t0 + 60s));
+        BEAST_EXPECT(l.size() == 1);
+
+        // A full table is swept at most once per sweepInterval
+        Limiter m(1000.0, 10.0, 1);
+        BEAST_EXPECT(m.admit(a, t0));
+        BEAST_EXPECT(!m.admit(b, t0));
+        BEAST_EXPECT(!m.admit(b, t0 + Limiter::sweepInterval / 2));
+        BEAST_EXPECT(m.admit(b, t0 + Limiter::sweepInterval));
     }
 
     void
@@ -539,9 +639,13 @@ class OverlayXUSH_test : public beast::unit_test::suite
         Sink sink(boost::asio::ip::make_address("127.0.0.1"));
         f.peerFinder.addFixedPeer("sink", {sink.endpoint()});
 
-        // Learned endpoints are advertised to targets once per second, but
-        // fixed peers are never advertised.
-        f.peerFinder.add_highway_peers({ep("8.8.8.8:51235")});
+        // Endpoints learned from peer connections are advertised to targets
+        // once per second, but fixed peers and candidates are never
+        // advertised.
+        f.peerFinder.add_highway_peers({ep("9.9.9.9:51235")});
+        f.peerFinder.onRedirects(
+            beast::IP::to_asio_endpoint(ep("8.8.4.4:51235")),
+            {beast::IP::to_asio_endpoint(ep("8.8.8.8:51235"))});
 
         auto const d = sink.receive(xush::MessageType::peers);
         if (!BEAST_EXPECT(d))
@@ -560,7 +664,10 @@ public:
         testTransaction();
         testBadTransactions();
         testJsonTxRefused();
-        testDisconnect();
+        testPenalizedSource();
+        testSeparateAccounting();
+        testSources();
+        testSourceLimiter();
         testPublish();
         testSendPeers();
     }

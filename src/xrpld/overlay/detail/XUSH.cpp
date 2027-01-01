@@ -223,9 +223,52 @@ decodeTxnFragment(Slice datagram)
 Reassembler::Reassembler(
     std::size_t maxPending,
     std::size_t maxBytes,
-    std::chrono::seconds timeout)
-    : maxPending_(maxPending), maxBytes_(maxBytes), timeout_(timeout)
+    std::chrono::seconds timeout,
+    std::size_t maxPerSubnet)
+    : maxPending_(maxPending)
+    , maxBytes_(maxBytes)
+    , timeout_(timeout)
+    , maxPerSubnet_(maxPerSubnet)
 {
+}
+
+beast::IP::Address
+Reassembler::subnet(beast::IP::Address const& address)
+{
+    if (address.is_v6())
+    {
+        auto const v6 = address.to_v6();
+        if (!v6.is_v4_mapped())
+        {
+            auto bytes = v6.to_bytes();
+            std::fill(bytes.begin() + 6, bytes.end(), 0);
+            return boost::asio::ip::address_v6(bytes);
+        }
+        return subnet(
+            boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, v6));
+    }
+
+    auto bytes = address.to_v4().to_bytes();
+    bytes[3] = 0;
+    return boost::asio::ip::address_v4(bytes);
+}
+
+template <class Predicate>
+bool
+Reassembler::evictOldest(Predicate&& pred)
+{
+    auto oldest = partials_.end();
+    for (auto it = partials_.begin(); it != partials_.end(); ++it)
+    {
+        if (pred(*it) &&
+            (oldest == partials_.end() ||
+             it->second.started < oldest->second.started))
+            oldest = it;
+    }
+    if (oldest == partials_.end())
+        return false;
+    erase(oldest);
+    return true;
 }
 
 Reassembler::Result
@@ -250,7 +293,25 @@ Reassembler::add(
 
     if (it == partials_.end())
     {
+        auto const net = subnet(source.address());
+
+        // A subnet holds at most maxPerSubnet_ partial transactions: past
+        // that its own oldest gives way.
+        if (auto const n = perSubnet_.find(net);
+            n != perSubnet_.end() && n->second >= maxPerSubnet_)
+            evictOldest([&](Map::value_type const& p) {
+                return subnet(p.first.second.address()) == net;
+            });
+
+        // When the table is full the oldest partial transaction gives way, so
+        // first fragments from forged senders can't hold it: to keep a new
+        // transaction out they would have to start maxPending_ others, start
+        // maxPerSubnet_ others from its sender's own subnet, or fill the byte
+        // limit, before its last fragment arrives.
         if (partials_.size() >= maxPending_)
+            evictOldest([](Map::value_type const&) { return true; });
+
+        if (partials_.size() >= maxPending_ || maxPerSubnet_ == 0)
             return {Status::overloaded, {}};
 
         Partial partial;
@@ -258,6 +319,7 @@ Reassembler::add(
         partial.totalSize = fragment.totalSize;
         partial.count = fragment.count;
         it = partials_.emplace(key, std::move(partial)).first;
+        ++perSubnet_[net];
     }
     else if (
         it->second.totalSize != fragment.totalSize ||
@@ -279,12 +341,22 @@ Reassembler::add(
         return {Status::invalid, {}};
     }
 
+    // A transaction that would pass the byte limit on its own is refused
+    // without discarding any others for it.
     auto const cost = fragment.payload.size() + fragmentOverhead;
-    if (bytes_ + cost > maxBytes_)
+    if (partial.cost + cost > maxBytes_)
     {
         if (partial.fragments.empty())
             erase(it);
         return {Status::overloaded, {}};
+    }
+
+    // The oldest other partial transactions give way to a fragment that would
+    // pass the byte limit.
+    while (
+        bytes_ + cost > maxBytes_ &&
+        evictOldest([&](Map::value_type const& p) { return p.first != key; }))
+    {
     }
 
     partial.fragments.emplace(fragment.index, Buffer(fragment.payload));
@@ -330,7 +402,122 @@ void
 Reassembler::erase(Map::iterator it)
 {
     bytes_ -= it->second.cost;
+    auto const n = perSubnet_.find(subnet(it->first.second.address()));
+    if (n != perSubnet_.end() && --n->second == 0)
+        perSubnet_.erase(n);
     partials_.erase(it);
+}
+
+//------------------------------------------------------------------------------
+
+SourceLimiter::SourceLimiter(double rate, double burst, std::size_t maxSources)
+    : rate_(rate), burst_(burst), maxSources_(maxSources)
+{
+}
+
+beast::IP::Address
+SourceLimiter::key(beast::IP::Address const& address)
+{
+    if (!address.is_v6())
+        return address;
+
+    auto const v6 = address.to_v6();
+    if (v6.is_v4_mapped())
+        return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, v6);
+
+    // One /64 is one source: a host is usually given a whole /64.
+    auto bytes = v6.to_bytes();
+    std::fill(bytes.begin() + 8, bytes.end(), 0);
+    return boost::asio::ip::address_v6(bytes);
+}
+
+void
+SourceLimiter::refill(Bucket& bucket, clock_type::time_point now) const
+{
+    if (now > bucket.last)
+    {
+        std::chrono::duration<double> const elapsed = now - bucket.last;
+        bucket.tokens =
+            std::min(burst_, bucket.tokens + elapsed.count() * rate_);
+        bucket.last = now;
+    }
+}
+
+SourceLimiter::Map::iterator
+SourceLimiter::find(
+    beast::IP::Address const& address,
+    clock_type::time_point now)
+{
+    auto const k = key(address);
+    if (auto it = buckets_.find(k); it != buckets_.end())
+    {
+        refill(it->second, now);
+        return it;
+    }
+
+    // A sweep visits every source, so a full table is swept at most once per
+    // sweepInterval rather than for each datagram from a new source.
+    if (buckets_.size() >= maxSources_ && now >= nextSweep_)
+    {
+        nextSweep_ = now + sweepInterval;
+        for (auto it = buckets_.begin(); it != buckets_.end();)
+        {
+            refill(it->second, now);
+            if (it->second.tokens >= burst_)
+                it = buckets_.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    if (buckets_.size() >= maxSources_)
+        return buckets_.end();
+
+    return buckets_.emplace(k, Bucket{burst_, now}).first;
+}
+
+bool
+SourceLimiter::admit(
+    beast::IP::Address const& source,
+    clock_type::time_point now)
+{
+    std::lock_guard lock(mutex_);
+    auto const it = find(source, now);
+    if (it == buckets_.end() || it->second.tokens < 1.0)
+        return false;
+    it->second.tokens -= 1.0;
+    return true;
+}
+
+void
+SourceLimiter::penalize(
+    beast::IP::Address const& source,
+    int cost,
+    clock_type::time_point now)
+{
+    if (cost <= 0)
+        return;
+    std::lock_guard lock(mutex_);
+    auto const it = find(source, now);
+    if (it == buckets_.end())
+        return;
+    it->second.tokens = std::max(defaultFloor, it->second.tokens - cost);
+    it->second.penalties += static_cast<std::uint64_t>(cost);
+}
+
+std::uint64_t
+SourceLimiter::penalties(beast::IP::Address const& source) const
+{
+    std::lock_guard lock(mutex_);
+    auto const it = buckets_.find(key(source));
+    return it == buckets_.end() ? 0 : it->second.penalties;
+}
+
+std::size_t
+SourceLimiter::size() const
+{
+    std::lock_guard lock(mutex_);
+    return buckets_.size();
 }
 
 }  // namespace xush

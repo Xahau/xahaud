@@ -1362,6 +1362,29 @@ class Invariants_test : public beast::unit_test::suite
                 ac.view().insert(sle);
                 return true;
             });
+
+        // every line is checked, whichever is visited last
+        for (std::string const bad : {"USD", "EUR"})
+        {
+            doInvariantCheck(
+                {{"Invariant failed: IOU locked balance is greater than "
+                  "balance"}},
+                [&](Account const& A1, Account const& A2, ApplyContext& ac) {
+                    for (std::string const cur : {"USD", "EUR"})
+                    {
+                        IOU const iou{A2[cur]};
+                        auto const sle = std::make_shared<SLE>(
+                            keylet::line(A1, A2, iou.currency));
+                        sle->setFieldAmount(sfHighLimit, A1[cur](100));
+                        sle->setFieldAmount(sfLowLimit, A2[cur](100));
+                        sle->setFieldAmount(sfBalance, iou(100));
+                        sle->setFieldAmount(
+                            sfLockedBalance, iou(cur == bad ? 101 : 50));
+                        ac.view().insert(sle);
+                    }
+                    return true;
+                });
+        }
     }
 
 public:

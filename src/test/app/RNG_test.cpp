@@ -29,6 +29,10 @@
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
+#include <algorithm>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace ripple {
 namespace test {
@@ -344,9 +348,11 @@ static std::vector<std::uint8_t> const ledgerKeyletWasm = {
 class RNG_test : public beast::unit_test::suite
 {
     // Domain separators, as in Change.cpp and HookAPI.cpp.
-    static constexpr std::uint32_t rngSeedTag = 0x524E4753;        // 'RNGS'
-    static constexpr std::uint32_t rngAccumulateTag = 0x524E4741;  // 'RNGA'
-    static constexpr std::uint32_t rngStepTag = 0x524E4749;        // 'RNGI'
+    static constexpr std::uint32_t rngSeedTag = 0x524E4753;          // 'RNGS'
+    static constexpr std::uint32_t rngAccumulateTag = 0x524E4741;    // 'RNGA'
+    static constexpr std::uint32_t rngContributionTag = 0x524E4743;  // 'RNGC'
+    static constexpr std::uint32_t rngCommitmentTag = 0x524E4748;    // 'RNGH'
+    static constexpr std::uint32_t rngStepTag = 0x524E4749;          // 'RNGI'
 
     int hookAccounts_ = 0;
 
@@ -376,6 +382,25 @@ class RNG_test : public beast::unit_test::suite
     secret(std::uint32_t i)
     {
         return sha512Half(std::uint32_t{0x5EC12E7}, i);
+    }
+
+    // What a validator registers for the secret it will reveal next.
+    static uint256
+    commitment(
+        FeatureBitset const& features,
+        PublicKey const& pk,
+        uint256 const& nextSecret)
+    {
+        if (features[fixRNGContributions])
+            return sha512Half(rngCommitmentTag, pk.slice(), nextSecret);
+        return sha512Half(nextSecret);
+    }
+
+    // What an accepted reveal XORs into the seed, with fixRNGContributions.
+    static uint256
+    contribution(std::uint32_t seq, PublicKey const& pk, uint256 const& reveal)
+    {
+        return sha512Half(rngContributionTag, seq, pk.slice(), reveal);
     }
 
     static uint256
@@ -464,8 +489,15 @@ class RNG_test : public beast::unit_test::suite
     void
     testTransactor(FeatureBitset features)
     {
-        testcase("Entropy transactor");
+        bool const fixed = features[fixRNGContributions];
+        testcase(
+            std::string("Entropy transactor, fixRNGContributions ") +
+            (fixed ? "on" : "off"));
         using namespace jtx;
+
+        auto commit = [&](PublicKey const& pk, uint256 const& nextSecret) {
+            return commitment(features, pk, nextSecret);
+        };
 
         Env env{*this, features};
         auto const pk1 = randomKeyPair(KeyType::secp256k1).first;
@@ -489,11 +521,11 @@ class RNG_test : public beast::unit_test::suite
             auto const seq = view.seq();
             BEAST_EXPECT(
                 applyTx(
-                    env, view, entropyTx(seq, pk1, sha512Half(secret(1)))) ==
+                    env, view, entropyTx(seq, pk1, commit(pk1, secret(1)))) ==
                 tesSUCCESS);
             BEAST_EXPECT(
                 applyTx(
-                    env, view, entropyTx(seq, pk2, sha512Half(secret(2)))) ==
+                    env, view, entropyTx(seq, pk2, commit(pk2, secret(2)))) ==
                 tesSUCCESS);
 
             // one contribution per validator per ledger
@@ -531,7 +563,7 @@ class RNG_test : public beast::unit_test::suite
             auto const res = apply(
                 env.app(),
                 view,
-                entropyTx(seq, pk1, sha512Half(secret(3)), secret(1)),
+                entropyTx(seq, pk1, commit(pk1, secret(3)), secret(1)),
                 tapNONE,
                 env.journal);
             BEAST_EXPECT(res.ter == tesSUCCESS);
@@ -560,26 +592,27 @@ class RNG_test : public beast::unit_test::suite
                 applyTx(
                     env,
                     view,
-                    entropyTx(seq, pk2, sha512Half(secret(4)), secret(3))) ==
+                    entropyTx(seq, pk2, commit(pk2, secret(4)), secret(3))) ==
                 tesSUCCESS);
             view.apply(*l);
         }
 
         sle = l->read(keylet::random());
         BEAST_EXPECT(sle->getFieldU16(sfEntropyCount) == 1);
+        auto const base =
+            sha512Half(rngSeedTag, l->seq(), l->info().parentHash);
         BEAST_EXPECT(
             sle->getFieldH256(sfRandomData) ==
-            sha512Half(
-                rngAccumulateTag,
-                sha512Half(rngSeedTag, l->seq(), l->info().parentHash),
-                pk1.slice(),
-                secret(1)));
+            (fixed
+                 ? base ^ contribution(l->seq(), pk1, secret(1))
+                 : sha512Half(rngAccumulateTag, base, pk1.slice(), secret(1))));
         {
             // pk2's reveal was ignored but its new commitment was stored
             auto const c2 = commitmentOf(sle, pk2);
             BEAST_EXPECT(
                 c2 &&
-                c2->getFieldH256(sfNextRandomDigest) == sha512Half(secret(4)) &&
+                c2->getFieldH256(sfNextRandomDigest) ==
+                    commit(pk2, secret(4)) &&
                 c2->getFieldU32(sfLedgerSequence) == l->seq());
         }
 
@@ -592,7 +625,7 @@ class RNG_test : public beast::unit_test::suite
                     env,
                     view,
                     entropyTx(
-                        view.seq(), pk2, sha512Half(secret(5)), secret(4))) ==
+                        view.seq(), pk2, commit(pk2, secret(5)), secret(4))) ==
                 tesSUCCESS);
             view.apply(*l);
         }
@@ -616,7 +649,7 @@ class RNG_test : public beast::unit_test::suite
                     entropyTx(
                         view.seq(),
                         pk2,
-                        sha512Half(secret(s + 1)),
+                        commit(pk2, secret(s + 1)),
                         secret(s))) == tesSUCCESS);
             view.apply(*l);
         }
@@ -656,6 +689,151 @@ class RNG_test : public beast::unit_test::suite
                 for (auto const& node : finalMeta->getNodes())
                     found = found || isRandom(node);
                 BEAST_EXPECT(found);
+            }
+        }
+    }
+
+    void
+    testContributions(FeatureBitset features)
+    {
+        bool const fixed = features[fixRNGContributions];
+        testcase(
+            std::string("Entropy contributions, fixRNGContributions ") +
+            (fixed ? "on" : "off"));
+        using namespace jtx;
+
+        Env env{*this, features};
+        std::vector<PublicKey> pks;
+        for (int i = 0; i < 3; ++i)
+            pks.push_back(randomKeyPair(KeyType::secp256k1).first);
+
+        // a ledger in which validator i registers commitments[i]
+        auto committed = [&](std::vector<uint256> const& commitments) {
+            auto l = std::make_shared<Ledger>(
+                create_genesis,
+                env.app().config(),
+                std::vector<uint256>{},
+                env.app().getNodeFamily());
+            l = std::make_shared<Ledger>(
+                *l, env.app().timeKeeper().closeTime());
+            OpenView view(&*l);
+            for (std::size_t i = 0; i < pks.size(); ++i)
+                BEAST_EXPECT(
+                    applyTx(
+                        env,
+                        view,
+                        entropyTx(view.seq(), pks[i], commitments[i])) ==
+                    tesSUCCESS);
+            view.apply(*l);
+            return l;
+        };
+
+        // the Random object of the next ledger, in which the validators listed
+        // in order reveal their secrets, in that order
+        auto revealed = [&](std::shared_ptr<Ledger> const& parent,
+                            std::vector<uint256> const& secrets,
+                            std::vector<std::size_t> const& order) {
+            auto const l = std::make_shared<Ledger>(
+                *parent, env.app().timeKeeper().closeTime());
+            OpenView view(&*l);
+            for (auto const i : order)
+                BEAST_EXPECT(
+                    applyTx(
+                        env,
+                        view,
+                        entropyTx(
+                            view.seq(),
+                            pks[i],
+                            commitment(features, pks[i], secret(100 + i)),
+                            secrets[i])) == tesSUCCESS);
+            view.apply(*l);
+            return l->read(keylet::random());
+        };
+
+        // the seed depends on the accepted reveals, not on their order
+        {
+            std::vector<uint256> const secrets{secret(1), secret(2), secret(3)};
+            std::vector<uint256> commitments;
+            for (std::size_t i = 0; i < pks.size(); ++i)
+                commitments.push_back(commitment(features, pks[i], secrets[i]));
+            auto const parent = committed(commitments);
+
+            std::set<uint256> seeds;
+            std::vector<std::size_t> order{0, 1, 2};
+            do
+            {
+                auto const sle = revealed(parent, secrets, order);
+                if (!BEAST_EXPECT(sle))
+                    return;
+                BEAST_EXPECT(sle->getFieldU16(sfEntropyCount) == 3);
+                seeds.insert(sle->getFieldH256(sfRandomData));
+            } while (std::next_permutation(order.begin(), order.end()));
+            BEAST_EXPECT(seeds.size() == (fixed ? 1 : 6));
+
+            // every reveal still changes the seed
+            auto const sle = revealed(parent, secrets, {0, 1});
+            BEAST_EXPECT(
+                sle && sle->getFieldU16(sfEntropyCount) == 2 &&
+                !seeds.contains(sle->getFieldH256(sfRandomData)));
+        }
+
+        // a commitment only counts for the validator it was made for
+        {
+            auto const shared = commitment(features, pks[0], secret(1));
+            auto const parent = committed(
+                {shared, shared, commitment(features, pks[2], secret(3))});
+            auto const sle =
+                revealed(parent, {secret(1), secret(1), secret(3)}, {0, 1, 2});
+            if (!BEAST_EXPECT(sle))
+                return;
+            BEAST_EXPECT(sle->getFieldU16(sfEntropyCount) == (fixed ? 2 : 3));
+            BEAST_EXPECT(sle->getFieldArray(sfRandomDigests).size() == 3);
+        }
+
+        // equal secrets from different validators do not cancel out
+        if (fixed)
+        {
+            std::vector<uint256> const secrets{secret(1), secret(1), secret(3)};
+            std::vector<uint256> commitments;
+            for (std::size_t i = 0; i < pks.size(); ++i)
+                commitments.push_back(commitment(features, pks[i], secrets[i]));
+            auto const parent = committed(commitments);
+            auto const sle = revealed(parent, secrets, {0, 1, 2});
+            if (!BEAST_EXPECT(sle))
+                return;
+
+            auto const seq = parent->seq() + 1;
+            auto expected = sha512Half(rngSeedTag, seq, parent->info().hash);
+            for (std::size_t i = 0; i < pks.size(); ++i)
+                expected ^= contribution(seq, pks[i], secrets[i]);
+            BEAST_EXPECT(sle->getFieldU16(sfEntropyCount) == 3);
+            BEAST_EXPECT(sle->getFieldH256(sfRandomData) == expected);
+        }
+
+        // Commitments in the old format, as the ledger holds when the fix
+        // activates, do not count, but each validator re-registers.
+        if (fixed)
+        {
+            std::vector<uint256> const secrets{secret(1), secret(2), secret(3)};
+            std::vector<uint256> commitments;
+            for (auto const& s : secrets)
+                commitments.push_back(sha512Half(s));
+            auto const parent = committed(commitments);
+            auto const sle = revealed(parent, secrets, {0, 1, 2});
+            if (!BEAST_EXPECT(sle))
+                return;
+
+            BEAST_EXPECT(sle->getFieldU16(sfEntropyCount) == 0);
+            BEAST_EXPECT(
+                sle->getFieldH256(sfRandomData) ==
+                sha512Half(rngSeedTag, parent->seq() + 1, parent->info().hash));
+            for (std::size_t i = 0; i < pks.size(); ++i)
+            {
+                auto const c = commitmentOf(sle, pks[i]);
+                BEAST_EXPECT(
+                    c &&
+                    c->getFieldH256(sfNextRandomDigest) ==
+                        commitment(features, pks[i], secret(100 + i)));
             }
         }
     }
@@ -997,9 +1175,13 @@ public:
         using namespace jtx;
         auto const all = supported_amendments();
         testDisabled(all);
+        testTransactor(all - fixRNGContributions);
         testTransactor(all);
+        testContributions(all - fixRNGContributions);
+        testContributions(all);
         testUNLReport(all);
         testNoEntropy(all);
+        testHooks(all - fixRNGContributions);
         testHooks(all);
         testSlotBlocked(all);
         testLedgerEntry(all);

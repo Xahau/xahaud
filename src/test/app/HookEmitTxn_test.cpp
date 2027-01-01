@@ -890,6 +890,109 @@ private:
         BEAST_EXPECT(env.closed()->txs.begin() == env.closed()->txs.end());
     }
 
+    // A txn that emits and then only claims a fee, because the destination's
+    // strong hook makes its metadata oversize. The emitted txn is dropped with
+    // the rest of its effects, and with fixOversizeFeeClaim or
+    // fixResetHookEmissions the metadata does not list it either. The latter
+    // also resets the emit count of the execution.
+    void
+    testOversizeEmission(FeatureBitset const& features)
+    {
+        bool const fixed = features[fixOversizeFeeClaim];
+        bool const countReset = features[fixResetHookEmissions];
+        testcase(
+            std::string("emission of an oversize txn, ") +
+            (fixed ? "with" : "without") + " fixOversizeFeeClaim, " +
+            (countReset ? "with" : "without") + " fixResetHookEmissions");
+        using namespace jtx;
+        Env env{*this, features};
+        Account const alice{"alice"}, bob{"bob"};
+        env.fund(XRP(10000), alice);
+        env.fund(XRP(1000000), bob);
+        env.close();
+        installEmitHook(env, alice);
+        BEAST_EXPECT(installStateHook(env, bob, ttINVOKE, false));
+
+        env(invoke::invoke(alice),
+            invoke::dest(bob),
+            invoke::blob(emitBlob(pay(alice, bob, XRP(1)))),
+            fee(XRP(100)));
+        env.close();
+
+        auto const meta = env.meta();
+        if (!BEAST_EXPECT(meta))
+            return;
+        BEAST_EXPECT(
+            meta->getFieldU8(sfTransactionResult) == TERtoInt(tecOVERSIZE));
+        // both hooks ran
+        if (BEAST_EXPECT(meta->isFieldPresent(sfHookExecutions)))
+        {
+            auto const executions = meta->getFieldArray(sfHookExecutions);
+            // alice's hook, the one that emitted, ran first
+            if (BEAST_EXPECT(executions.size() == 2))
+                BEAST_EXPECT(
+                    executions[0].getFieldU16(sfHookEmitCount) ==
+                    (countReset ? 0 : 1));
+        }
+        BEAST_EXPECT(
+            meta->isFieldPresent(sfHookEmissions) == !(fixed || countReset));
+        BEAST_EXPECT(dirIsEmpty(*env.closed(), keylet::emittedDir()));
+    }
+
+    // Emits an Invoke carrying `name` as its HookName
+    void
+    emitHookName(
+        FeatureBitset const& features,
+        std::string const& name,
+        bool accepted)
+    {
+        using namespace jtx;
+        Env env{*this, features};
+        Account const alice{"alice"};
+        env.fund(XRP(10000), alice);
+        env.close();
+        installEmitHook(env, alice);
+
+        auto jv = invoke::invoke(alice);
+        jv[jss::HookName] = name;
+        if (accepted)
+        {
+            BEAST_EXPECT(emitTxn(env, alice, jv));
+            return;
+        }
+        // emit() fails and the hook rolls back
+        env(invoke::invoke(alice),
+            invoke::blob(emitBlob(jv)),
+            fee(XRP(1)),
+            ter(tecHOOK_REJECTED));
+        env.close();
+    }
+
+    // preflight1 returns early for emitted txns. Without
+    // fixNamedHooksValidation that skips the HookName checks, so a hook can
+    // emit a txn whose HookName is malformed or not enabled yet.
+    void
+    testEmittedHookName(FeatureBitset const& features)
+    {
+        testcase("emitted txn with HookName");
+
+        for (bool const withFix : {false, true})
+        {
+            auto const f =
+                withFix ? features : features - fixNamedHooksValidation;
+
+            emitHookName(f, "41424344", true);
+            emitHookName(f, "", !withFix);
+            // too short (3 bytes) and too long (17 bytes)
+            emitHookName(f, "414243", !withFix);
+            emitHookName(f, "4142434445464748494A4B4C4D4E4F5051", !withFix);
+            // not utf-8
+            emitHookName(f, "DEADBEEF", !withFix);
+            // valid name, but NamedHooks is not enabled
+            emitHookName(f - featureNamedHooks, "41424344", !withFix);
+        }
+    }
+
 private:
     // This hook is used in HookEmitTxn_test.cpp
     TestHook emit_tx_wasm = wasm[
@@ -1017,6 +1120,13 @@ public:
         using namespace test::jtx;
         testCreateLedgerEntry(supported_amendments());
         testEmittedOversize();
+        auto const sa = supported_amendments();
+        // either amendment drops the discarded emissions
+        testOversizeEmission(sa - fixOversizeFeeClaim - fixResetHookEmissions);
+        testOversizeEmission(sa - fixOversizeFeeClaim);
+        testOversizeEmission(sa - fixResetHookEmissions);
+        testOversizeEmission(sa);
+        testEmittedHookName(sa);
     }
 };
 

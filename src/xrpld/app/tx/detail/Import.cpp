@@ -39,6 +39,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace ripple {
@@ -281,6 +282,17 @@ Import::preflight(PreflightContext const& ctx)
         if (isTesSuccess(innerResult))
         {
             // pass
+        }
+        else if (
+            innerResult == tecINSUFF_FEE &&
+            ctx.rules.enabled(fixImportInsufficientFee))
+        {
+            // The account could not cover the fee the inner txn declares, so
+            // less than that was destroyed. Import credits the declared fee,
+            // so this result does not prove the amount.
+            JLOG(ctx.j.warn()) << "Import: inner txn result was tecINSUFF_FEE "
+                               << tx.getTransactionID();
+            return temMALFORMED;
         }
         else if (
             innerResult >= tecCLAIM && innerResult <= tecLAST_POSSIBLE_ENTRY)
@@ -943,6 +955,41 @@ Import::preflight(PreflightContext const& ctx)
     return tesSUCCESS;
 }
 
+NotTEC
+Import::checkCurrentSigner(PreclaimContext const& ctx)
+{
+    return ctx.tx.getSigningPubKey().empty() ? checkMultiSign(ctx)
+                                             : checkSingleSign(ctx);
+}
+
+TER
+Import::checkFee(PreclaimContext const& ctx, XRPAmount baseFee)
+{
+    // A key that is only accepted on the source network may import, but the
+    // Fee is paid by the account here. Without a signature this ledger accepts
+    // for the account, no more than the required fee may be spent, or such a
+    // key could burn the balance. This comes before the balance check, as
+    // tecINSUFF_FEE claims whatever balance there is.
+    //
+    // The limit is the fee before load scaling: load is local to a server, and
+    // this must have the same result on all of them.
+    if (auto const fee = ctx.tx[sfFee];
+        ctx.view.rules().enabled(fixImportSigner) && fee.native() &&
+        fee.xrp() > baseFee &&
+        ctx.view.exists(keylet::account(ctx.tx[sfAccount])))
+    {
+        if (auto const result = checkCurrentSigner(ctx); !isTesSuccess(result))
+        {
+            JLOG(ctx.j.warn()) << "Import: fee above " << to_string(baseFee)
+                               << " not signed by a current key of "
+                               << ctx.tx[sfAccount] << ", bailing.";
+            return result;
+        }
+    }
+
+    return Transactor::checkFee(ctx, baseFee);
+}
+
 TER
 Import::preclaim(PreclaimContext const& ctx)
 {
@@ -1029,6 +1076,14 @@ Import::preclaim(PreclaimContext const& ctx)
                     rk != ACCOUNT_TWO)
                     break;
             }
+            else if (
+                ctx.view.rules().enabled(fixImportKeying) &&
+                sle->isFieldPresent(sfImportSequence))
+            {
+                // an Import can leave the account without any key, in which
+                // case importing a key is how the account gets one
+                break;
+            }
 
             // if a signer list is set then it's not blackholed
             auto const signerListKeylet = keylet::signers(ctx.tx[sfAccount]);
@@ -1041,6 +1096,33 @@ Import::preclaim(PreclaimContext const& ctx)
                 << ctx.tx[sfAccount] << ", bailing.";
             return tefIMPORT_BLACKHOLED;
         } while (0);
+    }
+
+    // checkSign() passes every Import, and preflight only requires the outer
+    // and inner transactions to use the same keys. That is deliberate: whoever
+    // controls an account on the source network can claim the same account here
+    // by importing its keys, also over keys that were set here.
+    //
+    // Disabling the master key here ends that. From then on, only a signature
+    // this ledger would accept for any other transaction may change the
+    // account's keys: the regular key, or a quorum of the signer list. Else a
+    // key that was replaced here, but is still accepted on the source network,
+    // could take the account back. An account that has neither has no such key,
+    // so there is nothing to check against.
+    if (ctx.view.rules().enabled(fixImportSigner) &&
+        (tt == ttSIGNER_LIST_SET || tt == ttREGULAR_KEY_SET) && sle &&
+        sle->isFlag(lsfDisableMaster) &&
+        (sle->isFieldPresent(sfRegularKey) ||
+         ctx.view.exists(keylet::signers(ctx.tx[sfAccount]))))
+    {
+        auto const result = checkCurrentSigner(ctx);
+        if (!isTesSuccess(result))
+        {
+            JLOG(ctx.j.warn())
+                << "Import: key import not signed by a current key of "
+                << ctx.tx[sfAccount] << ", bailing.";
+            return result;
+        }
     }
 
     if (sle && sle->isFieldPresent(sfImportSequence))
@@ -1071,6 +1153,37 @@ Import::preclaim(PreclaimContext const& ctx)
         JLOG(ctx.j.warn())
             << "Import: import vl sequence already used, bailing.";
         return tefPAST_IMPORT_VL_SEQ;
+    }
+
+    if (ctx.view.rules().enabled(fixImportManifestSequence))
+    {
+        // The manifest must be at least as new as the newest one the ledger
+        // has for this master key: from an earlier Import, or published on
+        // ledger, where a revocation has the largest possible sequence.
+        auto const manifestSeq = getVLManifestSequence(*xpop, ctx.j);
+        if (!manifestSeq)
+            return tefINTERNAL;
+
+        std::uint32_t newestSeq = 0;
+        if (sleVL && sleVL->isFieldPresent(sfSequence))
+            newestSeq = sleVL->getFieldU32(sfSequence);
+
+        // The keylet can also hold another master key's manifest, if that one
+        // names this key as its signing key.
+        auto const sleManifest =
+            ctx.view.read(keylet::manifest(vlInfo->second));
+        if (sleManifest &&
+            PublicKey(makeSlice(sleManifest->getFieldVL(sfPublicKey))) ==
+                vlInfo->second)
+            newestSeq =
+                std::max(newestSeq, sleManifest->getFieldU32(sfSequence));
+
+        if (*manifestSeq < newestSeq)
+        {
+            JLOG(ctx.j.warn())
+                << "Import: unl manifest is older than the current, bailing.";
+            return tefPAST_MANIFEST_SEQ;
+        }
     }
 
     // check master VL key
@@ -1126,6 +1239,18 @@ Import::doSignerList(std::shared_ptr<SLE>& sle, STTx const& stpTrans)
     if (quorum == 0)
     {
         // delete operation
+
+        // as in SetSignerList, the master key must be enabled or a regular
+        // key present
+        if (view().rules().enabled(fixImportKeying) &&
+            sle->isFlag(lsfDisableMaster) && !sle->isFieldPresent(sfRegularKey))
+        {
+            JLOG(ctx_.journal.warn())
+                << "Import: SignerListSet destroy without an alternative key, "
+                   "skipping. acc: "
+                << id;
+            return;
+        }
 
         TER result =
             SetSignerList::removeFromLedger(ctx_.app, sb, id, ctx_.journal);
@@ -1247,6 +1372,20 @@ Import::doRegularKey(std::shared_ptr<SLE>& sle, STTx const& stpTrans)
         // delete op
         JLOG(ctx_.journal.trace()) << "Import: clearing SetRegularKey "
                                    << " acc: " << id;
+
+        // as in SetRegularKey, the master key must be enabled or a signer list
+        // present
+        if (view().rules().enabled(fixImportKeying) &&
+            sle->isFlag(lsfDisableMaster) &&
+            !view().exists(keylet::signers(id)))
+        {
+            JLOG(ctx_.journal.warn())
+                << "Import: SetRegularKey clear without an alternative key, "
+                   "skipping. acc: "
+                << id;
+            return;
+        }
+
         if (sle->isFieldPresent(sfRegularKey))
             sle->makeFieldAbsent(sfRegularKey);
         return;
@@ -1284,6 +1423,14 @@ Import::doApply()
     if (!infoVL)
         return tefINTERNAL;
 
+    std::optional<std::uint32_t> manifestSeq;
+    if (view().rules().enabled(fixImportManifestSequence))
+    {
+        manifestSeq = getVLManifestSequence(*xpop, ctx_.journal);
+        if (!manifestSeq)
+            return tefINTERNAL;
+    }
+
     auto const keyletVL = keylet::import_vlseq(infoVL->second);
     auto sleVL = view().peek(keyletVL);
 
@@ -1295,6 +1442,8 @@ Import::doApply()
         sleVL = std::make_shared<SLE>(keyletVL);
         sleVL->setFieldU32(sfImportSequence, infoVL->first);
         sleVL->setFieldVL(sfPublicKey, infoVL->second.slice());
+        if (manifestSeq)
+            sleVL->setFieldU32(sfSequence, *manifestSeq);
         view().insert(sleVL);
     }
     else
@@ -1315,6 +1464,16 @@ Import::doApply()
         else
         {
             // it's the same sequence number so leave it be
+        }
+
+        // The field is absent if the entry was last written before
+        // fixImportManifestSequence.
+        if (manifestSeq &&
+            (!sleVL->isFieldPresent(sfSequence) ||
+             *manifestSeq > sleVL->getFieldU32(sfSequence)))
+        {
+            sleVL->setFieldU32(sfSequence, *manifestSeq);
+            view().update(sleVL);
         }
     }
 

@@ -201,6 +201,10 @@ private:
     http_response_type response_;
     boost::beast::http::fields const& headers_;
     std::queue<std::shared_ptr<Message>> send_queue_;
+
+    // The uncompressed size of the messages in send_queue_. Changed only on
+    // the strand, but read by JobQueue workers.
+    std::atomic<std::size_t> sendQueueBytes_{0};
     bool gracefulClose_ = false;
     int large_sendq_ = 0;
     std::optional<LoadEvent> load_event_;
@@ -738,6 +742,8 @@ protected:
      * peer's I/O strand. Caps iteration at `Tuning::kHardMaxReplyNodes`
      * regardless of hit/miss outcome and applies differential pricing
      * via `computeGetObjectByHashFee()` after the fetch loop completes.
+     * Serves each distinct hash once, stops adding objects once the reply
+     * holds `Tuning::softMaxReplyBytes`, and charges the reply by its size.
      *
      * @param m The protocol message containing requested object hashes.
      */
@@ -838,6 +844,14 @@ protected:
     currentFeeCharge() const
     {
         return fee_.fee;
+    }
+
+    /** The uncompressed size of the messages waiting to be sent. Exposed at
+        `protected` scope for test subclasses. */
+    std::size_t
+    sendQueueBytes() const
+    {
+        return sendQueueBytes_;
     }
 
 private:

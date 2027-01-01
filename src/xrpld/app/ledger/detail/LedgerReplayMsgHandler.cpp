@@ -115,6 +115,13 @@ LedgerReplayMsgHandler::processProofPathResponse(
         return false;
     }
 
+    if (reply.ledgerhash().size() != uint256::size() ||
+        reply.key().size() != uint256::size())
+    {
+        JLOG(journal_.debug()) << "Bad message: Invalid hash or key size";
+        return false;
+    }
+
     if (reply.type() != protocol::lmACCOUNT_STATE)
     {
         JLOG(journal_.debug())
@@ -123,8 +130,17 @@ LedgerReplayMsgHandler::processProofPathResponse(
     }
 
     // deserialize the header
-    auto info = deserializeHeader(
-        {reply.ledgerheader().data(), reply.ledgerheader().size()});
+    LedgerInfo info;
+    try
+    {
+        info = deserializeHeader(
+            {reply.ledgerheader().data(), reply.ledgerheader().size()});
+    }
+    catch (std::exception const&)
+    {
+        JLOG(journal_.debug()) << "Bad message: Cannot deserialize header";
+        return false;
+    }
     uint256 replyHash(reply.ledgerhash());
     if (calculateLedgerHash(info) != replyHash)
     {
@@ -222,14 +238,31 @@ LedgerReplayMsgHandler::processReplayDeltaResponse(
     std::shared_ptr<protocol::TMReplayDeltaResponse> const& msg)
 {
     protocol::TMReplayDeltaResponse& reply = *msg;
-    if (reply.has_error() || !reply.has_ledgerheader())
+    if (reply.has_error() || !reply.has_ledgerhash() ||
+        !reply.has_ledgerheader())
     {
         JLOG(journal_.debug()) << "Bad message: Error reply";
         return false;
     }
 
-    auto info = deserializeHeader(
-        {reply.ledgerheader().data(), reply.ledgerheader().size()});
+    if (reply.ledgerhash().size() != uint256::size())
+    {
+        JLOG(journal_.debug()) << "Bad message: Invalid hash size";
+        return false;
+    }
+
+    // deserialize the header
+    LedgerInfo info;
+    try
+    {
+        info = deserializeHeader(
+            {reply.ledgerheader().data(), reply.ledgerheader().size()});
+    }
+    catch (std::exception const&)
+    {
+        JLOG(journal_.debug()) << "Bad message: Cannot deserialize header";
+        return false;
+    }
     uint256 replyHash(reply.ledgerhash());
     if (calculateLedgerHash(info) != replyHash)
     {
